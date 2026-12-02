@@ -67,3 +67,6 @@ aws-lc-rs = "1"
 predicates = "3.1"
 testutils = { path = "../testutils" }
 tokio = { version = "1.39", features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
