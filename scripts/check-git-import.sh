@@ -28,10 +28,18 @@
 # import-git reads, and the export must have no local branch that the source lacks. With --ref
 # it checks only the given refs, and other branches in the export are ignored.
 #
+# On a mismatch it names the refs that differ, then compares the commits reachable from the
+# checked source refs with those reachable from their exported counterparts and reports the oldest
+# commits that differ: a commit whose contents changed is paired with the exported commit that
+# has the same parents, author, committer and subject, and the first differing paths are listed;
+# a commit with no such pair is reported as missing.
+#
 # Limitations: a bug that makes import and export wrong in the same way passes. The export has no
 # refs for tags and remote-tracking branches, so only their commits are checked, not their names.
 # The importer skips non-UTF-8 ref names and rejects legacy file modes such as 100664, so a
 # source with either differs by design.
+#
+# Requires bash 4 or later and Git 2.31 or later.
 #
 # Exit status: 0 when the import matches, 1 on a mismatch or a failed export, 2 on bad usage.
 #
@@ -65,7 +73,7 @@ main() {
   check_tips            # the commits of the other selected refs are in the export
   check_extra_branches  # without --ref: the export has no branch the source lacks
   check_objects         # every object reachable from the selected refs is in the export
-  report                # exits 0 when nothing differs, 1 otherwise
+  report                # exits 0 when nothing differs, else explains the mismatch and exits 1
 }
 
 usage() {
@@ -80,6 +88,7 @@ Options:
   --ref <rev>          Source branch, tag or revision to check; repeat for more (default: every
                        local branch, tag, remote-tracking branch and HEAD)
   --jj <path>          jj binary with the `jj server` commands (default: $JJ, then jj on PATH)
+  --max-paths <n>      Differing paths listed per commit (default: 10)
   -h, --help           Show this help
 
 Environment:
@@ -100,12 +109,15 @@ fail() {
   exit 1
 }
 
+((BASH_VERSINFO[0] >= 4)) || die_usage "bash 4 or later is required (this is $BASH_VERSION)"
+
 source_dir=""
 server=""
 repo_id=""
 project_id=""
 refs=()
 jj_bin="${JJ:-jj}"
+max_paths=10
 
 read_options() {
   while [[ $# -gt 0 ]]; do
@@ -116,6 +128,7 @@ read_options() {
       --project-id) project_id="${2-}"; shift 2 || die_usage "--project-id needs a value" ;;
       --ref) refs+=("${2-}"); shift 2 || die_usage "--ref needs a value" ;;
       --jj) jj_bin="${2-}"; shift 2 || die_usage "--jj needs a value" ;;
+      --max-paths) max_paths="${2-}"; shift 2 || die_usage "--max-paths needs a value" ;;
       -h | --help) usage; exit 0 ;;
       *) die_usage "unknown argument: $1" ;;
     esac
@@ -124,11 +137,15 @@ read_options() {
   [[ -n "$source_dir" ]] || die_usage "--source is required"
   [[ -n "$server" ]] || die_usage "--server is required"
   [[ -n "$repo_id" ]] || die_usage "--repo-id is required"
+  [[ "$max_paths" =~ ^[0-9]+$ ]] || die_usage "--max-paths must be a number"
 }
 
 check_source() {
   src_git_dir="$(git -C "$source_dir" rev-parse --absolute-git-dir 2>&1)" ||
     die_usage "--source is not a usable Git repository: $source_dir: $src_git_dir"
+  # A linked worktree's git dir has no objects of its own; --git-path follows its commondir.
+  src_objects="$(git -C "$source_dir" rev-parse --path-format=absolute --git-path objects)" ||
+    die_usage "Git 2.31 or later is required"
 
   local ref
   for ref in "${refs[@]}"; do
@@ -281,6 +298,7 @@ report() {
   if [[ -s "$problems" ]]; then
     echo "FAIL: the import does not match the Git source." >&2
     sed 's/^/  /' "$problems" >&2
+    explain_mismatch
     exit 1
   fi
   local commit_count verb=match
@@ -326,6 +344,122 @@ join_words() {
   while [[ $# -gt 1 ]]; do out+=", $1"; shift; done
   [[ $# -eq 0 ]] || out+=" and $1"
   echo "$out"
+}
+
+# Only the oldest differing commits matter: a descendant of a changed commit gets a new id just
+# because its parent id changed.
+explain_mismatch() {
+  list_compared_commits || return 0
+  comm -23 "$tmp/source_commits.txt" "$tmp/export_commits.txt" >"$tmp/missing.txt"
+  comm -13 "$tmp/source_commits.txt" "$tmp/export_commits.txt" >"$tmp/extra.txt"
+  oldest_commits "$tmp/missing.txt" "$src_git_dir" >"$tmp/missing_oldest.txt"
+  oldest_commits "$tmp/extra.txt" "$export_git" >"$tmp/extra_oldest.txt"
+  # Let the export repository read source objects, so diff-tree can compare trees across them.
+  echo "$src_objects" >>"$export_git/objects/info/alternates" ||
+    fail "cannot add the source objects as alternates of the export"
+
+  report_source_commits
+  report_unexpected_exports
+  local descendants
+  descendants=$(($(count_lines "$tmp/missing.txt") - $(count_lines "$tmp/missing_oldest.txt")))
+  if [[ "$descendants" -gt 0 ]]; then
+    echo "  $descendants more source commits differ only through an ancestor." >&2
+  fi
+}
+
+# The source side is every commit reachable from the checked refs. The export side starts from
+# their exported counterparts: the branch of the same name for a branch, the same commit for any
+# other ref when the export has it, and without --ref also every exported branch, so that an
+# extra branch is explained too. Returns 1 when the exported history cannot be walked.
+list_compared_commits() {
+  src_git rev-list --stdin <"$tmp/tips.txt" >"$tmp/source_commits.unsorted" ||
+    fail "git rev-list failed on the source"
+  sort "$tmp/source_commits.unsorted" >"$tmp/source_commits.txt"
+
+  awk -F '\t' '
+    FILENAME == ARGV[1] { exported[$2] = $1; next }
+    FILENAME == ARGV[2] { present[$1] = 1; next }
+    $2 == "branch" { if ($3 in exported) print exported[$3]; next }
+    $1 in present { print $1 }
+  ' "$tmp/export_branches.txt" "$tmp/present_tips.txt" "$tmp/selected.txt" >"$tmp/export_tips.txt"
+  if [[ ${#refs[@]} -eq 0 ]]; then
+    cut -f 1 "$tmp/export_branches.txt" >>"$tmp/export_tips.txt"
+  fi
+  : >"$tmp/export_commits.unsorted"
+  if [[ -s "$tmp/export_tips.txt" ]] &&
+    ! exp_git rev-list --stdin <"$tmp/export_tips.txt" >"$tmp/export_commits.unsorted" 2>/dev/null; then
+    echo "  The exported history has gaps, so its commits are not compared one by one." >&2
+    return 1
+  fi
+  sort "$tmp/export_commits.unsorted" >"$tmp/export_commits.txt"
+}
+
+# A record per commit: the id, its parents, and a pairing key (parents, author, committer,
+# subject). Fields are split on 0x1e, which, unlike a tab, `read` does not merge when a root
+# commit has no parents; the key's own fields are split on 0x1f.
+sep=$'\x1e'
+key_sep=$'\x1f'
+
+# Prints the records of the commits in the id file $1 that have no parent in the same file,
+# reading them from the Git directory $2.
+oldest_commits() {
+  [[ -s "$1" ]] || return 0
+  git --git-dir "$2" -c log.showSignature=false log --no-walk=unsorted --stdin \
+    --format='%H%x1e%P%x1e%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s' \
+    <"$1" >"$1.records" || fail "git log failed on $2"
+  awk -F "$sep" 'NR == FNR { set[$1] = 1; next }
+    { n = split($2, p, " "); for (i = 1; i <= n; i++) if (p[i] in set) next; print }' \
+    "$1" "$1.records"
+}
+
+# Exported commits paired with a source commit; report_unexpected_exports skips them.
+declare -A paired_exports=()
+
+# Each oldest source commit missing from the export side: changed if an exported commit has the
+# same pairing key, missing otherwise.
+report_source_commits() {
+  local -A export_by_key=()
+  local id _parents key exported
+  while IFS="$sep" read -r id _parents key; do
+    export_by_key["$key"]="$id"
+  done <"$tmp/extra_oldest.txt"
+
+  while IFS="$sep" read -r id _parents key; do
+    exported="${export_by_key[$key]-}"
+    if [[ -z "$exported" ]]; then
+      echo "  missing commit $id (${key##*"$key_sep"})" >&2
+    else
+      paired_exports["$exported"]=1
+      echo "  commit $id (${key##*"$key_sep"}) differs: exported as $exported" >&2
+      print_differing_paths "$id" "$exported"
+    fi
+  done <"$tmp/missing_oldest.txt"
+}
+
+print_differing_paths() {
+  exp_git diff-tree -r --no-commit-id --no-renames --name-status "$1" "$2" >"$tmp/paths.txt" ||
+    fail "git diff-tree failed for $1 and $2"
+  if [[ ! -s "$tmp/paths.txt" ]]; then
+    echo "    trees match; the commit headers differ" >&2
+    return
+  fi
+  head -n "$max_paths" "$tmp/paths.txt" | sed 's/^/    /' >&2
+  local path_count
+  path_count=$(count_lines "$tmp/paths.txt")
+  if [[ "$path_count" -gt "$max_paths" ]]; then
+    echo "    ... and $((path_count - max_paths)) more paths" >&2
+  fi
+}
+
+# Each oldest exported commit that is not reachable from the checked source refs and was not
+# paired.
+report_unexpected_exports() {
+  local id _parents key
+  while IFS="$sep" read -r id _parents key; do
+    if [[ -z "${paired_exports[$id]-}" ]]; then
+      echo "  unexpected exported commit $id (${key##*"$key_sep"}), not reachable from the source refs" >&2
+    fi
+  done <"$tmp/extra_oldest.txt"
 }
 
 main "$@"
