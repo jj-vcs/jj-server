@@ -16,8 +16,9 @@
 //!
 //! Each scenario imports a small fixture repository into a SQLite server and runs the script
 //! against the original fixture: a correct import checked in full and through `--ref`, one
-//! changed byte, a branch at the wrong commit, an extra branch, a missing blob, a failed export,
-//! a failing helper, and bad arguments.
+//! changed byte (in a root or a later commit), a branch at the wrong commit, a missing commit, an
+//! extra branch, a missing blob, a failed export, a failing helper, and bad arguments. The
+//! mismatch tests also check that the script names the oldest commits that differ.
 
 #![cfg(unix)]
 
@@ -408,6 +409,140 @@ rm "$git_dir/objects/{dir}/{file}"
         "{err}"
     );
     assert!(err.contains(&blob), "{err}");
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_the_commit_and_path_of_a_changed_byte() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let altered = env.path("altered");
+    make_fixture(&source, "one\n", "hello\n");
+    make_fixture(&altered, "one\n", "hellp\n");
+    env.import("repo-altered", &altered);
+
+    let out = env.check("repo-altered", &source, &[]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let c2 = git(&source, &["rev-parse", "main~4"]);
+    let exported_c2 = git(&altered, &["rev-parse", "main~4"]);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "commit {c2} (c2) differs: exported as {exported_c2}"
+        )),
+        "{err}"
+    );
+    assert!(err.contains("M\tb.txt"), "{err}");
+    // c3, merge, sub, empty and r1.
+    assert!(
+        err.contains("5 more source commits differ only through an ancestor."),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_a_changed_byte_in_a_root_commit() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let altered = env.path("altered");
+    make_fixture(&source, "one\n", "hello\n");
+    make_fixture(&altered, "onf\n", "hello\n");
+    env.import("repo-root", &altered);
+
+    let out = env.check("repo-root", &source, &[]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let c1 = git(&source, &["rev-list", "--max-parents=0", "main"]);
+    let err = stderr(&out);
+    assert!(err.contains(&format!("commit {c1} (c1) differs")), "{err}");
+    assert!(err.contains("M\ta.txt"), "{err}");
+    assert!(!err.contains("missing commit"), "{err}");
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_a_missing_commit() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let short = env.path("short");
+    make_fixture(&source, "one\n", "hello\n");
+    // A bare clone has no remote-tracking branches; without `v1` and with `main` at `c3`,
+    // nothing reaches the merge or its descendants.
+    git(
+        env.dir.path(),
+        &["clone", "--bare", source.to_str().unwrap(), "short"],
+    );
+    git(&short, &["tag", "-d", "v1"]);
+    git(&short, &["update-ref", "refs/heads/main", "main~3"]);
+    env.import("repo-short", &short);
+
+    let out = env.check("repo-short", &source, &[]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let merge = git(&source, &["rev-parse", "main~2"]);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("missing commit {merge} (merge)")),
+        "{err}"
+    );
+    assert!(
+        err.contains("3 more source commits differ only through an ancestor."),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_an_exported_commit_outside_the_source_refs() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    make_fixture(&source, "one\n", "hello\n");
+    let extended = mirror(&env, &source, "extended");
+    let extra = git(
+        &extended,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "extra"],
+    );
+    git(&extended, &["update-ref", "refs/heads/extra", &extra]);
+    env.import("repo-extended", &extended);
+
+    let out = env.check("repo-extended", &source, &[]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "unexpected exported commit {extra} (extra), not reachable from the source refs"
+        )),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_git_import_explains_only_the_given_refs() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let altered = env.path("altered");
+    make_fixture(&source, "one\n", "hello\n");
+    make_fixture(&altered, "one\n", "hellp\n");
+    // `extra` grows from `f1`, which both sides share, so it is the oldest commit of its branch
+    // that the source lacks.
+    let extra = git(
+        &altered,
+        &["commit-tree", "main^{tree}", "-p", "feature", "-m", "extra"],
+    );
+    git(&altered, &["update-ref", "refs/heads/extra", &extra]);
+    env.import("repo-altered", &altered);
+
+    let out = env.check("repo-altered", &source, &["main"]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let c2 = git(&source, &["rev-parse", "main~4"]);
+    let err = stderr(&out);
+    assert!(err.contains(&format!("commit {c2} (c2) differs")), "{err}");
+    // c3, merge, sub and empty; r1 and `extra` are outside `main`.
+    assert!(
+        err.contains("4 more source commits differ only through an ancestor."),
+        "{err}"
+    );
+    assert!(!err.contains("unexpected"), "{err}");
 }
 
 #[tokio::test]
