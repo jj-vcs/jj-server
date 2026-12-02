@@ -239,6 +239,10 @@ fn copy_temp_and_rename(
         tmp_file
             .write_all(&buf[..n])
             .map_err(|e| StoreError::Backend(format!("failed to write temp blob file: {e}")))?;
+        #[cfg(test)]
+        if copied == n as u64 && copied < expected_size {
+            test_hooks::pause_after_first_chunk();
+        }
     }
     if copied != expected_size {
         return Err(StoreError::Backend(format!(
@@ -633,6 +637,33 @@ impl BlobStore for LocalFsBlobStore {
             }
         })
         .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod crash_tests;
+
+/// Test-only seam: lets the crash test's writer process pause inside a copy, so its kill lands
+/// mid-write. Not compiled outside tests.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static PAUSE_AFTER_FIRST_CHUNK_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Makes `copy_temp_and_rename` sleep for `pause` after the first chunk of every copy that
+    /// needs more than one. Applies to the whole process; only the crash writer sets it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn set_pause_after_first_chunk(pause: Duration) {
+        PAUSE_AFTER_FIRST_CHUNK_MS.store(pause.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn pause_after_first_chunk() {
+        let ms = PAUSE_AFTER_FIRST_CHUNK_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 }
 
