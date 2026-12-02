@@ -661,6 +661,130 @@ async fn test_publish_operation_superseded_retry_does_not_resurrect_old_head() {
 }
 
 #[tokio::test]
+async fn test_write_view_and_publish_operation_store_the_same_canonical_view() {
+    let (store, svc) = make_service_with_store();
+    for repo_id in ["view-repo", "publish-repo", "publish-ws-repo"] {
+        store
+            .register_repo_in_project(repo_id, Some("heads-proj"), None)
+            .await
+            .unwrap();
+    }
+    let c1 = vec![0x31; jj_server_common::COMMIT_ID_LENGTH];
+    let c2 = vec![0x32; jj_server_common::COMMIT_ID_LENGTH];
+    for (cid, change_byte) in [(&c1, 0x41), (&c2, 0x42)] {
+        store
+            .put_commit(
+                "heads-proj",
+                cid,
+                &jj_server_common::backend::Commit {
+                    commit_id: cid.clone(),
+                    change_id: vec![change_byte; jj_server_common::CHANGE_ID_LENGTH],
+                    parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                    description: format!("commit {change_byte}\n"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let view_with_heads = |head_ids: Vec<Vec<u8>>| View {
+        head_ids,
+        wc_commit_ids: HashMap::from([("ws".to_string(), c1.clone())]),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+
+    // The same heads, in a different order and with duplicates, through each RPC (and
+    // PublishOperation with a workspace record) in its own repository, so no write sees
+    // another's stored view.
+    let written = svc
+        .write_view(Request::new(WriteViewRequest {
+            repo_id: "view-repo".to_string(),
+            view: Some(view_with_heads(vec![c2.clone(), c1.clone(), c2.clone()])),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let published = svc
+        .publish_operation(Request::new(PublishOperationRequest {
+            repo_id: "publish-repo".to_string(),
+            view: Some(view_with_heads(vec![c1.clone(), c2.clone(), c1.clone()])),
+            operation: Some(Operation {
+                view_id: Vec::new(),
+                parents: vec![root_op.clone()],
+                metadata: Some(OperationMetadata {
+                    description: "publish".to_string(),
+                    ..Default::default()
+                }),
+                commit_predecessors: Vec::new(),
+                commit_predecessors_set: true,
+            }),
+            old_op_head_ids: vec![root_op.clone()],
+            workspace: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(written.view_id, published.view_id);
+    let ws_op = Operation {
+        view_id: written.view_id.clone(),
+        parents: vec![root_op.clone()],
+        metadata: Some(OperationMetadata {
+            description: "publish with workspace".to_string(),
+            ..Default::default()
+        }),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let ws_op_id = hash_operation(&ws_op).unwrap();
+    #[allow(deprecated)]
+    let ws = jj_server_common::workspace::WorkspaceState {
+        repo_id: "publish-ws-repo".to_string(),
+        user: "alice".to_string(),
+        workspace_name: "ws".to_string(),
+        commit_id: Vec::new(),
+        operation_id: ws_op_id,
+        tree_id: Vec::new(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        conflict_labels: Vec::new(),
+        sparse_patterns: Vec::new(),
+        sparse_patterns_set: false,
+    };
+    svc.publish_operation(Request::new(PublishOperationRequest {
+        repo_id: "publish-ws-repo".to_string(),
+        view: Some(view_with_heads(vec![c2.clone(), c2.clone(), c1.clone()])),
+        operation: Some(ws_op),
+        old_op_head_ids: vec![root_op],
+        workspace: Some(WorkspaceUpdate {
+            workspace: Some(ws),
+            expected_operation_id: Vec::new(),
+        }),
+    }))
+    .await
+    .unwrap();
+
+    let mut stored = Vec::new();
+    for repo_id in ["view-repo", "publish-repo", "publish-ws-repo"] {
+        let view = svc
+            .read_view(Request::new(ReadViewRequest {
+                repo_id: repo_id.to_string(),
+                view_id: written.view_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .view
+            .unwrap_or_else(|| panic!("{repo_id}: view was just written"));
+        assert_eq!(view.head_ids, vec![c1.clone(), c2.clone()], "{repo_id}");
+        stored.push(view);
+    }
+    assert_eq!(stored[0], stored[1]);
+    assert_eq!(stored[0], stored[2]);
+}
+
+#[tokio::test]
 async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
     let (store, svc) = make_service_with_store();
     store

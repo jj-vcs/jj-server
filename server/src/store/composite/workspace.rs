@@ -25,6 +25,7 @@
 //! publishes its operation, so neither can happen without the other.
 
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::with_canonical_head_ids;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
@@ -119,6 +120,8 @@ impl CompositeStore {
     /// transaction (see
     /// [`crate::store::MetadataStore::publish_operation_with_workspace_for_project`]).
     /// `workspace` must be normalized, belong to `repo_id`, and name `op_id` as its operation.
+    /// `view` is stored with its `head_ids` in canonical form (see `with_canonical_head_ids`). A
+    /// view already stored under `view_id` is kept as it is (first writer wins).
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_operation_with_workspace_for_project(
         &self,
@@ -148,8 +151,9 @@ impl CompositeStore {
                 "workspace operation_id must equal the published operation's id".to_string(),
             ));
         }
+        let view = with_canonical_head_ids(view);
         if self.config.validate_dependencies {
-            self.validate_publish_dependencies(repo_id, expected_project_id, view_id, view, op)
+            self.validate_publish_dependencies(repo_id, expected_project_id, view_id, &view, op)
                 .await?;
         }
         let res = self
@@ -158,7 +162,7 @@ impl CompositeStore {
                 repo_id,
                 expected_project_id,
                 view_id,
-                view,
+                &view,
                 op_id,
                 op,
                 old_ids,
