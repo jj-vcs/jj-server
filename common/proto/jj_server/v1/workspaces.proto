@@ -103,7 +103,7 @@ service Workspaces {
   // along with object-metadata sizes without fetching blob bytes. Read-only
   // and idempotent. Returns INVALID_ARGUMENT on malformed IDs or paths,
   // NOT_FOUND on missing projects/trees, PERMISSION_DENIED on scope mismatch,
-  // and FAILED_PRECONDITION on raw conflict or git submodule entries.
+  // and FAILED_PRECONDITION on raw conflict entries.
   rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
 
   // ReadBlob streams raw file bytes for a blob object within `project_id`,
@@ -413,18 +413,21 @@ enum TreeEntryKind {
   TREE_ENTRY_KIND_EXECUTABLE = 2;
   TREE_ENTRY_KIND_SYMLINK = 3;
   TREE_ENTRY_KIND_TREE = 4;
+  TREE_ENTRY_KIND_GIT_SUBMODULE = 5;
 }
 
 // TreeEntry describes one immediate child entry returned by ReadTree.
 message TreeEntry {
   // Single path component name (no `/`).
   string name = 1;
-  // Kind of entry (file, executable, symlink, or subtree).
+  // Kind of entry (file, executable, symlink, subtree, or git submodule).
   TreeEntryKind kind = 2;
   // Canonical lowercase hex-encoded Git object ID (40 chars for SHA-1, 64 for
-  // SHA-256).
+  // SHA-256). For `TREE_ENTRY_KIND_GIT_SUBMODULE`, this is the 40-char
+  // lowercase hex gitlink commit ID.
   string object_id = 3;
-  // Uncompressed byte length from object metadata (0 for subtrees).
+  // Uncompressed byte length from object metadata (0 for subtrees and git
+  // submodules).
   uint64 size_bytes = 4;
   // True when `kind == TREE_ENTRY_KIND_EXECUTABLE`.
   bool executable = 5;

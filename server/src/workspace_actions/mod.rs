@@ -2584,6 +2584,7 @@ impl Workspaces for JjServerWorkspacesService {
             File(jj_server_common::backend::File),
             Symlink(Vec<u8>),
             Tree(Vec<u8>),
+            GitSubmodule(Vec<u8>),
         }
 
         const READ_TREE_ENTRY_OVERHEAD_BYTES: usize = 36;
@@ -2633,11 +2634,17 @@ impl Workspaces for JjServerWorkspacesService {
                     )));
                 }
                 tree_value::Value::GitSubmoduleId(submod_id) => {
-                    return Err(tonic::Status::failed_precondition(format!(
-                        "tree entry {:?} is a git submodule {} unsupported by ReadTree",
-                        entry.name,
-                        hex::encode(&submod_id)
-                    )));
+                    if submod_id.len() != jj_server_common::COMMIT_ID_LENGTH {
+                        return Err(tonic::Status::internal(format!(
+                            "tree entry {:?} has malformed git submodule commit ID length {} (expected {})",
+                            entry.name,
+                            submod_id.len(),
+                            jj_server_common::COMMIT_ID_LENGTH
+                        )));
+                    }
+                    let id_len = submod_id.len();
+                    validated.push((entry.name, ValidatedEntry::GitSubmodule(submod_id)));
+                    id_len
                 }
             };
             min_response_bytes = min_response_bytes.saturating_add(
@@ -2773,6 +2780,17 @@ impl Workspaces for JjServerWorkspacesService {
                         name,
                         kind: TreeEntryKind::Tree as i32,
                         object_id: hex::encode(&sub_id),
+                        size_bytes: 0,
+                        executable: false,
+                        symlink_target: String::new(),
+                    }
+                }
+                ValidatedEntry::GitSubmodule(submod_id) => {
+                    charge_entry_bytes(&mut response_bytes, name.len(), submod_id.len(), 0)?;
+                    WsTreeEntry {
+                        name,
+                        kind: TreeEntryKind::GitSubmodule as i32,
+                        object_id: hex::encode(&submod_id),
                         size_bytes: 0,
                         executable: false,
                         symlink_target: String::new(),
