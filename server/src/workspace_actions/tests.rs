@@ -5662,8 +5662,8 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
         "shared SymlinkId must be fetched only once"
     );
 
-    // Unsupported or missing TreeValue variants must fail upfront before any blob-size batch or
-    // symlink fetch runs.
+    // Unsupported, malformed, or missing TreeValue variants must fail upfront before any
+    // blob-size batch or symlink fetch runs.
     let file_without_size = TreeEntry {
         name: "a_file".into(),
         value: Some(TreeValue {
@@ -5698,16 +5698,46 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
         (
             0x42u8,
             TreeEntry {
-                name: "z_submodule".into(),
+                name: "z_submodule_short".into(),
                 value: Some(TreeValue {
-                    value: Some(tree_value::Value::GitSubmoduleId(vec![0x34; 20])),
+                    value: Some(tree_value::Value::GitSubmoduleId(vec![
+                        0x34;
+                        jj_server_common::COMMIT_ID_LENGTH
+                            - 1
+                    ])),
                 }),
                 ..Default::default()
             },
-            Code::FailedPrecondition,
+            Code::Internal,
         ),
         (
             0x43u8,
+            TreeEntry {
+                name: "z_submodule_long".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::GitSubmoduleId(vec![
+                        0x34;
+                        jj_server_common::COMMIT_ID_LENGTH
+                            + 1
+                    ])),
+                }),
+                ..Default::default()
+            },
+            Code::Internal,
+        ),
+        (
+            0x44u8,
+            TreeEntry {
+                name: "z_submodule_empty".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::GitSubmoduleId(Vec::new())),
+                }),
+                ..Default::default()
+            },
+            Code::Internal,
+        ),
+        (
+            0x45u8,
             TreeEntry {
                 name: "z_missing".into(),
                 value: None,
@@ -5740,14 +5770,311 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
         assert_eq!(
             meta.blob_size_batches.load(Ordering::SeqCst),
             0,
-            "unsupported entry must fail before get_blob_sizes_batch"
+            "unsupported or malformed entry must fail before get_blob_sizes_batch"
         );
         assert_eq!(
             meta.symlink_fetches.load(Ordering::SeqCst),
             0,
-            "unsupported entry must fail before get_symlink"
+            "unsupported or malformed entry must fail before get_symlink"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_returns_git_submodule_entries_and_respects_commit_scope() {
+    use bytes::Bytes;
+    use jj_server_common::backend::{
+        Commit, File, Signature, Timestamp, TreeEntry, TreeValue, tree_value,
+    };
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest, TreeEntryKind};
+
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope};
+    use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-rt-gitlink");
+    h.store.register_project(&project, None).await.unwrap();
+
+    let file_bytes = b"plain file\n";
+    let file_id = try_compute_git_blob_hash(file_bytes).unwrap();
+    h.store
+        .put_file(&project, &file_id, Bytes::from_static(file_bytes))
+        .await
+        .unwrap();
+
+    let exec_bytes = b"#!/bin/sh\nexit 0\n";
+    let exec_id = try_compute_git_blob_hash(exec_bytes).unwrap();
+    h.store
+        .put_file(&project, &exec_id, Bytes::from_static(exec_bytes))
+        .await
+        .unwrap();
+
+    let sym_target = "a_file";
+    let sym_id = try_compute_git_blob_hash(sym_target.as_bytes()).unwrap();
+    h.store
+        .put_symlink(&project, &sym_id, sym_target)
+        .await
+        .unwrap();
+
+    let root_submod_id: Vec<u8> = vec![
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe, 0xde, 0xad, 0xbe, 0xef,
+    ];
+    let nested_submod_id: Vec<u8> = vec![
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+        0x89, 0xaa, 0xbb, 0xcc, 0xdd,
+    ];
+    let root_submod_hex = hex::encode(&root_submod_id);
+    let nested_submod_hex = hex::encode(&nested_submod_id);
+    assert_eq!(root_submod_hex.len(), 40);
+    assert_eq!(nested_submod_hex.len(), 40);
+
+    // Child subtree containing a file and a nested gitlink (external commit ID not stored in
+    // this project).
+    let child_entries = vec![
+        TreeEntry {
+            name: "nested_sub".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::GitSubmoduleId(nested_submod_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "child.txt".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        },
+    ];
+    let child_tree_id = compute_git_tree_hash(&child_entries).unwrap();
+    h.store
+        .put_tree(&project, &child_tree_id, &child_entries)
+        .await
+        .unwrap();
+    let child_tree_hex = hex::encode(&child_tree_id);
+
+    // Root tree in deliberately unsorted order mixing all 5 TreeEntryKind variants.
+    let root_entries = vec![
+        TreeEntry {
+            name: "z_tree".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(child_tree_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "m_submod".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::GitSubmoduleId(root_submod_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "l_link".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "e_exec".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: exec_id.clone(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "a_file".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        },
+    ];
+    let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
+    h.store
+        .put_tree(&project, &root_tree_id, &root_entries)
+        .await
+        .unwrap();
+    let root_tree_hex = hex::encode(&root_tree_id);
+
+    assert_eq!(TreeEntryKind::GitSubmodule as i32, 5);
+
+    let resp = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: root_tree_hex.clone(),
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.tree_id, root_tree_hex);
+    let names: Vec<&str> = resp.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["a_file", "e_exec", "l_link", "m_submod", "z_tree"]
+    );
+
+    assert_eq!(resp.entries[0].kind, TreeEntryKind::File as i32);
+    assert_eq!(resp.entries[0].object_id, hex::encode(&file_id));
+    assert_eq!(resp.entries[0].size_bytes, file_bytes.len() as u64);
+    assert!(!resp.entries[0].executable);
+    assert!(resp.entries[0].symlink_target.is_empty());
+
+    assert_eq!(resp.entries[1].kind, TreeEntryKind::Executable as i32);
+    assert_eq!(resp.entries[1].object_id, hex::encode(&exec_id));
+    assert_eq!(resp.entries[1].size_bytes, exec_bytes.len() as u64);
+    assert!(resp.entries[1].executable);
+    assert!(resp.entries[1].symlink_target.is_empty());
+
+    assert_eq!(resp.entries[2].kind, TreeEntryKind::Symlink as i32);
+    assert_eq!(resp.entries[2].object_id, hex::encode(&sym_id));
+    assert_eq!(resp.entries[2].size_bytes, sym_target.len() as u64);
+    assert!(!resp.entries[2].executable);
+    assert_eq!(resp.entries[2].symlink_target, sym_target);
+
+    let submod = &resp.entries[3];
+    assert_eq!(submod.name, "m_submod");
+    assert_eq!(submod.kind, TreeEntryKind::GitSubmodule as i32);
+    assert_eq!(submod.object_id, root_submod_hex);
+    assert_eq!(submod.size_bytes, 0);
+    assert!(!submod.executable);
+    assert!(submod.symlink_target.is_empty());
+
+    assert_eq!(resp.entries[4].kind, TreeEntryKind::Tree as i32);
+    assert_eq!(resp.entries[4].object_id, child_tree_hex);
+    assert_eq!(resp.entries[4].size_bytes, 0);
+    assert!(!resp.entries[4].executable);
+    assert!(resp.entries[4].symlink_target.is_empty());
+
+    // Commit-scoped read token works cleanly on both the root tree and nested subtrees
+    // containing gitlinks, and never authorizes the gitlink commit ID as a tree or blob.
+    let mut commit = Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x55; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![root_tree_id.clone()],
+        description: "tree with gitlinks\n".into(),
+        author: Some(Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            timestamp: Some(Timestamp {
+                millis_since_epoch: 1_700_000_000_000,
+                tz_offset: 0,
+            }),
+        }),
+        committer: Some(Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            timestamp: Some(Timestamp {
+                millis_since_epoch: 1_700_000_000_000,
+                tz_offset: 0,
+            }),
+        }),
+        ..Default::default()
+    };
+    let commit_id = verify_or_compute_git_commit_hash(&mut commit).unwrap();
+    h.store
+        .put_commit(&project, &commit_id, &commit)
+        .await
+        .unwrap();
+
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let (tok, _) = authority
+        .mint(
+            &project,
+            &hex::encode(&commit_id),
+            None,
+            None,
+            Some(300),
+            "jj-build",
+        )
+        .unwrap();
+    let scope = CommitTokenScope::from(&authority.verify(&tok).unwrap());
+
+    let mut scoped_root_req = Request::new(ReadTreeRequest {
+        project_id: project.clone(),
+        tree_id: root_tree_hex,
+        path: Some(String::new()),
+    });
+    scoped_root_req.extensions_mut().insert(scope.clone());
+    let scoped_root = h.svc.read_tree(scoped_root_req).await.unwrap().into_inner();
+    assert_eq!(scoped_root.entries[3].name, "m_submod");
+    assert_eq!(
+        scoped_root.entries[3].kind,
+        TreeEntryKind::GitSubmodule as i32
+    );
+    assert_eq!(scoped_root.entries[3].object_id, root_submod_hex);
+
+    // Reading the nested subtree forces the full commit-scope DAG walk past `m_submod`.
+    let mut scoped_child_req = Request::new(ReadTreeRequest {
+        project_id: project.clone(),
+        tree_id: child_tree_hex,
+        path: Some("z_tree".into()),
+    });
+    scoped_child_req.extensions_mut().insert(scope.clone());
+    let scoped_child = h
+        .svc
+        .read_tree(scoped_child_req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(scoped_child.entries.len(), 2);
+    assert_eq!(scoped_child.entries[0].name, "child.txt");
+    assert_eq!(scoped_child.entries[0].kind, TreeEntryKind::File as i32);
+    assert_eq!(scoped_child.entries[1].name, "nested_sub");
+    assert_eq!(
+        scoped_child.entries[1].kind,
+        TreeEntryKind::GitSubmodule as i32
+    );
+    assert_eq!(scoped_child.entries[1].object_id, nested_submod_hex);
+    assert_eq!(scoped_child.entries[1].size_bytes, 0);
+    assert!(!scoped_child.entries[1].executable);
+    assert!(scoped_child.entries[1].symlink_target.is_empty());
+
+    // The gitlink commit ID must never be treated as a reachable tree or blob.
+    let mut gitlink_as_tree = Request::new(ReadTreeRequest {
+        project_id: project.clone(),
+        tree_id: root_submod_hex.clone(),
+        path: None,
+    });
+    gitlink_as_tree.extensions_mut().insert(scope.clone());
+    assert_eq!(
+        h.svc.read_tree(gitlink_as_tree).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut gitlink_as_blob = Request::new(ReadBlobRequest {
+        project_id: project,
+        object_id: root_submod_hex,
+        offset: 0,
+        length: 0,
+        path: Some("m_submod".into()),
+    });
+    gitlink_as_blob.extensions_mut().insert(scope);
+    assert_eq!(
+        h.svc.read_blob(gitlink_as_blob).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
 }
 
 #[test]
