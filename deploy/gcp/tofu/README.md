@@ -1,15 +1,15 @@
-# Try jj-commit-cloud on Google Cloud
+# Try jj-server on Google Cloud
 
 ## Summary
 
-One command sets up a complete jj-commit-cloud server in your own Google Cloud project, and one removes it:
+One command sets up a complete jj-server deployment in your own Google Cloud project, and one removes it:
 
 ```bash
 deploy/gcp/tofu/up.sh --project YOUR_PROJECT --yes
 deploy/gcp/tofu/down.sh --project YOUR_PROJECT
 ```
 
-The server, jj-cc-server, runs on a Compute Engine VM with no public IP. Repository metadata (commits, trees, operations, views) lives in [Cloud Spanner](https://cloud.google.com/spanner) and file contents live in [Cloud Storage](https://cloud.google.com/storage). You reach the server through an Identity-Aware Proxy (IAP) tunnel with a bearer token, using a jj client you build from this repository.
+The server, jj-server, runs on a Compute Engine VM with no public IP. Repository metadata (commits, trees, operations, views) lives in [Cloud Spanner](https://cloud.google.com/spanner) and file contents live in [Cloud Storage](https://cloud.google.com/storage). You reach the server through an Identity-Aware Proxy (IAP) tunnel with a bearer token, using a jj client you build from this repository.
 
 This page covers the setup, a smoke test that checks it end to end, hands-on scenarios, and what the setup can and cannot do today. You pay for the resources while they exist ([Costs](#costs)).
 
@@ -33,10 +33,10 @@ Run every command on this page from the repository root.
 
 ## Build the jj Client
 
-The client is jj with the `jj cc` commands added, plus jj-cc-daemon, an optional local cache. No prebuilt binaries are published, so build them; the first build takes several minutes.
+The client is jj with the `jj server` commands added, plus jj-server-daemon, an optional local cache. No prebuilt binaries are published, so build them; the first build takes several minutes.
 
 ```bash
-cargo build --release -p cli -p jj-commit-cloud-daemon
+cargo build --release -p cli -p jj-server-daemon
 export PATH="$PWD/target/release:$PATH"
 ```
 
@@ -50,11 +50,11 @@ deploy/gcp/tofu/up.sh --project YOUR_PROJECT --yes
 
 The first run takes 10 to 15 minutes, most of it building the server image (7 to 11 minutes in test runs). `up.sh` does six things. Running it again changes only what differs, reuses an image built earlier, and restarts the VM if its server is not running:
 
-1. Enables the Service Usage, Resource Manager and Compute Engine APIs, and creates a versioned bucket `gs://YOUR_PROJECT-jj-cc-tofu-state` for the OpenTofu state, in the setup's region. Later runs read the region from this bucket, so they need only `--project` (and `--prefix`, if you set one).
+1. Enables the Service Usage, Resource Manager and Compute Engine APIs, and creates a versioned bucket `gs://YOUR_PROJECT-jj-gcp-tofu-state` for the OpenTofu state, in the setup's region. Later runs read the region from this bucket, so they need only `--project` (and `--prefix`, if you set one).
 2. Applies the OpenTofu code (table below). The VM goes in the first zone of the region that is up, unless `--zone` names one.
 3. Creates the Spanner tables from [server/sql/spanner_schema.sql](../../../server/sql/spanner_schema.sql).
 4. Generates the bearer token with `openssl rand -hex 32` and stores it in Secret Manager, readable by the server and by everyone who has run `up.sh` for this setup. The token never enters OpenTofu state.
-5. Builds the server image from this checkout with Cloud Build ([build-image.sh](build-image.sh)), unless an image is deployed or built already, or `--image` names one. `--image` takes only images in the setup's own repository (`REGION-docker.pkg.dev/YOUR_PROJECT/jj-cc`), the only one the server may pull from. `--rebuild` builds again; the repository keeps the 3 newest images.
+5. Builds the server image from this checkout with Cloud Build ([build-image.sh](build-image.sh)), unless an image is deployed or built already, or `--image` names one. `--image` takes only images in the setup's own repository (`REGION-docker.pkg.dev/YOUR_PROJECT/jj-gcp`), the only one the server may pull from. `--rebuild` builds again; the repository keeps the 3 newest images.
 6. Creates the VM with that image and waits until its startup script reports that the server is running.
 
 | File | Contents |
@@ -66,14 +66,14 @@ The first run takes 10 to 15 minutes, most of it building the server image (7 to
 | [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
 | [server.tf](server.tf) | The VM and its [startup script](startup.sh.tftpl) |
 
-All names start with `--prefix` (default `jj-cc`), so several setups can share a project. The commands on this page use the default names, such as `jj-cc-server` and `jj-cc-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
+All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
 
 ## Connect
 
 Open the tunnel in one terminal and leave it running (`up.sh` prints this command with your zone):
 
 ```bash
-gcloud compute start-iap-tunnel jj-cc-server 8080 --local-host-port=127.0.0.1:8080 \
+gcloud compute start-iap-tunnel jj-gcp-server 8080 --local-host-port=127.0.0.1:8080 \
   --zone=europe-west3-a --project=YOUR_PROJECT
 ```
 
@@ -81,19 +81,19 @@ In a second terminal, give the client the server address and token:
 
 ```bash
 export SERVER=http://127.0.0.1:8080
-export JJ_CC_AUTH_TOKEN="$(gcloud secrets versions access latest --secret=jj-cc-auth-token --project=YOUR_PROJECT)"
-export JJ_CC_USE_DAEMON=0
+export JJ_SERVER_CLIENT_AUTH_TOKEN="$(gcloud secrets versions access latest --secret=jj-gcp-auth-token --project=YOUR_PROJECT)"
+export JJ_SERVER_USE_DAEMON=0
 ```
 
-`JJ_CC_USE_DAEMON=0` connects jj directly to the server; [Share a Local Cache](#share-a-local-cache-between-two-clients) turns the cache on.
+`JJ_SERVER_USE_DAEMON=0` connects jj directly to the server; [Share a Local Cache](#share-a-local-cache-between-two-clients) turns the cache on.
 
 To let a teammate read the token, run `up.sh` once more with `--token-reader user:THEIR_EMAIL` (repeatable); earlier readers keep their access. To open the tunnel they also need, in the project, the IAP-secured Tunnel User role and permission to view the VM (such as Compute Viewer).
 
 To replace the token, add a new version and restart the VM, which reads the token when it boots:
 
 ```bash
-openssl rand -hex 32 | gcloud secrets versions add jj-cc-auth-token --project=YOUR_PROJECT --data-file=-
-gcloud compute instances reset jj-cc-server --zone=ZONE --project=YOUR_PROJECT
+openssl rand -hex 32 | gcloud secrets versions add jj-gcp-auth-token --project=YOUR_PROJECT --data-file=-
+gcloud compute instances reset jj-gcp-server --zone=ZONE --project=YOUR_PROJECT
 ```
 
 ## Check That It Works: the Smoke Test
@@ -120,15 +120,15 @@ These scenarios assume the two terminals from [Connect](#connect).
 ### Share a Repository Between Two Workspaces
 
 ```bash
-jj cc init --server "$SERVER" --create --repo-id hello-repo ~/cc/ws1
-cd ~/cc/ws1
-echo 'hello commit cloud' > README.txt
+jj server init --server "$SERVER" --create --repo-id hello-repo ~/jj-server-demo/ws1
+cd ~/jj-server-demo/ws1
+echo 'hello jj-server' > README.txt
 jj describe -m "add greeting"
 jj new
-jj cc clone --server "$SERVER" hello-repo ~/cc/ws2
-cd ~/cc/ws2
+jj server clone --server "$SERVER" hello-repo ~/jj-server-demo/ws2
+cd ~/jj-server-demo/ws2
 jj log
-jj cc workspace list
+jj server workspace list
 ```
 
 The second workspace sees the first one's commit without any copy or push. Each workspace is a normal jj working copy: `jj status`, `jj diff`, `jj rebase`, `jj op log` and `jj undo` behave as usual. A commit made in either workspace appears in the other on its next jj command.
@@ -136,10 +136,10 @@ The second workspace sees the first one's commit without any copy or push. Each 
 ### Import a Git Repository and Export It Back
 
 ```bash
-git clone https://github.com/jj-vcs/jj.git ~/cc/jj-source
-jj cc import-git --git-dir ~/cc/jj-source --server "$SERVER" --repo-id jj-main --create
-jj cc clone --server "$SERVER" jj-main ~/cc/jj-ws
-jj -R ~/cc/jj-ws log -r 'main | main-'
+git clone https://github.com/jj-vcs/jj.git ~/jj-server-demo/jj-source
+jj server import-git --git-dir ~/jj-server-demo/jj-source --server "$SERVER" --repo-id jj-main --create
+jj server clone --server "$SERVER" jj-main ~/jj-server-demo/jj-ws
+jj -R ~/jj-server-demo/jj-ws log -r 'main | main-'
 ```
 
 Every local branch becomes a bookmark, commit ids stay the Git SHA-1s, and change ids are derived from them, so importing the same repository twice gives the same ids. Symlinks are kept, and submodules are kept as Git submodule entries. For jj's own repository (about 12,400 commits) the import took 33 minutes with the client on a VM in the same region as the server, in a separate test. Expect it to take longer through the tunnel: the importer uploads one object per request.
@@ -147,25 +147,25 @@ Every local branch becomes a bookmark, commit ids stay the Git SHA-1s, and chang
 To get a Git repository back:
 
 ```bash
-jj cc export-git --server "$SERVER" --repo-id jj-main --git-dir ~/cc/jj-export --bare
-git -C ~/cc/jj-export log --oneline -3 main
+jj server export-git --server "$SERVER" --repo-id jj-main --git-dir ~/jj-server-demo/jj-export --bare
+git -C ~/jj-server-demo/jj-export log --oneline -3 main
 ```
 
 The export reads one object per request as well: for the same repository it took about 1.5 hours in the same test.
 
 ### Share a Local Cache Between Two Clients
 
-jj-cc-daemon keeps the immutable objects it has fetched (commits, trees, files) in memory and on disk, and passes every write straight to the server. Two clients on one machine share it:
+jj-server-daemon keeps the immutable objects it has fetched (commits, trees, files) in memory and on disk, and passes every write straight to the server. Two clients on one machine share it:
 
 ```bash
-export JJ_CC_USE_DAEMON=1
-jj cc daemon start --upstream "$SERVER"
-jj cc clone --server "$SERVER" jj-main ~/cc/client-a      # objects come from the server
-jj cc daemon status                                      # mostly misses
-jj cc clone --server "$SERVER" jj-main ~/cc/client-b      # objects come from the cache
-jj cc daemon status                                      # hits for the second clone
-jj cc daemon stop
-export JJ_CC_USE_DAEMON=0
+export JJ_SERVER_USE_DAEMON=1
+jj server daemon start --upstream "$SERVER"
+jj server clone --server "$SERVER" jj-main ~/jj-server-demo/client-a      # objects come from the server
+jj server daemon status                                      # mostly misses
+jj server clone --server "$SERVER" jj-main ~/jj-server-demo/client-b      # objects come from the cache
+jj server daemon status                                      # hits for the second clone
+jj server daemon stop
+export JJ_SERVER_USE_DAEMON=0
 ```
 
 For jj's repository, the first clone took about 60 seconds through the tunnel and the second about 5 seconds. The daemon listens on a Unix socket under `$XDG_RUNTIME_DIR`; if that path is longer than about 100 characters the daemon cannot start and jj connects to the server directly.
@@ -173,23 +173,23 @@ For jj's repository, the first clone took about 60 seconds through the tunnel an
 ### See Where the Data Lives
 
 ```bash
-gcloud spanner databases execute-sql commit-cloud --instance=jj-cc --project=YOUR_PROJECT \
+gcloud spanner databases execute-sql jj-server --instance=jj-gcp --project=YOUR_PROJECT \
   --sql='SELECT COUNT(*) AS files, SUM(ContentSize) AS bytes FROM Blobs'
-gcloud storage ls gs://YOUR_PROJECT-jj-cc-blobs/blobs/ | head
+gcloud storage ls gs://YOUR_PROJECT-jj-gcp-blobs/blobs/ | head
 ```
 
 Spanner has one row per distinct file content, with its size and location; the bytes are objects in the bucket, named `blobs/<first 2 hex>/<next 2 hex>/<Git blob id>`. The only file content kept in Spanner is the empty file.
 
 ## What Works Today, and Its Limits
 
-The setup runs jj-commit-cloud as it is on `main`; the [project status](../../../README.md#project-status) applies.
+The setup runs jj-server as it is on `main`; the [project status](../../../README.md#project-status) applies.
 
 Works:
 
 * **Shared repositories:** any number of workspaces, on any machines that can open the tunnel, work on one repository with ordinary jj commands, with no `.git` or `.jj` history on disk.
 * **Concurrent writers:** two clients that commit at the same time both succeed; the server keeps both operation heads and merges them. `cargo test -p cli --test test_two_writer_race` shows this on a local server.
 * **Git in and out:** import keeps Git commit ids, branches, symlinks and submodule entries; export recreates the Git repository.
-* **Local cache:** jj-cc-daemon serves repeated reads from memory and disk.
+* **Local cache:** jj-server-daemon serves repeated reads from memory and disk.
 
 Limits:
 

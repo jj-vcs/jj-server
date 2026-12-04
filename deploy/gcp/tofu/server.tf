@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The server VM: Container-Optimized OS running the jj-cc-server image. It exists only once
+# The server VM: Container-Optimized OS running the jj-server image. It exists only once
 # there is an image. A new image replaces the VM, because the startup script is part of it;
 # nothing is lost, since all data is in Spanner and Cloud Storage.
 

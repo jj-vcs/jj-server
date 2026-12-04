@@ -60,7 +60,7 @@ resource "google_artifact_registry_repository" "images" {
   repository_id          = local.p
   location               = var.region
   format                 = "DOCKER"
-  description            = "jj-cc-server images (${local.p})"
+  description            = "jj-server images (${local.p})"
   labels                 = local.labels
   cleanup_policy_dry_run = false
   depends_on             = [google_project_service.this]

@@ -17,7 +17,7 @@
 #
 #   nix develop ./deploy/gcp/tofu
 {
-  description = "Tools to build the jj client and run the jj-commit-cloud Google Cloud setup";
+  description = "Tools to build the jj client and run the jj-server Google Cloud setup";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

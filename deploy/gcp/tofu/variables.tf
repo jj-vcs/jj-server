@@ -32,11 +32,17 @@ variable "zone" {
 variable "name_prefix" {
   description = "Prefix for every resource name, so several setups can share a project."
   type        = string
-  default     = "jj-cc"
+  default     = "jj-gcp"
 
   validation {
     condition     = can(regex("^[a-z][a-z0-9-]{0,19}[a-z0-9]$", var.name_prefix))
     error_message = "name_prefix: 2 to 21 characters, lowercase letters, digits and dashes, starting with a letter and not ending with a dash."
+  }
+
+  # cargo xtask up gce names its image repository jj-server; this setup would share and delete it.
+  validation {
+    condition     = var.name_prefix != "jj-server"
+    error_message = "name_prefix: jj-server is the image repository of cargo xtask up gce; choose another prefix."
   }
 }
 

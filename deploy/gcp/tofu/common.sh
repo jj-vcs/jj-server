@@ -21,7 +21,7 @@ REPO_ROOT="$(cd "$TOFU_DIR/../../.." && pwd)"
 PROJECT=""
 REGION=""            # empty: the setup's region, or europe-west3 for a new setup
 ZONE=""              # empty: the VM's zone, or the first zone of the region for a new VM
-PREFIX="jj-cc"
+PREFIX="jj-gcp"
 ASSUME_YES=false
 DEFAULT_REGION="europe-west3"
 

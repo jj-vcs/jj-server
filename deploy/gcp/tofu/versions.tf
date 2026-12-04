@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# jj-cc-server on Compute Engine with Cloud Spanner and Cloud Storage. Run it through
+# jj-server on Compute Engine with Cloud Spanner and Cloud Storage. Run it through
 # up.sh and down.sh, which add the steps OpenTofu does not do (state bucket, schema,
 # auth token, image build). Works with OpenTofu >= 1.6 and Terraform >= 1.5.
 terraform {
@@ -36,5 +36,5 @@ provider "google" {
 
 locals {
   p      = var.name_prefix
-  labels = { app = "jj-commit-cloud", setup = local.p }
+  labels = { app = "jj-server", setup = local.p }
 }

@@ -22,13 +22,13 @@
 
 resource "google_service_account" "server" {
   account_id   = "${local.p}-server"
-  display_name = "jj-cc-server (${local.p})"
+  display_name = "jj-server (${local.p})"
   depends_on   = [google_project_service.this]
 }
 
 resource "google_service_account" "build" {
   account_id   = "${local.p}-build"
-  display_name = "jj-cc-server image build (${local.p})"
+  display_name = "jj-server image build (${local.p})"
   depends_on   = [google_project_service.this]
 }
 

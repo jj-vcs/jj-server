@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Builds the jj-cc-server image from this checkout with Cloud Build, using the setup's own build
+# Builds the jj-server image from this checkout with Cloud Build, using the setup's own build
 # account and bucket, and prints the image pinned by digest. Called by up.sh; needs the base
 # setup (up.sh creates it before calling this).
 #
@@ -35,7 +35,7 @@ tofu_init
 repository="$(tofu_run output -raw image_repository)"
 build_bucket="$(tofu_run output -raw build_bucket)"
 build_account="$(tofu_run output -raw build_service_account)"
-tag="$repository/jj-cc-server:$(date -u +%Y%m%d-%H%M%S)"
+tag="$repository/jj-server:$(date -u +%Y%m%d-%H%M%S)"
 
 # deploy/gcp/cloudbuild.yaml runs `docker build` with BuildKit, which the Dockerfile needs.
 # gcloud uploads the checkout without what .gcloudignore excludes (such as target/ and .terraform/).

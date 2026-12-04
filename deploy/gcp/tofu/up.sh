@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Sets up jj-cc-server on Compute Engine with Cloud Spanner and Cloud Storage. Safe to run again:
+# Sets up jj-server on Compute Engine with Cloud Spanner and Cloud Storage. Safe to run again:
 # it changes only what differs, finishes a run that failed partway, and restarts a VM whose
 # server is not running. main() lists the steps; each step is a function below it.
 set -euo pipefail
@@ -39,7 +39,7 @@ usage() {
 Usage: deploy/gcp/tofu/up.sh --project ID [options]
 
   --project ID          Google Cloud project (billing enabled)
-  --prefix P            prefix of every resource name (default: jj-cc)
+  --prefix P            prefix of every resource name (default: jj-gcp)
   --region R            region of a new setup (default: europe-west3); later runs keep it
   --zone Z              zone of the VM (default: the VM's zone, or the region's first zone)
   --image URI           run this image from the setup's own repository instead of building one
@@ -190,7 +190,7 @@ deploy_image() {
     image="$deployed_image"
   fi
   if [ -z "$image" ] && [ "$rebuild" = false ]; then
-    image="$(newest_image "$(image_repository)/jj-cc-server")"
+    image="$(newest_image "$(image_repository)/jj-server")"
   fi
   if [ -z "$image" ]; then
     image="$("$TOFU_DIR/build-image.sh" --project "$PROJECT" --prefix "$PREFIX")"
@@ -211,7 +211,7 @@ ensure_server_running() {
     if [ "$(state_of "$report_before")" = running ]; then
       return 0
     fi
-    step "jj-cc-server is not running on $(vm_name); restarting the VM to start it again"
+    step "jj-server is not running on $(vm_name); restarting the VM to start it again"
     gcloud compute instances reset "$(vm_name)" --zone="$ZONE" --project="$PROJECT"
   fi
   wait_for_new_report "$report_before"
@@ -231,13 +231,13 @@ print_next_steps() {
   token="$(tofu_run output -raw token_command)"
   cat <<SUMMARY
 
-jj-cc-server runs on $(vm_name) ($ZONE), with Cloud Spanner $instance/$database and $bucket.
+jj-server runs on $(vm_name) ($ZONE), with Cloud Spanner $instance/$database and $bucket.
 
 1. Open a tunnel to it, and leave it running:
      $tunnel
 2. In another terminal, point the jj client at it and run the smoke test:
-     export SERVER=http://127.0.0.1:8080 JJ_CC_USE_DAEMON=0
-     export JJ_CC_AUTH_TOKEN="\$($token)"
+     export SERVER=http://127.0.0.1:8080 JJ_SERVER_USE_DAEMON=0
+     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)"
      cargo xtask smoke --server "\$SERVER" --jj-bin target/release/jj
 
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and zone:
@@ -269,7 +269,7 @@ newest_image() {
 # its first report.
 server_report() {
   gcloud compute instances get-guest-attributes "$(vm_name)" --zone="$1" --project="$PROJECT" \
-    --query-path=jj-cc/status --format='value(value)' 2>/dev/null || true
+    --query-path=jj-server/status --format='value(value)' 2>/dev/null || true
 }
 
 # The state part of a report: "running" from "running 3f2a...".
@@ -279,18 +279,18 @@ state_of() { echo "${1%% *}"; }
 wait_for_new_report() {
   local report vm_log
   vm_log="gcloud compute instances get-serial-port-output $(vm_name) --zone=$ZONE --project=$PROJECT"
-  step "Waiting for jj-cc-server to start on $(vm_name) (up to 10 minutes)"
+  step "Waiting for jj-server to start on $(vm_name) (up to 10 minutes)"
   for _ in $(seq 1 40); do
     report="$(server_report "$ZONE")"
     if [ "$report" != "$1" ]; then
       case "$(state_of "$report")" in
         running) return 0 ;;
-        failed) die "jj-cc-server failed to start; see the VM log: $vm_log" ;;
+        failed) die "jj-server failed to start; see the VM log: $vm_log" ;;
       esac
     fi
     sleep 15
   done
-  die "jj-cc-server did not start within 10 minutes; see the VM log: $vm_log"
+  die "jj-server did not start within 10 minutes; see the VM log: $vm_log"
 }
 
 main "$@"

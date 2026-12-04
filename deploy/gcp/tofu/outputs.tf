@@ -64,6 +64,6 @@ output "tunnel_command" {
 }
 
 output "token_command" {
-  description = "Prints the bearer token for JJ_CC_AUTH_TOKEN."
+  description = "Prints the bearer token for JJ_SERVER_CLIENT_AUTH_TOKEN."
   value       = "gcloud secrets versions access latest --secret=${google_secret_manager_secret.auth_token.secret_id} --project=${var.project}"
 }

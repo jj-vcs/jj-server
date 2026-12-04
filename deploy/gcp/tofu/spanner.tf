@@ -18,7 +18,7 @@
 resource "google_spanner_instance" "cc" {
   name             = local.p
   config           = "regional-${var.region}"
-  display_name     = "jj-commit-cloud (${local.p})"
+  display_name     = "jj-server (${local.p})"
   processing_units = 100
   labels           = local.labels
   depends_on       = [google_project_service.this]
@@ -31,7 +31,7 @@ resource "google_spanner_instance" "cc" {
 # enable_drop_protection stops everyone else (gcloud, the console, the API).
 resource "google_spanner_database" "cc" {
   instance               = google_spanner_instance.cc.name
-  name                   = "commit-cloud"
+  name                   = "jj-server"
   deletion_protection    = var.protect_data
   enable_drop_protection = var.protect_data
 
