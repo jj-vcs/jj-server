@@ -3605,11 +3605,11 @@ async fn write_tree(store: &Arc<JjStore>, files: &[(&str, &str)]) -> jj_lib::bac
         .clone()
 }
 
-fn eval_revset_str(repo: &ReadonlyRepo, revset_str: &str) -> Result<Box<dyn Revset>, String> {
-    eval_revset_str_with_email(repo, revset_str, "test@example.com")
+async fn eval_revset_str(repo: &ReadonlyRepo, revset_str: &str) -> Result<Box<dyn Revset>, String> {
+    eval_revset_str_with_email(repo, revset_str, "test@example.com").await
 }
 
-fn eval_revset_str_with_email(
+async fn eval_revset_str_with_email(
     repo: &ReadonlyRepo,
     revset_str: &str,
     user_email: &str,
@@ -3627,7 +3627,7 @@ fn eval_revset_str_with_email(
     let extensions = RevsetExtensions::new();
     let current_time = jiff::Timestamp::from_millisecond(1_704_500_000_000)
         .unwrap()
-        .to_zoned(jiff::tz::TimeZone::UTC);
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let context = RevsetParseContext {
         aliases_map: &aliases_map,
         local_variables: HashMap::new(),
@@ -3644,6 +3644,7 @@ fn eval_revset_str_with_email(
     let symbol_resolver = SymbolResolver::new(repo, &[] as &[Box<dyn SymbolResolverExtension>]);
     let resolved = user_expr
         .resolve_user_expression(repo, &symbol_resolver)
+        .await
         .map_err(|e| format!("resolve error: {e}"))?;
     resolved.evaluate().map_err(|e| format!("eval error: {e}"))
 }
@@ -4081,8 +4082,10 @@ async fn test_differential_parity_against_default_index_store() {
 
     for query in revset_queries {
         let def_rs = eval_revset_str(&default_repo, query)
+            .await
             .unwrap_or_else(|e| panic!("default eval failed on `{query}`: {e}"));
         let srv_rs = eval_revset_str(&server_repo, query)
+            .await
             .unwrap_or_else(|e| panic!("server eval failed on `{query}`: {e}"));
 
         let def_ids = collect_default_revset_ids(def_rs.as_ref()).await.unwrap();
@@ -4182,10 +4185,12 @@ async fn test_differential_parity_against_default_index_store() {
 
     // Non-empty `mine()` parity when `user_email` matches commits in the DAG.
     {
-        let def_mine =
-            eval_revset_str_with_email(&default_repo, "mine()", "alice@example.com").unwrap();
-        let srv_mine =
-            eval_revset_str_with_email(&server_repo, "mine()", "alice@example.com").unwrap();
+        let def_mine = eval_revset_str_with_email(&default_repo, "mine()", "alice@example.com")
+            .await
+            .unwrap();
+        let srv_mine = eval_revset_str_with_email(&server_repo, "mine()", "alice@example.com")
+            .await
+            .unwrap();
         let def_ids = collect_default_revset_ids(def_mine.as_ref()).await.unwrap();
         let srv_ids = collect_revset_ids(srv_mine.as_ref()).await.unwrap();
         assert!(!def_ids.is_empty(), "alice@example.com must match commits");
@@ -4199,14 +4204,14 @@ async fn test_differential_parity_against_default_index_store() {
 
     // `exactly` error parity (too many and too few).
     for bad_exact in ["exactly(all(), 1)", "exactly(none(), 2)"] {
-        let def_res = match eval_revset_str(&default_repo, bad_exact) {
+        let def_res = match eval_revset_str(&default_repo, bad_exact).await {
             Ok(rs) => collect_revset_ids(rs.as_ref())
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
-        let srv_res = match eval_revset_str(&server_repo, bad_exact) {
+        let srv_res = match eval_revset_str(&server_repo, bad_exact).await {
             Ok(rs) => collect_revset_ids(rs.as_ref())
                 .await
                 .map(|_| ())
@@ -4228,8 +4233,8 @@ async fn test_differential_parity_against_default_index_store() {
         "conflict | a",
         "a | b | c | e | m2",
     ] {
-        let def_rs = eval_revset_str(&default_repo, graph_query).unwrap();
-        let srv_rs = eval_revset_str(&server_repo, graph_query).unwrap();
+        let def_rs = eval_revset_str(&default_repo, graph_query).await.unwrap();
+        let srv_rs = eval_revset_str(&server_repo, graph_query).await.unwrap();
         let def_graph: Vec<GraphNode<CommitId>> =
             def_rs.stream_graph().try_collect().await.unwrap();
         let srv_graph: Vec<GraphNode<CommitId>> =
@@ -10419,10 +10424,10 @@ async fn test_revset_diff_merge_conflict_resolution_is_strictly_read_only_and_ma
 
     for q in queries {
         let def_ids =
-            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).await.unwrap().as_ref())
                 .await
                 .unwrap();
-        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).await.unwrap().as_ref())
             .await
             .unwrap();
         assert_eq!(
@@ -10439,9 +10444,14 @@ async fn test_revset_diff_merge_conflict_resolution_is_strictly_read_only_and_ma
     }
 
     // Spot-check key semantic assertions.
-    let empty_ids = collect_revset_ids(eval_revset_str(&server_repo, "empty()").unwrap().as_ref())
-        .await
-        .unwrap();
+    let empty_ids = collect_revset_ids(
+        eval_revset_str(&server_repo, "empty()")
+            .await
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
     assert!(empty_ids.contains(c_m_empty.id()));
     assert!(!empty_ids.contains(c_m_edit.id()));
     assert!(!empty_ids.contains(c_m_resolved.id()));
@@ -10451,6 +10461,7 @@ async fn test_revset_diff_merge_conflict_resolution_is_strictly_read_only_and_ma
             &server_repo,
             "diff_lines(\"line3-merge-edit\", \"shared.txt\")",
         )
+        .await
         .unwrap()
         .as_ref(),
     )
@@ -11605,13 +11616,15 @@ async fn test_revset_diff_tree_reads_diff_entries_deadline_and_file_dir_parity()
             "diff_lines(\"file-body\")",
             "diff_lines(\"resolved-item\")",
         ] {
-            let def_ids =
-                collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+            let def_ids = collect_default_revset_ids(
+                eval_revset_str(&default_repo, q).await.unwrap().as_ref(),
+            )
+            .await
+            .unwrap();
+            let srv_ids =
+                collect_revset_ids(eval_revset_str(&server_repo, q).await.unwrap().as_ref())
                     .await
                     .unwrap();
-            let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
-                .await
-                .unwrap();
             assert_eq!(
                 srv_ids.iter().cloned().collect::<HashSet<_>>(),
                 def_ids.iter().cloned().collect::<HashSet<_>>(),
@@ -11813,10 +11826,10 @@ async fn test_has_diff_from_parent_streaming_equality_and_mode_only_short_circui
     bytes_read.store(0, Ordering::SeqCst);
     for q in ["files(\"shared.txt\")", "empty()"] {
         let def_ids =
-            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).await.unwrap().as_ref())
                 .await
                 .unwrap();
-        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).await.unwrap().as_ref())
             .await
             .unwrap();
         assert_eq!(
@@ -11827,15 +11840,21 @@ async fn test_has_diff_from_parent_streaming_equality_and_mode_only_short_circui
     }
     let files_ids = collect_revset_ids(
         eval_revset_str(&server_repo, "files(\"shared.txt\")")
+            .await
             .unwrap()
             .as_ref(),
     )
     .await
     .unwrap();
     assert!(files_ids.contains(c_m_big.id()));
-    let empty_ids = collect_revset_ids(eval_revset_str(&server_repo, "empty()").unwrap().as_ref())
-        .await
-        .unwrap();
+    let empty_ids = collect_revset_ids(
+        eval_revset_str(&server_repo, "empty()")
+            .await
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
     assert!(!empty_ids.contains(c_m_big.id()));
     let total_streamed = bytes_read.load(Ordering::SeqCst);
     assert!(
@@ -12255,10 +12274,10 @@ async fn test_revset_diff_five_term_tree_conflict_with_canceled_file_terms_parit
         "diff_lines(\"canceled-file-f1\")",
     ] {
         let def_ids =
-            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).await.unwrap().as_ref())
                 .await
                 .unwrap();
-        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).await.unwrap().as_ref())
             .await
             .unwrap();
         assert_eq!(

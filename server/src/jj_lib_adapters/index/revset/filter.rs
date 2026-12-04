@@ -43,7 +43,7 @@ use jj_lib::files::{self, MergeOptions};
 use jj_lib::index::ChangeIdIndex as _;
 use jj_lib::matchers::{Matcher, Visit};
 use jj_lib::merge::{Merge, SameChange};
-use jj_lib::merged_tree::{MergedTree, all_merged_tree_entries};
+use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponent};
 use jj_lib::revset::{
@@ -803,11 +803,9 @@ async fn load_trees_bounded(
     loaded: &mut HashMap<TreeId, Tree>,
     budget: &RevsetDiffBudget,
 ) -> Result<Merge<Tree>, RevsetEvaluationError> {
-    let Ok(tree_id_merge) = values.try_map(|term| match term {
-        None => Ok(None),
-        Some(TreeValue::Tree(id)) => Ok(Some(id)),
-        Some(_) => Err(()),
-    }) else {
+    // jj-lib 0.48: a merge whose non-tree terms cancel out is a tree merge (`is_tree()`), and
+    // `to_tree_id_merge` maps the canceled terms to `None`, as jj-lib's own tree diff does.
+    let Some(tree_id_merge) = values.to_tree_id_merge() else {
         return Ok(Merge::resolved(Tree::empty(
             Arc::clone(store),
             dir.to_owned(),
@@ -817,11 +815,11 @@ async fn load_trees_bounded(
     for opt_id in tree_id_merge.as_slice() {
         match opt_id {
             None => trees.push(Tree::empty(Arc::clone(store), dir.to_owned())),
-            Some(id) if *id == store.empty_tree_id() => {
+            Some(id) if id == store.empty_tree_id() => {
                 trees.push(Tree::empty(Arc::clone(store), dir.to_owned()));
             }
             Some(id) => {
-                if let Some(tree) = loaded.get(*id) {
+                if let Some(tree) = loaded.get(id) {
                     trees.push(tree.clone());
                 } else {
                     ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -832,13 +830,41 @@ async fn load_trees_bounded(
                     )
                     .await?
                     .map_err(RevsetEvaluationError::Backend)?;
-                    loaded.insert((*id).clone(), tree.clone());
+                    loaded.insert(id.clone(), tree.clone());
                     trees.push(tree);
                 }
             }
         }
     }
     Ok(Merge::from_vec(trees))
+}
+
+/// Iterates `(name, values)` pairs of unresolved `trees` non-recursively. Same algorithm as
+/// jj-lib's crate-private `merged_tree::all_merged_tree_entries`, built only on public APIs.
+/// Kept here on purpose: jj-lib's public `MergedTree::diff` reads subtrees itself, which would
+/// bypass the walk budget and RPC deadline this filter charges before every tree read.
+fn all_merged_tree_entries(
+    trees: &Merge<Tree>,
+) -> impl Iterator<Item = (&RepoPathComponent, MergedTreeVal<'_>)> {
+    let mut entries_iters: Vec<_> = trees
+        .iter()
+        .map(|tree| tree.entries_non_recursive().peekable())
+        .collect();
+    std::iter::from_fn(move || {
+        let next_name = entries_iters
+            .iter_mut()
+            .filter_map(|iter| iter.peek())
+            .map(|entry| entry.name())
+            .min()?;
+        let values: jj_lib::merge::MergeBuilder<_> = entries_iters
+            .iter_mut()
+            .map(|iter| {
+                let entry = iter.next_if(|entry| entry.name() == next_name)?;
+                Some(entry.value())
+            })
+            .collect();
+        Some((next_name, values.build()))
+    })
 }
 
 fn collect_tree_entries(trees: &Merge<Tree>) -> Vec<(&RepoPathComponent, MergedTreeVal<'_>)> {
@@ -1168,7 +1194,7 @@ async fn materialize_value_bytes_bounded(
         ))),
         Err(conflict) => {
             let (Some(unsimplified_ids), Some(_executable_bits)) =
-                (conflict.to_file_merge(), conflict.to_executable_merge())
+                (conflict.to_file_id_merge(), conflict.to_executable_merge())
             else {
                 return Ok(empty());
             };

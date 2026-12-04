@@ -12328,6 +12328,7 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
             let mut builder = tx
                 .repo_mut()
                 .rewrite_commit(&current)
+                .await
                 .set_tree(tree)
                 .set_description(format!("evo rev {i:02}"));
             if i == REWRITES {
@@ -12378,6 +12379,7 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
             linear = tx
                 .repo_mut()
                 .rewrite_commit(&linear)
+                .await
                 .set_tree(tree)
                 .set_description(format!("linear evo {i}"))
                 .write()
@@ -13439,6 +13441,7 @@ async fn divergent_op_heads_with_concurrent_rewrite_and_descendant_fail_closed()
         let mut tx_a = base.start_transaction();
         tx_a.repo_mut()
             .rewrite_commit(&c1)
+            .await
             .set_description("rewritten C1 on branch A")
             .write()
             .await
@@ -14258,6 +14261,7 @@ async fn divergent_rewrite_precheck_charges_and_clamps_outer_budgets_across_retr
             let mut tx_a = base.start_transaction();
             tx_a.repo_mut()
                 .rewrite_commit(&c1)
+                .await
                 .set_description("rewritten C1 on branch A")
                 .write()
                 .await
