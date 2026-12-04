@@ -376,6 +376,7 @@ async fn finalize_commit_trees(
         let builder = tx
             .repo_mut()
             .rewrite_commit(wc_commit)
+            .await
             .set_tree(selected_tree)
             .set_description(message)
             .detach();
@@ -434,6 +435,7 @@ async fn run_describe(
     let builder = tx
         .repo_mut()
         .rewrite_commit(&target)
+        .await
         .set_description(&act.message)
         .detach();
     let rewritten = write_commit_dedup(tx.repo_mut(), builder).await?;
@@ -869,6 +871,7 @@ async fn run_restore(
         let builder = tx
             .repo_mut()
             .rewrite_commit(&dest_commit)
+            .await
             .set_tree(new_tree)
             .detach();
         let rewritten = write_commit_dedup(tx.repo_mut(), builder).await?;

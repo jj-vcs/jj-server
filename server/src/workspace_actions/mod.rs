@@ -1730,6 +1730,7 @@ async fn run_actions_once(
         let builder = tx
             .repo_mut()
             .rewrite_commit(&view_wc)
+            .await
             .set_tree(snapshotted_tree.clone())
             .detach();
         let new_wc = write_commit_dedup(tx.repo_mut(), builder).await?;
@@ -1947,6 +1948,7 @@ async fn snapshot_for_query(
         let builder = tx
             .repo_mut()
             .rewrite_commit(&view_wc)
+            .await
             .set_tree(new_tree)
             .detach();
         wc = write_commit_dedup(tx.repo_mut(), builder).await?;

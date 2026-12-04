@@ -401,7 +401,7 @@ impl CommitOverlay {
         if self.layers.is_empty() {
             return PrefixResolution::NoMatch;
         }
-        let min_bytes = CommitId::from_bytes(prefix.min_prefix_bytes());
+        let min_bytes = CommitId::from_bytes(prefix.lower_bound_bytes());
         let mut res = PrefixResolution::NoMatch;
         for layer in &self.layers {
             for (cid, _) in layer
@@ -1417,7 +1417,7 @@ impl Index for ServerIndex {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>> {
         Self::check_rpc_deadline()?;
-        if prefix.min_prefix_bytes().len() > jj_server_common::COMMIT_ID_LENGTH {
+        if prefix.lower_bound_bytes().len() > jj_server_common::COMMIT_ID_LENGTH {
             return Ok(PrefixResolution::NoMatch);
         }
         if let Some(full_bytes) = prefix.as_full_bytes()

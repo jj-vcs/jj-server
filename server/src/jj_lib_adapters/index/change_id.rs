@@ -357,7 +357,7 @@ impl ChangeIdIndex for ServerChangeIdIndex {
     ) -> IndexResult<PrefixResolution<ResolvedChangeTargets>> {
         ServerIndex::check_rpc_deadline()?;
         let built = self.ensure_built().await?;
-        let min_bytes_prefix = ChangeId::from_bytes(prefix.min_prefix_bytes());
+        let min_bytes_prefix = ChangeId::from_bytes(prefix.lower_bound_bytes());
         let mut matches = built
             .by_change_id
             .range((Bound::Included(&min_bytes_prefix), Bound::Unbounded))
