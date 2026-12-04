@@ -3926,3 +3926,193 @@ async fn postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_er
         );
     }
 }
+
+#[tokio::test]
+async fn postgres_ping_evicts_connection_on_timeout_and_fails_fast_when_expired() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel_requests = Arc::new(AtomicUsize::new(0));
+    let cancel_count_srv = Arc::clone(&cancel_requests);
+
+    let mock_pg = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cancel_count = Arc::clone(&cancel_count_srv);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 8];
+                if stream.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let code = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let remaining = msg_len.saturating_sub(8);
+                let mut rest = vec![0u8; remaining];
+                if remaining > 0 && stream.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                if code == CANCEL_REQUEST_CODE {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                // Minimal PostgreSQL v3 startup handshake, then stall on `SELECT 1`.
+                let mut handshake = Vec::new();
+                handshake.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                handshake.push(b'K');
+                handshake.extend_from_slice(&12u32.to_be_bytes());
+                handshake.extend_from_slice(&2000i32.to_be_bytes());
+                handshake.extend_from_slice(&99i32.to_be_bytes());
+                handshake.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                if stream.write_all(&handshake).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host("127.0.0.1")
+        .port(addr.port())
+        .user("jj")
+        .dbname("jj")
+        .ssl_mode(PgSslMode::Disable);
+    let mgr = Manager::from_config(
+        pg_cfg,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    let pool = Pool::builder(mgr)
+        .max_size(1)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+    // Pre-warm one pooled connection before running expired-deadline and timeout checks.
+    drop(pool.get().await.unwrap());
+
+    let store = PostgresMetadataStore {
+        pool: pool.clone(),
+        cancel_tls: PgCancelTls::NoTls,
+        cancel_limiter: Arc::new(Semaphore::new(2)),
+        tx_retries: None,
+    };
+
+    // Expired deadline fails fast without sending a query or evicting the pooled connection.
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on expired deadline, got {err:?}"
+    );
+    assert_eq!(pool.status().size, 1);
+    assert_eq!(pool.status().available, 1);
+    assert_eq!(cancel_requests.load(Ordering::SeqCst), 0);
+
+    // Mid-ping timeout evicts the dirty connection and issues a best-effort CancelRequest.
+    let short_deadline = std::time::Instant::now() + Duration::from_millis(150);
+    let err = crate::resilience::with_rpc_deadline(Some(short_deadline), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on stalled ping, got {err:?}"
+    );
+    assert_eq!(
+        pool.status().size,
+        0,
+        "timed-out ping must evict the connection rather than returning it dirty"
+    );
+    let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cancel_requests.load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < wait_until);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    mock_pg.abort();
+}
+
+#[tokio::test]
+async fn postgres_live_ping_succeeds_and_honors_rpc_deadline() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "postgres_live_ping_succeeds_and_honors_rpc_deadline: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 2,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "postgres_live_ping_succeeds_and_honors_rpc_deadline: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!("skipping postgres_live_ping_succeeds_and_honors_rpc_deadline: {err}");
+            return;
+        }
+    };
+
+    store
+        .ping()
+        .await
+        .expect("live PostgreSQL ping should succeed");
+
+    let active_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    crate::resilience::with_rpc_deadline(Some(active_deadline), store.ping())
+        .await
+        .expect("live PostgreSQL ping under 5s deadline should succeed");
+
+    let status = store.pool.status();
+    assert_eq!(
+        status.available, status.size,
+        "healthy ping must return connection cleanly to pool"
+    );
+
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on expired deadline, got {err:?}"
+    );
+}

@@ -108,6 +108,21 @@ pub(super) fn evaluate_delete_repo_project<'a>(
 }
 
 impl SpannerMetadataStore {
+    pub(super) async fn ping_impl(&self) -> StoreResult<()> {
+        crate::resilience::run_with_rpc_deadline("Spanner ping", async {
+            let stmt = Statement::builder("SELECT 1");
+            let rs = self.single_use_query(stmt).await?;
+            let row = drain_first_row(rs).await.map_err(map_spanner_err)?;
+            if row.is_none() {
+                return Err(StoreError::Backend(
+                    "Spanner ping returned no rows".to_string(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Deletes `repo_id` and all repository-scoped rows (`Workspaces`, `Operations`, `Views`)
     /// in a single `Serializable` transaction when total child rows fit within
     /// `self.delete_batch_limit` (`5,000` by default).

@@ -3001,6 +3001,9 @@ impl MetadataStore for CountingCommitLookupMeta {
     fn backend_name(&self) -> &'static str {
         "counting_memory"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(&self, p: &str, n: Option<&str>) -> crate::store::StoreResult<()> {
         self.inner.register_project(p, n).await
     }
@@ -5127,6 +5130,9 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
         fn backend_name(&self) -> &'static str {
             "counting-read-tree-memory"
         }
+        async fn ping(&self) -> StoreResult<()> {
+            self.inner.ping().await
+        }
         async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
             self.inner.register_project(project_id, name).await
         }
@@ -6213,6 +6219,9 @@ impl GatedWalkMeta {
 impl MetadataStore for GatedWalkMeta {
     fn backend_name(&self) -> &'static str {
         "gated-walk-memory"
+    }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
     }
     async fn register_project(
         &self,
@@ -8190,6 +8199,9 @@ impl MetadataStore for GatedSqliteMeta {
     fn backend_name(&self) -> &'static str {
         "gated-sqlite"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(
         &self,
         project_id: &str,
@@ -10037,6 +10049,9 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
     impl MetadataStore for OneShotRaceMetadataStore {
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
+        }
+        async fn ping(&self) -> StoreResult<()> {
+            self.inner.ping().await
         }
         async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
             self.inner.register_project(project_id, name).await

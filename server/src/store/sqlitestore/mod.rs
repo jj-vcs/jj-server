@@ -475,6 +475,19 @@ impl MetadataStore for SqliteMetadataStore {
         "sqlite"
     }
 
+    async fn ping(&self) -> StoreResult<()> {
+        self.with_read_conn(|conn| {
+            // `PRAGMA schema_version` starts a real O(1) read transaction against the database
+            // header/WAL (unlike `SELECT 1`, which compiles to constant bytecode) without
+            // acquiring a write lock or blocking on an active WAL writer.
+            let _schema_version: i64 = conn
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .map_err(|e| StoreError::Backend(format!("SQLite ping failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.register_project_impl(project_id, name).await
     }

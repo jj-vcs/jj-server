@@ -393,3 +393,34 @@ async fn test_memory_register_repo_normalizes_name_and_preserves_existing_on_whi
         None
     );
 }
+
+#[tokio::test]
+async fn test_memory_and_composite_store_ping_checks_metadata_only() {
+    use crate::store::{BlobStore, StoreError, StoreResult};
+    use async_trait::async_trait;
+
+    struct PanickingBlobStore;
+
+    #[async_trait]
+    impl BlobStore for PanickingBlobStore {
+        fn location_id(&self) -> &str {
+            "panic://blobs"
+        }
+
+        async fn put_blob(&self, _blob_id: &[u8], _data: Bytes) -> StoreResult<()> {
+            panic!("CompositeStore::ping must not touch BlobStore")
+        }
+
+        async fn get_blob(&self, _blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            Err(StoreError::Backend(
+                "CompositeStore::ping must not touch BlobStore".to_string(),
+            ))
+        }
+    }
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    meta.ping().await.unwrap();
+
+    let composite = CompositeStore::new(meta, Arc::new(PanickingBlobStore));
+    composite.ping().await.unwrap();
+}
