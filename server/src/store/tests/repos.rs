@@ -977,6 +977,9 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     fn backend_name(&self) -> &'static str {
         "counting-namespace-memory"
     }
+    async fn ping(&self) -> StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.inner.register_project(project_id, name).await
     }

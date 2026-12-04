@@ -35,6 +35,9 @@ pub(crate) use repos::run_repo_metadata_contract_tests;
 /// batch writes, first-writer-wins immutability, operations/op-heads, and workspaces) against
 /// any backend implementation.
 pub(crate) async fn run_metadata_store_contract_tests(meta: Arc<dyn MetadataStore>) {
+    meta.ping()
+        .await
+        .expect("MetadataStore::ping should succeed on healthy store");
     run_repo_metadata_contract_tests(meta.as_ref()).await;
     run_object_metadata_contract_tests(meta.as_ref()).await;
     run_batch_write_metadata_contract_tests(meta.as_ref()).await;

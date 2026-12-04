@@ -287,6 +287,10 @@ impl MetadataStore for PostgresMetadataStore {
         "postgres"
     }
 
+    async fn ping(&self) -> StoreResult<()> {
+        self.ping_impl().await
+    }
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.register_project_impl(project_id, name).await
     }

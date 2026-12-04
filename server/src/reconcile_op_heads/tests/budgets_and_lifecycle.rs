@@ -88,6 +88,9 @@ impl MetadataStore for CountingMetadataStore {
     fn backend_name(&self) -> &'static str {
         "counting-memory"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(
         &self,
         project_id: &str,
@@ -3640,6 +3643,9 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
     impl MetadataStore for SwapProjectMidReconcileMeta {
         fn backend_name(&self) -> &'static str {
             "swap_mid_reconcile_memory"
+        }
+        async fn ping(&self) -> StoreResult<()> {
+            self.inner.ping().await
         }
         async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
             self.inner.register_project(project_id, name).await

@@ -1336,6 +1336,9 @@ mod tests {
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
         }
+        async fn ping(&self) -> crate::store::StoreResult<()> {
+            self.inner.ping().await
+        }
         async fn register_project(
             &self,
             project_id: &str,

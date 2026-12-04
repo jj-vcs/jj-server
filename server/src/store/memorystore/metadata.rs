@@ -71,6 +71,10 @@ impl MetadataStore for MemoryMetadataStore {
         "memory"
     }
 
+    async fn ping(&self) -> StoreResult<()> {
+        Ok(())
+    }
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
         let mut projects = self.projects.lock().unwrap();

@@ -183,6 +183,12 @@ pub(crate) fn tree_references_any_id(entries: &[TreeEntry], ids: &HashSet<&[u8]>
 pub trait MetadataStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
 
+    /// Verifies metadata backend reachability with a lightweight read-only probe.
+    ///
+    /// Implementations should honor the active [`crate::resilience::remaining_rpc_deadline`]
+    /// and avoid writer locks so long write transactions do not fail readiness checks.
+    async fn ping(&self) -> StoreResult<()>;
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()>;
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool>;
     async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>>;

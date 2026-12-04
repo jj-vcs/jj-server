@@ -511,6 +511,9 @@ impl MetadataStore for FaultyCommitMeta {
     fn backend_name(&self) -> &'static str {
         "faulty_memory"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(
         &self,
         project_id: &str,
@@ -2711,6 +2714,9 @@ impl PooledMetadataStore {
 impl MetadataStore for PooledMetadataStore {
     fn backend_name(&self) -> &'static str {
         "pooled_memory"
+    }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
     }
     async fn register_project(&self, p: &str, name: Option<&str>) -> crate::store::StoreResult<()> {
         self.inner.register_project(p, name).await

@@ -29,8 +29,8 @@
 //! [`MetricsLayer`] and [`ServerAuthLayer`] (static Bearer tokens, OIDC JWT verification,
 //! Kubernetes `TokenReview`). Fails closed on empty or partial auth specs and
 //! unauthenticated non-loopback `--host` and `--metrics-listen` binds (unless
-//! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/statz`,
-//! `/perfz`, and `/metrics` open for readiness and scraping (`jj_server.v1.Admin` gRPC on
+//! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/readyz`,
+//! `/statz`, `/perfz`, and `/metrics` open for readiness and scraping (`jj_server.v1.Admin` gRPC on
 //! `--metrics-listen` uses the server auth layer and the same 64 KiB HTTP/2 header limit).
 
 use std::collections::HashSet;
@@ -54,8 +54,8 @@ use jj_server::backend::{
     JjServerBackendService, MAX_STREAM_FILE_BYTES,
 };
 use jj_server::metrics::{
-    GRPC_HTTP2_MAX_HEADER_LIST_SIZE, Http2GrpcOnlyLayer, MetricsLayer, ServerMetrics,
-    bind_and_serve_metrics_with_router,
+    GRPC_HTTP2_MAX_HEADER_LIST_SIZE, Http2GrpcOnlyLayer, MetricsLayer, ReadinessProbe,
+    ServerMetrics, bind_and_serve_metrics_with_readiness,
 };
 use jj_server::op_store::JjServerOpStoreService;
 use jj_server::reconcile_op_heads::ReconcileKillSwitch;
@@ -527,10 +527,10 @@ struct Args {
     project_sa_allowlist: Option<String>,
 
     /// Optional HTTP/h2c listen address for unauthenticated observability endpoints
-    /// (`/healthz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only `POST /perfz/reset`)
-    /// and authenticated `jj_server.v1.Admin` gRPC (64 KiB HTTP/2 header limit matching the main
-    /// gRPC port; non-loopback binds fail closed without auth unless `--allow-unauthenticated`),
-    /// e.g. `127.0.0.1:9090` (disabled when unset or blank)
+    /// (`/healthz`, `/readyz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only
+    /// `POST /perfz/reset`) and authenticated `jj_server.v1.Admin` gRPC (64 KiB HTTP/2 header
+    /// limit matching the main gRPC port; non-loopback binds fail closed without auth unless
+    /// `--allow-unauthenticated`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
 
@@ -2042,6 +2042,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
 
+    let readiness_store = Arc::clone(&store);
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
         .with_project_access_policy(project_access_policy);
@@ -2088,8 +2089,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
         // Also serve authenticated `jj_server.v1.Admin` gRPC on the metrics/admin listener so
         // callers targeting the admin port share the HTTP/1.1 + h2c listener with `/healthz`,
-        // `/statz`, `/perfz`, and `/metrics`. `Http2GrpcOnlyLayer` rejects HTTP/1.1, non-POST,
-        // and non-gRPC requests before auth, metrics, or handler dispatch.
+        // `/readyz`, `/statz`, `/perfz`, and `/metrics`. `Http2GrpcOnlyLayer` rejects HTTP/1.1,
+        // non-POST, and non-gRPC requests before auth, metrics, or handler dispatch.
         let admin_grpc = tower::ServiceBuilder::new()
             .map_response(|res: http::Response<_>| res.map(axum::body::Body::new))
             .layer(Http2GrpcOnlyLayer)
@@ -2106,9 +2107,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         let admin_router =
             axum::Router::new().route_service("/jj_server.v1.Admin/*rest", admin_grpc);
-        let (bound, handle) = bind_and_serve_metrics_with_router(
+        let readiness = ReadinessProbe::new(move || {
+            let store = Arc::clone(&readiness_store);
+            async move { store.ping().await.map_err(|e| e.to_string()) }
+        });
+        let (bound, handle) = bind_and_serve_metrics_with_readiness(
             metrics_addr,
             metrics.clone(),
+            Some(readiness),
             Some(admin_router),
             async move {
                 let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
@@ -2134,7 +2140,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             warn!(
                 "Observability/admin server (--metrics-listen) bound to non-loopback address {}; \
-                 observability endpoints /healthz, /statz, /perfz, and /metrics are unauthenticated (read-only); \
+                 observability endpoints /healthz, /readyz, /statz, /perfz, and /metrics are unauthenticated (read-only); \
                  {}",
                 bound, admin_auth_status
             );

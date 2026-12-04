@@ -14,31 +14,33 @@
 
 //! Server observability primitives: lock-free counters, latency histograms, Tonic
 //! instrumentation middleware, and the HTTP/h2c listener for unauthenticated `/healthz`,
-//! `/statz`, `/perfz` (plus loopback-only `POST /perfz/reset`), and Prometheus `/metrics`,
-//! with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
+//! `/readyz`, `/statz`, `/perfz` (plus loopback-only `POST /perfz/reset`), and Prometheus
+//! `/metrics`, with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
 //!
 //! # Concurrency and Merge Invariants
 //! Counters, sliding-window commit-rate buckets, and Prometheus latency histogram buckets
 //! update via lock-free atomics (non-cumulative per-bucket counts prevent torn cumulative
 //! inversions at scrape time). Percentile sampling uses a fixed 4,096-entry ring buffer and
 //! active workspace tracking uses a bounded key set so memory stays O(1) under load; `/perfz`
-//! snapshots drop the phase lock before sorting and swap the map in O(1) on reset.
+//! snapshots drop the phase lock before sorting and swap the map in O(1) on reset. `/readyz`
+//! coalesces concurrent probes behind a singleflight gate with a brief result TTL so unauth
+//! bursts execute at most one bounded backend ping at a time without exhausting DB pools.
 //!
 //! # Cross-Process and RPC Boundaries
 //! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
 //! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and
 //! `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*` probes, unknown paths, and
-//! `UNAUTHENTICATED` rejections (`grpc-status: 16`). For server-streaming RPCs (such as
-//! `ReadFile`), recorded duration reflects time-to-headers. [`bind_and_serve_metrics`] and
-//! [`bind_and_serve_metrics_with_router`] bind their TCP listener before returning so port
-//! conflicts fail startup immediately, enable `TCP_NODELAY`, and serve HTTP/1.1 + h2c with
-//! bounded HTTP/2 streams and [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`]; wrap gRPC routes on that
-//! listener in [`Http2GrpcOnlyLayer`].
+//! `UNAUTHENTICATED` rejections (`grpc-status: 16`). `/readyz` propagates its timeout into
+//! [`crate::resilience::with_rpc_deadline`] and returns static `"ok\n"` (`200`) or
+//! `"not ready\n"` (`503`), logging backend errors internally without echoing them over HTTP.
+//! [`bind_and_serve_metrics`] and its variants bind TCP before returning, enable `TCP_NODELAY`,
+//! and serve HTTP/1.1 + h2c with bounded streams and [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -47,8 +49,10 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::FutureExt as _;
 use futures::future::{BoxFuture, Either};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tower::{Layer, Service};
 
 use crate::reconcile_op_heads::ReconcileKillSwitch;
@@ -1147,6 +1151,230 @@ where
     }
 }
 
+/// Default timeout applied to each `GET /readyz` backend readiness probe.
+pub const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default brief result cache TTL for `GET /readyz` so sequential unauthenticated floods on
+/// non-loopback `--metrics-listen` cannot amplify metadata-store QPS.
+pub const DEFAULT_READINESS_CACHE_TTL: Duration = Duration::from_millis(250);
+
+/// Async readiness check callback returning `Ok(())` when the server is ready to serve traffic
+/// or `Err(reason)` (logged internally, never echoed to HTTP clients) when not ready.
+pub type ReadinessCheckFn = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+struct InFlightReadiness {
+    generation: u64,
+    rx: watch::Receiver<Option<bool>>,
+    #[cfg(test)]
+    waiters: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Default)]
+struct ReadinessState {
+    in_flight: Option<InFlightReadiness>,
+    last_result: Option<(bool, Instant)>,
+}
+
+struct ReadinessProbeInner {
+    check: ReadinessCheckFn,
+    timeout: Duration,
+    cache_ttl: Duration,
+    state: Mutex<ReadinessState>,
+    next_generation: AtomicU64,
+}
+
+struct ClearInFlightGuard {
+    inner: Arc<ReadinessProbeInner>,
+    generation: u64,
+    tx: watch::Sender<Option<bool>>,
+    completed: bool,
+}
+
+impl ClearInFlightGuard {
+    fn complete(mut self, ready: bool) {
+        self.completed = true;
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|slot| slot.generation == self.generation)
+            {
+                state.in_flight = None;
+            }
+            if !self.inner.cache_ttl.is_zero() {
+                state.last_result = Some((ready, Instant::now()));
+            }
+        }
+        let _ = self.tx.send(Some(ready));
+    }
+}
+
+impl Drop for ClearInFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|slot| slot.generation == self.generation)
+            {
+                state.in_flight = None;
+            }
+        }
+        let _ = self.tx.send(Some(false));
+    }
+}
+
+/// Singleflight-coalesced, deadline-bounded readiness probe backing `GET /readyz`.
+///
+/// At most one backend check executes at a time process-wide; concurrent callers share the
+/// in-flight result, and an optional brief `cache_ttl` (default 250ms) caps sequential probe
+/// QPS. Each check runs inside [`crate::resilience::with_rpc_deadline`] and
+/// [`tokio::time::timeout`] so database pools and Spanner queries cancel cleanly on timeout.
+#[derive(Clone)]
+pub struct ReadinessProbe {
+    inner: Arc<ReadinessProbeInner>,
+}
+
+impl ReadinessProbe {
+    /// Creates a readiness probe with [`DEFAULT_READINESS_TIMEOUT`] (5s) and
+    /// [`DEFAULT_READINESS_CACHE_TTL`] (250ms).
+    pub fn new<F, Fut>(check: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        Self::from_parts(
+            Arc::new(move || Box::pin(check())),
+            DEFAULT_READINESS_TIMEOUT,
+            DEFAULT_READINESS_CACHE_TTL,
+        )
+    }
+
+    fn from_parts(check: ReadinessCheckFn, timeout: Duration, cache_ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(ReadinessProbeInner {
+                check,
+                timeout,
+                cache_ttl,
+                state: Mutex::new(ReadinessState::default()),
+                next_generation: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// Overrides the per-probe timeout propagated to both `tokio::time::timeout` and
+    /// [`crate::resilience::with_rpc_deadline`].
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self::from_parts(Arc::clone(&self.inner.check), timeout, self.inner.cache_ttl)
+    }
+
+    /// Overrides the brief result cache TTL (`Duration::ZERO` disables caching while keeping
+    /// concurrent singleflight coalescing active).
+    pub fn with_cache_ttl(self, cache_ttl: Duration) -> Self {
+        Self::from_parts(Arc::clone(&self.inner.check), self.inner.timeout, cache_ttl)
+    }
+
+    /// Runs or joins the singleflight readiness probe, returning `true` when ready.
+    pub async fn check(&self) -> bool {
+        let mut rx = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.inner.cache_ttl.is_zero()
+                && let Some((cached, recorded_at)) = state.last_result
+                && recorded_at.elapsed() < self.inner.cache_ttl
+            {
+                return cached;
+            }
+            if let Some(in_flight) = &state.in_flight {
+                #[cfg(test)]
+                in_flight.waiters.fetch_add(1, Ordering::SeqCst);
+                in_flight.rx.clone()
+            } else {
+                let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                state.in_flight = Some(InFlightReadiness {
+                    generation,
+                    rx: rx.clone(),
+                    #[cfg(test)]
+                    waiters: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                });
+                drop(state);
+
+                let inner = Arc::clone(&self.inner);
+                let guard = ClearInFlightGuard {
+                    inner: Arc::clone(&inner),
+                    generation,
+                    tx,
+                    completed: false,
+                };
+                tokio::spawn(async move {
+                    let check = Arc::clone(&inner.check);
+                    let timeout = inner.timeout;
+                    let deadline = Instant::now().checked_add(timeout);
+                    let probe_fut =
+                        crate::resilience::with_rpc_deadline(
+                            deadline,
+                            async move { (check)().await },
+                        );
+                    let ready = match tokio::time::timeout(
+                        timeout,
+                        AssertUnwindSafe(probe_fut).catch_unwind(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(()))) => true,
+                        Ok(Ok(Err(err))) => {
+                            tracing::warn!(error = %err, "Readiness probe failed");
+                            false
+                        }
+                        Ok(Err(payload)) => {
+                            let summary = crate::resilience::extract_panic_summary(&*payload);
+                            tracing::error!(
+                                panic_summary = %summary,
+                                "Readiness probe panicked"
+                            );
+                            false
+                        }
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                timeout_ms = timeout.as_millis() as u64,
+                                "Readiness probe timed out"
+                            );
+                            false
+                        }
+                    };
+                    guard.complete(ready);
+                });
+                rx
+            }
+        };
+
+        match rx.wait_for(Option::is_some).await {
+            Ok(val) => val.unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight_waiters(&self) -> usize {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .in_flight
+            .as_ref()
+            .map_or(0, |slot| slot.waiters.load(Ordering::SeqCst))
+    }
+}
+
+#[derive(Clone)]
+struct ObservabilityState {
+    metrics: ServerMetrics,
+    readiness: Option<ReadinessProbe>,
+}
+
 async fn healthz_handler() -> ([(http::header::HeaderName, &'static str); 1], &'static str) {
     (
         [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -1154,59 +1382,105 @@ async fn healthz_handler() -> ([(http::header::HeaderName, &'static str); 1], &'
     )
 }
 
-async fn statz_handler(State(metrics): State<ServerMetrics>) -> Json<StatzSnapshot> {
-    Json(metrics.snapshot())
+async fn readyz_handler(
+    State(state): State<ObservabilityState>,
+) -> (
+    http::StatusCode,
+    [(http::header::HeaderName, &'static str); 1],
+    &'static str,
+) {
+    let ready = match &state.readiness {
+        Some(probe) => probe.check().await,
+        None => false,
+    };
+    if ready {
+        (
+            http::StatusCode::OK,
+            [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "ok\n",
+        )
+    } else {
+        (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "not ready\n",
+        )
+    }
+}
+
+async fn statz_handler(State(state): State<ObservabilityState>) -> Json<StatzSnapshot> {
+    Json(state.metrics.snapshot())
 }
 
 async fn perfz_handler(
-    State(metrics): State<ServerMetrics>,
+    State(state): State<ObservabilityState>,
 ) -> Json<BTreeMap<String, PhaseSummary>> {
-    Json(metrics.snapshot_phases(false))
+    Json(state.metrics.snapshot_phases(false))
 }
 
 async fn perfz_reset_handler(
-    State(metrics): State<ServerMetrics>,
+    State(state): State<ObservabilityState>,
 ) -> Json<BTreeMap<String, PhaseSummary>> {
-    Json(metrics.snapshot_phases(true))
+    Json(state.metrics.snapshot_phases(true))
 }
 
 async fn metrics_handler(
-    State(metrics): State<ServerMetrics>,
+    State(state): State<ObservabilityState>,
 ) -> ([(http::header::HeaderName, &'static str); 1], String) {
     (
         [(
             http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        metrics.render_prometheus(),
+        state.metrics.render_prometheus(),
     )
 }
 
-/// Builds the unauthenticated observability `axum::Router` exposing `/healthz`, `/statz`,
-/// `/perfz` (read-only), `/metrics`, and (when `allow_perfz_reset` is true, i.e. loopback binds)
-/// `POST /perfz/reset`.
-pub fn metrics_router_with_reset(metrics: ServerMetrics, allow_perfz_reset: bool) -> Router {
+/// Builds the unauthenticated observability `axum::Router` exposing `/healthz`, `/readyz`,
+/// `/statz`, `/perfz` (read-only), `/metrics`, and (when `allow_perfz_reset` is true, i.e.
+/// loopback binds) `POST /perfz/reset`.
+///
+/// When `readiness` is `None`, `/readyz` fails closed (`503 not ready\n`).
+pub fn metrics_router_with_readiness(
+    metrics: ServerMetrics,
+    allow_perfz_reset: bool,
+    readiness: Option<ReadinessProbe>,
+) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
         .route("/statz", get(statz_handler))
         .route("/perfz", get(perfz_handler))
         .route("/metrics", get(metrics_handler));
     if allow_perfz_reset {
         router = router.route("/perfz/reset", post(perfz_reset_handler));
     }
-    router.with_state(metrics)
+    router.with_state(ObservabilityState { metrics, readiness })
+}
+
+/// Builds the unauthenticated observability `axum::Router` exposing `/healthz`, `/readyz`,
+/// `/statz`, `/perfz` (read-only), `/metrics`, and (when `allow_perfz_reset` is true, i.e.
+/// loopback binds) `POST /perfz/reset`.
+///
+/// Leaves readiness unwired so `/readyz` fails closed (`503 not ready\n`); use
+/// [`metrics_router_with_readiness`] to attach a [`ReadinessProbe`].
+pub fn metrics_router_with_reset(metrics: ServerMetrics, allow_perfz_reset: bool) -> Router {
+    metrics_router_with_readiness(metrics, allow_perfz_reset, None)
 }
 
 /// Builds the unauthenticated read-only observability `axum::Router` (`POST /perfz/reset`
-/// disabled by default so callers fail closed on non-loopback binds).
+/// disabled and `/readyz` failing closed with `503 not ready\n` by default so callers fail
+/// closed until explicitly configured).
 pub fn metrics_router(metrics: ServerMetrics) -> Router {
-    metrics_router_with_reset(metrics, false)
+    metrics_router_with_readiness(metrics, false, None)
 }
 
 /// Binds the observability HTTP/h2c listener synchronously before spawning the server task,
 /// failing fast on port-in-use errors and returning the bound address (supporting port `0`)
 /// together with the server task handle for graceful shutdown draining. Non-loopback binds stay
-/// strictly read-only (`POST /perfz/reset` is mounted only on loopback).
+/// strictly read-only (`POST /perfz/reset` is mounted only on loopback), and `/readyz` fails
+/// closed (`503 not ready\n`) unless a [`ReadinessProbe`] is wired via
+/// [`bind_and_serve_metrics_with_readiness`].
 pub async fn bind_and_serve_metrics<F>(
     addr: SocketAddr,
     metrics: ServerMetrics,
@@ -1215,11 +1489,13 @@ pub async fn bind_and_serve_metrics<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    bind_and_serve_metrics_with_router(addr, metrics, None, shutdown).await
+    bind_and_serve_metrics_with_readiness(addr, metrics, None, None, shutdown).await
 }
 
 /// Like [`bind_and_serve_metrics`], optionally merging an additional `axum::Router` (for example
 /// an authenticated gRPC `jj_server.v1.Admin` route on the same HTTP/1.1+h2c admin port).
+/// `/readyz` fails closed (`503 not ready\n`) unless wired via
+/// [`bind_and_serve_metrics_with_readiness`].
 pub async fn bind_and_serve_metrics_with_router<F>(
     addr: SocketAddr,
     metrics: ServerMetrics,
@@ -1229,9 +1505,24 @@ pub async fn bind_and_serve_metrics_with_router<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    bind_and_serve_metrics_with_readiness(addr, metrics, None, extra_router, shutdown).await
+}
+
+/// Like [`bind_and_serve_metrics_with_router`], additionally wiring an optional
+/// [`ReadinessProbe`] into `GET /readyz` (`None` fails closed with `503 not ready\n`).
+pub async fn bind_and_serve_metrics_with_readiness<F>(
+    addr: SocketAddr,
+    metrics: ServerMetrics,
+    readiness: Option<ReadinessProbe>,
+    extra_router: Option<Router>,
+    shutdown: F,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let mut app = metrics_router_with_reset(metrics, local_addr.ip().is_loopback());
+    let mut app = metrics_router_with_readiness(metrics, local_addr.ip().is_loopback(), readiness);
     if let Some(extra) = extra_router {
         app = app.merge(extra);
     }
@@ -1914,5 +2205,595 @@ mod tests {
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_ok_and_503_without_leaking_backend_errors() {
+        use std::sync::atomic::AtomicBool;
+        use tower::ServiceExt as _;
+
+        let metrics = ServerMetrics::new();
+
+        // Default router without an explicit readiness probe fails closed with 503 on /readyz.
+        let default_app = metrics_router(metrics.clone());
+        let default_resp = default_app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            default_resp.headers().get(http::header::CONTENT_TYPE),
+            Some(&http::HeaderValue::from_static("text/plain; charset=utf-8"))
+        );
+        let default_body = axum::body::to_bytes(default_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(default_body.as_ref(), b"not ready\n");
+
+        let healthy = Arc::new(AtomicBool::new(true));
+        let healthy_probe = Arc::clone(&healthy);
+        let probe = ReadinessProbe::new(move || {
+            let is_healthy = healthy_probe.load(Ordering::SeqCst);
+            async move {
+                if is_healthy {
+                    Ok(())
+                } else {
+                    Err(
+                        "postgres://admin:super-secret-pass@db.internal:5432/tenant-alpha: connection refused"
+                            .to_string(),
+                    )
+                }
+            }
+        })
+        .with_cache_ttl(Duration::ZERO);
+        let app = metrics_router_with_readiness(metrics, false, Some(probe));
+
+        // Ready -> 200 ok\n.
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), http::StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(http::header::CONTENT_TYPE),
+            Some(&http::HeaderValue::from_static("text/plain; charset=utf-8"))
+        );
+        let ok_body = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(ok_body.as_ref(), b"ok\n");
+
+        // Backend failure -> /readyz returns 503 not ready\n without leaking error details,
+        // while /healthz remains 200 ok\n.
+        healthy.store(false, Ordering::SeqCst);
+        let err_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err_resp.headers().get(http::header::CONTENT_TYPE),
+            Some(&http::HeaderValue::from_static("text/plain; charset=utf-8"))
+        );
+        let err_body = axum::body::to_bytes(err_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err_text = std::str::from_utf8(&err_body).unwrap();
+        assert_eq!(err_text, "not ready\n");
+        assert!(!err_text.contains("super-secret-pass"));
+        assert!(!err_text.contains("postgres://"));
+        assert!(!err_text.contains("tenant-alpha"));
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), http::StatusCode::OK);
+        let health_body = axum::body::to_bytes(health_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(health_body.as_ref(), b"ok\n");
+
+        // Recovery -> immediately 200 ok\n again.
+        healthy.store(true, Ordering::SeqCst);
+        let recovered_resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered_resp.status(), http::StatusCode::OK);
+        let recovered_body = axum::body::to_bytes(recovered_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(recovered_body.as_ref(), b"ok\n");
+    }
+
+    #[tokio::test]
+    async fn readyz_times_out_and_propagates_rpc_deadline() {
+        use tower::ServiceExt as _;
+
+        let observed_deadline = Arc::new(Mutex::new(None::<Option<Duration>>));
+        let observed_probe = Arc::clone(&observed_deadline);
+        let probe_timeout = Duration::from_millis(50);
+        let probe = ReadinessProbe::new(move || {
+            let observed = Arc::clone(&observed_probe);
+            async move {
+                *observed.lock().unwrap() = Some(crate::resilience::remaining_rpc_deadline());
+                std::future::pending::<Result<(), String>>().await
+            }
+        })
+        .with_timeout(probe_timeout)
+        .with_cache_ttl(Duration::ZERO);
+        let app = metrics_router_with_readiness(ServerMetrics::new(), false, Some(probe));
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(http::header::CONTENT_TYPE),
+            Some(&http::HeaderValue::from_static("text/plain; charset=utf-8"))
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"not ready\n");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging /readyz probe should fail near 50ms timeout, took {elapsed:?}"
+        );
+
+        let recorded = observed_deadline
+            .lock()
+            .unwrap()
+            .expect("probe callback should have been invoked");
+        let remaining = recorded.expect("remaining_rpc_deadline() must be set inside probe");
+        assert!(
+            remaining > Duration::ZERO && remaining <= probe_timeout,
+            "expected remaining_rpc_deadline in (0, {probe_timeout:?}], got {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readyz_coalesces_concurrent_requests_via_singleflight() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::sync::Notify;
+        use tower::ServiceExt as _;
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let should_succeed = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let invocations_probe = Arc::clone(&invocations);
+        let should_succeed_probe = Arc::clone(&should_succeed);
+        let started_probe = Arc::clone(&started);
+        let release_probe = Arc::clone(&release);
+        let probe = ReadinessProbe::new(move || {
+            let invocations = Arc::clone(&invocations_probe);
+            let should_succeed = Arc::clone(&should_succeed_probe);
+            let started = Arc::clone(&started_probe);
+            let release = Arc::clone(&release_probe);
+            async move {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                release.notified().await;
+                if should_succeed.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("backend unavailable".to_string())
+                }
+            }
+        })
+        .with_cache_ttl(Duration::ZERO);
+        let app = metrics_router_with_readiness(ServerMetrics::new(), false, Some(probe.clone()));
+
+        // Fire 16 concurrent /readyz requests; all 16 must share one probe invocation.
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                let resp = app
+                    .oneshot(
+                        http::Request::builder()
+                            .uri("/readyz")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, body)
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("timed out waiting for singleflight readiness probe to start");
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while probe.in_flight_waiters() < 16 {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for all 16 concurrent /readyz callers to join singleflight (saw {})",
+                probe.in_flight_waiters()
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        release.notify_one();
+
+        for h in handles {
+            let (status, body) = h.await.unwrap();
+            assert_eq!(status, http::StatusCode::OK);
+            assert_eq!(body.as_ref(), b"ok\n");
+        }
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // Repeat with failure + cancelling the first caller while followers are attached:
+        // synchronize on `first_caller` starting the probe before spawning `follower_caller`
+        // so `first_caller` is deterministically the leader whose abort must not break followers.
+        should_succeed.store(false, Ordering::SeqCst);
+        let first_caller = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    http::Request::builder()
+                        .uri("/readyz")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("timed out waiting for leader readiness probe to start");
+        assert_eq!(probe.in_flight_waiters(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+
+        let follower_caller = tokio::spawn({
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        http::Request::builder()
+                            .uri("/readyz")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, body)
+            }
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while probe.in_flight_waiters() < 2 {
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::task::yield_now().await;
+        }
+        first_caller.abort();
+        let _ = first_caller.await;
+        release.notify_one();
+
+        let (follower_status, follower_body) = follower_caller.await.unwrap();
+        assert_eq!(follower_status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(follower_body.as_ref(), b"not ready\n");
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        assert_eq!(probe.in_flight_waiters(), 0);
+    }
+
+    #[tokio::test]
+    async fn readyz_caches_result_for_configured_ttl() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tower::ServiceExt as _;
+
+        // Long TTL verifies immediate sequential callers receive the cached outcome without
+        // re-invoking the probe, regardless of test-runner scheduling jitter.
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let inv_probe = Arc::clone(&invocations);
+        let healthy_probe = Arc::clone(&healthy);
+        let long_ttl_probe = ReadinessProbe::new(move || {
+            let inv = Arc::clone(&inv_probe);
+            let is_healthy = healthy_probe.load(Ordering::SeqCst);
+            async move {
+                inv.fetch_add(1, Ordering::SeqCst);
+                if is_healthy {
+                    Ok(())
+                } else {
+                    Err("down".to_string())
+                }
+            }
+        })
+        .with_cache_ttl(Duration::from_secs(60));
+        let long_app =
+            metrics_router_with_readiness(ServerMetrics::new(), false, Some(long_ttl_probe));
+
+        let resp1 = long_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), http::StatusCode::OK);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        healthy.store(false, Ordering::SeqCst);
+        let resp2 = long_app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), http::StatusCode::OK);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        // Negative caching on backend errors: a 503 failure is cached for the TTL window to
+        // prevent probe amplification during a DB outage.
+        let neg_invocations = Arc::new(AtomicUsize::new(0));
+        let neg_healthy = Arc::new(AtomicBool::new(false));
+        let neg_inv_probe = Arc::clone(&neg_invocations);
+        let neg_healthy_probe = Arc::clone(&neg_healthy);
+        let neg_ttl_probe = ReadinessProbe::new(move || {
+            let inv = Arc::clone(&neg_inv_probe);
+            let is_healthy = neg_healthy_probe.load(Ordering::SeqCst);
+            async move {
+                inv.fetch_add(1, Ordering::SeqCst);
+                if is_healthy {
+                    Ok(())
+                } else {
+                    Err("down".to_string())
+                }
+            }
+        })
+        .with_cache_ttl(Duration::from_secs(60));
+        let neg_app =
+            metrics_router_with_readiness(ServerMetrics::new(), false, Some(neg_ttl_probe));
+
+        let neg_resp1 = neg_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(neg_resp1.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(neg_invocations.load(Ordering::SeqCst), 1);
+
+        neg_healthy.store(true, Ordering::SeqCst);
+        let neg_resp2 = neg_app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(neg_resp2.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(neg_invocations.load(Ordering::SeqCst), 1);
+
+        // Negative caching on probe timeouts: timed-out 503s are also cached for the TTL window.
+        let timeout_invocations = Arc::new(AtomicUsize::new(0));
+        let should_hang = Arc::new(AtomicBool::new(true));
+        let timeout_inv_probe = Arc::clone(&timeout_invocations);
+        let should_hang_probe = Arc::clone(&should_hang);
+        let timeout_ttl_probe = ReadinessProbe::new(move || {
+            let inv = Arc::clone(&timeout_inv_probe);
+            let hang = should_hang_probe.load(Ordering::SeqCst);
+            async move {
+                inv.fetch_add(1, Ordering::SeqCst);
+                if hang {
+                    std::future::pending::<Result<(), String>>().await
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .with_timeout(Duration::from_millis(30))
+        .with_cache_ttl(Duration::from_secs(60));
+        let timeout_app =
+            metrics_router_with_readiness(ServerMetrics::new(), false, Some(timeout_ttl_probe));
+
+        let timeout_resp1 = timeout_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout_resp1.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(timeout_invocations.load(Ordering::SeqCst), 1);
+
+        should_hang.store(false, Ordering::SeqCst);
+        let timeout_resp2 = timeout_app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout_resp2.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(timeout_invocations.load(Ordering::SeqCst), 1);
+
+        // Short TTL verifies expiry re-probes and observes both degradation and recovery.
+        let exp_invocations = Arc::new(AtomicUsize::new(0));
+        let exp_healthy = Arc::new(AtomicBool::new(true));
+        let exp_inv_probe = Arc::clone(&exp_invocations);
+        let exp_healthy_probe = Arc::clone(&exp_healthy);
+        let short_ttl_probe = ReadinessProbe::new(move || {
+            let inv = Arc::clone(&exp_inv_probe);
+            let is_healthy = exp_healthy_probe.load(Ordering::SeqCst);
+            async move {
+                inv.fetch_add(1, Ordering::SeqCst);
+                if is_healthy {
+                    Ok(())
+                } else {
+                    Err("down".to_string())
+                }
+            }
+        })
+        .with_cache_ttl(Duration::from_millis(25));
+        let short_app =
+            metrics_router_with_readiness(ServerMetrics::new(), false, Some(short_ttl_probe));
+
+        let resp3 = short_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), http::StatusCode::OK);
+        assert_eq!(exp_invocations.load(Ordering::SeqCst), 1);
+
+        exp_healthy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let resp4 = short_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp4.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(exp_invocations.load(Ordering::SeqCst), 2);
+
+        exp_healthy.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let resp5 = short_app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp5.status(), http::StatusCode::OK);
+        assert_eq!(exp_invocations.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn readyz_recovers_from_panicking_probe() {
+        use std::sync::atomic::AtomicUsize;
+        use tower::ServiceExt as _;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_probe = Arc::clone(&calls);
+        let probe = ReadinessProbe::new(move || {
+            let n = calls_probe.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    panic!("injected probe panic");
+                }
+                Ok(())
+            }
+        })
+        .with_cache_ttl(Duration::ZERO);
+        let app = metrics_router_with_readiness(ServerMetrics::new(), false, Some(probe));
+
+        let resp1 = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        let body1 = axum::body::to_bytes(resp1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body1.as_ref(), b"not ready\n");
+
+        let resp2 = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/readyz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), http::StatusCode::OK);
+        let body2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body2.as_ref(), b"ok\n");
     }
 }

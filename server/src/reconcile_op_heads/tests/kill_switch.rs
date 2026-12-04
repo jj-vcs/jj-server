@@ -187,6 +187,10 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
     fn backend_name(&self) -> &'static str {
         "kill-switch-spy-memory"
     }
+    async fn ping(&self) -> StoreResult<()> {
+        self.record_call();
+        self.inner.ping().await
+    }
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.record_write();
         self.inner.register_project(project_id, name).await
