@@ -42,7 +42,7 @@ mod index;
 mod op_heads;
 mod op_store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use backend::ServerBackend;
 pub use index::{

@@ -20,18 +20,24 @@
 //! uniqueness, and metadata invariants on read. Backends built with
 //! [`ServerBackend::with_actor_identity`] stamp verified actor attribution into
 //! `Commit.external_ids` on write, outside the Git SHA-1 commit hash.
+//!
+//! # Concurrency and Merge Invariants
+//! Caps `Backend::concurrency()` at `8` and spawn-isolates `read_tree` and `read_commit`
+//! lookups onto independent Tokio tasks behind separate bounded global semaphores and outer
+//! timeouts so paused or early-dropped `MergedTree::diff`, `walk_predecessors`, or revset
+//! commit streams cannot pin, starve, or evict pooled database connections.
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use bytes::{Buf as _, Bytes};
-use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
+use futures::{FutureExt as _, StreamExt as _};
 use jj_lib::backend::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
@@ -39,12 +45,395 @@ use jj_server_lib::backend::{
     apply_commit_signing, commit_from_proto, commit_to_proto, tree_entry_from_proto,
     tree_entry_to_proto,
 };
+use tracing::Instrument as _;
 
 use crate::auth::{CallerIdentity, apply_commit_actor_attribution};
 use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
 };
 use crate::store::{CompositeStore, StoreError, StoreResult};
+
+/// Per-diff backend concurrency reported to `jj_lib`. `MergedTree::diff` drives up to
+/// `2 * concurrency()` concurrent `read_tree` calls (and `2 * sides * concurrency()` on
+/// conflicted trees), so `8` caps normal diffs at 16 concurrent tree fetches.
+const SERVER_BACKEND_CONCURRENCY: usize = 8;
+
+/// Server-wide bound on concurrently executing detached `ServerBackend::read_tree` tasks so
+/// backend slowdowns or early stream cancellation cannot accumulate unbounded detached fetches.
+const MAX_INFLIGHT_BACKEND_TREE_READS: usize = 128;
+
+/// Server-wide bound on concurrently executing detached `ServerBackend::read_commit` tasks,
+/// kept separate from [`BACKEND_TREE_READ_SLOTS`] so paused commit streams (`evolog -p`,
+/// revset commit fetches) and tree diffs can never starve or deadlock each other.
+const MAX_INFLIGHT_BACKEND_COMMIT_READS: usize = 128;
+
+static BACKEND_TREE_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_TREE_READS)));
+
+static BACKEND_COMMIT_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        MAX_INFLIGHT_BACKEND_COMMIT_READS,
+    ))
+});
+
+#[derive(Clone, Copy)]
+enum BackendReadKind {
+    Tree,
+    Commit,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IsolatedReadKind {
+    Tree,
+    Commit,
+    Operation,
+}
+
+impl IsolatedReadKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Commit => "commit",
+            Self::Operation => "operation",
+        }
+    }
+
+    fn context(self) -> &'static str {
+        match self {
+            Self::Tree => "server backend read_tree",
+            Self::Commit => "server backend read_commit",
+            Self::Operation => "server op_store read_operation",
+        }
+    }
+}
+
+/// Non-blocking cancellation probe passed into isolated metadata fetch closures so multi-step
+/// cold-init lookups can skip the second DB query if the caller already dropped the outer future.
+pub(super) struct ReadCancelToken {
+    rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    cancelled: bool,
+}
+
+impl ReadCancelToken {
+    fn never() -> Self {
+        Self {
+            rx: None,
+            cancelled: false,
+        }
+    }
+
+    fn from_rx(rx: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            rx: Some(rx),
+            cancelled: false,
+        }
+    }
+
+    pub(super) fn is_cancelled(&mut self) -> bool {
+        if self.cancelled {
+            return true;
+        }
+        let Some(rx) = self.rx.as_mut() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+            Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.rx = None;
+                self.cancelled = true;
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadTimeout {
+    RpcDeadline(Instant),
+    DetachedCap(Option<tokio::time::Instant>),
+}
+
+async fn acquire_read_slot<E, MapErr>(
+    kind: IsolatedReadKind,
+    slots: &Arc<tokio::sync::Semaphore>,
+    timeout: ReadTimeout,
+    map_store_err: MapErr,
+) -> Result<tokio::sync::OwnedSemaphorePermit, E>
+where
+    MapErr: Fn(StoreError) -> E + Copy,
+{
+    let label = kind.label();
+    match timeout {
+        ReadTimeout::RpcDeadline(d) => {
+            if d <= Instant::now() {
+                return Err(map_store_err(StoreError::DeadlineExceeded(format!(
+                    "gRPC deadline expired waiting for {label} read slot"
+                ))));
+            }
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(d),
+                Arc::clone(slots).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) => Err(map_store_err(StoreError::Unavailable(format!(
+                    "{label} read concurrency limiter closed"
+                )))),
+                Err(_) => Err(map_store_err(StoreError::DeadlineExceeded(format!(
+                    "gRPC deadline exceeded waiting for {label} read slot"
+                )))),
+            }
+        }
+        ReadTimeout::DetachedCap(Some(d)) => {
+            if d <= tokio::time::Instant::now() {
+                return Err(map_store_err(StoreError::Unavailable(format!(
+                    "detached backend {label} read timed out waiting for slot"
+                ))));
+            }
+            match tokio::time::timeout_at(d, Arc::clone(slots).acquire_owned()).await {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) => Err(map_store_err(StoreError::Unavailable(format!(
+                    "{label} read concurrency limiter closed"
+                )))),
+                Err(_) => Err(map_store_err(StoreError::Unavailable(format!(
+                    "detached backend {label} read timed out waiting for slot"
+                )))),
+            }
+        }
+        ReadTimeout::DetachedCap(None) => Arc::clone(slots).acquire_owned().await.map_err(|_| {
+            map_store_err(StoreError::Unavailable(format!(
+                "{label} read concurrency limiter closed"
+            )))
+        }),
+    }
+}
+
+/// Runs a metadata storage lookup (`read_tree`, `read_commit`, or `read_operation`) on an
+/// isolated Tokio task behind `slots` so paused or early-dropped `jj_lib` streams cannot pin or
+/// evict pooled DB connections. Falls back to inline execution when no Tokio runtime is active.
+pub(super) async fn run_isolated_metadata_read<T, E, MakeFetch, Fut, MapErr>(
+    kind: IsolatedReadKind,
+    slots: &Arc<tokio::sync::Semaphore>,
+    detached_cached_read_deadline: bool,
+    detached_read_timeout: Duration,
+    map_store_err: MapErr,
+    make_fetch: MakeFetch,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    MakeFetch: FnOnce(ReadCancelToken) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
+    MapErr: Fn(StoreError) -> E + Copy + Send + Sync + 'static,
+{
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let fetch = make_fetch(ReadCancelToken::never());
+        return if detached_cached_read_deadline {
+            crate::resilience::with_rpc_deadline(None, fetch).await
+        } else {
+            fetch.await
+        };
+    };
+
+    let label = kind.label();
+    let context = kind.context();
+    let rpc_deadline = if detached_cached_read_deadline {
+        None
+    } else {
+        crate::resilience::current_rpc_deadline()
+    };
+    if rpc_deadline.is_some_and(|d| d <= Instant::now()) {
+        return Err(map_store_err(StoreError::DeadlineExceeded(format!(
+            "gRPC deadline expired before reading {label}"
+        ))));
+    }
+
+    let timeout = match rpc_deadline {
+        Some(d) => ReadTimeout::RpcDeadline(d),
+        None => {
+            ReadTimeout::DetachedCap(tokio::time::Instant::now().checked_add(detached_read_timeout))
+        }
+    };
+    let metrics = crate::resilience::current_rpc_metrics();
+    let panic_metrics = metrics.clone();
+    let join_metrics = metrics.clone();
+    let span = tracing::Span::current();
+    let slots = Arc::clone(slots);
+
+    // Dropping `cancel_tx` cancels the task if it is still queued on `slots` (or between cold-init
+    // DB steps), while an already-started metadata fetch runs to completion (bounded by `timeout`)
+    // so pooled DB connections finish cleanly instead of tripping `EvictOnIncomplete` when a
+    // stream pauses or breaks early.
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let join = handle.spawn(
+        async move {
+            let permit = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    return Err(map_store_err(StoreError::Unavailable(format!(
+                        "{label} read cancelled before starting"
+                    ))));
+                }
+                permit_res = acquire_read_slot(kind, &slots, timeout, map_store_err) => permit_res?,
+            };
+            let mut cancel = ReadCancelToken::from_rx(cancel_rx);
+            if cancel.is_cancelled() {
+                drop(permit);
+                return Err(map_store_err(StoreError::Unavailable(format!(
+                    "{label} read cancelled before starting"
+                ))));
+            }
+            let outcome = std::panic::AssertUnwindSafe(crate::resilience::with_rpc_context(
+                rpc_deadline,
+                metrics,
+                async move {
+                    match timeout {
+                        ReadTimeout::RpcDeadline(d) => {
+                            if d <= Instant::now() {
+                                return Err(map_store_err(StoreError::DeadlineExceeded(format!(
+                                    "gRPC deadline expired before reading {label}"
+                                ))));
+                            }
+                            let fetch = make_fetch(cancel);
+                            match tokio::time::timeout_at(tokio::time::Instant::from_std(d), fetch)
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => Err(map_store_err(StoreError::DeadlineExceeded(
+                                    format!("gRPC deadline exceeded reading {label}"),
+                                ))),
+                            }
+                        }
+                        ReadTimeout::DetachedCap(Some(d)) => {
+                            if d <= tokio::time::Instant::now() {
+                                return Err(map_store_err(StoreError::Unavailable(format!(
+                                    "detached backend {label} read timed out"
+                                ))));
+                            }
+                            let fetch = make_fetch(cancel);
+                            match tokio::time::timeout_at(d, fetch).await {
+                                Ok(res) => res,
+                                Err(_) => Err(map_store_err(StoreError::Unavailable(format!(
+                                    "detached backend {label} read timed out"
+                                )))),
+                            }
+                        }
+                        ReadTimeout::DetachedCap(None) => make_fetch(cancel).await,
+                    }
+                },
+            ))
+            .catch_unwind()
+            .await;
+            match outcome {
+                Ok(res) => {
+                    drop(permit);
+                    res
+                }
+                Err(payload) => {
+                    crate::resilience::record_panic_with_fallback(panic_metrics.as_ref());
+                    drop(permit);
+                    let summary = crate::resilience::extract_panic_summary(&*payload);
+                    tracing::error!(
+                        context,
+                        panic_summary = %summary,
+                        "Caught panic in server metadata read worker task"
+                    );
+                    Err(map_store_err(StoreError::Backend(format!(
+                        "{label} read worker task panicked"
+                    ))))
+                }
+            }
+        }
+        .instrument(span),
+    );
+    let join_res = join.await;
+    drop(cancel_tx);
+    match join_res {
+        Ok(res) => res,
+        Err(join_err) => {
+            let panicked =
+                crate::resilience::handle_join_error(context, join_err, join_metrics.as_ref());
+            let store_err = if panicked {
+                StoreError::Backend(format!("{label} read worker task panicked"))
+            } else {
+                StoreError::Unavailable(format!("{label} read worker task cancelled"))
+            };
+            Err(map_store_err(store_err))
+        }
+    }
+}
+
+async fn resolve_project_id_cell<'a>(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &'a OnceLock<String>,
+    action: &str,
+) -> BackendResult<&'a str> {
+    if let Some(pid) = project_id_cell.get() {
+        return Ok(pid.as_str());
+    }
+    let resolved = store
+        .resolve_repo_project(repo_id, action)
+        .await
+        .map_err(|e| BackendError::Other(e.into()))?;
+    Ok(project_id_cell.get_or_init(|| resolved).as_str())
+}
+
+async fn fetch_tree(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    id: &TreeId,
+    mut cancel: ReadCancelToken,
+) -> BackendResult<Vec<jj_server_common::backend::TreeEntry>> {
+    let project_id =
+        resolve_project_id_cell(store, repo_id, project_id_cell, "reading trees").await?;
+    if cancel.is_cancelled() {
+        return Err(BackendError::Other(
+            StoreError::Unavailable("tree read cancelled before fetching tree".to_string()).into(),
+        ));
+    }
+    store
+        .get_tree(project_id, id.as_bytes())
+        .await
+        .map_err(|e| match e {
+            StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+                object_type: "tree".into(),
+                hash: id.hex(),
+                source: Some(e.into()),
+            },
+            other => BackendError::Other(other.into()),
+        })
+}
+
+async fn fetch_commit(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    id: &CommitId,
+    mut cancel: ReadCancelToken,
+) -> BackendResult<jj_server_common::backend::Commit> {
+    let project_id =
+        resolve_project_id_cell(store, repo_id, project_id_cell, "reading commits").await?;
+    if cancel.is_cancelled() {
+        return Err(BackendError::Other(
+            StoreError::Unavailable("commit read cancelled before fetching commit".to_string())
+                .into(),
+        ));
+    }
+    store
+        .get_commit(project_id, id.as_bytes())
+        .await
+        .map_err(|e| match e {
+            StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+                object_type: "commit".into(),
+                hash: id.hex(),
+                source: Some(e.into()),
+            },
+            other => BackendError::Other(other.into()),
+        })
+}
 
 fn validate_stored_commit(
     id: &CommitId,
@@ -146,7 +535,10 @@ fn validate_stored_commit(
 pub struct ServerBackend {
     store: Arc<CompositeStore>,
     repo_id: String,
-    project_id: OnceLock<String>,
+    project_id: Arc<OnceLock<String>>,
+    tree_read_slots: Arc<tokio::sync::Semaphore>,
+    commit_read_slots: Arc<tokio::sync::Semaphore>,
+    detached_read_timeout: Duration,
     actor_identity: Option<CallerIdentity>,
     detached_cached_read_deadline: bool,
     root_commit_id: CommitId,
@@ -168,7 +560,10 @@ impl ServerBackend {
         Self {
             store,
             repo_id,
-            project_id: OnceLock::new(),
+            project_id: Arc::new(OnceLock::new()),
+            tree_read_slots: Arc::clone(&BACKEND_TREE_READ_SLOTS),
+            commit_read_slots: Arc::clone(&BACKEND_COMMIT_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             actor_identity: None,
             detached_cached_read_deadline: false,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
@@ -183,13 +578,34 @@ impl ServerBackend {
         Self {
             store,
             repo_id,
-            project_id: cell,
+            project_id: Arc::new(cell),
+            tree_read_slots: Arc::clone(&BACKEND_TREE_READ_SLOTS),
+            commit_read_slots: Arc::clone(&BACKEND_COMMIT_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             actor_identity: None,
             detached_cached_read_deadline: false,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tree_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.tree_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_commit_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.commit_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_detached_read_timeout(mut self, timeout: Duration) -> Self {
+        self.detached_read_timeout = timeout;
+        self
     }
 
     /// Stamps `identity`'s verified actor attribution into `Commit.external_ids` on every
@@ -208,27 +624,33 @@ impl ServerBackend {
         self
     }
 
-    async fn run_cached_read<T, Fut>(&self, fut: Fut) -> T
+    async fn run_isolated_backend_read<T, MakeFetch, Fut>(
+        &self,
+        kind: BackendReadKind,
+        make_fetch: MakeFetch,
+    ) -> BackendResult<T>
     where
-        Fut: std::future::Future<Output = T>,
+        T: Send + 'static,
+        MakeFetch: FnOnce(ReadCancelToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = BackendResult<T>> + Send + 'static,
     {
-        if self.detached_cached_read_deadline {
-            crate::resilience::with_rpc_deadline(None, fut).await
-        } else {
-            fut.await
-        }
+        let (isolated_kind, slots) = match kind {
+            BackendReadKind::Tree => (IsolatedReadKind::Tree, &self.tree_read_slots),
+            BackendReadKind::Commit => (IsolatedReadKind::Commit, &self.commit_read_slots),
+        };
+        run_isolated_metadata_read(
+            isolated_kind,
+            slots,
+            self.detached_cached_read_deadline,
+            self.detached_read_timeout,
+            |e| BackendError::Other(e.into()),
+            make_fetch,
+        )
+        .await
     }
 
     async fn resolve_project_id(&self, action: &str) -> BackendResult<&str> {
-        if let Some(pid) = self.project_id.get() {
-            return Ok(pid.as_str());
-        }
-        let resolved = self
-            .store
-            .resolve_repo_project(&self.repo_id, action)
-            .await
-            .map_err(|e| BackendError::Other(e.into()))?;
-        Ok(self.project_id.get_or_init(|| resolved).as_str())
+        resolve_project_id_cell(&self.store, &self.repo_id, &self.project_id, action).await
     }
 
     /// Returns metadata-recorded uncompressed byte lengths for the requested file IDs that exist
@@ -337,7 +759,7 @@ impl Backend for ServerBackend {
     }
 
     fn concurrency(&self) -> usize {
-        64
+        SERVER_BACKEND_CONCURRENCY
     }
 
     async fn read_file(
@@ -423,20 +845,13 @@ impl Backend for ServerBackend {
             return Ok(Tree::from_sorted_entries(vec![]));
         }
 
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let project_id_cell = Arc::clone(&self.project_id);
+        let tree_id = id.clone();
         let proto_entries = self
-            .run_cached_read(async {
-                let project_id = self.resolve_project_id("reading trees").await?;
-                self.store
-                    .get_tree(project_id, id.as_bytes())
-                    .await
-                    .map_err(|e| match e {
-                        StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                            object_type: "tree".into(),
-                            hash: id.hex(),
-                            source: Some(e.into()),
-                        },
-                        other => BackendError::Other(other.into()),
-                    })
+            .run_isolated_backend_read(BackendReadKind::Tree, move |cancel| async move {
+                fetch_tree(&store, &repo_id, &project_id_cell, &tree_id, cancel).await
             })
             .await?;
 
@@ -485,20 +900,13 @@ impl Backend for ServerBackend {
             ));
         }
 
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let project_id_cell = Arc::clone(&self.project_id);
+        let commit_id = id.clone();
         let mut proto_commit = self
-            .run_cached_read(async {
-                let project_id = self.resolve_project_id("reading commits").await?;
-                self.store
-                    .get_commit(project_id, id.as_bytes())
-                    .await
-                    .map_err(|e| match e {
-                        StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                            object_type: "commit".into(),
-                            hash: id.hex(),
-                            source: Some(e.into()),
-                        },
-                        other => BackendError::Other(other.into()),
-                    })
+            .run_isolated_backend_read(BackendReadKind::Commit, move |cancel| async move {
+                fetch_commit(&store, &repo_id, &project_id_cell, &commit_id, cancel).await
             })
             .await?;
         validate_stored_commit(id, &mut proto_commit).map_err(|e| BackendError::Other(e.into()))?;

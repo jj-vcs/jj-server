@@ -1019,7 +1019,7 @@ fn resolve_tls_policy_fails_closed_when_cli_ca_cert_flag_is_set() {
 }
 
 #[test]
-fn pool_timeouts_are_bounded_and_map_to_unavailable() {
+fn pool_timeouts_are_bounded_and_map_wait_vs_connect_errors() {
     let timeouts = default_pool_timeouts();
     assert_eq!(timeouts.wait, Some(POOL_WAIT_TIMEOUT));
     assert_eq!(timeouts.create, Some(POOL_CREATE_TIMEOUT));
@@ -1050,8 +1050,23 @@ fn pool_timeouts_are_bounded_and_map_to_unavailable() {
         "pool builder with post_create hook must succeed"
     );
 
+    let wait_err = map_pool_err(PoolError::Timeout(deadpool_postgres::TimeoutType::Wait));
+    assert!(
+        matches!(wait_err, StoreError::ResourceExhausted(_)),
+        "expected PoolError::Timeout(Wait) -> ResourceExhausted, got {wait_err:?}"
+    );
+    let wait_ctx_err = map_pool_err_with_context(
+        PoolError::Timeout(deadpool_postgres::TimeoutType::Wait),
+        "reading trees",
+    );
+    assert!(
+        matches!(
+            wait_ctx_err,
+            StoreError::ResourceExhausted(ref msg) if msg.contains("reading trees")
+        ),
+        "expected PoolError::Timeout(Wait) with context -> ResourceExhausted, got {wait_ctx_err:?}"
+    );
     for kind in [
-        deadpool_postgres::TimeoutType::Wait,
         deadpool_postgres::TimeoutType::Create,
         deadpool_postgres::TimeoutType::Recycle,
     ] {

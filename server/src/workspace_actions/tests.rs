@@ -7803,11 +7803,6 @@ impl SilentReadGate {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn release_silently(&self) {
-        self.released
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
     fn release_and_wake(&self) {
         self.released
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8423,8 +8418,9 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
         .unwrap_or_else(Instant::now);
 
     // 1) Deterministic handoff for read_commit: starter with long deadline parks in
-    //    GatedSqliteMeta::get_commit, then an expired-deadline waiter joins CachedLoader and
-    //    polls the shared future into SqliteMetadataStore::get_commit.
+    //    GatedSqliteMeta::get_commit, then an expired-deadline waiter joins CachedLoader.
+    //    `ServerBackend::read_commit` runs `get_commit` on a spawned Tokio task rather than inline
+    //    on a waiter's poll, so wake the parked task after the expired-deadline waiter joins.
     repo_a.store().clear_caches();
     meta.commit_gate.arm();
     let mut commit_long = Box::pin(crate::resilience::with_rpc_deadline(
@@ -8440,12 +8436,17 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
             res = &mut commit_long => panic!("expected commit read to pause at gate, got {res:?}"),
         }
     }
-    meta.commit_gate.release_silently();
-    let waiter_commit = crate::resilience::with_rpc_deadline(
+    let mut waiter_commit = Box::pin(crate::resilience::with_rpc_deadline(
         Some(expired_deadline),
         repo_b.store().get_commit_async(&commit_id),
-    )
-    .await;
+    ));
+    tokio::select! {
+        biased;
+        res = &mut waiter_commit => panic!("expected waiter to join paused commit read, got {res:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    meta.commit_gate.release_and_wake();
+    let waiter_commit = waiter_commit.await;
     let starter_commit = commit_long
         .await
         .expect("long-deadline starter must not fail with DEADLINE_EXCEEDED from waiter poll");
@@ -8456,6 +8457,16 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
             .id(),
         &commit_id
     );
+
+    // Cold cached `read_commit` started directly under an expired deadline also detaches `RPC_DEADLINE`.
+    repo_a.store().clear_caches();
+    let cold_expired_commit = crate::resilience::with_rpc_deadline(
+        Some(expired_deadline),
+        repo_b.store().get_commit_async(&commit_id),
+    )
+    .await
+    .expect("detached cached commit read started under expired deadline must succeed");
+    assert_eq!(cold_expired_commit.id(), &commit_id);
 
     // 2) Deterministic handoff for read_tree: same check for tree_cache CachedLoader.
     repo_a.store().clear_caches();
@@ -8473,12 +8484,19 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
             res = &mut tree_long => panic!("expected tree read to pause at gate, got {res:?}"),
         }
     }
-    meta.tree_gate.release_silently();
-    let waiter_tree = crate::resilience::with_rpc_deadline(
+    // `ServerBackend::read_tree` runs `get_tree` on a spawned Tokio task rather than inline on a
+    // waiter's poll, so wake the parked task after the expired-deadline waiter joins `CachedLoader`.
+    let mut waiter_tree = Box::pin(crate::resilience::with_rpc_deadline(
         Some(expired_deadline),
         repo_b.store().get_tree(RepoPathBuf::root(), &tree_id),
-    )
-    .await;
+    ));
+    tokio::select! {
+        biased;
+        res = &mut waiter_tree => panic!("expected waiter to join paused tree read, got {res:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    meta.tree_gate.release_and_wake();
+    let waiter_tree = waiter_tree.await;
     let starter_tree = tree_long
         .await
         .expect("long-deadline tree starter must not fail with DEADLINE_EXCEEDED from waiter poll");
@@ -8489,6 +8507,16 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
             .id(),
         &tree_id
     );
+
+    // Cold cached `read_tree` started directly under an expired deadline also detaches `RPC_DEADLINE`.
+    repo_a.store().clear_caches();
+    let cold_expired_tree = crate::resilience::with_rpc_deadline(
+        Some(expired_deadline),
+        repo_b.store().get_tree(RepoPathBuf::root(), &tree_id),
+    )
+    .await
+    .expect("detached cached tree read started under expired deadline must succeed");
+    assert_eq!(cold_expired_tree.id(), &tree_id);
 
     // 3) Concurrent run_jj_blocking callers: a short-deadline waiter still times out cleanly
     //    via run_jj_blocking's own deadline guard while the long-deadline caller succeeds once
@@ -11067,4 +11095,978 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
         side_blob_ids.iter().all(|id| !reads18.contains(id)),
         "high-arity conflict (> 33 terms) must read zero conflict-side blobs"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use super::snapshot::{DIFF_SIZE_BATCH_ENTRIES, diff_trees_to_changes};
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore};
+
+    const SUBDIRS: usize = 24;
+
+    async fn seed_wide_repo(
+        pool_permits: usize,
+    ) -> (
+        Arc<PooledMetadataStore>,
+        Arc<CompositeStore>,
+        Harness,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) {
+        let meta = Arc::new(PooledMetadataStore::new(
+            pool_permits,
+            std::time::Duration::from_millis(2),
+        ));
+        let store = Arc::new(CompositeStore::with_config(
+            meta.clone(),
+            Arc::new(MemoryBlobStore::new()),
+            CompositeStoreConfig {
+                inline_blob_threshold: 0,
+                ..Default::default()
+            },
+        ));
+        let h = harness(store.clone());
+        let project = unique("proj-wide-diff");
+        let repo = unique("repo-wide-diff");
+        let ws = h.open(&project, &repo, "").await.workspace_id;
+
+        let ctx = RepoContext {
+            store: store.clone(),
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            identity: None,
+            index_root: h._index_dir.path().to_path_buf(),
+            kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+            metrics: ServerMetrics::new(),
+            repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        };
+        let (base_tree_hex, wide_commit_hex) = run_jj_blocking(move || async move {
+            let loaded = ctx.load_at_single_head().await?;
+            let mut tx = loaded.start_transaction();
+            let jj_store = tx.repo().store().clone();
+            let empty = MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone());
+
+            let del_path = RepoPath::from_internal_string("old/to_delete.txt").unwrap();
+            let del_fid = jj_store
+                .write_file(del_path, &mut b"old content\n".as_slice())
+                .await
+                .unwrap();
+            let mut b0 = MergedTreeBuilder::new(empty.clone());
+            b0.set_or_remove(
+                del_path.to_owned(),
+                Some(TreeValue::File {
+                    id: del_fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+            let t0 = b0.write_tree().await.unwrap();
+            let c0 = tx
+                .repo_mut()
+                .new_commit(vec![jj_store.root_commit_id().clone()], t0.clone())
+                .set_description("base commit")
+                .write()
+                .await
+                .unwrap();
+
+            let mut b1 = MergedTreeBuilder::new(empty);
+            for i in 0..SUBDIRS {
+                let path_str = format!("dir_{i:02}/file.txt");
+                let p = RepoPath::from_internal_string(&path_str).unwrap();
+                let payload = format!("subdir {i:02} line one\nsubdir {i:02} line two\n");
+                let fid = jj_store
+                    .write_file(p, &mut payload.as_bytes())
+                    .await
+                    .unwrap();
+                b1.set_or_remove(
+                    p.to_owned(),
+                    Some(TreeValue::File {
+                        id: fid,
+                        executable: i % 2 == 0,
+                        copy_id: jj_lib::backend::CopyId::placeholder(),
+                    }),
+                );
+            }
+            let sym_path = RepoPath::from_internal_string("dir_00/link").unwrap();
+            let sid = jj_store.write_symlink(sym_path, "file.txt").await.unwrap();
+            b1.set_or_remove(sym_path.to_owned(), Some(TreeValue::Symlink(sid)));
+            let t1 = b1.write_tree().await.unwrap();
+            let c1 = tx
+                .repo_mut()
+                .new_commit(vec![c0.id().clone()], t1)
+                .set_description("wide commit")
+                .write()
+                .await
+                .unwrap();
+            tx.commit("seed wide diff fixture").await.unwrap();
+            Ok((t0.tree_ids().as_resolved().unwrap().hex(), c1.id().hex()))
+        })
+        .await
+        .unwrap();
+
+        (
+            meta,
+            store,
+            h,
+            project,
+            repo,
+            ws,
+            base_tree_hex,
+            wide_commit_hex,
+        )
+    }
+
+    // 1) Single-permit pool (`max_conns = 1`): wide `diff_trees_to_changes` (`Checkout`) and
+    // `render_tree_diff` (`Query` unified, `--stat`, and early `max_bytes` break) all complete
+    // without deadlock or mid-flight `get_tree` drops, and `diff_trees_to_changes` batches sizes.
+    let (meta1, store1, h1, proj1, repo1, ws1, base_tree_hex1, wide_commit_hex1) =
+        seed_wide_repo(1).await;
+
+    meta1.reset_counters();
+    let co = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        h1.svc.checkout(Request::new(CheckoutRequest {
+            project_id: proj1.clone(),
+            repo_id: repo1.clone(),
+            from_tree_id: base_tree_hex1.clone(),
+            to_commit_id: wide_commit_hex1.clone(),
+        })),
+    )
+    .await
+    .expect("1-permit Checkout must not deadlock")
+    .unwrap()
+    .into_inner();
+    assert_eq!(co.changes.len(), SUBDIRS + 2);
+    assert_eq!(co.changes[0].path, "old/to_delete.txt");
+    assert_eq!(co.changes[0].kind, ChangeKind::Delete as i32);
+    assert!(
+        meta1.started_tree_reads() >= SUBDIRS,
+        "cold store must read all {SUBDIRS} subdir trees, got {}",
+        meta1.started_tree_reads()
+    );
+    assert_eq!(meta1.blob_size_calls(), 1);
+    assert_eq!(meta1.blob_size_batch_lens(), vec![SUBDIRS]);
+    meta1.wait_for_tree_reads_settled().await;
+    assert_eq!(meta1.dropped_in_flight_tree_reads(), 0);
+    assert_eq!(meta1.pool_available_permits(), 1);
+
+    for (args, max_bytes, expect_truncated) in [
+        (vec!["-r".into(), wide_commit_hex1.clone()], 65_536, false),
+        (
+            vec!["-r".into(), wide_commit_hex1.clone(), "--stat".into()],
+            65_536,
+            false,
+        ),
+        // Tiny `max_bytes` breaks out of `render_tree_diff` mid-stream while other `read_tree`
+        // tasks are in flight; detached tasks must finish cleanly with zero mid-flight drops.
+        (vec!["-r".into(), wide_commit_hex1.clone()], 128, true),
+    ] {
+        meta1.reset_counters();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h1.svc.query(Request::new(QueryRequest {
+                workspace_id: ws1.clone(),
+                min_seq: 0,
+                command: "diff".into(),
+                args,
+                max_bytes,
+                inline_changes: vec![],
+            })),
+        )
+        .await
+        .expect("1-permit Query diff must not deadlock")
+        .unwrap()
+        .into_inner();
+        assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.truncated, expect_truncated);
+        assert!(resp.output.contains("dir_00/file.txt"), "{}", resp.output);
+        if !expect_truncated {
+            assert!(resp.output.contains("dir_23/file.txt"), "{}", resp.output);
+        }
+        meta1.wait_for_tree_reads_settled().await;
+        assert_eq!(meta1.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta1.completed_tree_reads(), meta1.started_tree_reads());
+        assert_eq!(meta1.pool_available_permits(), 1);
+    }
+
+    // 2) Early `max_bytes` fail-fast and multi-chunk (> 256) batching in `diff_trees_to_changes`.
+    let ctx1 = RepoContext {
+        store: store1.clone(),
+        project_id: proj1.clone(),
+        repo_id: repo1.clone(),
+        identity: None,
+        index_root: h1._index_dir.path().to_path_buf(),
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+    };
+    let meta1_for_chunks = meta1.clone();
+    let wide_cid = jj_lib::backend::CommitId::from_bytes(&hex::decode(&wide_commit_hex1).unwrap());
+    run_jj_blocking(move || async move {
+        let cold_store = ctx1.standalone_store()?;
+        let commit = cold_store.get_commit_async(&wide_cid).await.unwrap();
+        let empty = MergedTree::resolved(cold_store.clone(), cold_store.empty_tree_id().clone());
+        let wide_tree = commit.tree();
+
+        meta1_for_chunks.reset_counters();
+        let err = diff_trees_to_changes(&cold_store, &empty, &wide_tree, 128, 10_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        meta1_for_chunks.wait_for_tree_reads_settled().await;
+        assert_eq!(meta1_for_chunks.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta1_for_chunks.pool_available_permits(), 1);
+
+        // Seed > `DIFF_SIZE_BATCH_ENTRIES` files (270 across 27 subdirs, 10 files per subdir) so
+        // `chunk_26` is still in flight when chunk 1 pauses at 256 entries, and reuse one shared
+        // payload across two files in chunk 1 to verify `FileId` deduplication in
+        // `get_blob_sizes_batch` while both files materialize with full byte accounting.
+        let extra_files = 14usize;
+        let total_files = DIFF_SIZE_BATCH_ENTRIES + extra_files;
+        let shared_payload = "shared-chunk-payload\n";
+        let mut builder = MergedTreeBuilder::new(empty.clone());
+        for i in 0..total_files {
+            let p_str = format!("chunk_{:02}/f_{i:03}.txt", i / 10);
+            let p = RepoPath::from_internal_string(&p_str).unwrap();
+            let data = if i < 2 {
+                shared_payload.to_string()
+            } else {
+                format!("payload-{i:03}\n")
+            };
+            let fid = cold_store
+                .write_file(p, &mut data.as_bytes())
+                .await
+                .unwrap();
+            builder.set_or_remove(
+                p.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+        }
+        let multi_chunk_tree = builder.write_tree().await.unwrap();
+        let multi_chunk_tid = multi_chunk_tree.tree_ids().as_resolved().unwrap().clone();
+
+        let fresh_store = ctx1.standalone_store()?;
+        let fresh_empty =
+            MergedTree::resolved(fresh_store.clone(), fresh_store.empty_tree_id().clone());
+        let fresh_target = MergedTree::resolved(fresh_store.clone(), multi_chunk_tid.clone());
+        meta1_for_chunks.reset_counters();
+        let entries = diff_trees_to_changes(
+            &fresh_store,
+            &fresh_empty,
+            &fresh_target,
+            1024 * 1024,
+            10_000,
+        )
+        .await?;
+        assert_eq!(entries.len(), total_files);
+        assert!(entries.windows(2).all(|w| w[0].path < w[1].path));
+        assert_eq!(entries[0].path, "chunk_00/f_000.txt");
+        assert_eq!(entries[1].path, "chunk_00/f_001.txt");
+        assert_eq!(entries[0].content, shared_payload.as_bytes());
+        assert_eq!(entries[1].content, shared_payload.as_bytes());
+        assert_eq!(meta1_for_chunks.blob_size_calls(), 2);
+        assert_eq!(
+            meta1_for_chunks.blob_size_batch_lens(),
+            vec![DIFF_SIZE_BATCH_ENTRIES - 1, extra_files]
+        );
+        meta1_for_chunks.wait_for_tree_reads_settled().await;
+        assert_eq!(meta1_for_chunks.dropped_in_flight_tree_reads(), 0);
+
+        // Verify both duplicate-FileId entries are charged in full against `max_bytes`.
+        let exact_total_bytes: usize = entries.iter().map(|e| e.path.len() + e.content.len()).sum();
+        let exact_store = ctx1.standalone_store()?;
+        let exact_empty =
+            MergedTree::resolved(exact_store.clone(), exact_store.empty_tree_id().clone());
+        let exact_target = MergedTree::resolved(exact_store.clone(), multi_chunk_tid.clone());
+        let exact_entries = diff_trees_to_changes(
+            &exact_store,
+            &exact_empty,
+            &exact_target,
+            exact_total_bytes,
+            10_000,
+        )
+        .await?;
+        assert_eq!(exact_entries.len(), total_files);
+        let under_budget_store = ctx1.standalone_store()?;
+        let under_empty = MergedTree::resolved(
+            under_budget_store.clone(),
+            under_budget_store.empty_tree_id().clone(),
+        );
+        let under_target = MergedTree::resolved(under_budget_store.clone(), multi_chunk_tid);
+        meta1_for_chunks.reset_counters();
+        let under_err = diff_trees_to_changes(
+            &under_budget_store,
+            &under_empty,
+            &under_target,
+            exact_total_bytes - 1,
+            10_000,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(under_err.code(), Code::ResourceExhausted);
+        meta1_for_chunks.wait_for_tree_reads_settled().await;
+        assert_eq!(meta1_for_chunks.dropped_in_flight_tree_reads(), 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 3) Concurrent `Checkout` (`diff_trees_to_changes`) and `Query` (`render_tree_diff`) RPCs
+    // competing over a 2-permit pool all complete without deadlock or connection drops.
+    let (meta2, _store2, h2, proj2, repo2, ws2, base_tree_hex2, wide_commit_hex2) =
+        seed_wide_repo(2).await;
+    meta2.reset_counters();
+    let f1 = h2.svc.checkout(Request::new(CheckoutRequest {
+        project_id: proj2.clone(),
+        repo_id: repo2.clone(),
+        from_tree_id: base_tree_hex2.clone(),
+        to_commit_id: wide_commit_hex2.clone(),
+    }));
+    let f2 = h2.svc.checkout(Request::new(CheckoutRequest {
+        project_id: proj2,
+        repo_id: repo2,
+        from_tree_id: base_tree_hex2,
+        to_commit_id: wide_commit_hex2.clone(),
+    }));
+    let f3 = h2.svc.query(Request::new(QueryRequest {
+        workspace_id: ws2.clone(),
+        min_seq: 0,
+        command: "diff".into(),
+        args: vec!["-r".into(), wide_commit_hex2.clone()],
+        max_bytes: 65_536,
+        inline_changes: vec![],
+    }));
+    let f4 = h2.svc.query(Request::new(QueryRequest {
+        workspace_id: ws2,
+        min_seq: 0,
+        command: "diff".into(),
+        args: vec!["-r".into(), wide_commit_hex2, "--stat".into()],
+        max_bytes: 65_536,
+        inline_changes: vec![],
+    }));
+    let (r1, r2, r3, r4) = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        tokio::join!(f1, f2, f3, f4)
+    })
+    .await
+    .expect("concurrent wide diffs against 2-permit pool must not deadlock");
+    assert_eq!(r1.unwrap().into_inner().changes.len(), SUBDIRS + 2);
+    assert_eq!(r2.unwrap().into_inner().changes.len(), SUBDIRS + 2);
+    assert!(r3.unwrap().into_inner().output.contains("dir_23/file.txt"));
+    assert!(r4.unwrap().into_inner().output.contains("dir_23/file.txt"));
+    meta2.wait_for_tree_reads_settled().await;
+    assert_eq!(meta2.dropped_in_flight_tree_reads(), 0);
+    assert_eq!(meta2.pool_available_permits(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore};
+
+    const REWRITES: usize = 12;
+
+    let meta = Arc::new(PooledMetadataStore::new(
+        1,
+        std::time::Duration::from_millis(2),
+    ));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-evolog-pool");
+    let repo = unique("repo-evolog-pool");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let ctx = RepoContext {
+        store: store.clone(),
+        project_id: project.clone(),
+        repo_id: repo.clone(),
+        identity: None,
+        index_root: h._index_dir.path().to_path_buf(),
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+    };
+
+    // Build:
+    // - a 13-commit evolution history (`evolog -p` drives `walk_predecessors` `.buffered(8)`
+    //   interleaved with `parent_tree` + `render_tree_diff`), including a multi-predecessor
+    //   rewrite so multiple `read_commit` futures are concurrently in flight,
+    // - a pure linear 4-rewrite evolution chain at the latest head operations so `c_tip` is
+    //   already cached by `evaluate_single_commit` while parent ops `op_{n-1} -> op_{n-2}` are
+    //   cold in `ServerOpStore::operation_cache` when `Buffered::poll_next` yields `entry_0`, and
+    // - a 12-commit linear branch so `log -r all() -n 3 -p` drives `RevsetStreamExt::commits`
+    //   `.buffered(8)` with early `.take(cap)` cancellation.
+    let (tip_hex, linear_tip_hex) = run_jj_blocking(move || async move {
+        let mut loaded = ctx.load_at_single_head().await?;
+        let jj_store = loaded.store().clone();
+        let empty = MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone());
+
+        // 1) Seed a linear chain of 12 commits for `log -r all() -n 3 -p`.
+        let mut tx = loaded.start_transaction();
+        let mut parent_id = jj_store.root_commit_id().clone();
+        for i in 0..REWRITES {
+            let p_str = format!("hist_{i:02}/item.txt");
+            let p = RepoPath::from_internal_string(&p_str).unwrap();
+            let payload = format!("branch commit {i:02}\n");
+            let fid = jj_store
+                .write_file(p, &mut payload.as_bytes())
+                .await
+                .unwrap();
+            let mut b = MergedTreeBuilder::new(empty.clone());
+            b.set_or_remove(
+                p.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+            let tree = b.write_tree().await.unwrap();
+            let c = tx
+                .repo_mut()
+                .new_commit(vec![parent_id], tree)
+                .set_description(format!("branch commit {i:02}"))
+                .write()
+                .await
+                .unwrap();
+            parent_id = c.id().clone();
+        }
+        loaded = tx.commit("seed branch history").await.unwrap();
+
+        // 2) Create a commit and rewrite it `REWRITES` times across separate operations so
+        //    `walk_predecessors` traverses a deep predecessor graph with buffered `read_commit`
+        //    and cold parent `read_operation` lookups.
+        let mut tx = loaded.start_transaction();
+        let mut current = tx
+            .repo_mut()
+            .new_commit(vec![parent_id.clone()], empty.clone())
+            .set_description("evo rev 00")
+            .write()
+            .await
+            .unwrap();
+        let mut prior_ids = vec![current.id().clone()];
+        loaded = tx.commit("evo rev 00").await.unwrap();
+
+        for i in 1..=REWRITES {
+            let mut tx = loaded.start_transaction();
+            let mut b = MergedTreeBuilder::new(empty.clone());
+            for s in 0..4 {
+                let p_str = format!("evo_{s:02}/file.txt");
+                let p = RepoPath::from_internal_string(&p_str).unwrap();
+                let payload = format!("evo rev {i:02} subdir {s:02}\n");
+                let fid = jj_store
+                    .write_file(p, &mut payload.as_bytes())
+                    .await
+                    .unwrap();
+                b.set_or_remove(
+                    p.to_owned(),
+                    Some(TreeValue::File {
+                        id: fid,
+                        executable: false,
+                        copy_id: jj_lib::backend::CopyId::placeholder(),
+                    }),
+                );
+            }
+            let tree = b.write_tree().await.unwrap();
+            let mut builder = tx
+                .repo_mut()
+                .rewrite_commit(&current)
+                .set_tree(tree)
+                .set_description(format!("evo rev {i:02}"));
+            if i == REWRITES {
+                // Attach multiple predecessors on the final rewrite so `walk_predecessors`
+                // fans out concurrent `read_commit` fetches immediately.
+                builder = builder.set_predecessors(prior_ids.clone());
+            }
+            current = builder.write().await.unwrap();
+            prior_ids.push(current.id().clone());
+            tx.repo_mut().rebase_descendants().await.unwrap();
+            loaded = tx.commit(format!("evo rev {i:02}")).await.unwrap();
+        }
+        let multi_tip = current.id().hex();
+
+        // 3) Create a pure linear 4-rewrite chain recorded purely in operation `commit_predecessors`
+        //    at the latest operations so `evolog -p` starts with `linear_tip` already cached in
+        //    `Store::commit_cache` and cold parent ops in `ServerOpStore`.
+        let mut tx = loaded.start_transaction();
+        let mut linear = tx
+            .repo_mut()
+            .new_commit(vec![parent_id], empty.clone())
+            .set_description("linear evo 0")
+            .write()
+            .await
+            .unwrap();
+        loaded = tx.commit("linear evo 0").await.unwrap();
+        for i in 1..=4usize {
+            let mut tx = loaded.start_transaction();
+            let mut b = MergedTreeBuilder::new(empty.clone());
+            for s in 0..3 {
+                let p_str = format!("lin_{s:02}/file.txt");
+                let p = RepoPath::from_internal_string(&p_str).unwrap();
+                let payload = format!("linear evo {i} subdir {s:02}\n");
+                let fid = jj_store
+                    .write_file(p, &mut payload.as_bytes())
+                    .await
+                    .unwrap();
+                b.set_or_remove(
+                    p.to_owned(),
+                    Some(TreeValue::File {
+                        id: fid,
+                        executable: false,
+                        copy_id: jj_lib::backend::CopyId::placeholder(),
+                    }),
+                );
+            }
+            let tree = b.write_tree().await.unwrap();
+            linear = tx
+                .repo_mut()
+                .rewrite_commit(&linear)
+                .set_tree(tree)
+                .set_description(format!("linear evo {i}"))
+                .write()
+                .await
+                .unwrap();
+            tx.repo_mut().rebase_descendants().await.unwrap();
+            loaded = tx.commit(format!("linear evo {i}")).await.unwrap();
+        }
+        Ok((multi_tip, linear.id().hex()))
+    })
+    .await
+    .unwrap();
+
+    // Pure linear cold-parent-op `evolog -p`, full multi-predecessor `evolog -p`, early
+    // `max_bytes` truncation, and `-n 3` early break on a 1-permit pool.
+    for (args, max_bytes, expect_truncated, min_commits, min_ops, expected_substr) in [
+        (
+            vec!["-r".into(), linear_tip_hex.clone(), "-p".into()],
+            65_536,
+            false,
+            5,
+            4,
+            "linear evo",
+        ),
+        (
+            vec!["-r".into(), linear_tip_hex, "-p".into()],
+            256,
+            true,
+            1,
+            2,
+            "linear evo",
+        ),
+        (
+            vec!["-r".into(), tip_hex.clone(), "-p".into()],
+            65_536,
+            false,
+            REWRITES,
+            REWRITES,
+            "evo rev",
+        ),
+        (
+            vec!["-r".into(), tip_hex.clone(), "-p".into()],
+            256,
+            true,
+            1,
+            2,
+            "evo rev",
+        ),
+        (
+            vec!["-r".into(), tip_hex, "-n".into(), "3".into(), "-p".into()],
+            65_536,
+            false,
+            3,
+            2,
+            "evo rev",
+        ),
+    ] {
+        meta.reset_counters();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h.svc.query(Request::new(QueryRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                command: "evolog".into(),
+                args,
+                max_bytes,
+                inline_changes: vec![],
+            })),
+        )
+        .await
+        .expect("1-permit Query evolog -p must not deadlock")
+        .unwrap()
+        .into_inner();
+        assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.truncated, expect_truncated);
+        assert!(resp.output.contains(expected_substr), "{}", resp.output);
+        assert!(
+            meta.started_commit_reads() >= min_commits,
+            "expected at least {min_commits} commit reads, got {}",
+            meta.started_commit_reads()
+        );
+        assert!(
+            meta.started_op_reads() >= min_ops,
+            "expected at least {min_ops} op reads, got {}",
+            meta.started_op_reads()
+        );
+        meta.wait_for_reads_settled().await;
+        assert_eq!(meta.dropped_in_flight_op_reads(), 0);
+        assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+        assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta.completed_op_reads(), meta.started_op_reads());
+        assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+        assert_eq!(meta.completed_tree_reads(), meta.started_tree_reads());
+        assert_eq!(meta.pool_available_permits(), 1);
+    }
+
+    // `log -r all() -n 3 -p` exercises `RevsetStreamExt::commits` `.buffered(8)` dropped early
+    // via `.take(cap)` on a 1-permit pool with zero deadlock and zero dropped `get_commit` calls.
+    meta.reset_counters();
+    let log_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        h.svc.query(Request::new(QueryRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            command: "log".into(),
+            args: vec![
+                "-r".into(),
+                "all()".into(),
+                "-n".into(),
+                "3".into(),
+                "-p".into(),
+            ],
+            max_bytes: 65_536,
+            inline_changes: vec![],
+        })),
+    )
+    .await
+    .expect("1-permit Query log -n 3 -p must not deadlock")
+    .unwrap()
+    .into_inner();
+    assert_eq!(log_resp.exit_code, 0);
+    assert_eq!(log_resp.resolved_commit_ids.len(), 3);
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.dropped_in_flight_op_reads(), 0);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+    assert_eq!(meta.completed_op_reads(), meta.started_op_reads());
+    assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+    assert_eq!(meta.completed_tree_reads(), meta.started_tree_reads());
+    assert_eq!(meta.pool_available_permits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_trees_to_changes_chunks_conflict_file_sizes_and_fails_fast_before_blob_reads() {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::conflict_labels::ConflictLabels;
+    use jj_lib::merge::Merge;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use super::snapshot::{DIFF_SIZE_BATCH_ENTRIES, diff_trees_to_changes};
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore};
+
+    let meta = Arc::new(PooledMetadataStore::new(1, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-conflict-batch");
+    let repo = unique("repo-conflict-batch");
+    let _ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let ctx = RepoContext {
+        store: store.clone(),
+        project_id: project,
+        repo_id: repo,
+        identity: None,
+        index_root: h._index_dir.path().to_path_buf(),
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+    };
+
+    let meta_worker = meta.clone();
+    run_jj_blocking(move || async move {
+        let jj_store = ctx.standalone_store()?;
+        let empty = MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone());
+
+        // 1) A single < 256-entry diff chunk of 100 3-way `FileConflict` entries carries 299
+        // unique `FileId`s (100 * 3 sides with one shared base blob across two files).
+        // `get_file_sizes` must chunk those IDs at `DIFF_SIZE_BATCH_ENTRIES` (`[256, 43]`).
+        const CONFLICT_FILES: usize = 100;
+        let mut b_left = MergedTreeBuilder::new(empty.clone());
+        let mut b_base = MergedTreeBuilder::new(empty.clone());
+        let mut b_right = MergedTreeBuilder::new(empty.clone());
+        for i in 0..CONFLICT_FILES {
+            let path_str = format!("c_{i:03}.txt");
+            let p = RepoPath::from_internal_string(&path_str).unwrap();
+            let base_data = if i < 2 {
+                "shared-base\n".to_string()
+            } else {
+                format!("base-{i:03}\n")
+            };
+            let left_data = format!("left-{i:03}\n");
+            let right_data = format!("right-{i:03}\n");
+            let base_id = jj_store
+                .write_file(p, &mut base_data.as_bytes())
+                .await
+                .unwrap();
+            let left_id = jj_store
+                .write_file(p, &mut left_data.as_bytes())
+                .await
+                .unwrap();
+            let right_id = jj_store
+                .write_file(p, &mut right_data.as_bytes())
+                .await
+                .unwrap();
+            for (builder, id) in [
+                (&mut b_left, left_id),
+                (&mut b_base, base_id),
+                (&mut b_right, right_id),
+            ] {
+                builder.set_or_remove(
+                    p.to_owned(),
+                    Some(TreeValue::File {
+                        id,
+                        executable: false,
+                        copy_id: jj_lib::backend::CopyId::placeholder(),
+                    }),
+                );
+            }
+        }
+        let t_left = b_left.write_tree().await.unwrap();
+        let t_base = b_base.write_tree().await.unwrap();
+        let t_right = b_right.write_tree().await.unwrap();
+        let conflict_tree = MergedTree::new(
+            jj_store.clone(),
+            Merge::from_vec(vec![
+                t_left.tree_ids().as_resolved().unwrap().clone(),
+                t_base.tree_ids().as_resolved().unwrap().clone(),
+                t_right.tree_ids().as_resolved().unwrap().clone(),
+            ]),
+            ConflictLabels::unlabeled(),
+        );
+
+        meta_worker.reset_counters();
+        let entries =
+            diff_trees_to_changes(&jj_store, &empty, &conflict_tree, 1024 * 1024, 10_000).await?;
+        assert_eq!(entries.len(), CONFLICT_FILES);
+        assert!(
+            entries
+                .iter()
+                .all(|e| String::from_utf8_lossy(&e.content).contains("<<<<<<<"))
+        );
+        let expected_unique_ids = CONFLICT_FILES * 3 - 1;
+        assert_eq!(meta_worker.blob_size_calls(), 2);
+        assert_eq!(
+            meta_worker.blob_size_batch_lens(),
+            vec![
+                DIFF_SIZE_BATCH_ENTRIES,
+                expected_unique_ids - DIFF_SIZE_BATCH_ENTRIES,
+            ]
+        );
+        assert!(
+            meta_worker
+                .blob_size_batch_lens()
+                .iter()
+                .all(|&n| n <= DIFF_SIZE_BATCH_ENTRIES)
+        );
+        meta_worker.wait_for_reads_settled().await;
+        assert_eq!(meta_worker.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta_worker.pool_available_permits(), 1);
+
+        // 2) An oversized trailing file in a chunk must fail fast in pre-validation with ZERO
+        // `get_blob_record` calls on earlier files in that chunk (even though all paths and
+        // earlier files fit comfortably under `max_bytes`).
+        let mut b_trailing = MergedTreeBuilder::new(empty.clone());
+        for i in 0..5usize {
+            let p_str = format!("a_{i:02}.txt");
+            let p = RepoPath::from_internal_string(&p_str).unwrap();
+            let data = vec![b'x'; 32];
+            let fid = jj_store.write_file(p, &mut data.as_slice()).await.unwrap();
+            b_trailing.set_or_remove(
+                p.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+        }
+        let z_path = RepoPath::from_internal_string("z_oversized.txt").unwrap();
+        let z_data = vec![b'Z'; 2_048];
+        let z_fid = jj_store
+            .write_file(z_path, &mut z_data.as_slice())
+            .await
+            .unwrap();
+        b_trailing.set_or_remove(
+            z_path.to_owned(),
+            Some(TreeValue::File {
+                id: z_fid,
+                executable: false,
+                copy_id: jj_lib::backend::CopyId::placeholder(),
+            }),
+        );
+        let trailing_tree = b_trailing.write_tree().await.unwrap();
+
+        meta_worker.reset_counters();
+        let err = diff_trees_to_changes(&jj_store, &empty, &trailing_tree, 1_024, 10_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert_eq!(meta_worker.blob_size_calls(), 1);
+        assert_eq!(
+            meta_worker.blob_record_calls(),
+            0,
+            "oversized trailing file must fail fast in pre-validation with zero get_blob_record calls"
+        );
+
+        // 3) Cumulative byte overrun across files that each individually fit under `max_bytes`
+        // also fails fast during pre-validation with zero `get_blob_record` calls.
+        let mut b_cum = MergedTreeBuilder::new(empty.clone());
+        for i in 0..5usize {
+            let p_str = format!("m_{i:02}.txt");
+            let p = RepoPath::from_internal_string(&p_str).unwrap();
+            let data = vec![b'a' + (i as u8); 100];
+            let fid = jj_store.write_file(p, &mut data.as_slice()).await.unwrap();
+            b_cum.set_or_remove(
+                p.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+        }
+        let cum_tree = b_cum.write_tree().await.unwrap();
+        meta_worker.reset_counters();
+        let err = diff_trees_to_changes(&jj_store, &empty, &cum_tree, 450, 10_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert_eq!(meta_worker.blob_size_calls(), 1);
+        assert_eq!(meta_worker.blob_record_calls(), 0);
+
+        // 4) An oversized trailing `FileConflict` (both single-side > remaining and 5-term
+        // combined sum > 3 * remaining) preceded by a small normal file fails fast in
+        // pre-validation via `check_conflict_blob_sizes` with zero `get_blob_record` calls.
+        let small_path = RepoPath::from_internal_string("a_small.txt").unwrap();
+        let small_fid = jj_store
+            .write_file(small_path, &mut b"small earlier!!\n".as_slice())
+            .await
+            .unwrap();
+        let conflict_path = RepoPath::from_internal_string("z_conflict.txt").unwrap();
+        let build_side = |store: Arc<jj_lib::store::Store>,
+                          small: jj_lib::backend::FileId,
+                          data: Vec<u8>| async move {
+            let empty_t = MergedTree::resolved(store.clone(), store.empty_tree_id().clone());
+            let mut b = MergedTreeBuilder::new(empty_t);
+            b.set_or_remove(
+                RepoPath::from_internal_string("a_small.txt")
+                    .unwrap()
+                    .to_owned(),
+                Some(TreeValue::File {
+                    id: small,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+            let fid = store
+                .write_file(conflict_path, &mut data.as_slice())
+                .await
+                .unwrap();
+            b.set_or_remove(
+                conflict_path.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: jj_lib::backend::CopyId::placeholder(),
+                }),
+            );
+            b.write_tree()
+                .await
+                .unwrap()
+                .tree_ids()
+                .as_resolved()
+                .unwrap()
+                .clone()
+        };
+
+        // 4a) Single conflict side (500 bytes) > remaining (~359 bytes).
+        let s1 = build_side(jj_store.clone(), small_fid.clone(), vec![b'1'; 100]).await;
+        let s2 = build_side(jj_store.clone(), small_fid.clone(), vec![b'2'; 100]).await;
+        let s3 = build_side(jj_store.clone(), small_fid.clone(), vec![b'3'; 500]).await;
+        let single_side_conflict = MergedTree::new(
+            jj_store.clone(),
+            Merge::from_vec(vec![s1, s2, s3]),
+            ConflictLabels::unlabeled(),
+        );
+        meta_worker.reset_counters();
+        let err = diff_trees_to_changes(&jj_store, &empty, &single_side_conflict, 400, 10_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert_eq!(meta_worker.blob_size_calls(), 1);
+        assert_eq!(meta_worker.blob_record_calls(), 0);
+
+        // 4b) 5-term conflict where each side is 200 bytes (<= remaining ~309) but sum is
+        // 1,000 bytes > 3 * remaining (~927).
+        let mut five_sides = Vec::with_capacity(5);
+        for b in 0..5u8 {
+            five_sides
+                .push(build_side(jj_store.clone(), small_fid.clone(), vec![b'A' + b; 200]).await);
+        }
+        let five_term_conflict = MergedTree::new(
+            jj_store.clone(),
+            Merge::from_vec(five_sides),
+            ConflictLabels::unlabeled(),
+        );
+        meta_worker.reset_counters();
+        let err = diff_trees_to_changes(&jj_store, &empty, &five_term_conflict, 350, 10_000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert_eq!(meta_worker.blob_size_calls(), 1);
+        assert_eq!(meta_worker.blob_record_calls(), 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
