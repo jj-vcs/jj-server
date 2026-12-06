@@ -3711,3 +3711,80 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn k8s_tokenreview_http_201_rejection_with_omitted_authenticated_and_empty_user() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+    let app = axum::Router::new().route(
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        axum::routing::post(move || {
+            let reqs = Arc::clone(&requests_srv);
+            async move {
+                reqs.fetch_add(1, Ordering::SeqCst);
+                // Real Kubernetes API server rejection payload: HTTP 201 Created,
+                // `"authenticated"` omitted (Go `omitempty` on false), and empty `"user": {}`
+                // without `"username"`.
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": {
+                            "user": {},
+                            "error": "invalid bearer token"
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let rejected_jwt = make_test_k8s_sa_jwt("rejected-http-201");
+
+    let validator = K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
+        format!("http://{addr}"),
+        "jj-server",
+    ))
+    .unwrap();
+    let direct_err = validator
+        .verify_detailed(&rejected_jwt)
+        .await
+        .expect_err("HTTP 201 TokenReview rejection must fail authentication");
+    assert_eq!(
+        direct_err,
+        VerifyError::InvalidCredential(
+            "Kubernetes TokenReview rejected token: invalid bearer token".to_string()
+        )
+    );
+
+    let layer = ServerAuthLayer::new(ServerAuthConfig {
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(
+            format!("http://{addr}"),
+            "jj-server",
+        )),
+        ..Default::default()
+    })
+    .unwrap();
+    let status = layer
+        .inner
+        .authenticate_bearer_token(&rejected_jwt)
+        .await
+        .expect_err("ServerAuthLayer must reject HTTP 201 TokenReview rejection");
+    assert_eq!(status.code(), Code::Unauthenticated);
+    assert!(
+        !layer.inner.k8s_backend_warn_limiter.has_logged(),
+        "real K8s rejection payload must not be misclassified as a backend/deserialization error"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}

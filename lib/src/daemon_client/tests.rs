@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use super::lifecycle::resolve_spawn_unix_socket_path;
 use super::lifecycle::{
-    cmdline_matches_daemon, linux_proc_stat_is_live, open_daemon_log, parse_unix_ps_output,
-    parse_windows_tasklist_csv, send_terminate_signal, spawn_daemon_child,
+    build_daemon_command, cmdline_matches_daemon, linux_proc_stat_is_live, open_daemon_log,
+    parse_unix_ps_output, parse_windows_tasklist_csv, send_terminate_signal, spawn_daemon_child,
     terminate_daemon_pid_with, wait_for_spawned_daemon,
 };
 use super::transport::{
@@ -1459,4 +1459,29 @@ fn connect_or_spawn_off_shared_runtime_skips_route_cache() {
 
     DAEMON_ROUTE_CACHE.lock().unwrap().remove(&state_dir);
     let _ = shutdown_tx.send(());
+}
+
+#[test]
+fn daemon_command_scrubs_client_auth_token_env_vars() {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+
+    let cmd = build_daemon_command(
+        Path::new("jj-server-daemon"),
+        Path::new("/tmp/state"),
+        Path::new("/tmp/cache"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    let removed: HashSet<&OsStr> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| v.is_none().then_some(k))
+        .collect();
+    assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")));
+    assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")));
 }

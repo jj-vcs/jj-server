@@ -24,8 +24,8 @@
 //! # Cross-Process and RPC Boundaries
 //! Spawned daemons run in an independent process group on Unix with stdout and
 //! stderr appended to `0600` `<state_dir>/daemon.log` and `JJ_SERVER_CLIENT_AUTH_TOKEN`
-//! cleared from the child environment. Termination checks OS process identity
-//! (or Unix `SO_PEERCRED` peer verification) before signaling a PID.
+//! and `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` cleared from the child environment. Termination checks
+//! OS process identity (or Unix `SO_PEERCRED` peer verification) before signaling a PID.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -111,6 +111,54 @@ pub(super) fn resolve_spawn_unix_socket_path(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn build_daemon_command(
+    bin: &Path,
+    state_dir: &Path,
+    cache_dir: &Path,
+    upstream: Option<&str>,
+    socket_override: Option<&Path>,
+    listen_override: Option<&str>,
+    idle_timeout_secs: Option<u64>,
+    max_disk_cache_mb: Option<u64>,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--state-dir")
+        .arg(state_dir)
+        .arg("--cache-dir")
+        .arg(cache_dir)
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    if let Some(up) = upstream {
+        cmd.arg("--upstream").arg(up);
+    }
+    if let Some(sock) = socket_override {
+        cmd.arg("--socket").arg(sock);
+    }
+    if let Some(addr) = listen_override {
+        cmd.arg("--listen").arg(addr);
+    }
+    if let Some(idle) = idle_timeout_secs {
+        cmd.arg("--idle-timeout-secs").arg(idle.to_string());
+    }
+    if let Some(max_disk_mb) = max_disk_cache_mb {
+        cmd.arg("--max-disk-cache-mb").arg(max_disk_mb.to_string());
+    }
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_daemon_child(
     state_dir: &Path,
     cache_dir: &Path,
@@ -136,38 +184,18 @@ pub(super) fn spawn_daemon_child(
     let stdout_log = open_daemon_log(state_dir)?;
     let stderr_log = stdout_log.try_clone()?;
 
-    let mut cmd = Command::new(bin);
-    cmd.arg("--state-dir")
-        .arg(state_dir)
-        .arg("--cache-dir")
-        .arg(cache_dir)
-        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_log))
-        .stderr(Stdio::from(stderr_log));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    if let Some(up) = upstream {
-        cmd.arg("--upstream").arg(up);
-    }
-    if let Some(sock) = socket_override {
-        cmd.arg("--socket").arg(sock);
-    }
-    if let Some(addr) = listen_override {
-        cmd.arg("--listen").arg(addr);
-    }
-    if let Some(idle) = idle_timeout_secs {
-        cmd.arg("--idle-timeout-secs").arg(idle.to_string());
-    }
-    if let Some(max_disk_mb) = max_disk_cache_mb {
-        cmd.arg("--max-disk-cache-mb").arg(max_disk_mb.to_string());
-    }
-
+    let mut cmd = build_daemon_command(
+        &bin,
+        state_dir,
+        cache_dir,
+        upstream,
+        socket_override,
+        listen_override,
+        idle_timeout_secs,
+        max_disk_cache_mb,
+        Stdio::from(stdout_log),
+        Stdio::from(stderr_log),
+    );
     Ok(cmd.spawn()?)
 }
 

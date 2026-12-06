@@ -59,6 +59,7 @@ const BENCH_SANITIZED_CLIENT_ENV_VARS: &[&str] = &[
     "JJ_SERVER_CACHE_DIR",
     "JJ_SERVER_DAEMON_BIN",
     "JJ_SERVER_UPSTREAM",
+    "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
 ];
 
 pub struct BenchOptions {

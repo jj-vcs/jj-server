@@ -166,6 +166,8 @@ impl DaemonSandbox {
         for var in SANITIZED_DAEMON_ENV_VARS {
             cmd.env_remove(var);
         }
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE");
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
         cmd.env("JJ_SERVER_DAEMON_DIR", self.dir.path().join("daemon"));
         cmd.env("JJ_SERVER_CACHE_DIR", self.dir.path().join("cache"));
