@@ -546,6 +546,7 @@ fn build_jj_isolated_command(
         .arg("--config=user.email=\"smoke@example.com\"")
         .env("JJ_CONFIG", "")
         .env_remove("JJ_SERVER_SYNC_PROJECT_COMMITS")
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
         .env("XDG_CONFIG_HOME", xdg_cfg)
         .env("JJ_SERVER_USE_DAEMON", "0")
         .args(args);
@@ -632,14 +633,23 @@ mod tests {
             envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")),
             Some(&None)
         );
+        assert_eq!(
+            envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
+            Some(&None)
+        );
 
         let authed =
             build_jj_isolated_command(Path::new("jj"), Path::new("/tmp/xdg"), Some("tok"), &[]);
-        let auth_val = authed
-            .get_envs()
-            .find(|(k, _)| *k == OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN"))
-            .and_then(|(_, v)| v);
-        assert_eq!(auth_val, Some(OsStr::new("tok")));
+        let authed_envs: std::collections::HashMap<&OsStr, Option<&OsStr>> =
+            authed.get_envs().collect();
+        assert_eq!(
+            authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")),
+            Some(&Some(OsStr::new("tok")))
+        );
+        assert_eq!(
+            authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
+            Some(&None)
+        );
     }
 
     #[test]

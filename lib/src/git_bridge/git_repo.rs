@@ -35,6 +35,7 @@ pub(super) fn git_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     for var in [
         "JJ_SERVER_CLIENT_AUTH_TOKEN",
+        "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
@@ -654,4 +655,24 @@ pub(super) async fn checkout_git_worktree(
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn git_command_scrubs_client_auth_token_env_vars() {
+        let cmd = git_command();
+        let removed: HashSet<&OsStr> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")));
+        assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")));
+    }
 }

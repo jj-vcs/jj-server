@@ -598,3 +598,75 @@ async fn test_server_init_concurrent_same_destination_preserves_winner_dirs() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_server_init_authenticates_with_client_auth_token_file_and_fails_closed() {
+    let secret = "e2e-file-secret";
+    let server = testutils::spawn_server_with_env(&[("JJ_SERVER_AUTH_TOKEN", secret)], &[]).await;
+    let parent = tempfile::tempdir().unwrap();
+    let token_file = parent.path().join("sa-token");
+    fs::write(&token_file, format!("{secret}\n")).unwrap();
+
+    let ok_dest = parent.path().join("authed-ws");
+    server
+        .jj_cmd()
+        .env("JJ_USER", "Test User")
+        .env("JJ_EMAIL", "test.user@example.com")
+        .env("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", &token_file)
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            "--project-id",
+            "test-project",
+            "--create",
+            ok_dest.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert!(
+        ok_dest.join(".jj/repo/store/config.toml").exists(),
+        "token-file-authenticated `jj server init` should create `.jj/repo/store/config.toml`"
+    );
+
+    // When `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` points to a missing file, `jj` must fail closed
+    // rather than falling back to `JJ_SERVER_CLIENT_AUTH_TOKEN`.
+    let missing_token_file = parent.path().join("missing-token");
+    let fail_dest = parent.path().join("fail-closed-ws");
+    let fail_out = server
+        .jj_cmd()
+        .env("JJ_USER", "Test User")
+        .env("JJ_EMAIL", "test.user@example.com")
+        .env("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", &missing_token_file)
+        .env("JJ_SERVER_CLIENT_AUTH_TOKEN", secret)
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            "--project-id",
+            "test-project",
+            "--create",
+            fail_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "missing `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` must fail closed even when `JJ_SERVER_CLIENT_AUTH_TOKEN` is valid"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE"),
+        "expected error mentioning JJ_SERVER_CLIENT_AUTH_TOKEN_FILE, got: {fail_stderr}"
+    );
+    assert!(
+        !fail_stderr.contains(secret),
+        "error output must not leak raw bearer token: {fail_stderr}"
+    );
+    assert!(
+        !fail_dest.exists(),
+        "failed init must not leave destination directory behind"
+    );
+}
