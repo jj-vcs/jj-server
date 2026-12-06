@@ -324,15 +324,26 @@ impl ThinClient {
     /// Snapshots `changes` inline and executes `actions` in one stateless `RunActions` RPC
     /// (pre-uploading files above 1 MiB through `BackendService` first, and splitting into
     /// snapshot batches whenever entry count or encoded protobuf size exceeds per-request limits).
+    ///
+    /// When `expected_wc_commit_id` is `Some`, each RPC asserts `@` matches that commit before
+    /// mutating (chaining the updated `wc_commit_id` across multi-batch snapshots).
     pub async fn run_actions(
         &mut self,
         project_id: &str,
         workspace_id: &str,
         changes: Vec<ChangeEntry>,
         actions: Vec<Action>,
+        expected_wc_commit_id: Option<&str>,
     ) -> Result<RunActionsOutcome> {
-        self.run_actions_with_progress(project_id, workspace_id, changes, actions, |_| Ok(()))
-            .await
+        self.run_actions_with_progress(
+            project_id,
+            workspace_id,
+            changes,
+            actions,
+            expected_wc_commit_id,
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// Like [`Self::run_actions`], invoking `on_snapshot_batch` after each acknowledged
@@ -345,6 +356,7 @@ impl ThinClient {
         workspace_id: &str,
         changes: Vec<ChangeEntry>,
         actions: Vec<Action>,
+        expected_wc_commit_id: Option<&str>,
         on_snapshot_batch: F,
     ) -> Result<RunActionsOutcome>
     where
@@ -353,11 +365,13 @@ impl ThinClient {
         if actions.iter().any(|a| a.action.is_none()) {
             bail!("RunActions request contains an empty action");
         }
+        let expected_wc = normalize_expected_wc_commit_id(expected_wc_commit_id)?;
         let snapshot_base_len = RunActionsRequest {
             workspace_id: workspace_id.to_string(),
             min_seq: 0,
             actions: Vec::new(),
             inline_changes: Vec::new(),
+            expected_wc_commit_id: expected_wc.clone().unwrap_or_default(),
         }
         .encoded_len();
         let final_base_len = RunActionsRequest {
@@ -365,6 +379,7 @@ impl ThinClient {
             min_seq: 0,
             actions: actions.clone(),
             inline_changes: Vec::new(),
+            expected_wc_commit_id: expected_wc.clone().unwrap_or_default(),
         }
         .encoded_len();
         validate_request_base_lens(snapshot_base_len, final_base_len, self.max_request_bytes)?;
@@ -380,14 +395,17 @@ impl ThinClient {
             MAX_INLINE_CHANGES,
         )?;
 
-        self.send_snapshot_chunks(
-            workspace_id,
-            snapshot_chunks,
-            "RunActions snapshot batch failed",
-            on_snapshot_batch,
-        )
-        .await?;
+        let expected_wc = self
+            .send_snapshot_chunks(
+                workspace_id,
+                snapshot_chunks,
+                expected_wc,
+                "RunActions snapshot batch failed",
+                on_snapshot_batch,
+            )
+            .await?;
 
+        let expected_wc_sent = expected_wc.is_some();
         let resp = self
             .workspaces
             .run_actions(RunActionsRequest {
@@ -395,9 +413,10 @@ impl ThinClient {
                 min_seq: 0,
                 actions,
                 inline_changes: final_changes,
+                expected_wc_commit_id: expected_wc.unwrap_or_default(),
             })
             .await
-            .context("RunActions RPC failed")?;
+            .map_err(|status| map_rpc_error(status, expected_wc_sent, "RunActions RPC failed"))?;
         let wc_tree_id = extract_wc_tree_id(resp.metadata());
         Ok(RunActionsOutcome {
             response: resp.into_inner(),
@@ -408,15 +427,26 @@ impl ThinClient {
     /// Snapshots `changes` inline and runs `Query` in one stateless RPC (pre-uploading files
     /// above 1 MiB through `BackendService` first, and splitting into snapshot batches whenever
     /// entry count or encoded protobuf size exceeds per-request limits).
+    ///
+    /// When `expected_wc_commit_id` is `Some`, each RPC asserts `@` matches that commit before
+    /// snapshotting or querying (chaining the updated `wc_commit_id` across multi-batch snapshots).
     pub async fn query(
         &mut self,
         project_id: &str,
         workspace_id: &str,
         changes: Vec<ChangeEntry>,
         query: QueryParams,
+        expected_wc_commit_id: Option<&str>,
     ) -> Result<QueryResponse> {
-        self.query_with_progress(project_id, workspace_id, changes, query, |_| Ok(()))
-            .await
+        self.query_with_progress(
+            project_id,
+            workspace_id,
+            changes,
+            query,
+            expected_wc_commit_id,
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// Like [`Self::query`], invoking `on_snapshot_batch` after each acknowledged pre-snapshot
@@ -429,17 +459,20 @@ impl ThinClient {
         workspace_id: &str,
         changes: Vec<ChangeEntry>,
         query: QueryParams,
+        expected_wc_commit_id: Option<&str>,
         on_snapshot_batch: F,
     ) -> Result<QueryResponse>
     where
         F: FnMut(SnapshotBatchProgress) -> Result<()>,
     {
         validate_query_params(&query)?;
+        let expected_wc = normalize_expected_wc_commit_id(expected_wc_commit_id)?;
         let snapshot_base_len = RunActionsRequest {
             workspace_id: workspace_id.to_string(),
             min_seq: 0,
             actions: Vec::new(),
             inline_changes: Vec::new(),
+            expected_wc_commit_id: expected_wc.clone().unwrap_or_default(),
         }
         .encoded_len();
         let final_base_len = QueryRequest {
@@ -449,6 +482,7 @@ impl ThinClient {
             args: query.args.clone(),
             max_bytes: query.max_bytes,
             inline_changes: Vec::new(),
+            expected_wc_commit_id: expected_wc.clone().unwrap_or_default(),
         }
         .encoded_len();
         validate_request_base_lens(snapshot_base_len, final_base_len, self.max_request_bytes)?;
@@ -464,14 +498,17 @@ impl ThinClient {
             MAX_INLINE_CHANGES,
         )?;
 
-        self.send_snapshot_chunks(
-            workspace_id,
-            snapshot_chunks,
-            "RunActions pre-query snapshot batch failed",
-            on_snapshot_batch,
-        )
-        .await?;
+        let expected_wc = self
+            .send_snapshot_chunks(
+                workspace_id,
+                snapshot_chunks,
+                expected_wc,
+                "RunActions pre-query snapshot batch failed",
+                on_snapshot_batch,
+            )
+            .await?;
 
+        let expected_wc_sent = expected_wc.is_some();
         let resp = self
             .workspaces
             .query(QueryRequest {
@@ -481,9 +518,10 @@ impl ThinClient {
                 args: query.args,
                 max_bytes: query.max_bytes,
                 inline_changes: final_changes,
+                expected_wc_commit_id: expected_wc.unwrap_or_default(),
             })
             .await
-            .context("Query RPC failed")?;
+            .map_err(|status| map_rpc_error(status, expected_wc_sent, "Query RPC failed"))?;
         Ok(resp.into_inner())
     }
 
@@ -491,9 +529,10 @@ impl ThinClient {
         &mut self,
         workspace_id: &str,
         snapshot_chunks: Vec<Vec<ChangeEntry>>,
+        mut expected_wc_commit_id: Option<String>,
         error_context: &'static str,
         mut on_snapshot_batch: F,
-    ) -> Result<()>
+    ) -> Result<Option<String>>
     where
         F: FnMut(SnapshotBatchProgress) -> Result<()>,
     {
@@ -502,6 +541,7 @@ impl ThinClient {
                 .iter()
                 .map(|c| (c.path.clone(), c.kind == ChangeKind::Delete as i32))
                 .collect();
+            let expected_wc_sent = expected_wc_commit_id.is_some();
             let resp = self
                 .workspaces
                 .run_actions(RunActionsRequest {
@@ -509,11 +549,17 @@ impl ThinClient {
                     min_seq: 0,
                     actions: Vec::new(),
                     inline_changes: chunk,
+                    expected_wc_commit_id: expected_wc_commit_id.clone().unwrap_or_default(),
                 })
                 .await
-                .context(error_context)?;
+                .map_err(|status| map_rpc_error(status, expected_wc_sent, error_context))?;
             let wc_tree_id = extract_wc_tree_id(resp.metadata());
             let inner = resp.into_inner();
+            if let Some(expected) = &mut expected_wc_commit_id
+                && !inner.wc_commit_id.is_empty()
+            {
+                *expected = inner.wc_commit_id.clone();
+            }
             on_snapshot_batch(SnapshotBatchProgress {
                 wc_commit_id: inner.wc_commit_id,
                 wc_change_id: inner.wc_change_id,
@@ -522,7 +568,7 @@ impl ThinClient {
                 committed_paths,
             })?;
         }
-        Ok(())
+        Ok(expected_wc_commit_id)
     }
 
     /// Pre-uploads any file exceeding [`MAX_INLINE_FILE_BYTES`] (or too large to fit in a single
@@ -689,6 +735,44 @@ fn pack_inline_change_chunks(
     Ok((snapshot_chunks, final_changes))
 }
 
+fn normalize_expected_wc_commit_id(expected_wc_commit_id: Option<&str>) -> Result<Option<String>> {
+    match expected_wc_commit_id {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "expected_wc_commit_id is empty; run `jj-server-thin open` to resync \
+                     the workspace before retrying"
+                );
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn map_rpc_error(
+    status: tonic::Status,
+    expected_wc_sent: bool,
+    context: &'static str,
+) -> anyhow::Error {
+    let is_stale = expected_wc_sent
+        && status.code() == tonic::Code::FailedPrecondition
+        && status
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX);
+    let err = anyhow::Error::new(status);
+    if is_stale {
+        err.context(
+            "working copy is stale (remote @ moved); run `jj-server-thin open` (or \
+             `jj-server-thin open --force` to overwrite tracked local edits, or \
+             `jj-server-thin open --no-checkout` for metadata-only workspaces) to resync",
+        )
+    } else {
+        err.context(context)
+    }
+}
+
 fn extract_wc_tree_id(meta: &tonic::metadata::MetadataMap) -> Option<String> {
     meta.get(WC_TREE_ID_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -778,6 +862,7 @@ mod tests {
             min_seq: 0,
             actions: Vec::new(),
             inline_changes: Vec::new(),
+            expected_wc_commit_id: "a".repeat(40),
         };
         let query_base = QueryRequest {
             workspace_id: workspace_id.clone(),
@@ -786,6 +871,7 @@ mod tests {
             args: Vec::new(),
             max_bytes: 0,
             inline_changes: Vec::new(),
+            expected_wc_commit_id: "a".repeat(40),
         };
 
         // 1,200 entries with ~4 KiB paths exceed the 4 MiB message limit even with empty content
@@ -1018,5 +1104,120 @@ mod tests {
         let err_snap =
             pack_inline_change_chunks(Vec::new(), 1025, 32, 1024, MAX_INLINE_CHANGES).unwrap_err();
         assert!(err_snap.to_string().contains("exceeds max request size"));
+    }
+
+    #[test]
+    fn map_rpc_error_adds_stale_wc_hint_only_for_stale_precondition() {
+        let stale_status = tonic::Status::failed_precondition(format!(
+            "{}workspace \"default\" expected @ at aaa, but server @ is bbb",
+            jj_server_common::STALE_WC_ERROR_PREFIX
+        ));
+        let mapped = map_rpc_error(stale_status.clone(), true, "RunActions RPC failed");
+        let full = format!("{mapped:#}");
+        assert!(full.contains("working copy is stale"), "{full}");
+        assert!(full.contains("jj-server-thin open --force"), "{full}");
+        assert!(full.contains("jj-server-thin open --no-checkout"), "{full}");
+        assert!(full.contains("expected @ at aaa"), "{full}");
+
+        let without_expected = map_rpc_error(stale_status, false, "RunActions RPC failed");
+        let full_no_exp = format!("{without_expected:#}");
+        assert!(
+            !full_no_exp.contains("working copy is stale"),
+            "{full_no_exp}"
+        );
+        assert!(
+            full_no_exp.contains("RunActions RPC failed"),
+            "{full_no_exp}"
+        );
+
+        let other_precond =
+            tonic::Status::failed_precondition("refused to move bookmark backwards");
+        let mapped_other = map_rpc_error(other_precond, true, "RunActions RPC failed");
+        let full_other = format!("{mapped_other:#}");
+        assert!(
+            !full_other.contains("working copy is stale"),
+            "{full_other}"
+        );
+        assert!(full_other.contains("RunActions RPC failed"), "{full_other}");
+
+        // A `FAILED_PRECONDITION` merely mentioning "stale working copy" mid-message (not starting
+        // with `STALE_WC_ERROR_PREFIX`) must not be misclassified as a stale-WC error.
+        let incidental_precond = tonic::Status::failed_precondition(
+            "refused bookmark move: commit description mentions stale working copy: details",
+        );
+        let mapped_incidental = map_rpc_error(incidental_precond, true, "RunActions RPC failed");
+        let full_incidental = format!("{mapped_incidental:#}");
+        assert!(
+            !full_incidental.contains("working copy is stale"),
+            "{full_incidental}"
+        );
+        assert!(
+            full_incidental.contains("RunActions RPC failed"),
+            "{full_incidental}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_some_expected_wc_commit_id_fails_closed() {
+        assert_eq!(normalize_expected_wc_commit_id(None).unwrap(), None);
+        assert_eq!(
+            normalize_expected_wc_commit_id(Some("  abcd  ")).unwrap(),
+            Some("abcd".to_string())
+        );
+
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let auth = AuthInterceptor::default();
+        let (capped, max_request_bytes, max_unary_upload_bytes) =
+            compute_client_limits(DEFAULT_MAX_GRPC_MESSAGE_BYTES);
+        let mut client = ThinClient {
+            workspaces: WorkspacesClient::with_interceptor(channel.clone(), auth.clone())
+                .max_decoding_message_size(capped)
+                .max_encoding_message_size(capped),
+            backend: BackendServiceClient::with_interceptor(channel, auth)
+                .max_decoding_message_size(capped)
+                .max_encoding_message_size(capped),
+            max_request_bytes,
+            max_unary_upload_bytes,
+        };
+
+        for empty in ["", "   "] {
+            let norm_err = normalize_expected_wc_commit_id(Some(empty)).unwrap_err();
+            assert!(
+                norm_err.to_string().contains("jj-server-thin open"),
+                "unexpected normalize error for {empty:?}: {norm_err}"
+            );
+
+            let ra_err = client
+                .run_actions("proj", "repo/default", Vec::new(), Vec::new(), Some(empty))
+                .await
+                .unwrap_err();
+            assert!(
+                ra_err
+                    .to_string()
+                    .contains("expected_wc_commit_id is empty")
+                    && ra_err.to_string().contains("jj-server-thin open"),
+                "RunActions must fail closed on Some({empty:?}): {ra_err}"
+            );
+
+            let q_err = client
+                .query(
+                    "proj",
+                    "repo/default",
+                    Vec::new(),
+                    QueryParams {
+                        command: "status".to_string(),
+                        args: Vec::new(),
+                        max_bytes: 0,
+                    },
+                    Some(empty),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                q_err.to_string().contains("expected_wc_commit_id is empty")
+                    && q_err.to_string().contains("jj-server-thin open"),
+                "Query must fail closed on Some({empty:?}): {q_err}"
+            );
+        }
     }
 }

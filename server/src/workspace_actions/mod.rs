@@ -962,6 +962,87 @@ fn parse_hex_digest(
     })
 }
 
+fn parse_optional_expected_wc_commit_id(raw: &str) -> Result<Option<CommitId>, tonic::Status> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let bytes = parse_hex_digest(
+        raw,
+        jj_server_common::COMMIT_ID_LENGTH,
+        "expected_wc_commit_id",
+    )?;
+    Ok(Some(CommitId::from_bytes(&bytes)))
+}
+
+fn check_expected_wc_commit_id(
+    ws_name: &str,
+    actual_wc_id: &CommitId,
+    expected_wc_commit_id: Option<&CommitId>,
+) -> Result<(), tonic::Status> {
+    if let Some(expected) = expected_wc_commit_id
+        && actual_wc_id != expected
+    {
+        return Err(tonic::Status::failed_precondition(format!(
+            "{}workspace {ws_name:?} expected @ at {}, but server @ is {}; \
+             reopen or resync the workspace before retrying",
+            jj_server_common::STALE_WC_ERROR_PREFIX,
+            expected.hex(),
+            actual_wc_id.hex()
+        )));
+    }
+    Ok(())
+}
+
+/// Read-only fast-fail check against the single operation head's `View.wc_commit_ids` before
+/// persisting `inline_changes`, avoiding orphan blob/symlink writes on obviously stale requests.
+/// Must run after auth and quarantine checks; defers to the authoritative check inside the
+/// transaction loop whenever heads are divergent or root/unopened.
+async fn precheck_expected_wc_commit_id(
+    ctx: &RepoContext,
+    ws_name: &str,
+    expected_wc_commit_id: Option<&CommitId>,
+) -> Result<(), tonic::Status> {
+    let Some(expected) = expected_wc_commit_id else {
+        return Ok(());
+    };
+    let heads = ctx
+        .store
+        .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
+        .await?;
+    if heads.len() != 1
+        || heads[0].len() != jj_server_common::OPERATION_ID_LENGTH
+        || heads[0].as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES
+    {
+        return Ok(());
+    }
+    let Some(op) = ctx
+        .store
+        .get_operation_for_project(&ctx.repo_id, &ctx.project_id, &heads[0])
+        .await?
+    else {
+        return Ok(());
+    };
+    if op.view_id.len() != jj_server_common::VIEW_ID_LENGTH
+        || op.view_id.as_slice() == jj_server_common::ROOT_VIEW_ID_BYTES
+    {
+        return Ok(());
+    }
+    let Some(view) = ctx
+        .store
+        .get_view_for_project(&ctx.repo_id, &ctx.project_id, &op.view_id)
+        .await?
+    else {
+        return Ok(());
+    };
+    if let Some(actual_bytes) = view.wc_commit_ids.get(ws_name)
+        && actual_bytes.len() == jj_server_common::COMMIT_ID_LENGTH
+    {
+        let actual_wc_id = CommitId::from_bytes(actual_bytes);
+        check_expected_wc_commit_id(ws_name, &actual_wc_id, Some(expected))?;
+    }
+    Ok(())
+}
+
 fn primary_tree_hex(commit: &Commit) -> String {
     match commit.tree_ids().as_resolved() {
         Some(tid) => tid.hex(),
@@ -1652,6 +1733,7 @@ async fn run_actions_once(
     req: &RunActionsRequest,
     max_diff_bytes: usize,
     inline_changes: &[PreparedInlineChange],
+    expected_wc_commit_id: Option<&CommitId>,
 ) -> Result<Option<RunActionsResult>, tonic::Status> {
     let cache_epoch = ctx.cache_epoch();
     let t_load = Instant::now();
@@ -1670,6 +1752,7 @@ async fn run_actions_once(
                 ctx.repo_id
             ))
         })?;
+    check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
     let view_wc = repo
         .store()
         .get_commit_async(&wc_id)
@@ -1853,9 +1936,12 @@ async fn snapshot_for_query(
     ctx: &RepoContext,
     ws_name: &WorkspaceNameBuf,
     inline_changes: &[PreparedInlineChange],
+    expected_wc_commit_id: Option<&CommitId>,
 ) -> Result<Option<(Arc<ReadonlyRepo>, Commit)>, tonic::Status> {
     if inline_changes.is_empty() {
-        return load_for_query(ctx, ws_name).await.map(Some);
+        return load_for_query(ctx, ws_name, expected_wc_commit_id)
+            .await
+            .map(Some);
     }
     let cache_epoch = ctx.cache_epoch();
     let repo = ctx.load_at_single_head().await?;
@@ -1870,6 +1956,7 @@ async fn snapshot_for_query(
                 ctx.repo_id
             ))
         })?;
+    check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
     let view_wc = repo
         .store()
         .get_commit_async(&wc_id)
@@ -1932,6 +2019,7 @@ async fn snapshot_for_query(
 async fn load_for_query(
     ctx: &RepoContext,
     ws_name: &WorkspaceNameBuf,
+    expected_wc_commit_id: Option<&CommitId>,
 ) -> Result<(Arc<ReadonlyRepo>, Commit), tonic::Status> {
     let repo = ctx.load_single_head_readonly().await?;
     let wc_id = repo
@@ -1945,6 +2033,7 @@ async fn load_for_query(
                 ctx.repo_id
             ))
         })?;
+    check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
     let wc = repo
         .store()
         .get_commit_async(&wc_id)
@@ -2114,12 +2203,17 @@ impl Workspaces for JjServerWorkspacesService {
                 req.actions.len()
             )));
         }
+        let expected_wc_commit_id =
+            parse_optional_expected_wc_commit_id(&req.expected_wc_commit_id)?;
         let ctx = self
             .write_context(identity.as_ref(), &repo_id, "running workspace actions")
             .await?;
         self.reject_if_quarantined(&repo_id)?;
 
         let raw_inline = std::mem::take(&mut req.inline_changes);
+        if !raw_inline.is_empty() {
+            precheck_expected_wc_commit_id(&ctx, &name, expected_wc_commit_id.as_ref()).await?;
+        }
         let prepared_inline =
             validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
 
@@ -2141,6 +2235,7 @@ impl Workspaces for JjServerWorkspacesService {
                     &req,
                     max_diff_bytes,
                     &prepared_inline,
+                    expected_wc_commit_id.as_ref(),
                 )
                 .await?
                 {
@@ -2187,6 +2282,8 @@ impl Workspaces for JjServerWorkspacesService {
                 "max_bytes must be non-negative",
             ));
         }
+        let expected_wc_commit_id =
+            parse_optional_expected_wc_commit_id(&req.expected_wc_commit_id)?;
         let raw_inline = std::mem::take(&mut req.inline_changes);
         let ctx = if raw_inline.is_empty() {
             self.read_context(identity.as_ref(), &repo_id, "querying a workspace")
@@ -2204,6 +2301,9 @@ impl Workspaces for JjServerWorkspacesService {
         };
         let parsed = ParsedQuery::parse(&req.command, &req.args, req.max_bytes)?;
 
+        if !raw_inline.is_empty() {
+            precheck_expected_wc_commit_id(&ctx, &name, expected_wc_commit_id.as_ref()).await?;
+        }
         let prepared_inline =
             validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
         let guard = if prepared_inline.is_empty() {
@@ -2222,7 +2322,13 @@ impl Workspaces for JjServerWorkspacesService {
             let (repo, wc) = if let Some(guard) = guard {
                 let mut loaded = None;
                 for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                    if let Some(pair) = snapshot_for_query(&ctx, &ws_name, &prepared_inline).await?
+                    if let Some(pair) = snapshot_for_query(
+                        &ctx,
+                        &ws_name,
+                        &prepared_inline,
+                        expected_wc_commit_id.as_ref(),
+                    )
+                    .await?
                     {
                         loaded = Some(pair);
                         break;
@@ -2234,7 +2340,7 @@ impl Workspaces for JjServerWorkspacesService {
                 drop(guard);
                 loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?
             } else {
-                load_for_query(&ctx, &ws_name).await?
+                load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?
             };
 
             // Index full commit IDs from sibling repositories in memory only, scanning only

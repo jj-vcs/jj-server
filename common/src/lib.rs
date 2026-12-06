@@ -96,6 +96,10 @@ pub const MAX_BATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// `BatchWrite` request.
 pub const MAX_BATCH_OBJECTS: usize = 2_000;
 
+/// Canonical error message prefix emitted on `FAILED_PRECONDITION` when a caller's
+/// `expected_wc_commit_id` does not match the server's current `@`.
+pub const STALE_WC_ERROR_PREFIX: &str = "stale working copy: ";
+
 /// Optional gRPC response metadata header emitted by `jj-server` carrying a 64-char
 /// lowercase hex SHA-256 digest of the cryptographically verified stable caller identity
 /// (for rotating OIDC / Kubernetes credentials). Daemons must only read this header from
