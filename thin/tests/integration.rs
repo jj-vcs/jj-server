@@ -1585,12 +1585,14 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
     struct RecordedActionCall {
         action_count: usize,
         paths: Vec<String>,
+        expected_wc_commit_id: String,
     }
 
     #[derive(Clone)]
     struct BatchMock {
         run_actions_calls: Arc<Mutex<Vec<RecordedActionCall>>>,
         query_calls: Arc<AtomicUsize>,
+        query_expected_wcs: Arc<Mutex<Vec<String>>>,
         fail_non_empty_action_once: Arc<AtomicUsize>,
         fail_query: Arc<AtomicUsize>,
         snapshot_counter: Arc<AtomicUsize>,
@@ -1633,6 +1635,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
                 .push(RecordedActionCall {
                     action_count: req.actions.len(),
                     paths,
+                    expected_wc_commit_id: req.expected_wc_commit_id,
                 });
 
             if !req.actions.is_empty() && self.fail_non_empty_action_once.load(Ordering::SeqCst) > 0
@@ -1671,9 +1674,13 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
 
         async fn query(
             &self,
-            _request: Request<QueryRequest>,
+            request: Request<QueryRequest>,
         ) -> Result<Response<QueryResponse>, Status> {
             self.query_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_expected_wcs
+                .lock()
+                .unwrap()
+                .push(request.into_inner().expected_wc_commit_id);
             if self.fail_query.load(Ordering::SeqCst) > 0 {
                 self.fail_query.fetch_sub(1, Ordering::SeqCst);
                 return Err(Status::invalid_argument("simulated query failure"));
@@ -1734,11 +1741,13 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
     let server_url = format!("http://{addr}");
     let run_actions_calls = Arc::new(Mutex::new(Vec::new()));
     let query_calls = Arc::new(AtomicUsize::new(0));
+    let query_expected_wcs = Arc::new(Mutex::new(Vec::new()));
     let fail_non_empty_action_once = Arc::new(AtomicUsize::new(1));
     let fail_query = Arc::new(AtomicUsize::new(1));
     let svc = BatchMock {
         run_actions_calls: Arc::clone(&run_actions_calls),
         query_calls: Arc::clone(&query_calls),
+        query_expected_wcs: Arc::clone(&query_expected_wcs),
         fail_non_empty_action_once: Arc::clone(&fail_non_empty_action_once),
         fail_query: Arc::clone(&fail_query),
         snapshot_counter: Arc::new(AtomicUsize::new(0)),
@@ -1825,6 +1834,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
             "batch-repo/default",
             multi_entries.clone(),
             vec![oversize_action],
+            None,
         )
         .await
         .unwrap_err();
@@ -1840,6 +1850,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
                 args: vec!["r".repeat(4 * 1024 * 1024)],
                 max_bytes: 0,
             },
+            None,
         )
         .await
         .unwrap_err();
@@ -1864,6 +1875,16 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         .output()
         .unwrap();
     assert!(!failed_commit.status.success());
+    {
+        let calls = run_actions_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected chunk 0 + final RPC: {calls:?}");
+        assert_eq!(calls[0].expected_wc_commit_id, "a".repeat(40));
+        assert_eq!(
+            calls[1].expected_wc_commit_id,
+            "1".repeat(40),
+            "final RunActions must chain wc_commit_id returned by snapshot chunk 0"
+        );
+    }
 
     let state_after_chunk0 = jj_server_thin::state::WorkspaceState::load(ws.path()).unwrap();
     assert_eq!(state_after_chunk0.wc_commit_id, "1".repeat(40));
@@ -1899,6 +1920,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         assert_eq!(calls.len(), 1, "retry should fit in 1 RPC: {calls:?}");
         assert_eq!(calls[0].action_count, 1);
         assert_eq!(calls[0].paths, vec!["f4.bin".to_string()]);
+        assert_eq!(calls[0].expected_wc_commit_id, "1".repeat(40));
     }
 
     // 4. Multi-batch `status` (Query) where chunk 0 succeeds and final `Query` fails must also
@@ -1913,6 +1935,21 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         .output()
         .unwrap();
     assert!(!failed_query.status.success());
+    {
+        let calls = run_actions_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected 1 pre-query snapshot chunk: {calls:?}"
+        );
+        assert_eq!(calls[0].expected_wc_commit_id, "2".repeat(40));
+        let q_wcs = query_expected_wcs.lock().unwrap();
+        assert_eq!(
+            q_wcs.as_slice(),
+            &["3".repeat(40)],
+            "final Query must chain wc_commit_id returned by pre-query snapshot chunk"
+        );
+    }
 
     let state_after_q_chunk0 = jj_server_thin::state::WorkspaceState::load(ws.path()).unwrap();
     assert_eq!(state_after_q_chunk0.wc_commit_id, "3".repeat(40));
@@ -1946,13 +1983,15 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
             .arg(ws1.path()),
     );
     fs::write(ws1.path().join("a.txt"), b"v1\n").unwrap();
+    fs::write(ws1.path().join("removed_clean.txt"), b"gone in v2\n").unwrap();
+    fs::write(ws1.path().join("removed_dirty.txt"), b"also gone in v2\n").unwrap();
     run_json(
         thin_cmd()
             .current_dir(ws1.path())
             .args(["--json", "commit", "-m", "v1"]),
     );
 
-    // Advance remote `@` from ws2.
+    // Advance remote `@` from ws2, including deleting tracked files remotely.
     run_json(
         thin_cmd()
             .arg("--json")
@@ -1964,14 +2003,21 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     );
     fs::write(ws2.path().join("a.txt"), b"v2\n").unwrap();
     fs::write(ws2.path().join("remote.txt"), b"from remote\n").unwrap();
+    fs::remove_file(ws2.path().join("removed_clean.txt")).unwrap();
+    fs::remove_file(ws2.path().join("removed_dirty.txt")).unwrap();
     run_json(
         thin_cmd()
             .current_dir(ws2.path())
             .args(["--json", "commit", "-m", "remote v2"]),
     );
 
-    // Make an uncommitted local edit in ws1 while remote `@` has moved.
+    // Make uncommitted local edits in ws1 (including to a remotely deleted file) while remote `@` moved.
     fs::write(ws1.path().join("a.txt"), b"local dirty edit\n").unwrap();
+    fs::write(
+        ws1.path().join("removed_dirty.txt"),
+        b"local edit on remotely deleted file\n",
+    )
+    .unwrap();
     let state_path = ws1.path().join(".jj-server-thin/state.json");
     let state_before = fs::read_to_string(&state_path).unwrap();
 
@@ -1994,10 +2040,18 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
         fs::read_to_string(ws1.path().join("a.txt")).unwrap(),
         "local dirty edit\n"
     );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("removed_clean.txt")).unwrap(),
+        "gone in v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("removed_dirty.txt")).unwrap(),
+        "local edit on remotely deleted file\n"
+    );
     assert!(!ws1.path().join("remote.txt").exists());
     assert_eq!(fs::read_to_string(&state_path).unwrap(), state_before);
 
-    // `open --force` must overwrite local edits and resync cleanly to remote `@`.
+    // `open --force` must overwrite tracked edits, remove remotely deleted files, and resync to remote `@`.
     run_json(
         thin_cmd()
             .arg("--json")
@@ -2015,6 +2069,14 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     assert_eq!(
         fs::read_to_string(ws1.path().join("remote.txt")).unwrap(),
         "from remote\n"
+    );
+    assert!(
+        !ws1.path().join("removed_clean.txt").exists(),
+        "remotely deleted clean file must be removed on `open --force`"
+    );
+    assert!(
+        !ws1.path().join("removed_dirty.txt").exists(),
+        "remotely deleted locally-modified file must be removed on `open --force`"
     );
     let diff_out = thin_cmd()
         .current_dir(ws1.path())
@@ -2048,6 +2110,299 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     assert_eq!(
         fs::read_to_string(ws1.path().join("a.txt")).unwrap(),
         "v2\n"
+    );
+}
+
+#[tokio::test]
+async fn stale_wc_blocks_mutations_and_dirty_queries_without_reverting_remote_edits() {
+    let server = testutils::spawn_server().await;
+    let ws1 = tempfile::tempdir().unwrap();
+    let ws2 = tempfile::tempdir().unwrap();
+
+    // Open ws1 on `stale-repo/default` and commit `a.txt = "v1\n"`.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws1.path()),
+    );
+    fs::write(ws1.path().join("a.txt"), b"v1\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws1.path())
+            .args(["--json", "commit", "-m", "v1"]),
+    );
+
+    // Advance remote `@` from ws2: edit `a.txt` and add `remote.txt`.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws2.path()),
+    );
+    fs::write(ws2.path().join("a.txt"), b"v2\n").unwrap();
+    fs::write(ws2.path().join("remote.txt"), b"from remote\n").unwrap();
+    let remote_c =
+        run_json(
+            thin_cmd()
+                .current_dir(ws2.path())
+                .args(["--json", "commit", "-m", "remote v2"]),
+        );
+    let remote_wc = remote_c["wc_commit_id"].as_str().unwrap().to_string();
+
+    let state_path = ws1.path().join(".jj-server-thin/state.json");
+    let wc_before = jj_server_thin::state::WorkspaceState::load(ws1.path())
+        .unwrap()
+        .wc_commit_id;
+    assert_ne!(wc_before, remote_wc);
+
+    // 0. A clean read-only `status` against the moved remote `@` must succeed (emitting a resync
+    //    note) WITHOUT advancing `state.json`'s `wc_commit_id`, so subsequent mutations still fail
+    //    closed until the workspace explicitly resyncs.
+    let clean_status = thin_cmd()
+        .current_dir(ws1.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        clean_status.status.success(),
+        "clean status on moved remote @ must succeed: {}",
+        String::from_utf8_lossy(&clean_status.stderr)
+    );
+    let clean_status_stderr = String::from_utf8_lossy(&clean_status.stderr);
+    assert!(
+        clean_status_stderr.contains("remote @ moved")
+            && clean_status_stderr.contains("jj-server-thin open"),
+        "expected remote-moved resync note on stderr, got: {clean_status_stderr}"
+    );
+    let wc_after_clean_status = jj_server_thin::state::WorkspaceState::load(ws1.path())
+        .unwrap()
+        .wc_commit_id;
+    assert_eq!(
+        wc_after_clean_status, wc_before,
+        "clean Query must not advance state.wc_commit_id to moved remote @"
+    );
+    let state_before = fs::read_to_string(&state_path).unwrap();
+
+    // 1. Even with a clean local disk (and after a clean `status`), mutating commands on a stale
+    //    `@` must still fail closed so `state.json` never advances without updating disk.
+    for clean_mut in [
+        vec!["describe", "-m", "stale clean describe"],
+        vec!["commit", "-m", "stale clean commit"],
+        vec!["edit", "@-"],
+        vec!["squash"],
+        vec!["abandon"],
+        vec!["restore"],
+        vec!["bookmark", "set", "stale-bm"],
+    ] {
+        let out = thin_cmd()
+            .current_dir(ws1.path())
+            .args(&clean_mut)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "stale clean command {clean_mut:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("working copy is stale") && stderr.contains("jj-server-thin open"),
+            "unexpected stale error for {clean_mut:?}: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), state_before);
+    }
+
+    // 2. With a local edit (`b.txt`), every dirty query and mutation must fail closed without
+    //    advancing `state.json`, losing local `b.txt`, or touching remote `@`.
+    fs::write(ws1.path().join("b.txt"), b"local work\n").unwrap();
+    for dirty_cmd in [
+        vec!["status"],
+        vec!["diff", "--name-only"],
+        vec!["sync"],
+        vec!["commit", "-m", "stale dirty commit"],
+        vec!["describe", "-m", "stale dirty describe"],
+    ] {
+        let out = thin_cmd()
+            .current_dir(ws1.path())
+            .args(&dirty_cmd)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "stale dirty command {dirty_cmd:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("working copy is stale") && stderr.contains("jj-server-thin open"),
+            "unexpected stale error for {dirty_cmd:?}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&state_path).unwrap(),
+            state_before,
+            "{dirty_cmd:?} must not mutate state.json on stale rejection"
+        );
+        assert_eq!(
+            fs::read_to_string(ws1.path().join("b.txt")).unwrap(),
+            "local work\n"
+        );
+    }
+
+    // 3. `open` without `--force` refuses because `b.txt` is uncommitted; `open --force`
+    //    resyncs disk to remote `@` without reverting `a.txt` or deleting `remote.txt`.
+    let refused_open = thin_cmd()
+        .arg("open")
+        .args(["--server", server.url()])
+        .args(["--project", "stale-proj"])
+        .args(["--repo", "stale-repo"])
+        .arg(ws1.path())
+        .output()
+        .unwrap();
+    assert!(!refused_open.status.success());
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .arg("--force")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws1.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("remote.txt")).unwrap(),
+        "from remote\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("b.txt")).unwrap(),
+        "local work\n",
+        "`open --force` must preserve untracked local files"
+    );
+
+    // Committing `b.txt` after resync keeps both remote edits (`a.txt = v2`, `remote.txt`) intact.
+    let c3 = run_json(thin_cmd().current_dir(ws1.path()).args([
+        "--json",
+        "commit",
+        "-m",
+        "add b after resync",
+    ]));
+    let c3_id = c3["commit"].as_str().unwrap().to_string();
+    let ws3 = tempfile::tempdir().unwrap();
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-verify-repo"])
+            .args(["--base", &c3_id])
+            .arg(ws3.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("remote.txt")).unwrap(),
+        "from remote\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("b.txt")).unwrap(),
+        "local work\n"
+    );
+}
+
+#[tokio::test]
+async fn open_force_reconciles_disk_even_when_wc_commit_id_matches() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    fs::write(ws.path().join("a.txt"), b"v1\n").unwrap();
+    fs::write(ws.path().join("keep.txt"), b"keep\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "initial"]),
+    );
+
+    // Modify `a.txt` and delete `keep.txt` locally while `state.wc_commit_id` still equals `@`.
+    fs::write(ws.path().join("a.txt"), b"local drift\n").unwrap();
+    fs::remove_file(ws.path().join("keep.txt")).unwrap();
+
+    // `open --no-checkout --force` is contradictory and rejected upfront.
+    let conflict = thin_cmd()
+        .arg("open")
+        .args(["--no-checkout", "--force"])
+        .args(["--server", server.url()])
+        .args(["--project", "same-force-proj"])
+        .args(["--repo", "same-force-repo"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    // Plain `open` on the same `@` preserves uncommitted local edits.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "local drift\n"
+    );
+    assert!(!ws.path().join("keep.txt").exists());
+
+    // `open --force` on the same `@` must bypass the same-commit fast path and resync disk.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .arg("--force")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert_eq!(
+        fs::read_to_string(ws.path().join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+
+    let diff_out = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&diff_out.stdout).trim().is_empty(),
+        "forced open on same @ must leave disk clean: {}",
+        String::from_utf8_lossy(&diff_out.stdout)
     );
 }
 

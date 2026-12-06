@@ -141,8 +141,13 @@ struct OpenArgs {
     #[arg(long = "no-checkout", default_value_t = false)]
     no_checkout: bool,
 
-    /// Overwrite uncommitted local edits when resyncing disk after remote `@` moved.
-    #[arg(long = "force", default_value_t = false)]
+    /// Overwrite tracked local modifications and deletions to resync disk with remote `@`
+    /// (preserves untracked local files).
+    #[arg(
+        long = "force",
+        default_value_t = false,
+        conflicts_with = "no_checkout"
+    )]
     force: bool,
 
     /// Target workspace directory (defaults to `-R` or current directory).
@@ -423,12 +428,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let mut client = ThinClient::connect(&state.server_url, auth, max_bytes).await?;
                 let project_id = state.project_id.clone();
                 let workspace_id = state.workspace_id.clone();
+                let expected_wc = state.wc_commit_id.clone();
                 let outcome = client
                     .run_actions_with_progress(
                         &project_id,
                         &workspace_id,
                         scan.changes,
                         vec![],
+                        Some(&expected_wc),
                         |progress| {
                             persist_snapshot_batch_progress(
                                 &root,
@@ -1041,10 +1048,12 @@ async fn cmd_open(
             tree_id.clear();
             materialized = false;
         }
-    } else if let Some(prev) = prev_state
-        .as_ref()
-        .filter(|p| p.wc_commit_id == open_resp.wc_commit_id && p.materialized && !p.is_detached())
-    {
+    } else if let Some(prev) = prev_state.as_ref().filter(|p| {
+        !args.force
+            && p.wc_commit_id == open_resp.wc_commit_id
+            && p.materialized
+            && !p.is_detached()
+    }) {
         // Reopening the same materialized `@`: rebuild the stat cache from durable `@` without
         // overwriting uncommitted local edits on disk. Preserving matching stat stamps and
         // `last_scan_ns` keeps untouched files fast-path clean while modified or locally deleted
@@ -1274,6 +1283,7 @@ async fn run_edit_action(
                 &state.workspace_id,
                 Vec::new(),
                 vec![act],
+                None,
             )
             .await?;
 
@@ -1451,12 +1461,14 @@ async fn run_single_action(
 
     let project_id = state.project_id.clone();
     let workspace_id = state.workspace_id.clone();
+    let expected_wc = state.wc_commit_id.clone();
     let outcome = client
         .run_actions_with_progress(
             &project_id,
             &workspace_id,
             scan.changes,
             vec![act],
+            Some(&expected_wc),
             |progress| {
                 persist_snapshot_batch_progress(
                     &root,
@@ -1593,12 +1605,14 @@ async fn run_query_cmd(
     let had_changes = !inline_changes.is_empty();
     let project_id = state.project_id.clone();
     let workspace_id = state.workspace_id.clone();
+    let expected_wc = had_changes.then(|| state.wc_commit_id.clone());
     let resp = client
         .query_with_progress(
             &project_id,
             &workspace_id,
             inline_changes,
             query_params,
+            expected_wc.as_deref(),
             |progress| {
                 if let Some((ref next_files, scan_start_ns)) = next_scan {
                     persist_snapshot_batch_progress(

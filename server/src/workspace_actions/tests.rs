@@ -108,6 +108,7 @@ impl Harness {
             min_seq,
             actions,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
     }
@@ -125,6 +126,7 @@ impl Harness {
                 args: args.iter().map(|s| s.to_string()).collect(),
                 max_bytes: 0,
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .unwrap()
@@ -355,6 +357,7 @@ async fn write_changes_and_nonzero_min_seq_return_unimplemented() {
             min_seq: 1,
             actions: vec![],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -369,6 +372,7 @@ async fn write_changes_and_nonzero_min_seq_return_unimplemented() {
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -452,6 +456,7 @@ async fn commits_carry_verified_actor_attribution() {
             paths: vec![],
         }))],
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     req.extensions_mut().insert(identity.clone());
     let created = h.run_req(req).await.created_commit_id;
@@ -906,6 +911,7 @@ async fn query_indexes_foreign_commit_from_sibling_repo() {
                 })),
             }],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -932,6 +938,7 @@ async fn query_indexes_foreign_commit_from_sibling_repo() {
             args: vec![foreign_commit_id.clone()],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -978,6 +985,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
                 no_edit: true,
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -994,6 +1002,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
                 bookmark_name: String::new(),
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1009,6 +1018,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1030,6 +1040,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
         args: vec!["-n".into(), "5".into()],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     ro_query.extensions_mut().insert(worker_id);
     let q_resp = h.svc.query(ro_query).await.unwrap().into_inner();
@@ -1268,6 +1279,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 ..Default::default()
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1285,6 +1297,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 ..Default::default()
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1302,6 +1315,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 ..Default::default()
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1320,6 +1334,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 ..Default::default()
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -1583,6 +1598,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
             args: vec!["-r".into(), "all()".into()],
             max_bytes: 512,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -1606,6 +1622,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
             args: vec!["-p".into(), "-r".into(), "all()".into()],
             max_bytes: 512,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -1791,6 +1808,7 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         min_seq: 0,
         actions: vec![],
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     ra_req.extensions_mut().insert(alice.clone());
     assert_eq!(
@@ -1817,6 +1835,7 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
             content: b"x".to_vec(),
             ..Default::default()
         }],
+        expected_wc_commit_id: String::new(),
     });
     query_req.extensions_mut().insert(alice);
     assert_eq!(
@@ -1901,6 +1920,7 @@ async fn validation_rejects_control_chars_bad_merge_bookmark_and_invalid_checkou
                     bookmark_name: bad_bm.into(),
                 }))],
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .unwrap_err();
@@ -1966,6 +1986,7 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     q_scope.extensions_mut().insert(scope.clone());
     assert_eq!(
@@ -1980,6 +2001,7 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     q_ident.extensions_mut().insert(commit_identity.clone());
     assert_eq!(
@@ -2026,6 +2048,7 @@ async fn run_actions_rejects_unknown_and_closed_workspaces() {
                 min_seq: 0,
                 actions,
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .unwrap_err();
@@ -2060,6 +2083,7 @@ async fn run_actions_rejects_unknown_and_closed_workspaces() {
                 message: "resurrect".into(),
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -2140,6 +2164,7 @@ async fn merge_action_refuses_backwards_or_sideways_bookmark_move() {
                 bookmark_name: "main".into(),
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -2157,6 +2182,7 @@ async fn merge_action_refuses_backwards_or_sideways_bookmark_move() {
                 bookmark_name: "main".into(),
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -2621,6 +2647,7 @@ async fn query_log_template_caps_length_and_bounds_expansion() {
             args: vec!["-T".into(), oversized],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -2637,6 +2664,7 @@ async fn query_log_template_caps_length_and_bounds_expansion() {
             args: vec!["-r".into(), "@-".into(), "-T".into(), repeated],
             max_bytes: 256,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -2806,6 +2834,7 @@ async fn small_hardening_fixes_regressions() {
             min_seq: 0,
             actions: too_many,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -2820,6 +2849,7 @@ async fn small_hardening_fixes_regressions() {
             args: vec![],
             max_bytes: -1,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -3740,6 +3770,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
             args: (1..=10).map(fake_hex).collect(),
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -3783,6 +3814,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
                 args,
                 max_bytes: 0,
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .unwrap_or_else(|e| panic!("query {cmd} failed: {e}"));
@@ -3815,6 +3847,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
             args: vec![too_many_expr],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -3854,6 +3887,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
                 })),
             ],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -4137,6 +4171,7 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
                 revision: big_commit_hex,
             }))],
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -6940,6 +6975,7 @@ async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled(
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     }))
     .await
     .unwrap();
@@ -7043,6 +7079,7 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
                     paths: vec![],
                 }))],
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             });
             req.extensions_mut().insert(caller);
             svc.run_actions(req).await.unwrap().into_inner()
@@ -7429,6 +7466,7 @@ async fn repo_cache_self_heals_after_reaped_index_dir_and_respects_epoch_in_cach
                     paths: vec![],
                 }))],
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             }))
             .await
         }
@@ -7575,6 +7613,7 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     }))
     .await
     .unwrap();
@@ -8688,6 +8727,7 @@ async fn inline_changes_commit_query_and_preuploaded_file_id() {
                     ..Default::default()
                 },
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert_eq!(c1.created_commit_id.len(), 40);
@@ -8710,6 +8750,7 @@ async fn inline_changes_commit_query_and_preuploaded_file_id() {
                     ..Default::default()
                 },
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -8759,6 +8800,7 @@ async fn inline_changes_validation_and_limits() {
                 content: vec![0u8; super::MAX_INLINE_FILE_BYTES + 1],
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8777,6 +8819,7 @@ async fn inline_changes_validation_and_limits() {
                 file_id: vec![0xab; jj_server_common::FILE_ID_LENGTH],
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8790,6 +8833,7 @@ async fn inline_changes_validation_and_limits() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("dup.txt", "a", 0), file("dup.txt", "b", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8809,6 +8853,7 @@ async fn inline_changes_validation_and_limits() {
                 file_id: vec![0x11; jj_server_common::FILE_ID_LENGTH],
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8824,6 +8869,7 @@ async fn inline_changes_validation_and_limits() {
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![file("a.txt", "x", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8839,6 +8885,7 @@ async fn inline_changes_validation_and_limits() {
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![file("a.txt", "x", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8857,6 +8904,7 @@ async fn inline_changes_validation_and_limits() {
                 symlink_target: String::new(),
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8876,6 +8924,7 @@ async fn inline_changes_validation_and_limits() {
                 symlink_target: "t".repeat(jj_server_common::MAX_REPO_PATH_BYTES + 1),
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8911,6 +8960,7 @@ async fn inline_changes_validation_and_limits() {
                     ..Default::default()
                 },
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let wc_co = h
@@ -8963,6 +9013,7 @@ async fn inline_changes_rejects_oversized_paths_and_cross_project_file_id() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file(&deep_oversized, "x", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8977,6 +9028,7 @@ async fn inline_changes_rejects_oversized_paths_and_cross_project_file_id() {
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![file(&deep_oversized, "x", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -8993,6 +9045,7 @@ async fn inline_changes_rejects_oversized_paths_and_cross_project_file_id() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file(&long_component, "x", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -9031,6 +9084,7 @@ async fn inline_changes_rejects_oversized_paths_and_cross_project_file_id() {
                 file_id: secret_id,
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -9062,6 +9116,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![file("denied.txt", "nope\n", 0)],
+        expected_wc_commit_id: String::new(),
     });
     worker_req.extensions_mut().insert(worker_id);
     let err = h.svc.query(worker_req).await.unwrap_err();
@@ -9084,6 +9139,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![file("commit-scoped.txt", "nope\n", 0)],
+        expected_wc_commit_id: String::new(),
     });
     commit_scoped_req.extensions_mut().insert(commit_scoped_id);
     let err = h.svc.query(commit_scoped_req).await.unwrap_err();
@@ -9116,6 +9172,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     });
     suffix_ro_req
         .extensions_mut()
@@ -9137,6 +9194,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         args: vec![],
         max_bytes: 0,
         inline_changes: vec![file("wrong-suffix.txt", "nope\n", 0)],
+        expected_wc_commit_id: String::new(),
     });
     suffix_mut_req.extensions_mut().insert(mismatched_actor);
     let err = suffix_svc.query(suffix_mut_req).await.unwrap_err();
@@ -9154,6 +9212,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
                 args,
                 max_bytes: 0,
                 inline_changes: vec![file("uncommitted.txt", "should not snapshot\n", 0)],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .unwrap_err();
@@ -9191,6 +9250,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap()
@@ -9205,6 +9265,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
             args: vec![],
             max_bytes: 0,
             inline_changes: vec![file("blocked.txt", "quarantined\n", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .unwrap_err();
@@ -9228,6 +9289,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
             paths: vec![],
         }))],
         inline_changes: vec![file("a/b", "b\n", 0), file("a/c", "c\n", 0)],
+        expected_wc_commit_id: String::new(),
     }))
     .await;
 
@@ -9240,6 +9302,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
                 paths: vec![],
             }))],
             inline_changes: vec![file("a", "now a file\n", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let co = h
@@ -9267,6 +9330,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
                 paths: vec![],
             }))],
             inline_changes: vec![file("a/b", "back to dir\n", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let co = h
@@ -9306,6 +9370,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
                 file("e/x", "discarded\n", 0),
                 file("e", "wins over e/x\n", 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let co = h
@@ -9344,6 +9409,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
                 paths: vec![],
             }))],
             inline_changes: vec![file("node", "file side\n", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -9370,6 +9436,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
                 file("node/keep", "preserve me\n", 0),
                 file("node/edit", "v1\n", 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -9391,6 +9458,7 @@ async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preserv
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("node/edit", "v2\n", 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     // Algebraic merge of ({edit: v2} - {edit: v2} + {keep, edit: v2}) preserves sibling
@@ -9444,6 +9512,7 @@ async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_a
                 file("script.sh", base_script, 0),
                 file("dir/conflict.txt", "base\n", 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -9477,6 +9546,7 @@ async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_a
                 },
                 file("dir/conflict.txt", "side1\n", 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -9504,6 +9574,7 @@ async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_a
                 file("script.sh", side2_script, 0),
                 file("dir/conflict.txt", "side2\n", 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -9597,6 +9668,7 @@ async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_a
                     ..Default::default()
                 },
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert!(
@@ -9659,6 +9731,7 @@ async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_a
                 executable: true,
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert!(
@@ -10177,7 +10250,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
 
     let project = unique("proj-cas");
     let repo = unique("repo-cas");
-    let ws_a = replica_a
+    let opened_a = replica_a
         .svc
         .open_workspace(Request::new(OpenWorkspaceRequest {
             project_id: project.clone(),
@@ -10187,8 +10260,9 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
         }))
         .await
         .unwrap()
-        .into_inner()
-        .workspace_id;
+        .into_inner();
+    let ws_a = opened_a.workspace_id;
+    let wc_a0 = opened_a.wc_commit_id;
     let ws_b = replica_a
         .svc
         .open_workspace(Request::new(OpenWorkspaceRequest {
@@ -10244,6 +10318,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                     paths: vec![],
                 }))],
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             };
             let metrics_b = ServerMetrics::new();
             let res_b = super::engine::run_jj_blocking(move || async move {
@@ -10255,6 +10330,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                     &req_b,
                     jj_server_common::MAX_GRPC_MESSAGE_BYTES,
                     &prepared_b,
+                    None,
                 )
                 .await
             })
@@ -10274,6 +10350,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 paths: vec![],
             }))],
             inline_changes: vec![file("a.txt", "from replica a\n", 0)],
+            expected_wc_commit_id: wc_a0,
         }))
         .await;
     let commit_b = replica_b_commit
@@ -10315,8 +10392,8 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
     let co_b = replica_a
         .svc
         .checkout(Request::new(CheckoutRequest {
-            project_id: project,
-            repo_id: repo,
+            project_id: project.clone(),
+            repo_id: repo.clone(),
             from_tree_id: String::new(),
             to_commit_id: commit_b,
         }))
@@ -10327,6 +10404,249 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
         co_b.changes
             .iter()
             .any(|c| c.path == "b.txt" && c.content == b"from replica b\n")
+    );
+
+    // Same-workspace CAS race: when another replica advances `ws-a`'s `@` before replica A's
+    // first CAS publish, replica A's retry must re-check `expected_wc_commit_id` and fail with
+    // `FAILED_PRECONDITION` instead of mutating the moved `@`.
+    let wc_a1 = res_a.wc_commit_id;
+    spy_meta.cas_attempts.store(0, Ordering::SeqCst);
+    let intervening_wc: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let intervening_wc_slot = Arc::clone(&intervening_wc);
+    let db_race = db.clone();
+    let blobs_race = blobs.clone();
+    let project_race = project.clone();
+    let repo_race = repo.clone();
+    let ws_a_race = ws_a.clone();
+    let wc_a1_race = wc_a1.clone();
+    *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let idx_dir = tempfile::tempdir().unwrap();
+            let store_b = Arc::new(CompositeStore::new(
+                Arc::new(SqliteMetadataStore::open(&db_race).unwrap()),
+                blobs_race,
+            ));
+            let ctx_b = super::engine::RepoContext {
+                store: store_b,
+                project_id: project_race,
+                repo_id: repo_race,
+                identity: None,
+                index_root: idx_dir.path().to_path_buf(),
+                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                metrics: ServerMetrics::new(),
+            };
+            let prepared_b = super::validate_and_persist_inline_changes(
+                &ctx_b.store,
+                &ctx_b.project_id,
+                vec![file("race.txt", "from winning replica\n", 0)],
+            )
+            .await
+            .unwrap();
+            let req_b = RunActionsRequest {
+                workspace_id: ws_a_race,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: "winning same-workspace commit".into(),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![],
+                expected_wc_commit_id: wc_a1_race.clone(),
+            };
+            let expected_id = super::parse_optional_expected_wc_commit_id(&wc_a1_race).unwrap();
+            let metrics_b = ServerMetrics::new();
+            let res_b = super::engine::run_jj_blocking(move || async move {
+                let ws_name = WorkspaceNameBuf::from("ws-a".to_string());
+                super::run_actions_once(
+                    &ctx_b,
+                    &metrics_b,
+                    &ws_name,
+                    &req_b,
+                    jj_server_common::MAX_GRPC_MESSAGE_BYTES,
+                    &prepared_b,
+                    expected_id.as_ref(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+            .expect("winning same-workspace commit must succeed");
+            *intervening_wc_slot.lock().unwrap() = Some(res_b.response.wc_commit_id);
+        })
+    }));
+
+    let stale_err = replica_a
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "losing same-workspace commit".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("loser.txt", "must not land\n", 0)],
+            expected_wc_commit_id: wc_a1.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code(), Code::FailedPrecondition);
+    assert!(
+        stale_err
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX),
+        "unexpected same-workspace CAS race error: {}",
+        stale_err.message()
+    );
+    assert_eq!(
+        spy_meta.cas_attempts.load(Ordering::SeqCst),
+        1,
+        "retry must abort before attempting a second CAS publish once @ moved"
+    );
+    let winning_wc = intervening_wc
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("same-workspace race hook must have run");
+    let after_race = replica_a
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_race.wc_commit_id, winning_wc);
+    assert!(
+        !after_race.output.contains("loser.txt"),
+        "{}",
+        after_race.output
+    );
+
+    // Same-workspace CAS race for dirty `Query` (`snapshot_for_query`): when another replica
+    // advances `ws-a`'s `@` before replica A's first snapshot CAS publish, replica A's retry must
+    // re-check `expected_wc_commit_id` and fail with `FAILED_PRECONDITION` instead of snapshotting
+    // onto the moved `@`.
+    spy_meta.cas_attempts.store(0, Ordering::SeqCst);
+    let query_intervening_wc: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let query_intervening_wc_slot = Arc::clone(&query_intervening_wc);
+    let db_qrace = db.clone();
+    let blobs_qrace = blobs.clone();
+    let project_qrace = project.clone();
+    let repo_qrace = repo.clone();
+    let ws_a_qrace = ws_a.clone();
+    let wc_qrace = winning_wc.clone();
+    *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let idx_dir = tempfile::tempdir().unwrap();
+            let store_b = Arc::new(CompositeStore::new(
+                Arc::new(SqliteMetadataStore::open(&db_qrace).unwrap()),
+                blobs_qrace,
+            ));
+            let ctx_b = super::engine::RepoContext {
+                store: store_b,
+                project_id: project_qrace,
+                repo_id: repo_qrace,
+                identity: None,
+                index_root: idx_dir.path().to_path_buf(),
+                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                metrics: ServerMetrics::new(),
+            };
+            let prepared_b = super::validate_and_persist_inline_changes(
+                &ctx_b.store,
+                &ctx_b.project_id,
+                vec![file("query-race-winner.txt", "from winning replica\n", 0)],
+            )
+            .await
+            .unwrap();
+            let req_b = RunActionsRequest {
+                workspace_id: ws_a_qrace,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: "winning commit during dirty query race".into(),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![],
+                expected_wc_commit_id: wc_qrace.clone(),
+            };
+            let expected_id = super::parse_optional_expected_wc_commit_id(&wc_qrace).unwrap();
+            let metrics_b = ServerMetrics::new();
+            let res_b = super::engine::run_jj_blocking(move || async move {
+                let ws_name = WorkspaceNameBuf::from("ws-a".to_string());
+                super::run_actions_once(
+                    &ctx_b,
+                    &metrics_b,
+                    &ws_name,
+                    &req_b,
+                    jj_server_common::MAX_GRPC_MESSAGE_BYTES,
+                    &prepared_b,
+                    expected_id.as_ref(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+            .expect("winning same-workspace commit during query race must succeed");
+            *query_intervening_wc_slot.lock().unwrap() = Some(res_b.response.wc_commit_id);
+        })
+    }));
+
+    let stale_q_err = replica_a
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file("query-loser.txt", "must not land\n", 0)],
+            expected_wc_commit_id: winning_wc.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_q_err.code(), Code::FailedPrecondition);
+    assert!(
+        stale_q_err
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX),
+        "unexpected dirty Query same-workspace CAS race error: {}",
+        stale_q_err.message()
+    );
+    assert_eq!(
+        spy_meta.cas_attempts.load(Ordering::SeqCst),
+        1,
+        "dirty Query retry must abort before attempting a second CAS publish once @ moved"
+    );
+    let query_winning_wc = query_intervening_wc
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("dirty Query same-workspace race hook must have run");
+    let after_q_race = replica_a
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws_a,
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_q_race.wc_commit_id, query_winning_wc);
+    assert!(
+        !after_q_race.output.contains("query-loser.txt"),
+        "{}",
+        after_q_race.output
     );
     let _ = ws_b;
 }
@@ -10356,6 +10676,7 @@ async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_
                 paths: vec![],
             }))],
             inline_changes: vec![file("notes.md", base_doc, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10379,6 +10700,7 @@ async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_
                 paths: vec![],
             }))],
             inline_changes: vec![file("notes.md", side1_doc, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10402,6 +10724,7 @@ async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_
                 paths: vec![],
             }))],
             inline_changes: vec![file("notes.md", side2_doc, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10452,6 +10775,7 @@ async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("notes.md", &mat, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert!(
@@ -10482,6 +10806,7 @@ async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("notes.md", &partial, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert!(
@@ -10633,6 +10958,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file_id: big_base_id.clone(),
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10661,6 +10987,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file_id: big_s1_id.clone(),
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10689,6 +11016,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file_id: big_s2_id.clone(),
                 ..Default::default()
             }],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10714,6 +11042,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("big.txt", marker_payload, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let reads = blobs.take_read_ids();
@@ -10757,6 +11086,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file("b3.txt", &a_base, 0),
                 file("b4.txt", &b_base, 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10786,6 +11116,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file("b3.txt", &a_s1, 0),
                 file("b4.txt", &b_s1, 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10815,6 +11146,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
                 file("b3.txt", &a_s2, 0),
                 file("b4.txt", &b_s2, 0),
             ],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10868,6 +11200,7 @@ async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() 
             min_seq: 0,
             actions: vec![],
             inline_changes: inline_entries,
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let reads = blobs.take_read_ids();
@@ -10913,6 +11246,7 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
                 paths: vec![],
             }))],
             inline_changes: vec![file("conflict.txt", base_text, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await
         .created_commit_id;
@@ -10943,6 +11277,7 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
                     paths: vec![],
                 }))],
                 inline_changes: vec![file("conflict.txt", &content, 0)],
+                expected_wc_commit_id: String::new(),
             }))
             .await
             .created_commit_id;
@@ -11006,6 +11341,7 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("conflict.txt", &mat17, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     assert!(
@@ -11029,6 +11365,7 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("conflict.txt", &replicated_over_budget, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let reads17 = blobs.take_read_ids();
@@ -11102,6 +11439,7 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
             min_seq: 0,
             actions: vec![],
             inline_changes: vec![file("conflict.txt", &mat18, 0)],
+            expected_wc_commit_id: String::new(),
         }))
         .await;
     let reads18 = blobs.take_read_ids();
@@ -11303,6 +11641,7 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
                 args,
                 max_bytes,
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             })),
         )
         .await
@@ -11471,6 +11810,7 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
         args: vec!["-r".into(), wide_commit_hex2.clone()],
         max_bytes: 65_536,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     }));
     let f4 = h2.svc.query(Request::new(QueryRequest {
         workspace_id: ws2,
@@ -11479,6 +11819,7 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
         args: vec!["-r".into(), wide_commit_hex2, "--stat".into()],
         max_bytes: 65_536,
         inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     }));
     let (r1, r2, r3, r4) = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
         tokio::join!(f1, f2, f3, f4)
@@ -11738,6 +12079,7 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
                 args,
                 max_bytes,
                 inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
             })),
         )
         .await
@@ -11785,6 +12127,7 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
             ],
             max_bytes: 65_536,
             inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
         })),
     )
     .await
@@ -12089,4 +12432,239 @@ async fn diff_trees_to_changes_chunks_conflict_file_sizes_and_fails_fast_before_
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn expected_wc_commit_id_precondition_guards_run_actions_and_query() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("stale-proj");
+    let repo = unique("stale-repo");
+    let opened = h.open(&project, &repo, "").await;
+    let ws = opened.workspace_id.clone();
+    let wc0 = opened.wc_commit_id.clone();
+
+    // 1. Malformed non-empty `expected_wc_commit_id` fails with INVALID_ARGUMENT on both RPCs.
+    for bad in ["not-hex", "   ", "abcd", &"a".repeat(42), &"g".repeat(40)] {
+        let ra_err = h
+            .svc
+            .run_actions(Request::new(RunActionsRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                actions: vec![],
+                inline_changes: vec![file("bad.txt", "nope\n", 0)],
+                expected_wc_commit_id: bad.to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ra_err.code(),
+            Code::InvalidArgument,
+            "RunActions should reject malformed expected_wc_commit_id {bad:?}: {ra_err}"
+        );
+
+        let q_err = h
+            .svc
+            .query(Request::new(QueryRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                command: "status".into(),
+                args: vec![],
+                max_bytes: 0,
+                inline_changes: vec![],
+                expected_wc_commit_id: bad.to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            q_err.code(),
+            Code::InvalidArgument,
+            "Query should reject malformed expected_wc_commit_id {bad:?}: {q_err}"
+        );
+    }
+
+    // 2. Matching `expected_wc_commit_id` (case-insensitive hex) succeeds and advances `@`.
+    let committed = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "v1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("a.txt", "v1\n", 0)],
+            expected_wc_commit_id: wc0.to_uppercase(),
+        }))
+        .await;
+    let wc1 = committed.wc_commit_id.clone();
+    assert_ne!(wc1, wc0);
+
+    // Clean and dirty Query both succeed when `expected_wc_commit_id` matches `@`.
+    let clean_q = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: wc1.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(clean_q.wc_commit_id, wc1);
+
+    let dirty_q = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "diff".into(),
+            args: vec!["--name-only".into()],
+            max_bytes: 0,
+            inline_changes: vec![file("b.txt", "from query\n", 0)],
+            expected_wc_commit_id: wc1.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let wc2 = dirty_q.wc_commit_id.clone();
+    assert_ne!(wc2, wc1);
+    assert!(dirty_q.output.contains("b.txt"), "{}", dirty_q.output);
+
+    // 3. Stale `expected_wc_commit_id` fails with FAILED_PRECONDITION without mutating `@` or
+    //    persisting orphan inline blobs.
+    let stale_ra_payload = b"must not land from stale RunActions\n";
+    let stale_q_payload = b"must not land from stale Query\n";
+    let stale_ra_blob = crate::hash_utils::try_compute_git_blob_hash(stale_ra_payload).unwrap();
+    let stale_q_blob = crate::hash_utils::try_compute_git_blob_hash(stale_q_payload).unwrap();
+
+    let stale_ra_dirty = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "stale commit".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file(
+                "stale.txt",
+                std::str::from_utf8(stale_ra_payload).unwrap(),
+                0,
+            )],
+            expected_wc_commit_id: wc0.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_ra_dirty.code(), Code::FailedPrecondition);
+    assert!(
+        stale_ra_dirty
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX)
+            && stale_ra_dirty.message().contains(&wc0)
+            && stale_ra_dirty.message().contains(&wc2),
+        "unexpected stale RunActions error: {}",
+        stale_ra_dirty.message()
+    );
+
+    let stale_ra_clean = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Describe(DescribeAction {
+                revision: "@".into(),
+                message: "stale describe".into(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: wc1.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_ra_clean.code(), Code::FailedPrecondition);
+    assert!(
+        stale_ra_clean
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX)
+    );
+
+    let stale_q_dirty = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file(
+                "stale_q.txt",
+                std::str::from_utf8(stale_q_payload).unwrap(),
+                0,
+            )],
+            expected_wc_commit_id: wc0.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_q_dirty.code(), Code::FailedPrecondition);
+    assert!(
+        stale_q_dirty
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX)
+    );
+
+    let stale_q_clean = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: wc0.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_q_clean.code(), Code::FailedPrecondition);
+    assert!(
+        stale_q_clean
+            .message()
+            .starts_with(jj_server_common::STALE_WC_ERROR_PREFIX)
+    );
+
+    // Precheck must reject stale dirty RPCs before persisting inline blobs.
+    let persisted = h
+        .store
+        .get_blob_sizes_batch(&project, &[stale_ra_blob, stale_q_blob])
+        .await
+        .unwrap();
+    assert!(
+        persisted.is_empty(),
+        "stale dirty RPCs should fail before persisting inline blobs: {persisted:?}"
+    );
+
+    // Verify `@` stayed untouched at `wc2` with no stale files or description.
+    let after = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "diff".into(),
+            args: vec!["--name-only".into()],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after.wc_commit_id, wc2);
+    assert!(after.output.contains("b.txt"), "{}", after.output);
+    assert!(!after.output.contains("stale.txt"), "{}", after.output);
+    assert!(!after.output.contains("stale_q.txt"), "{}", after.output);
+
+    let show_wc = h.query(&ws, 0, "show", &["@"]).await;
+    assert!(!show_wc.contains("stale describe"), "{show_wc}");
 }

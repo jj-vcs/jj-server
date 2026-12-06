@@ -41,7 +41,7 @@ The `WriteChanges` RPC and `min_seq` fields on `jj_server.v1.Workspaces` exist o
 
 | Command | Wire RPC(s) | Purpose |
 | :--- | :--- | :--- |
-| `jj-server-thin open --server <URL> --project <P> --repo <R> [--base <REV>] [--force] [DIR]` | `OpenWorkspace`, `Checkout` | Open or reopen a server-held workspace and materialize its base tree (`--force` overwrites dirty edits when remote `@` moved) |
+| `jj-server-thin open --server <URL> --project <P> --repo <R> [--base <REV>] [--force] [DIR]` | `OpenWorkspace`, `Checkout` | Open or reopen a server-held workspace and materialize its base tree (`--force` overwrites tracked local modifications and deletions to resync disk with remote `@` while preserving untracked local files; conflicts with `--no-checkout`) |
 | `jj-server-thin sync` | `RunActions(inline_changes, actions=[])` | Snapshot dirty local changes durably into `@` without creating a new commit |
 | `jj-server-thin commit -m <MSG> [PATHS...]` | `RunActions(inline_changes, Commit)` | Snapshot dirty files, finalize `@`, and print the 40-char commit ID |
 | `jj-server-thin describe -m <MSG> [-r <REV>]` | `RunActions(inline_changes, Describe)` | Update a commit's description |
