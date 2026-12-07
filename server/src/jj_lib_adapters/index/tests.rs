@@ -14,21 +14,30 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, Signature, Timestamp};
+use futures::{StreamExt as _, TryStreamExt as _};
+use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, Signature, Timestamp, TreeValue};
 use jj_lib::commit::Commit as JjCommit;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
+use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::graph::{GraphEdge, GraphNode};
 use jj_lib::index::{ChangeIdIndex as _, Index as _};
 use jj_lib::index_store::IndexStore as _;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
-use jj_lib::repo::{Repo as _, RepoLoader};
-use jj_lib::revset::ResolvedExpression;
+use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
+use jj_lib::revset::{
+    GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, ResolvedExpression, ResolvedPredicateExpression,
+    RevsetAliasesMap, RevsetDiagnostics, RevsetEvaluationError, RevsetExtensions,
+    RevsetParseContext, RevsetWorkspaceContext, SymbolResolver, SymbolResolverExtension, parse,
+};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::ui_path::RepoPathUiConverter;
 use jj_server_common::backend::Commit as ProtoCommit;
 
 use super::change_id::ServerChangeIdIndex;
@@ -138,6 +147,8 @@ struct CountingMetadataStore {
     inner: MemoryMetadataStore,
     commit_reads: AtomicUsize,
     max_batch_size: AtomicUsize,
+    fail_batch_with_deadline: AtomicBool,
+    generation_overrides: Mutex<HashMap<Vec<u8>, u64>>,
 }
 
 impl CountingMetadataStore {
@@ -146,7 +157,16 @@ impl CountingMetadataStore {
             inner: MemoryMetadataStore::new(),
             commit_reads: AtomicUsize::new(0),
             max_batch_size: AtomicUsize::new(0),
+            fail_batch_with_deadline: AtomicBool::new(false),
+            generation_overrides: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set_generation_override(&self, commit_id: Vec<u8>, generation: u64) {
+        self.generation_overrides
+            .lock()
+            .unwrap()
+            .insert(commit_id, generation);
     }
 
     fn reset_commit_reads(&self) {
@@ -160,6 +180,10 @@ impl CountingMetadataStore {
 
     fn max_batch_size(&self) -> usize {
         self.max_batch_size.load(Ordering::SeqCst)
+    }
+
+    fn set_fail_batch_with_deadline(&self, fail: bool) {
+        self.fail_batch_with_deadline.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -216,9 +240,17 @@ impl MetadataStore for CountingMetadataStore {
         commit_id: &[u8],
     ) -> StoreResult<Option<u64>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner
+        let generation = self
+            .inner
             .get_commit_generation(project_id, commit_id)
-            .await
+            .await?;
+        let override_gen = self
+            .generation_overrides
+            .lock()
+            .unwrap()
+            .get(commit_id)
+            .copied();
+        Ok(generation.map(|g| override_gen.unwrap_or(g)))
     }
     async fn get_commit_with_generation(
         &self,
@@ -226,9 +258,17 @@ impl MetadataStore for CountingMetadataStore {
         commit_id: &[u8],
     ) -> StoreResult<Option<(ProtoCommit, u64)>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner
+        let row = self
+            .inner
             .get_commit_with_generation(project_id, commit_id)
-            .await
+            .await?;
+        let override_gen = self
+            .generation_overrides
+            .lock()
+            .unwrap()
+            .get(commit_id)
+            .copied();
+        Ok(row.map(|(c, g)| (c, override_gen.unwrap_or(g))))
     }
     async fn get_commits_with_generations_batch(
         &self,
@@ -238,9 +278,24 @@ impl MetadataStore for CountingMetadataStore {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
         self.max_batch_size
             .fetch_max(commit_ids.len(), Ordering::SeqCst);
-        self.inner
+        if self.fail_batch_with_deadline.load(Ordering::SeqCst) {
+            return Err(StoreError::DeadlineExceeded(
+                "injected deadline exceeded in batch read".to_string(),
+            ));
+        }
+        let mut rows = self
+            .inner
             .get_commits_with_generations_batch(project_id, commit_ids)
-            .await
+            .await?;
+        let overrides = self.generation_overrides.lock().unwrap();
+        if !overrides.is_empty() {
+            for (cid, (_, g)) in &mut rows {
+                if let Some(&override_gen) = overrides.get(cid) {
+                    *g = override_gen;
+                }
+            }
+        }
+        Ok(rows)
     }
     async fn put_commit(
         &self,
@@ -2366,12 +2421,15 @@ async fn test_shortest_unique_commit_id_prefix_len_and_root_prefix_resolution() 
         PrefixResolution::NoMatch
     );
 
-    // Revset engine is deferred to a follow-up PR; stub returns `EmptyRevset`.
     let rs = idx
-        .evaluate_revset(&ResolvedExpression::Commits(vec![root]), &jj_store)
+        .evaluate_revset(&ResolvedExpression::Commits(vec![root.clone()]), &jj_store)
         .unwrap();
-    assert!(rs.is_empty().await.unwrap());
-    assert_eq!(rs.count_estimate().await.unwrap(), (0, Some(0)));
+    assert!(!rs.is_empty().await.unwrap());
+    assert_eq!(rs.count_estimate().await.unwrap(), (1, Some(1)));
+    assert_eq!(collect_revset_ids(rs.as_ref()).await.unwrap(), vec![root]);
+
+    assert!(EmptyRevset.is_empty().await.unwrap());
+    assert_eq!(EmptyRevset.count_estimate().await.unwrap(), (0, Some(0)));
 }
 
 /// Regression test proving generation pruning does not perform unconditional 1-hop parent
@@ -3458,4 +3516,6207 @@ async fn test_composite_put_commit_generation_merge_in_isolation_and_sparse_batc
                 .unwrap()
         );
     }
+}
+
+async fn write_tree(store: &Arc<JjStore>, files: &[(&str, &str)]) -> jj_lib::backend::TreeId {
+    let mut builder = MergedTreeBuilder::new(MergedTree::resolved(
+        store.clone(),
+        store.empty_tree_id().clone(),
+    ));
+    for &(path_str, content) in files {
+        let path = RepoPathBuf::from_internal_string(path_str).unwrap();
+        let file_id = store
+            .write_file(&path, &mut content.as_bytes())
+            .await
+            .unwrap();
+        builder.set_or_remove(
+            path,
+            Some(TreeValue::File {
+                id: file_id,
+                executable: false,
+                copy_id: jj_lib::backend::CopyId::placeholder(),
+            }),
+        );
+    }
+    builder
+        .write_tree()
+        .await
+        .unwrap()
+        .tree_ids()
+        .as_resolved()
+        .unwrap()
+        .clone()
+}
+
+fn eval_revset_str(repo: &ReadonlyRepo, revset_str: &str) -> Result<Box<dyn Revset>, String> {
+    let aliases_map = RevsetAliasesMap::new();
+    let path_converter = RepoPathUiConverter::Fs {
+        cwd: std::path::PathBuf::from("/"),
+        base: std::path::PathBuf::from("/"),
+    };
+    let ws_ctx = RevsetWorkspaceContext {
+        path_converter: &path_converter,
+        workspace_name: jj_lib::ref_name::WorkspaceName::DEFAULT,
+    };
+    let fileset_aliases_map = jj_lib::fileset::FilesetAliasesMap::new();
+    let extensions = RevsetExtensions::new();
+    let current_time = jiff::Timestamp::from_millisecond(1_704_500_000_000)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let context = RevsetParseContext {
+        aliases_map: &aliases_map,
+        local_variables: HashMap::new(),
+        user_email: "test@example.com",
+        current_time,
+        default_ignored_remote: None,
+        fileset_aliases_map: &fileset_aliases_map,
+        extensions: &extensions,
+        workspace: Some(ws_ctx),
+    };
+    let mut diagnostics = RevsetDiagnostics::new();
+    let user_expr =
+        parse(&mut diagnostics, revset_str, &context).map_err(|e| format!("parse error: {e}"))?;
+    let symbol_resolver = SymbolResolver::new(repo, &[] as &[Box<dyn SymbolResolverExtension>]);
+    let resolved = user_expr
+        .resolve_user_expression(repo, &symbol_resolver)
+        .map_err(|e| format!("resolve error: {e}"))?;
+    resolved.evaluate().map_err(|e| format!("eval error: {e}"))
+}
+
+async fn assert_valid_reverse_topo(index: &dyn Index, order: &[CommitId], label: &str) {
+    let pos: HashMap<CommitId, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), i))
+        .collect();
+    assert_eq!(pos.len(), order.len(), "{label}: duplicate commits emitted");
+    for (i, a) in order.iter().enumerate() {
+        for (j, b) in order.iter().enumerate() {
+            if i < j {
+                assert!(
+                    !index.is_ancestor(a, b).await.unwrap(),
+                    "{label}: ancestor {} emitted at {i} before descendant {} at {j}",
+                    a.hex(),
+                    b.hex()
+                );
+            }
+        }
+    }
+}
+
+async fn collect_revset_ids(revset: &dyn Revset) -> Result<Vec<CommitId>, RevsetEvaluationError> {
+    revset.stream().try_collect().await
+}
+
+/// Builds a rich DAG with linear chains, diamonds, 3-parent octopus merges, forks,
+/// conflicted trees, divergent change IDs, varied authors/timestamps/files/diffs, and
+/// signed commits, then verifies 100% differential parity between `ServerIndex` and
+/// `DefaultIndexStore` over the exact same `CompositeStore` and `Operation`.
+///
+/// Uses `multi_thread` because `DefaultIndexStore` calls `pollster::block_on` around async
+/// `ServerBackend::read_file` streams (which spawn a Tokio producer task); `ServerIndex` itself
+/// is purely async and does not block worker threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_differential_parity_against_default_index_store() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::new(meta, blobs));
+    composite
+        .register_repo_in_project("diff-repo", Some("diff-proj"), None)
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_user_settings();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+
+    let default_loader = RepoLoader::new(
+        settings.clone(),
+        make_jj_store(&composite, "diff-repo", "diff-proj"),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "diff-repo".to_string(),
+            "diff-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "diff-repo".to_string(),
+        )),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let default_repo = default_loader.load_at_head(None).await.unwrap();
+
+    let mut tx = default_repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let root_id = store.root_commit_id().clone();
+
+    // Base commit A: adds a.txt & dir/x.txt (2024-01-01)
+    let tree_a = write_tree(
+        &store,
+        &[("a.txt", "line1\nline2\n"), ("dir/x.txt", "base-x\n")],
+    )
+    .await;
+    let c_a = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(store.clone(), tree_a.clone()),
+        )
+        .set_description("feat: initial base\n\nbody details\n")
+        .set_author(make_sig("Alice", "alice@example.com", 1_704_067_200_000))
+        .set_committer(make_sig("Alice", "alice@example.com", 1_704_067_200_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Branch B off A: modifies a.txt (removes line2, adds beta-added) (2024-01-02)
+    let tree_b = write_tree(
+        &store,
+        &[("a.txt", "line1\nbeta-added\n"), ("dir/x.txt", "base-x\n")],
+    )
+    .await;
+    let c_b = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_b.clone()),
+        )
+        .set_description("fix: branch b\n")
+        .set_author(make_sig("Bob", "bob@example.com", 1_704_153_600_000))
+        .set_committer(make_sig("Bob", "bob@example.com", 1_704_153_600_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Branch C off A: modifies dir/x.txt (2024-01-03)
+    let tree_c = write_tree(
+        &store,
+        &[("a.txt", "line1\nline2\n"), ("dir/x.txt", "carol-x\n")],
+    )
+    .await;
+    let c_c = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_c.clone()),
+        )
+        .set_description("docs: branch c\n")
+        .set_author(make_sig("Carol", "carol@example.com", 1_704_240_000_000))
+        .set_committer(make_sig("Carol", "carol@example.com", 1_704_240_000_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Empty commit D off B (same tree as B) (2024-01-03T12:00)
+    let c_d = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_b.id().clone()],
+            MergedTree::resolved(store.clone(), tree_b.clone()),
+        )
+        .set_description("chore: empty marker\n")
+        .set_author(make_sig("Alice", "alice@example.com", 1_704_283_200_000))
+        .set_committer(make_sig("Alice", "alice@example.com", 1_704_283_200_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Branch E off A: 3rd branch for octopus merge + conflict source (2024-01-04)
+    let tree_e = write_tree(
+        &store,
+        &[
+            ("a.txt", "line1\necho-conflict\n"),
+            ("dir/x.txt", "base-x\n"),
+        ],
+    )
+    .await;
+    let c_e = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_e.clone()),
+        )
+        .set_description("feat: branch e\n")
+        .set_author(make_sig("Dave", "dave@example.com", 1_704_326_400_000))
+        .set_committer(make_sig("Dave", "dave@example.com", 1_704_326_400_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Diamond merge M1 combining D and C (2024-01-05)
+    let tree_m1 = write_tree(
+        &store,
+        &[("a.txt", "line1\nbeta-added\n"), ("dir/x.txt", "carol-x\n")],
+    )
+    .await;
+    let c_m1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_d.id().clone(), c_c.id().clone()],
+            MergedTree::resolved(store.clone(), tree_m1.clone()),
+        )
+        .set_description("merge diamond\n")
+        .set_author(make_sig("Alice", "alice@example.com", 1_704_412_800_000))
+        .set_committer(make_sig("Alice", "alice@example.com", 1_704_412_800_000))
+        .write()
+        .await
+        .unwrap();
+
+    // 3-parent octopus merge M2 combining M1, E, and A (shortcut M2 -> A exercises any-path
+    // DagRange and transitive-edge removal in stream_graph). (2024-01-06)
+    let tree_m2 = write_tree(
+        &store,
+        &[
+            ("a.txt", "line1\nbeta-added\necho-conflict\n"),
+            ("dir/x.txt", "carol-x\n"),
+        ],
+    )
+    .await;
+    let c_m2 = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_m1.id().clone(), c_e.id().clone(), c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_m2.clone()),
+        )
+        .set_description("merge octopus\n\nwith three parents\n")
+        .set_author(make_sig("Bob", "bob@example.com", 1_704_499_200_000))
+        .set_committer(make_sig("Bob", "bob@example.com", 1_704_499_200_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Conflicted commit F (3-way unresolved merge tree_b - tree_a + tree_e) off M2 (2024-01-07)
+    let conflict_tree = MergedTree::new(
+        store.clone(),
+        Merge::from_vec(vec![tree_b.clone(), tree_a.clone(), tree_e.clone()]),
+        jj_lib::conflict_labels::ConflictLabels::unlabeled(),
+    );
+    let c_conflict = tx
+        .repo_mut()
+        .new_commit(vec![c_m2.id().clone()], conflict_tree)
+        .set_description("wip: conflicted change\n")
+        .set_author(make_sig("Carol", "carol@example.com", 1_704_585_600_000))
+        .set_committer(make_sig("Carol", "carol@example.com", 1_704_585_600_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Divergent commits G1 and G2 sharing the exact same ChangeId off C and E (2024-01-08)
+    let shared_change_id = ChangeId::from_bytes(&[0x5a; jj_server_common::CHANGE_ID_LENGTH]);
+    let c_div1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_c.id().clone()],
+            MergedTree::resolved(store.clone(), tree_c.clone()),
+        )
+        .set_change_id(shared_change_id.clone())
+        .set_description("divergent copy one\n")
+        .set_author(make_sig("Alice", "alice@example.com", 1_704_672_000_000))
+        .set_committer(make_sig("Alice", "alice@example.com", 1_704_672_000_000))
+        .write()
+        .await
+        .unwrap();
+    let c_div2 = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_e.id().clone()],
+            MergedTree::resolved(store.clone(), tree_e.clone()),
+        )
+        .set_change_id(shared_change_id.clone())
+        .set_description("divergent copy two\n")
+        .set_author(make_sig("Dave", "dave@example.com", 1_704_672_000_000))
+        .set_committer(make_sig("Dave", "dave@example.com", 1_704_672_000_000))
+        .write()
+        .await
+        .unwrap();
+
+    // Signed commit S off M2 (2024-01-09)
+    let signed_backend_commit = jj_lib::backend::Commit {
+        parents: vec![c_m2.id().clone()],
+        predecessors: vec![],
+        root_tree: Merge::resolved(tree_m2.clone()),
+        conflict_labels: Merge::resolved(String::new()),
+        change_id: ChangeId::from_bytes(&[0x77; jj_server_common::CHANGE_ID_LENGTH]),
+        description: "signed release tag-end\n".to_string(),
+        author: make_sig("Alice", "alice@example.com", 1_704_758_400_000),
+        committer: make_sig("Alice", "alice@example.com", 1_704_758_400_000),
+        secure_sig: None,
+    };
+    let mut fake_signer = |_data: &[u8]| Ok(b"signature-bytes".to_vec());
+    let c_signed = store
+        .write_commit(signed_backend_commit, Some(&mut fake_signer))
+        .await
+        .unwrap();
+    assert!(c_signed.is_signed());
+    tx.repo_mut().add_head(&c_signed).await.unwrap();
+
+    let mut set_bm = |name: &str, id: &CommitId| {
+        tx.repo_mut().set_local_bookmark_target(
+            jj_lib::ref_name::RefName::new(name),
+            jj_lib::op_store::RefTarget::normal(id.clone()),
+        );
+    };
+    set_bm("a", c_a.id());
+    set_bm("b", c_b.id());
+    set_bm("c", c_c.id());
+    set_bm("d", c_d.id());
+    set_bm("e", c_e.id());
+    set_bm("m1", c_m1.id());
+    set_bm("m2", c_m2.id());
+    set_bm("conflict", c_conflict.id());
+    set_bm("div1", c_div1.id());
+    set_bm("div2", c_div2.id());
+    set_bm("signed", c_signed.id());
+    tx.repo_mut()
+        .set_wc_commit(
+            jj_lib::ref_name::WorkspaceName::DEFAULT.to_owned(),
+            c_m2.id().clone(),
+        )
+        .unwrap();
+
+    let default_repo = tx.commit("build differential DAG").await.unwrap();
+
+    // Load the EXACT same operation with `ServerIndexStore` over the same `Store` so the ONLY
+    // difference between the two repos is `DefaultIndexStore` vs `ServerIndexStore`.
+    let server_loader = RepoLoader::new(
+        settings,
+        default_repo.store().clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "diff-repo".to_string(),
+            "diff-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "diff-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "diff-repo".to_string(),
+            "diff-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let server_repo = server_loader
+        .load_at(default_repo.operation())
+        .await
+        .unwrap();
+
+    let revset_queries = [
+        "root()",
+        "none()",
+        "all()",
+        "@",
+        "::m2",
+        "::conflict",
+        "a::",
+        "a::m2",
+        "b::m2",
+        "c::m2",
+        "b..m2",
+        "c..conflict",
+        "m1..signed",
+        "m2-",
+        "m2--",
+        "::(m2-)",
+        "a+",
+        "a++",
+        "parents(m2)",
+        "children(a)",
+        "ancestors(m2, 2)",
+        "ancestors(m2, 3)",
+        "descendants(a, 2)",
+        "descendants(a, 3)",
+        "first_parent(m2)",
+        "first_ancestors(m2)",
+        "heads(all())",
+        "heads(a::m1)",
+        "heads(a..m2)",
+        "heads(b..conflict)",
+        "roots(all())",
+        "roots(a | d | m2)",
+        "roots(b | c | m1)",
+        "fork_point(d | c)",
+        "fork_point(d | c | e)",
+        "fork_point(conflict | div1)",
+        "reachable(d, a..m2)",
+        "reachable(div1, b..div1 | b..div2)",
+        "latest(all(), 0)",
+        "latest(all(), 1)",
+        "latest(all(), 3)",
+        "coalesce(none(), m2)",
+        "coalesce(b, c)",
+        "coalesce(none(), none())",
+        "bisect(a::d)",
+        "bisect(::d)",
+        "exactly(m2, 1)",
+        "exactly(none(), 0)",
+        "::d | ::c",
+        "::m1 & ::div1",
+        "::m2 ~ ::m1",
+    ];
+
+    let all_commit_ids = [
+        root_id.clone(),
+        c_a.id().clone(),
+        c_b.id().clone(),
+        c_c.id().clone(),
+        c_d.id().clone(),
+        c_e.id().clone(),
+        c_m1.id().clone(),
+        c_m2.id().clone(),
+        c_conflict.id().clone(),
+        c_div1.id().clone(),
+        c_div2.id().clone(),
+        c_signed.id().clone(),
+    ];
+    let unknown_id = CommitId::from_bytes(&[0xfe; jj_server_common::COMMIT_ID_LENGTH]);
+
+    for query in revset_queries {
+        let def_rs = eval_revset_str(&default_repo, query)
+            .unwrap_or_else(|e| panic!("default eval failed on `{query}`: {e}"));
+        let srv_rs = eval_revset_str(&server_repo, query)
+            .unwrap_or_else(|e| panic!("server eval failed on `{query}`: {e}"));
+
+        let def_ids = collect_revset_ids(def_rs.as_ref()).await.unwrap();
+        let srv_ids = collect_revset_ids(srv_rs.as_ref()).await.unwrap();
+
+        let def_set: HashSet<CommitId> = def_ids.iter().cloned().collect();
+        let srv_set: HashSet<CommitId> = srv_ids.iter().cloned().collect();
+        assert_eq!(
+            srv_set, def_set,
+            "commit set mismatch on `{query}`:\nserver={srv_ids:?}\ndefault={def_ids:?}"
+        );
+        assert_valid_reverse_topo(server_repo.index(), &srv_ids, query).await;
+
+        assert_eq!(
+            srv_rs.is_empty().await.unwrap(),
+            def_rs.is_empty().await.unwrap(),
+            "is_empty mismatch on `{query}`"
+        );
+        let (srv_lo, srv_hi) = srv_rs.count_estimate().await.unwrap();
+        assert_eq!(srv_lo, def_ids.len(), "count_estimate lower on `{query}`");
+        assert_eq!(
+            srv_hi,
+            Some(def_ids.len()),
+            "count_estimate upper on `{query}`"
+        );
+
+        let def_pairs: HashMap<CommitId, ChangeId> =
+            def_rs.commit_change_ids().try_collect().await.unwrap();
+        let srv_pairs: HashMap<CommitId, ChangeId> =
+            srv_rs.commit_change_ids().try_collect().await.unwrap();
+        assert_eq!(
+            srv_pairs, def_pairs,
+            "commit_change_ids mismatch on `{query}`"
+        );
+
+        let def_contains = def_rs.containing_fn();
+        let srv_contains = srv_rs.containing_fn();
+        for cid in all_commit_ids.iter().chain(std::iter::once(&unknown_id)) {
+            assert_eq!(
+                srv_contains(cid).await.unwrap(),
+                def_contains(cid).await.unwrap(),
+                "containing_fn mismatch on `{query}` for {}",
+                cid.hex()
+            );
+        }
+    }
+
+    // Explicit AST parity for `1..u64::MAX` (`::(m2-)`) and `Range` combining restricted
+    // `generation` with restricted `parents_range`.
+    for (label, expr) in [
+        (
+            "ancestors_1_to_u64_max",
+            ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation: 1..u64::MAX,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+        ),
+        (
+            "range_restricted_gen_and_parents_a_m2",
+            ResolvedExpression::Range {
+                roots: Box::new(ResolvedExpression::Commits(vec![c_a.id().clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation: 1..3,
+                parents_range: 0..1,
+            },
+        ),
+        (
+            "range_restricted_gen_and_parents_b_m2",
+            ResolvedExpression::Range {
+                roots: Box::new(ResolvedExpression::Commits(vec![c_b.id().clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation: 0..2,
+                parents_range: 0..1,
+            },
+        ),
+    ] {
+        let def_rs = default_repo
+            .index()
+            .evaluate_revset(&expr, default_repo.store())
+            .unwrap();
+        let srv_rs = server_repo
+            .index()
+            .evaluate_revset(&expr, server_repo.store())
+            .unwrap();
+        let def_ids = collect_revset_ids(def_rs.as_ref()).await.unwrap();
+        let srv_ids = collect_revset_ids(srv_rs.as_ref()).await.unwrap();
+        assert_eq!(
+            srv_ids.iter().cloned().collect::<HashSet<_>>(),
+            def_ids.iter().cloned().collect::<HashSet<_>>(),
+            "explicit AST parity mismatch on {label}: server={srv_ids:?} default={def_ids:?}"
+        );
+        assert_valid_reverse_topo(server_repo.index(), &srv_ids, label).await;
+    }
+
+    // `exactly` error parity (too many and too few).
+    for bad_exact in ["exactly(all(), 1)", "exactly(none(), 2)"] {
+        let def_res = match eval_revset_str(&default_repo, bad_exact) {
+            Ok(rs) => collect_revset_ids(rs.as_ref())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        let srv_res = match eval_revset_str(&server_repo, bad_exact) {
+            Ok(rs) => collect_revset_ids(rs.as_ref())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        assert!(def_res.is_err(), "expected default error on `{bad_exact}`");
+        assert!(srv_res.is_err(), "expected server error on `{bad_exact}`");
+    }
+
+    // `stream_graph` parity (direct, indirect, missing, and transitive-edge removal).
+    for graph_query in [
+        "all()",
+        "::m2",
+        "b..m2",
+        "a | m2",
+        "a | d | c | m2",
+        "conflict | a",
+        "a | b | c | e | m2",
+    ] {
+        let def_rs = eval_revset_str(&default_repo, graph_query).unwrap();
+        let srv_rs = eval_revset_str(&server_repo, graph_query).unwrap();
+        let def_graph: Vec<GraphNode<CommitId>> =
+            def_rs.stream_graph().try_collect().await.unwrap();
+        let srv_graph: Vec<GraphNode<CommitId>> =
+            srv_rs.stream_graph().try_collect().await.unwrap();
+        let def_map: HashMap<CommitId, Vec<_>> = def_graph.into_iter().collect();
+        let srv_map: HashMap<CommitId, Vec<_>> = srv_graph.into_iter().collect();
+        assert_eq!(
+            srv_map.len(),
+            def_map.len(),
+            "graph node count mismatch on `{graph_query}`"
+        );
+        for (cid, def_edges) in &def_map {
+            let srv_edges = &srv_map[cid];
+            let def_edge_set: HashSet<_> = def_edges.iter().collect();
+            let srv_edge_set: HashSet<_> = srv_edges.iter().collect();
+            assert_eq!(
+                srv_edge_set,
+                def_edge_set,
+                "graph edges mismatch on `{graph_query}` for commit {}:\nserver={srv_edges:?}\ndefault={def_edges:?}",
+                cid.hex()
+            );
+        }
+    }
+
+    // Direct `ResolvedExpression` parity for `Forks`, `MergePoint`, and any-path `DagRange`
+    // generations.
+    let visible_heads: Vec<CommitId> = default_repo.view().heads().iter().cloned().collect();
+    let direct_exprs: Vec<(&str, ResolvedExpression)> = vec![
+        (
+            "forks(::m2)",
+            ResolvedExpression::Forks {
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+            },
+        ),
+        (
+            "merge_point(b, c)",
+            ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Commits(vec![
+                    c_b.id().clone(),
+                    c_c.id().clone(),
+                ])),
+                visible_heads: Box::new(ResolvedExpression::Commits(visible_heads.clone())),
+            },
+        ),
+        (
+            "merge_point(b, e)",
+            ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Commits(vec![
+                    c_b.id().clone(),
+                    c_e.id().clone(),
+                ])),
+                visible_heads: Box::new(ResolvedExpression::Commits(visible_heads.clone())),
+            },
+        ),
+        (
+            "dag_range_any_path_1..2(a..m2)",
+            ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![c_a.id().clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation_from_roots: 1..2,
+            },
+        ),
+        (
+            "dag_range_any_path_2..3(a..m2)",
+            ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![c_a.id().clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation_from_roots: 2..3,
+            },
+        ),
+        (
+            "dag_range_any_path_4..5(a..m2)",
+            ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![c_a.id().clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![c_m2.id().clone()])),
+                generation_from_roots: 4..5,
+            },
+        ),
+    ];
+
+    // Predicate filter expressions (`FilterWithin` and filtered `HeadsRange`) fail cleanly
+    // until predicate filters are implemented.
+    for filter_query in [
+        "author(\"Alice\")",
+        "empty()",
+        "heads(a..m2 & author(\"Alice\"))",
+    ] {
+        let srv_rs = eval_revset_str(&server_repo, filter_query)
+            .unwrap_or_else(|e| panic!("expected lazy Revset handle for `{filter_query}`: {e}"));
+        let err = collect_revset_ids(srv_rs.as_ref()).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("revset predicate filters are not yet implemented in ServerIndex"),
+            "unexpected error for `{filter_query}`: {err}"
+        );
+    }
+
+    for (label, expr) in direct_exprs {
+        let def_rs = default_repo
+            .index()
+            .evaluate_revset(&expr, default_repo.store())
+            .unwrap();
+        let srv_rs = server_repo
+            .index()
+            .evaluate_revset(&expr, server_repo.store())
+            .unwrap();
+        let def_set: HashSet<CommitId> = collect_revset_ids(def_rs.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let srv_vec = collect_revset_ids(srv_rs.as_ref()).await.unwrap();
+        let srv_set: HashSet<CommitId> = srv_vec.iter().cloned().collect();
+        assert_eq!(srv_set, def_set, "direct expr mismatch on `{label}`");
+        assert_valid_reverse_topo(server_repo.index(), &srv_vec, label).await;
+    }
+
+    // Prefix resolution parity (`resolve_commit_id_prefix` and `change_id_index`).
+    let m2_prefix = HexPrefix::try_from_hex(&c_m2.id().hex()[..8]).unwrap();
+    assert_eq!(
+        server_repo
+            .index()
+            .resolve_commit_id_prefix(&m2_prefix)
+            .await
+            .unwrap(),
+        PrefixResolution::SingleMatch(c_m2.id().clone())
+    );
+    let root_prefix = HexPrefix::try_from_hex("00000000").unwrap();
+    assert_eq!(
+        server_repo
+            .index()
+            .resolve_commit_id_prefix(&root_prefix)
+            .await
+            .unwrap(),
+        PrefixResolution::SingleMatch(root_id.clone())
+    );
+
+    let srv_cid_idx = server_repo
+        .readonly_index()
+        .change_id_index(&mut visible_heads.iter())
+        .unwrap();
+    let div_prefix = HexPrefix::from_id(&shared_change_id);
+    match srv_cid_idx.resolve_prefix(&div_prefix).await.unwrap() {
+        PrefixResolution::SingleMatch(targets) => {
+            assert!(targets.is_divergent());
+            let vis: HashSet<CommitId> = targets.into_visible().unwrap().into_iter().collect();
+            assert_eq!(
+                vis,
+                HashSet::from([c_div1.id().clone(), c_div2.id().clone()])
+            );
+        }
+        other => panic!("expected divergent SingleMatch, got {other:?}"),
+    }
+    let a_change_prefix = HexPrefix::try_from_hex(&c_a.change_id().hex()[..8]).unwrap();
+    match srv_cid_idx.resolve_prefix(&a_change_prefix).await.unwrap() {
+        PrefixResolution::SingleMatch(targets) => {
+            assert_eq!(targets.into_visible(), Some(vec![c_a.id().clone()]));
+        }
+        other => panic!("expected SingleMatch for c_a change_id, got {other:?}"),
+    }
+}
+
+/// Verifies O(k) lazy streaming and generation-based pruning on a 2,000-commit synthetic
+/// chain under a strict 200-commit walk budget.
+#[tokio::test]
+async fn test_scale_2000_commit_chain_lazy_streaming_and_pruning() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("scale-repo", Some("scale-proj"), None)
+        .await
+        .unwrap();
+
+    const CHAIN_LEN: usize = 2_000;
+    let mut chain_ids = Vec::with_capacity(CHAIN_LEN);
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1..=CHAIN_LEN {
+        let cid = make_commit_id_u32(i as u32);
+        let chid = make_change_id_u32(i as u32);
+        meta.put_commit(
+            "scale-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![parent]),
+            i as u64,
+        )
+        .await
+        .unwrap();
+        chain_ids.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+
+    let head = chain_ids[CHAIN_LEN - 1].clone();
+    let head_minus_5 = chain_ids[CHAIN_LEN - 6].clone();
+    let head_minus_10 = chain_ids[CHAIN_LEN - 11].clone();
+
+    let jj_store = make_jj_store(&store, "scale-repo", "scale-proj");
+    let strict_limits = IndexWalkLimits {
+        max_walk_commits: 200,
+        max_total_walk_visits: 200,
+    };
+    let idx = ServerIndex::with_budget_and_project(
+        store,
+        "scale-repo".to_string(),
+        "scale-proj".to_string(),
+        IndexWalkBudget::new(strict_limits),
+    );
+
+    // 1. `Ancestors(head).take(20)` visits <= 50 commits.
+    let budget1 = IndexWalkBudget::new(strict_limits);
+    let taken: Vec<CommitId> = with_index_walk_budget(budget1.clone(), async {
+        let rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        rs.stream().take(20).try_collect().await.unwrap()
+    })
+    .await;
+    assert_eq!(taken.len(), 20);
+    assert_eq!(taken[0], head);
+    assert_eq!(taken[19], chain_ids[CHAIN_LEN - 20]);
+    assert!(
+        budget1.total_visits() <= 50,
+        "Ancestors.take(20) visited {} commits (expected <= 50)",
+        budget1.total_visits()
+    );
+
+    // 2. `DagRange { roots: [head - 5], heads: [head] }` visits <= 15 commits.
+    let budget2 = IndexWalkBudget::new(strict_limits);
+    let dag_ids: Vec<CommitId> = with_index_walk_budget(budget2.clone(), async {
+        let rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::DagRange {
+                    roots: Box::new(ResolvedExpression::Commits(vec![head_minus_5.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                    generation_from_roots: GENERATION_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        collect_revset_ids(rs.as_ref()).await.unwrap()
+    })
+    .await;
+    assert_eq!(dag_ids.len(), 6);
+    assert_eq!(dag_ids[0], head);
+    assert_eq!(dag_ids[5], head_minus_5);
+    assert!(
+        budget2.total_visits() <= 15,
+        "DagRange(head-5..head) visited {} commits (expected <= 15)",
+        budget2.total_visits()
+    );
+
+    // 3. `Range { roots: [head - 10], heads: [head] }` visits <= 25 commits.
+    let budget3 = IndexWalkBudget::new(strict_limits);
+    let range_ids: Vec<CommitId> = with_index_walk_budget(budget3.clone(), async {
+        let rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::Range {
+                    roots: Box::new(ResolvedExpression::Commits(vec![head_minus_10.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        collect_revset_ids(rs.as_ref()).await.unwrap()
+    })
+    .await;
+    assert_eq!(range_ids.len(), 10);
+    assert_eq!(range_ids[0], head);
+    assert_eq!(range_ids[9], chain_ids[CHAIN_LEN - 10]);
+    assert!(
+        budget3.total_visits() <= 25,
+        "Range(head-10..head) visited {} commits (expected <= 25)",
+        budget3.total_visits()
+    );
+
+    // 4. Unbounded `::head` consuming all 2,000 commits returns `IndexWalkBudgetExceeded`.
+    let budget4 = IndexWalkBudget::new(strict_limits);
+    let err = with_index_walk_budget(budget4, async {
+        let rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        collect_revset_ids(rs.as_ref()).await.unwrap_err()
+    })
+    .await;
+    match err {
+        RevsetEvaluationError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 200);
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+}
+
+fn assert_is_corruption_err(err: &RevsetEvaluationError, label: &str) {
+    match err {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Corruption(_))
+                ),
+                "{label}: expected StoreError::Corruption, got {source:?}"
+            );
+        }
+        other => panic!("{label}: expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+}
+
+/// Verifies reverse-topological ordering and exact set results when commits have legacy
+/// `generation == 0`, unknown `generation == u64::MAX`, mixed legacy + monotonic generations,
+/// or non-monotonic parent edges encountered mid-walk.
+#[tokio::test]
+async fn test_legacy_zero_unknown_and_inverted_generations_preserve_reverse_topo_order() {
+    struct GenCase {
+        label: &'static str,
+        gens: [u64; 5],
+        anc_m_fails_post_yield: bool,
+        range_bm_fails_post_yield: bool,
+    }
+    let cases = [
+        GenCase {
+            label: "all_zero",
+            gens: [0u64, 0, 0, 0, 0],
+            anc_m_fails_post_yield: false,
+            range_bm_fails_post_yield: false,
+        },
+        GenCase {
+            label: "all_u64_max",
+            gens: [u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            anc_m_fails_post_yield: false,
+            range_bm_fails_post_yield: false,
+        },
+        // 1-hop legacy `D(0)` from `M(3)`: detected before first yield -> Kahn fallback succeeds.
+        GenCase {
+            label: "mixed_legacy_1hop",
+            gens: [0, 0, 1, 0, 3],
+            anc_m_fails_post_yield: false,
+            range_bm_fails_post_yield: false,
+        },
+        // Deep legacy `B(0)` 2 hops below `M(3)`: `b..m` detects `B(0)` in Init and succeeds,
+        // while `::m` discovers `B(0)` after yielding `Ordered(M)` and fails closed.
+        GenCase {
+            label: "mixed_legacy_and_monotonic",
+            gens: [0, 0, 1, 2, 3],
+            anc_m_fails_post_yield: true,
+            range_bm_fails_post_yield: false,
+        },
+        // Non-monotonic edge mid-walk: D(20) -> B(30), while endpoints satisfy A(1) < M(50).
+        // `::m` and `b..m` discover the inversion after yielding `Ordered(M)` and fail closed;
+        // `heads`, `HeadsRange`, `DagRange`, and `Union` fall back transparently.
+        GenCase {
+            label: "mid_walk_inverted_edge",
+            gens: [1, 30, 2, 20, 50],
+            anc_m_fails_post_yield: true,
+            range_bm_fails_post_yield: true,
+        },
+    ];
+
+    for GenCase {
+        label,
+        gens,
+        anc_m_fails_post_yield,
+        range_bm_fails_post_yield,
+    } in cases
+    {
+        let meta = Arc::new(CountingMetadataStore::new());
+        let store = Arc::new(CompositeStore::with_config(
+            meta.clone(),
+            Arc::new(MemoryBlobStore::new()),
+            CompositeStoreConfig {
+                inline_blob_threshold: 0,
+                validate_dependencies: false,
+                ..Default::default()
+            },
+        ));
+        store
+            .register_repo_in_project("legacy-repo", Some("legacy-proj"), None)
+            .await
+            .unwrap();
+
+        let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        // Deliberately pick commit IDs where parent bytes sort HIGHER than child bytes so
+        // naive sorting by `(gen, commit_id)` would emit parents before children!
+        let a_b = make_commit_id_u32(500);
+        let b_b = make_commit_id_u32(400);
+        let c_b = make_commit_id_u32(300);
+        let d_b = make_commit_id_u32(200);
+        let m_b = make_commit_id_u32(100);
+
+        // DAG: M -> [D, C], D -> [B], B -> [A], C -> [A], A -> [root]
+        for (cid, ch_n, parents, g) in [
+            (&a_b, 1u32, vec![root_b.clone()], gens[0]),
+            (&b_b, 2, vec![a_b.clone()], gens[1]),
+            (&c_b, 3, vec![a_b.clone()], gens[2]),
+            (&d_b, 4, vec![b_b.clone()], gens[3]),
+            (&m_b, 5, vec![d_b.clone(), c_b.clone()], gens[4]),
+        ] {
+            let stored_gen = if i64::try_from(g).is_ok() {
+                g
+            } else {
+                meta.set_generation_override(cid.clone(), g);
+                0
+            };
+            meta.put_commit(
+                "legacy-proj",
+                cid,
+                &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+                stored_gen,
+            )
+            .await
+            .unwrap();
+        }
+
+        let root = CommitId::from_bytes(&root_b);
+        let a = CommitId::from_bytes(&a_b);
+        let b = CommitId::from_bytes(&b_b);
+        let c = CommitId::from_bytes(&c_b);
+        let d = CommitId::from_bytes(&d_b);
+        let m = CommitId::from_bytes(&m_b);
+
+        // Ground-truth parent edges for reverse-topological verification independent of stored
+        // generation numbers.
+        let true_parents: HashMap<CommitId, Vec<CommitId>> = HashMap::from([
+            (root.clone(), vec![]),
+            (a.clone(), vec![root.clone()]),
+            (b.clone(), vec![a.clone()]),
+            (c.clone(), vec![a.clone()]),
+            (d.clone(), vec![b.clone()]),
+            (m.clone(), vec![d.clone(), c.clone()]),
+        ]);
+        let assert_reverse_topo = |order: &[CommitId], sublabel: &str| {
+            let pos: HashMap<CommitId, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.clone(), i))
+                .collect();
+            assert_eq!(pos.len(), order.len(), "{sublabel}: duplicate commits");
+            for (child, parents) in &true_parents {
+                if let Some(&child_pos) = pos.get(child) {
+                    for p in parents {
+                        if let Some(&parent_pos) = pos.get(p) {
+                            assert!(
+                                child_pos < parent_pos,
+                                "{sublabel}: parent {} at {parent_pos} before child {} at {child_pos}",
+                                p.hex(),
+                                child.hex()
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        let jj_store = make_jj_store(&store, "legacy-repo", "legacy-proj");
+        let idx = ServerIndex::with_project_id(
+            store,
+            "legacy-repo".to_string(),
+            "legacy-proj".to_string(),
+        );
+
+        // `is_ancestor`, `heads`, and `HeadsRange` work across all cases including inverted edges.
+        assert!(idx.is_ancestor(&a, &m).await.unwrap(), "{label}: a anc m");
+        assert!(!idx.is_ancestor(&m, &a).await.unwrap(), "{label}: !m anc a");
+        assert_eq!(
+            idx.heads(&mut [&a, &b, &d, &m].into_iter()).await.unwrap(),
+            vec![m.clone()],
+            "{label}: heads([a, b, d, m])"
+        );
+        assert_eq!(
+            idx.heads(&mut [&b, &d].into_iter()).await.unwrap(),
+            vec![d.clone()],
+            "{label}: heads([b, d])"
+        );
+        let heads_range_ids = collect_revset_ids(
+            idx.evaluate_revset(
+                &ResolvedExpression::HeadsRange {
+                    roots: Box::new(ResolvedExpression::Commits(vec![a.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    parents_range: PARENTS_RANGE_FULL,
+                    filter: None,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(heads_range_ids, vec![m.clone()], "{label}: HeadsRange a..m");
+
+        // 1. `::m`
+        let anc_rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        if anc_m_fails_post_yield {
+            let err = collect_revset_ids(anc_rs.as_ref()).await.unwrap_err();
+            assert_is_corruption_err(&err, &format!("{label} ::m"));
+        } else {
+            let anc = collect_revset_ids(anc_rs.as_ref()).await.unwrap();
+            assert_eq!(
+                anc.iter().cloned().collect::<HashSet<_>>(),
+                HashSet::from([
+                    m.clone(),
+                    d.clone(),
+                    c.clone(),
+                    b.clone(),
+                    a.clone(),
+                    root.clone()
+                ]),
+                "{label}: ::m set"
+            );
+            assert_reverse_topo(&anc, &format!("{label} ::m"));
+
+            let contains = anc_rs.containing_fn();
+            assert!(contains(&m).await.unwrap(), "{label}: contains m");
+            assert!(contains(&a).await.unwrap(), "{label}: contains a");
+            assert!(contains(&root).await.unwrap(), "{label}: contains root");
+        }
+
+        // 2. `b..m` -> {m, d, c} (or fail closed if inversion discovered after Ordered yield)
+        let rng_rs = idx
+            .evaluate_revset(
+                &ResolvedExpression::Range {
+                    roots: Box::new(ResolvedExpression::Commits(vec![b.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap();
+        if range_bm_fails_post_yield {
+            let err = collect_revset_ids(rng_rs.as_ref()).await.unwrap_err();
+            assert_is_corruption_err(&err, &format!("{label} b..m"));
+        } else {
+            let rng = collect_revset_ids(rng_rs.as_ref()).await.unwrap();
+            assert_eq!(
+                rng.iter().cloned().collect::<HashSet<_>>(),
+                HashSet::from([m.clone(), d.clone(), c.clone()]),
+                "{label}: b..m set"
+            );
+            assert_reverse_topo(&rng, &format!("{label} b..m"));
+
+            let graph_nodes: Vec<GraphNode<CommitId>> =
+                rng_rs.stream_graph().try_collect().await.unwrap();
+            assert_eq!(graph_nodes.len(), 3, "{label}: b..m graph nodes");
+            let graph_order: Vec<CommitId> = graph_nodes.iter().map(|(id, _)| id.clone()).collect();
+            assert_reverse_topo(&graph_order, &format!("{label} graph"));
+        }
+
+        // 3. `a::m` (full), `a::m` (1..2 = children of a = {b, c}), `a::m` (2..3 = {d, m})
+        let dag_full = collect_revset_ids(
+            idx.evaluate_revset(
+                &ResolvedExpression::DagRange {
+                    roots: Box::new(ResolvedExpression::Commits(vec![a.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    generation_from_roots: GENERATION_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dag_full.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([m.clone(), d.clone(), c.clone(), b.clone(), a.clone()]),
+            "{label}: a::m set"
+        );
+        assert_reverse_topo(&dag_full, &format!("{label} a::m"));
+
+        let dag_children = collect_revset_ids(
+            idx.evaluate_revset(
+                &ResolvedExpression::DagRange {
+                    roots: Box::new(ResolvedExpression::Commits(vec![a.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    generation_from_roots: 1..2,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dag_children.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([b.clone(), c.clone()]),
+            "{label}: a+ set"
+        );
+
+        let dag_dist2 = collect_revset_ids(
+            idx.evaluate_revset(
+                &ResolvedExpression::DagRange {
+                    roots: Box::new(ResolvedExpression::Commits(vec![a.clone()])),
+                    heads: Box::new(ResolvedExpression::Commits(vec![m.clone()])),
+                    generation_from_roots: 2..3,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dag_dist2.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([d.clone(), m.clone()]),
+            "{label}: a++ set"
+        );
+        assert_reverse_topo(&dag_dist2, &format!("{label} a++"));
+
+        // 4. `Union`
+        let union_ids = collect_revset_ids(
+            idx.evaluate_revset(
+                &ResolvedExpression::Union(
+                    Box::new(ResolvedExpression::Commits(vec![a.clone(), d.clone()])),
+                    Box::new(ResolvedExpression::Commits(vec![c.clone(), m.clone()])),
+                ),
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            union_ids.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([m.clone(), d.clone(), c.clone(), a.clone()]),
+            "{label}: union set"
+        );
+        assert_reverse_topo(&union_ids, &format!("{label} union"));
+    }
+}
+
+#[tokio::test]
+async fn test_heads_and_heads_range_handle_mid_walk_zero_and_inverted_edges() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("heads-repo", Some("heads-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    // Chain 1: C(5) -> L(0) -> Y(2) -> A(2) -> root(0)
+    let a_b = make_commit_id_u32(1);
+    let y_b = make_commit_id_u32(2);
+    let l_b = make_commit_id_u32(3);
+    let c_b = make_commit_id_u32(4);
+    for (cid, ch_n, parents, g) in [
+        (&a_b, 1u32, vec![root_b.clone()], 2u64),
+        (&y_b, 2, vec![a_b.clone()], 2),
+        (&l_b, 3, vec![y_b.clone()], 0),
+        (&c_b, 4, vec![l_b.clone()], 5),
+    ] {
+        meta.put_commit(
+            "heads-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Chain 2: M(50) -> D(20) -> B(30) -> X(1) -> root(0)
+    let x_b = make_commit_id_u32(10);
+    let b_b = make_commit_id_u32(11);
+    let d_b = make_commit_id_u32(12);
+    let m_b = make_commit_id_u32(13);
+    for (cid, ch_n, parents, g) in [
+        (&x_b, 10u32, vec![root_b.clone()], 1u64),
+        (&b_b, 11, vec![x_b.clone()], 30),
+        (&d_b, 12, vec![b_b.clone()], 20),
+        (&m_b, 13, vec![d_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "heads-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let a = CommitId::from_bytes(&a_b);
+    let c = CommitId::from_bytes(&c_b);
+    let x = CommitId::from_bytes(&x_b);
+    let b = CommitId::from_bytes(&b_b);
+    let d = CommitId::from_bytes(&d_b);
+    let m = CommitId::from_bytes(&m_b);
+
+    let jj_store = make_jj_store(&store, "heads-repo", "heads-proj");
+    let idx =
+        ServerIndex::with_project_id(store, "heads-repo".to_string(), "heads-proj".to_string());
+
+    // Mid-walk `generation == 0` must not prune `Y(2)` at stale `min_gen = 2`.
+    assert_eq!(
+        idx.heads(&mut [&c, &a].into_iter()).await.unwrap(),
+        vec![c.clone()]
+    );
+
+    // Non-monotonic `D(20) -> B(30)` must drop `B` when computing `heads([B, D])` and `heads([M, B, D])`.
+    assert_eq!(
+        idx.heads(&mut [&b, &d].into_iter()).await.unwrap(),
+        vec![d.clone()]
+    );
+    assert_eq!(
+        idx.heads(&mut [&m, &b, &d].into_iter()).await.unwrap(),
+        vec![m.clone()]
+    );
+
+    // `ResolvedExpression::Heads` over both graphs.
+    let rs_heads_legacy = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Heads(Box::new(ResolvedExpression::Commits(vec![
+                a.clone(),
+                c.clone(),
+            ]))),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rs_heads_legacy, vec![c.clone()]);
+
+    let rs_heads_inv = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Heads(Box::new(ResolvedExpression::Commits(vec![
+                b.clone(),
+                d.clone(),
+            ]))),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rs_heads_inv, vec![d.clone()]);
+
+    // Unfiltered `ResolvedExpression::HeadsRange` over `X..[B, D]` must return `[D]`
+    // (dropping `B` via unpruned closure).
+    let rs_heads_range = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![x.clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![b.clone(), d.clone()])),
+                parents_range: PARENTS_RANGE_FULL,
+                filter: None,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rs_heads_range, vec![d.clone()]);
+
+    // Filtered `HeadsRange` fails cleanly until predicate filters are implemented.
+    let rs_heads_range_filtered_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![x])),
+                heads: Box::new(ResolvedExpression::Commits(vec![m])),
+                parents_range: PARENTS_RANGE_FULL,
+                filter: Some(ResolvedPredicateExpression::Set(Box::new(
+                    ResolvedExpression::Commits(vec![b, d]),
+                ))),
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rs_heads_range_filtered_err
+            .to_string()
+            .contains("revset predicate filters are not yet implemented in ServerIndex")
+    );
+}
+
+/// Regression test for:
+/// 1. `Range { roots: [R(1)], heads: [H(3)] }` over `root(0) <- H(3) <- L(0) <- R(1)` returning `[]`.
+/// 2. Already-seen inverted parent `M(50) -> [D(20), B(30)]`, `D(20) -> B(30)` failing closed
+///    instead of silently emitting parent `B` before child `D`.
+/// 3. Mid-walk finite corruption after ordered emission failing closed in `Intersection`,
+///    `Difference`, and `containing_fn` instead of returning false negatives.
+#[tokio::test]
+async fn test_range_root_first_hop_already_seen_inversion_and_post_yield_fail_closed() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("rng-repo", Some("rng-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // Graph 1: root(0) <- H(3) <- L(0) <- R(1)
+    let h_b = make_commit_id_u32(1);
+    let l_b = make_commit_id_u32(2);
+    let r_b = make_commit_id_u32(3);
+    for (cid, ch_n, parents, g) in [
+        (&h_b, 1u32, vec![root_b.clone()], 3u64),
+        (&l_b, 2, vec![h_b.clone()], 0),
+        (&r_b, 3, vec![l_b.clone()], 1),
+    ] {
+        meta.put_commit(
+            "rng-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Graph 2: M(50) -> [D(20), B(30)], D(20) -> B(30), B(30) -> A(1) -> root(0)
+    let a_b = make_commit_id_u32(20);
+    let b_b = make_commit_id_u32(21);
+    let d_b = make_commit_id_u32(22);
+    let m_b = make_commit_id_u32(23);
+    for (cid, ch_n, parents, g) in [
+        (&a_b, 20u32, vec![root_b.clone()], 1u64),
+        (&b_b, 21, vec![a_b.clone()], 30),
+        (&d_b, 22, vec![b_b.clone()], 20),
+        (&m_b, 23, vec![d_b.clone(), b_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "rng-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Graph 3: M2(50) -> D2(19) -> B2(30) -> A2(1) -> root(0)
+    // Used to verify `Intersection`, `Difference`, and `containing_fn` fail closed instead of
+    // returning false negatives for `B2(30)`.
+    let a2_b = make_commit_id_u32(30);
+    let b2_b = make_commit_id_u32(31);
+    let d2_b = make_commit_id_u32(32);
+    let m2_b = make_commit_id_u32(33);
+    for (cid, ch_n, parents, g) in [
+        (&a2_b, 30u32, vec![root_b.clone()], 1u64),
+        (&b2_b, 31, vec![a2_b.clone()], 30),
+        (&d2_b, 32, vec![b2_b.clone()], 19),
+        (&m2_b, 33, vec![d2_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "rng-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let h = CommitId::from_bytes(&h_b);
+    let r = CommitId::from_bytes(&r_b);
+    let m = CommitId::from_bytes(&m_b);
+    let b2 = CommitId::from_bytes(&b2_b);
+    let m2 = CommitId::from_bytes(&m2_b);
+
+    let jj_store = make_jj_store(&store, "rng-repo", "rng-proj");
+    let idx = ServerIndex::with_project_id(store, "rng-repo".to_string(), "rng-proj".to_string());
+
+    // 1. `Range { roots: [R(1)], heads: [H(3)] }` must detect `R(1) -> L(0)` before yielding `H`.
+    let range_res = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Range {
+                roots: Box::new(ResolvedExpression::Commits(vec![r.clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![h.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        range_res.is_empty(),
+        "expected empty Range R..H when H is ancestor of R via L(0), got {range_res:?}"
+    );
+
+    // Same for `HeadsRange { roots: [R(1)], heads: [H(3)] }`.
+    let hr_res = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![r])),
+                heads: Box::new(ResolvedExpression::Commits(vec![h])),
+                parents_range: PARENTS_RANGE_FULL,
+                filter: None,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        hr_res.is_empty(),
+        "expected empty HeadsRange R..H, got {hr_res:?}"
+    );
+
+    // 2. Already-seen inverted parent `M(50) -> [D(20), B(30)]`, `D(20) -> B(30)` MUST fail
+    //    closed with `StoreError::Corruption` when `D` visits already-seen parent `B`.
+    let anc_m_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![m])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_is_corruption_err(&anc_m_err, "already-seen inverted parent ::M");
+
+    // 3. Post-yield corruption on `M2(50) -> D2(19) -> B2(30)` fails closed in
+    //    `Intersection`, `Difference`, and `containing_fn` (never returns false negative).
+    let anc_m2_expr = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![m2.clone()])),
+        generation: GENERATION_RANGE_FULL,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let inter_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Intersection(
+                Box::new(ResolvedExpression::Commits(vec![b2.clone()])),
+                Box::new(anc_m2_expr.clone()),
+            ),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_is_corruption_err(&inter_err, "Intersection(B2, ::M2)");
+
+    let diff_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Difference(
+                Box::new(ResolvedExpression::Commits(vec![b2.clone()])),
+                Box::new(anc_m2_expr.clone()),
+            ),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_is_corruption_err(&diff_err, "Difference(B2, ::M2)");
+
+    let anc_m2_rs = idx.evaluate_revset(&anc_m2_expr, &jj_store).unwrap();
+    let contains = anc_m2_rs.containing_fn();
+    let contains_err = contains(&b2).await.unwrap_err();
+    assert_is_corruption_err(&contains_err, "containing_fn(::M2)(B2)");
+}
+
+/// Regression test for `order_commit_ids`: `Commits([d, b])` and `stream_graph` on
+/// `Commits([M, B, D])` with `D(20) -> B(30)` must route through Kahn reverse-topological
+/// sorting (`Unordered`) so `D` precedes `B` and `stream_graph` emits `GraphEdge::direct(B)`.
+#[tokio::test]
+async fn test_commits_and_stream_graph_preserve_reverse_topo_on_inverted_generations() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("ord-repo", Some("ord-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let a_b = make_commit_id_u32(400);
+    let b_b = make_commit_id_u32(300);
+    let d_b = make_commit_id_u32(200);
+    let m_b = make_commit_id_u32(100);
+    // M(50) -> D(20) -> B(30) -> A(1) -> root(0)
+    for (cid, ch_n, parents, g) in [
+        (&a_b, 1u32, vec![root_b.clone()], 1u64),
+        (&b_b, 2, vec![a_b.clone()], 30),
+        (&d_b, 3, vec![b_b.clone()], 20),
+        (&m_b, 4, vec![d_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "ord-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+    let d = CommitId::from_bytes(&d_b);
+    let m = CommitId::from_bytes(&m_b);
+
+    let jj_store = make_jj_store(&store, "ord-repo", "ord-proj");
+    let idx = ServerIndex::with_project_id(store, "ord-repo".to_string(), "ord-proj".to_string());
+
+    let db_ids = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Commits(vec![d.clone(), b.clone()]),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(db_ids, vec![d.clone(), b.clone()]);
+
+    let graph_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![m.clone(), b.clone(), d.clone()]),
+            &jj_store,
+        )
+        .unwrap();
+    let graph_nodes: Vec<GraphNode<CommitId>> =
+        graph_rs.stream_graph().try_collect().await.unwrap();
+    let order: Vec<CommitId> = graph_nodes.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(order, vec![m.clone(), d.clone(), b.clone()]);
+    assert_eq!(graph_nodes[0].1, vec![GraphEdge::direct(d.clone())]);
+    assert_eq!(graph_nodes[1].1, vec![GraphEdge::direct(b.clone())]);
+    assert_eq!(graph_nodes[2].1, vec![GraphEdge::missing(a)]);
+}
+
+/// Regression test for sticky error handling in `ContainingHandle::contains` (second call
+/// after budget exhaustion must keep returning `Err`, never `Ok(false)`) and chunked
+/// head-fetch budget enforcement in `ServerChangeIdIndex::build_index`.
+#[tokio::test]
+async fn test_containing_fn_sticky_error_and_change_id_head_fetch_budget() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("sticky-repo", Some("sticky-proj"), None)
+        .await
+        .unwrap();
+
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut chain = Vec::new();
+    for i in 1..=30u32 {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "sticky-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![parent]),
+                u64::from(i),
+            )
+            .await
+            .unwrap();
+        chain.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        parent = cid;
+    }
+
+    let head = chain.last().unwrap().0.clone();
+    let oldest = chain[0].0.clone();
+    let second_oldest = chain[1].0.clone();
+    let jj_store = make_jj_store(&store, "sticky-repo", "sticky-proj");
+    let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 5,
+        max_total_walk_visits: 5,
+    });
+    let idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        "sticky-repo".to_string(),
+        "sticky-proj".to_string(),
+        tight_budget,
+    );
+
+    let rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![head])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let contains = rs.containing_fn();
+
+    // First call hits budget limit -> Err(IndexWalkBudgetExceeded).
+    let err1 = contains(&oldest).await.unwrap_err();
+    match err1 {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                source.downcast_ref::<IndexWalkBudgetExceeded>().is_some(),
+                "expected IndexWalkBudgetExceeded on first call, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+
+    // Second call must STILL return Err (never silently return Ok(false)).
+    let err2 = contains(&second_oldest).await.unwrap_err();
+    match err2 {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                source.downcast_ref::<IndexWalkBudgetExceeded>().is_some(),
+                "expected sticky IndexWalkBudgetExceeded on second call, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other on second call, got {other:?}"),
+    }
+
+    // `ServerChangeIdIndex::build_index` must charge `IndexWalkBudget` across 64-head chunks
+    // BEFORE fetching all heads.
+    let mut many_heads = Vec::with_capacity(200);
+    for i in 100..300u32 {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "sticky-proj",
+                &cid,
+                &synthetic_proto_commit(
+                    &cid,
+                    &chid,
+                    vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                ),
+                1,
+            )
+            .await
+            .unwrap();
+        many_heads.push(CommitId::from_bytes(&cid));
+    }
+    let head_budget_idx = ServerIndex::with_budget_and_project(
+        store,
+        "sticky-repo".to_string(),
+        "sticky-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 50,
+            max_total_walk_visits: 50,
+        }),
+    );
+    counting_meta.reset_commit_reads();
+    let cid_idx = head_budget_idx
+        .change_id_index(&mut many_heads.iter())
+        .unwrap();
+    let err = cid_idx
+        .resolve_prefix(&HexPrefix::from_id(&chain[0].1))
+        .await
+        .unwrap_err();
+    match err {
+        IndexError::Other(source) => {
+            assert!(
+                source.downcast_ref::<IndexWalkBudgetExceeded>().is_some(),
+                "expected IndexWalkBudgetExceeded from change_id head fetch, got {source:?}"
+            );
+        }
+        other => panic!("expected IndexError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "head chunk exceeding budget must fail BEFORE querying MetadataStore"
+    );
+}
+
+/// Regression test for `DagRange` (`B::D`, `B+`), `MergePoint`, and `Roots` over
+/// non-monotonic graphs where `gen(D) <= gen(B)` (`root(0) <- B(5) <- L(0) <- D(1)`,
+/// `B(5) <- D(1)`, and `B(5) <- D(5)`). Must preserve `StreamEvent::Unordered` and check
+/// 1-hop parent monotonicity before pruning at `min_root_gen`, never dropping `D`.
+#[tokio::test]
+async fn test_dag_range_children_and_merge_point_preserve_unordered_and_check_first_hop() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("dag-inv-repo", Some("dag-inv-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // Graph 1: root(0) <- B1(5) <- L1(0) <- D1(1), plus side branch root(0) <- C1(2) <- D1(1)
+    let b1_b = make_commit_id_u32(101);
+    let c1_b = make_commit_id_u32(102);
+    let l1_b = make_commit_id_u32(103);
+    let d1_b = make_commit_id_u32(104);
+    for (cid, ch_n, parents, g) in [
+        (&b1_b, 101u32, vec![root_b.clone()], 5u64),
+        (&c1_b, 102, vec![root_b.clone()], 2),
+        (&l1_b, 103, vec![b1_b.clone()], 0),
+        (&d1_b, 104, vec![l1_b.clone(), c1_b.clone()], 1),
+    ] {
+        meta.put_commit(
+            "dag-inv-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Graph 2: root(0) <- B2(5) <- D2(1)
+    let b2_b = make_commit_id_u32(201);
+    let d2_b = make_commit_id_u32(202);
+    for (cid, ch_n, parents, g) in [
+        (&b2_b, 201u32, vec![root_b.clone()], 5u64),
+        (&d2_b, 202, vec![b2_b.clone()], 1),
+    ] {
+        meta.put_commit(
+            "dag-inv-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Graph 3: root(0) <- B3(5) <- D3(5)
+    let b3_b = make_commit_id_u32(301);
+    let d3_b = make_commit_id_u32(302);
+    for (cid, ch_n, parents, g) in [
+        (&b3_b, 301u32, vec![root_b.clone()], 5u64),
+        (&d3_b, 302, vec![b3_b.clone()], 5),
+    ] {
+        meta.put_commit(
+            "dag-inv-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let b1 = CommitId::from_bytes(&b1_b);
+    let c1 = CommitId::from_bytes(&c1_b);
+    let l1 = CommitId::from_bytes(&l1_b);
+    let d1 = CommitId::from_bytes(&d1_b);
+    let b2 = CommitId::from_bytes(&b2_b);
+    let d2 = CommitId::from_bytes(&d2_b);
+    let b3 = CommitId::from_bytes(&b3_b);
+    let d3 = CommitId::from_bytes(&d3_b);
+
+    let jj_store = make_jj_store(&store, "dag-inv-repo", "dag-inv-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "dag-inv-repo".to_string(),
+        "dag-inv-proj".to_string(),
+    );
+
+    let eval_ids = |expr: ResolvedExpression| {
+        let idx = idx.clone();
+        let jj_store = Arc::clone(&jj_store);
+        async move {
+            collect_revset_ids(idx.evaluate_revset(&expr, &jj_store).unwrap().as_ref())
+                .await
+                .unwrap()
+        }
+    };
+
+    // Graph 1: B1(5) <- L1(0) <- D1(1)
+    assert_eq!(
+        eval_ids(ResolvedExpression::DagRange {
+            roots: Box::new(ResolvedExpression::Commits(vec![b1.clone()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![d1.clone()])),
+            generation_from_roots: GENERATION_RANGE_FULL,
+        })
+        .await,
+        vec![d1.clone(), l1.clone(), b1.clone()]
+    );
+    assert_eq!(
+        eval_ids(ResolvedExpression::DagRange {
+            roots: Box::new(ResolvedExpression::Commits(vec![b1.clone()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![d1.clone()])),
+            generation_from_roots: 1..2,
+        })
+        .await,
+        vec![l1.clone()]
+    );
+    assert_eq!(
+        eval_ids(ResolvedExpression::MergePoint {
+            roots: Box::new(ResolvedExpression::Commits(vec![b1.clone(), d1.clone()])),
+            visible_heads: Box::new(ResolvedExpression::Commits(vec![d1.clone()])),
+        })
+        .await,
+        vec![d1.clone()]
+    );
+    // Ordered roots `[B1, C1]` with unordered visible head `[D1]` -> MergePoint is `[D1]`.
+    assert_eq!(
+        eval_ids(ResolvedExpression::MergePoint {
+            roots: Box::new(ResolvedExpression::Commits(vec![b1.clone(), c1])),
+            visible_heads: Box::new(ResolvedExpression::Commits(vec![d1.clone()])),
+        })
+        .await,
+        vec![d1.clone()]
+    );
+    assert_eq!(
+        eval_ids(ResolvedExpression::Roots(Box::new(
+            ResolvedExpression::Commits(vec![b1.clone(), d1.clone()]),
+        )))
+        .await,
+        vec![b1]
+    );
+
+    // Graph 2: B2(5) <- D2(1) and Graph 3: B3(5) <- D3(5)
+    for (label, b, d) in [("B(5)<-D(1)", b2, d2), ("B(5)<-D(5)", b3, d3)] {
+        assert_eq!(
+            eval_ids(ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![b.clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![d.clone()])),
+                generation_from_roots: GENERATION_RANGE_FULL,
+            })
+            .await,
+            vec![d.clone(), b.clone()],
+            "{label}: B::D"
+        );
+        assert_eq!(
+            eval_ids(ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![b.clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![d.clone()])),
+                generation_from_roots: 1..2,
+            })
+            .await,
+            vec![d.clone()],
+            "{label}: B+"
+        );
+        assert_eq!(
+            eval_ids(ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Commits(vec![b.clone(), d.clone()])),
+                visible_heads: Box::new(ResolvedExpression::Commits(vec![d.clone()])),
+            })
+            .await,
+            vec![d.clone()],
+            "{label}: MergePoint(B, D)"
+        );
+        assert_eq!(
+            eval_ids(ResolvedExpression::Roots(Box::new(
+                ResolvedExpression::Commits(vec![b.clone(), d]),
+            )))
+            .await,
+            vec![b],
+            "{label}: Roots(B, D)"
+        );
+    }
+}
+
+/// Regression test for `eval_ancestors_or_range_stream` and `eval_heads_range_stream`:
+/// 1. `Ancestors { heads: Commits([A, B]), generation: 0..1 }` on `B(5) <- A(4)` must return
+///    `[A, B]` (never `[B, A]`).
+/// 2. `Ancestors { heads: Commits([M, B]), parents_range: 0..1 }` on `M(4) -> [P0(2), B(5)]`
+///    must return `[M, B, P0, root]` and `stream_graph()` must emit `GraphEdge::direct(B)`.
+#[tokio::test]
+async fn test_ancestors_gen0_1_and_first_ancestors_preserve_dag_order_and_graph_edges() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("anc-ord-repo", Some("anc-ord-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+
+    // Graph 1: root(0) <- B(5) <- A(4) (parent bytes > child bytes to catch naive sorting)
+    let b_b = make_commit_id_u32(500);
+    let a_b = make_commit_id_u32(100);
+    for (cid, ch_n, parents, g) in [
+        (&b_b, 1u32, vec![root_b.clone()], 5u64),
+        (&a_b, 2, vec![b_b.clone()], 4),
+    ] {
+        meta.put_commit(
+            "anc-ord-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Graph 2: M(4) -> [P0(2), B2(5)], P0(2) -> root(0), B2(5) -> root(0)
+    let b2_b = make_commit_id_u32(600);
+    let p0_b = make_commit_id_u32(400);
+    let m_b = make_commit_id_u32(200);
+    for (cid, ch_n, parents, g) in [
+        (&b2_b, 10u32, vec![root_b.clone()], 5u64),
+        (&p0_b, 11, vec![root_b.clone()], 2),
+        (&m_b, 12, vec![p0_b.clone(), b2_b.clone()], 4),
+    ] {
+        meta.put_commit(
+            "anc-ord-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+    let b2 = CommitId::from_bytes(&b2_b);
+    let p0 = CommitId::from_bytes(&p0_b);
+    let m = CommitId::from_bytes(&m_b);
+
+    let jj_store = make_jj_store(&store, "anc-ord-repo", "anc-ord-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "anc-ord-repo".to_string(),
+        "anc-ord-proj".to_string(),
+    );
+
+    // 1. `Ancestors { heads: Commits([A, B]), generation: 0..1 }` -> `[A, B]`
+    let gen01 = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![a.clone(), b.clone()])),
+                generation: 0..1,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gen01, vec![a.clone(), b.clone()]);
+
+    // `HeadsRange` over the same inverted pair must return `[A]`.
+    let hr_ab = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![a.clone(), b])),
+                parents_range: PARENTS_RANGE_FULL,
+                filter: None,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hr_ab, vec![a]);
+
+    // 2. `Ancestors { heads: Commits([M, B2]), parents_range: 0..1 }` -> `[M, B2, P0, root]`
+    //    with `stream_graph()` emitting `GraphEdge::direct(B2)` on `M`.
+    let first_anc_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![m.clone(), b2.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: 0..1,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let first_anc_ids = collect_revset_ids(first_anc_rs.as_ref()).await.unwrap();
+    assert_eq!(
+        first_anc_ids,
+        vec![m.clone(), b2.clone(), p0.clone(), root.clone()]
+    );
+
+    let graph_nodes: Vec<GraphNode<CommitId>> =
+        first_anc_rs.stream_graph().try_collect().await.unwrap();
+    let graph_order: Vec<CommitId> = graph_nodes.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(
+        graph_order,
+        vec![m.clone(), b2.clone(), p0.clone(), root.clone()]
+    );
+    assert_eq!(
+        graph_nodes[0].1,
+        vec![GraphEdge::direct(p0.clone()), GraphEdge::direct(b2.clone())]
+    );
+
+    let hr_first_anc = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![root])),
+                heads: Box::new(ResolvedExpression::Commits(vec![m.clone(), b2])),
+                parents_range: 0..1,
+                filter: None,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hr_first_anc, vec![m]);
+}
+
+/// Regression test asserting 0 `MetadataStore` reads when `Commits(many_ids)` exceeds
+/// `max_walk_commits`, plus budgeted `next_parents` expansion in `ServerChangeIdIndex`.
+#[tokio::test]
+async fn test_commits_and_change_id_parents_enforce_budget_before_store_reads() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("budget-repo", Some("budget-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut many_ids = Vec::with_capacity(100);
+    let mut many_raw = Vec::with_capacity(80);
+    for i in 1..=100u32 {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "budget-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![root_b.clone()]),
+                1,
+            )
+            .await
+            .unwrap();
+        if i <= 80 {
+            many_raw.push(cid.clone());
+        }
+        many_ids.push(CommitId::from_bytes(&cid));
+    }
+
+    // Octopus merge with 80 distinct parents to test `ServerChangeIdIndex` `next_parents` guard.
+    let octopus_b = make_commit_id_u32(999);
+    let octopus_ch = make_change_id_u32(999);
+    counting_meta
+        .put_commit(
+            "budget-proj",
+            &octopus_b,
+            &synthetic_proto_commit(&octopus_b, &octopus_ch, many_raw),
+            2,
+        )
+        .await
+        .unwrap();
+    let octopus = CommitId::from_bytes(&octopus_b);
+
+    let jj_store = make_jj_store(&store, "budget-repo", "budget-proj");
+    let tight_idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        "budget-repo".to_string(),
+        "budget-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 20,
+            max_total_walk_visits: 20,
+        }),
+    );
+
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        tight_idx
+            .evaluate_revset(&ResolvedExpression::Commits(many_ids), &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    match err {
+        RevsetEvaluationError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 20);
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "Commits(many_ids) exceeding max_walk_commits must issue 0 MetadataStore reads"
+    );
+
+    // `ServerChangeIdIndex` expanding an 80-parent head under a 50-commit budget must fetch
+    // only the head (1 store read) and fail BEFORE fetching `next_parents`.
+    let cid_budget_idx = ServerIndex::with_budget_and_project(
+        store,
+        "budget-repo".to_string(),
+        "budget-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 50,
+            max_total_walk_visits: 50,
+        }),
+    );
+    counting_meta.reset_commit_reads();
+    let cid_idx = cid_budget_idx
+        .change_id_index(&mut std::iter::once(&octopus))
+        .unwrap();
+    let cid_err = cid_idx
+        .resolve_prefix(&HexPrefix::from_id(&ChangeId::from_bytes(&octopus_ch)))
+        .await
+        .unwrap_err();
+    match cid_err {
+        IndexError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 50);
+        }
+        other => panic!("expected IndexError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        1,
+        "next_parents exceeding budget must fail BEFORE issuing MetadataStore reads for parents"
+    );
+}
+
+/// Regression test for:
+/// 1. `edges_from_external_commit` single-charge accounting (no double-charge on unwind).
+/// 2. `edges_from_external_commit` immediate cycle detection returning `StoreError::Corruption`.
+/// 3. `ContainingHandle` sticky `StoreError::DeadlineExceeded` replay preserving downcast.
+#[tokio::test]
+async fn test_external_graph_cycle_single_charge_and_containing_sticky_deadline() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("ext-repo", Some("ext-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+
+    // 1. Linear chain: root(0) <- A(1) <- E1(2) <- ... <- E10(11) <- H(12)
+    let mut parent = root_b.clone();
+    let mut chain = Vec::new();
+    for i in 1..=12u32 {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "ext-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![parent]),
+                u64::from(i),
+            )
+            .await
+            .unwrap();
+        chain.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+    let a = chain[0].clone();
+    let h = chain[11].clone();
+
+    let jj_store = make_jj_store(&store, "ext-repo", "ext-proj");
+    let single_charge_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 11,
+        max_total_walk_visits: 15,
+    });
+    let idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        "ext-repo".to_string(),
+        "ext-proj".to_string(),
+        single_charge_budget.clone(),
+    );
+
+    // 10 external commits between H and A plus `root` below A: `order_commit_ids([H, A])`
+    // charges 3 (`H, A, E10`) and `edges_from_external_commit` charges 11 (1 per external
+    // commit, not 20 with double-charging on unwind).
+    let graph_nodes: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![h.clone(), a.clone()]),
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph_nodes,
+        vec![
+            (h.clone(), vec![GraphEdge::indirect(a.clone())]),
+            (a.clone(), vec![GraphEdge::missing(root)]),
+        ]
+    );
+    assert_eq!(single_charge_budget.total_visits(), 14);
+
+    // 2. Cycle among external commits: HC(10) -> E0(8) -> E1(0) -> E2(0) -> E1(0), with A(1)
+    //    in the revset so `Commits([HC, A])` emits `Ordered` and `stream_graph` walks into
+    //    `edges_from_external_commit(E0)`.
+    let e1_b = make_commit_id_u32(501);
+    let e2_b = make_commit_id_u32(502);
+    let e0_b = make_commit_id_u32(503);
+    let hc_b = make_commit_id_u32(504);
+    for (cid, ch_n, parents, g) in [
+        (&e1_b, 501u32, vec![e2_b.clone()], 0u64),
+        (&e2_b, 502, vec![e1_b.clone()], 0),
+        (&e0_b, 503, vec![e1_b.clone()], 8),
+        (&hc_b, 504, vec![e0_b.clone()], 10),
+    ] {
+        counting_meta
+            .put_commit(
+                "ext-proj",
+                cid,
+                &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+                g,
+            )
+            .await
+            .unwrap();
+    }
+    let hc = CommitId::from_bytes(&hc_b);
+    let cycle_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+    });
+    let cycle_idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        "ext-repo".to_string(),
+        "ext-proj".to_string(),
+        cycle_budget.clone(),
+    );
+    let cycle_err = cycle_idx
+        .evaluate_revset(&ResolvedExpression::Commits(vec![hc, a.clone()]), &jj_store)
+        .unwrap()
+        .stream_graph()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_is_corruption_err(&cycle_err, "edges_from_external_commit cycle");
+    assert!(
+        cycle_budget.total_visits() <= 10,
+        "cycle must fast-fail immediately, got {} visits",
+        cycle_budget.total_visits()
+    );
+
+    // 3. `ContainingHandle` sticky `StoreError::DeadlineExceeded` replay.
+    let deadline_idx =
+        ServerIndex::with_project_id(store, "ext-repo".to_string(), "ext-proj".to_string());
+    let rs = deadline_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![h])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let contains = rs.containing_fn();
+
+    counting_meta.set_fail_batch_with_deadline(true);
+    let err1 = contains(&a).await.unwrap_err();
+    match err1 {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded on first call, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+
+    counting_meta.set_fail_batch_with_deadline(false);
+    counting_meta.reset_commit_reads();
+    let err2 = contains(&chain[1]).await.unwrap_err();
+    match err2 {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected sticky StoreError::DeadlineExceeded on replay, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other on replay, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "sticky DeadlineExceeded replay must not re-query MetadataStore"
+    );
+}
+
+/// Regression test verifying `stream_graph` enforces `max_walk_commits` before issuing parent
+/// `MetadataStore` reads for both external and `first_ancestors` internal octopus merges.
+#[tokio::test]
+async fn test_stream_graph_octopus_parents_enforce_budget_before_store_reads() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("graph-budget-repo", Some("graph-budget-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut parent_bytes = Vec::with_capacity(80);
+    for i in 1..=80u32 {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "graph-budget-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![root_b.clone()]),
+                1,
+            )
+            .await
+            .unwrap();
+        parent_bytes.push(cid);
+    }
+    let p1 = CommitId::from_bytes(&parent_bytes[0]);
+
+    let octopus_b = make_commit_id_u32(900);
+    counting_meta
+        .put_commit(
+            "graph-budget-proj",
+            &octopus_b,
+            &synthetic_proto_commit(&octopus_b, &make_change_id_u32(900), parent_bytes),
+            2,
+        )
+        .await
+        .unwrap();
+
+    let head_b = make_commit_id_u32(901);
+    counting_meta
+        .put_commit(
+            "graph-budget-proj",
+            &head_b,
+            &synthetic_proto_commit(&head_b, &make_change_id_u32(901), vec![octopus_b]),
+            3,
+        )
+        .await
+        .unwrap();
+    let head = CommitId::from_bytes(&head_b);
+    let jj_store = make_jj_store(&store, "graph-budget-repo", "graph-budget-proj");
+
+    // 1. External octopus merge (`edges_from_external_commit` parent batch fetch).
+    let ext_idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        "graph-budget-repo".to_string(),
+        "graph-budget-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 20,
+            max_total_walk_visits: 30,
+        }),
+    );
+    counting_meta.reset_commit_reads();
+    let ext_err = ext_idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![head.clone(), p1]),
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    match ext_err {
+        RevsetEvaluationError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 20);
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        2,
+        "external octopus merge parents exceeding max_walk_commits must only read [H, P1] and [O] batches before failing"
+    );
+
+    // 2. Internal octopus merge reached via `first_ancestors` (`new_edges_from_internal_commit`).
+    let first_anc_idx = ServerIndex::with_budget_and_project(
+        store,
+        "graph-budget-repo".to_string(),
+        "graph-budget-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 20,
+            max_total_walk_visits: 30,
+        }),
+    );
+    counting_meta.reset_commit_reads();
+    let first_anc_err = first_anc_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![head])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: 0..1,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    match first_anc_err {
+        RevsetEvaluationError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 20);
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        3,
+        "first_ancestors octopus parents exceeding max_walk_commits must fail before reading P2..P80"
+    );
+}
+
+/// Regression tests for `MonotonicGenRange` detecting parent generation inversions even at leaf
+/// depth (`next_ranges.is_empty()`) and on parent edges excluded by `parents_range`.
+#[tokio::test]
+async fn test_monotonic_gen_range_inversions_at_leaf_depth_and_outside_parents_range() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("genrange-repo", Some("genrange-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // Case 1: root(0) <- A(1) <- B(30) <- P0(20) <- H(50), heads = [H, B], generation = 0..2.
+    // First-hop checks pass (`H(50)->P0(20)` and `B(30)->A(1)`). After emitting `H(50)` and
+    // `B(30)`, `P0(20)` pops at leaf depth (`next_ranges` empty) and MUST check its parent
+    // `B(30)` against `wanted_seen`, failing closed instead of emitting `[H, B, P0, A]`.
+    let a1_b = make_commit_id_u32(101);
+    let b1_b = make_commit_id_u32(102);
+    let p0_1_b = make_commit_id_u32(103);
+    let h1_b = make_commit_id_u32(104);
+    for (cid, ch_n, parents, g) in [
+        (&a1_b, 101u32, vec![root_b.clone()], 1u64),
+        (&b1_b, 102, vec![a1_b.clone()], 30),
+        (&p0_1_b, 103, vec![b1_b.clone()], 20),
+        (&h1_b, 104, vec![p0_1_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "genrange-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let a1 = CommitId::from_bytes(&a1_b);
+    let b1 = CommitId::from_bytes(&b1_b);
+    let p0_1 = CommitId::from_bytes(&p0_1_b);
+    let h1 = CommitId::from_bytes(&h1_b);
+
+    let jj_store = make_jj_store(&store, "genrange-repo", "genrange-proj");
+    let idx = ServerIndex::with_project_id(
+        store.clone(),
+        "genrange-repo".to_string(),
+        "genrange-proj".to_string(),
+    );
+
+    let err_leaf = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![h1.clone(), b1.clone()])),
+                generation: 0..2,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_is_corruption_err(
+        &err_leaf,
+        "MonotonicGenRange leaf-depth parent inversion must fail closed post-yield",
+    );
+
+    // Same graph with `generation: 1..2`: `H` and `B` are skipped at depth 0, so the inversion at
+    // `P0` is discovered before any item is yielded and routes cleanly to Kahn fallback `[P0, A]`.
+    let fallback_leaf = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![h1, b1])),
+                generation: 1..2,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback_leaf, vec![p0_1, a1]);
+
+    // Case 2: generation = 0..3, parents_range = 0..1 on:
+    //   A(1) -> [root(0)], Q0(10) -> [A(1)], B(30) -> [A(1)],
+    //   P0(20) -> [Q0(10), B(30)], H(50) -> [P0(20), B(30)], heads = [H, B].
+    // `P0`'s inverted parent `B(30)` is parent index 1 (outside `parents_range: 0..1`), so
+    // checking every `p in &node.parents` against `wanted_seen` catches it and fails closed
+    // instead of emitting `[H, B, P0, Q0, A]`.
+    let a2_b = make_commit_id_u32(201);
+    let q0_2_b = make_commit_id_u32(202);
+    let b2_b = make_commit_id_u32(203);
+    let p0_2_b = make_commit_id_u32(204);
+    let h2_b = make_commit_id_u32(205);
+    let root_id = CommitId::from_bytes(&root_b);
+    for (cid, ch_n, parents, g) in [
+        (&a2_b, 201u32, vec![root_b], 1u64),
+        (&q0_2_b, 202, vec![a2_b.clone()], 10),
+        (&b2_b, 203, vec![a2_b.clone()], 30),
+        (&p0_2_b, 204, vec![q0_2_b.clone(), b2_b.clone()], 20),
+        (&h2_b, 205, vec![p0_2_b.clone(), b2_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "genrange-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let a2 = CommitId::from_bytes(&a2_b);
+    let q0_2 = CommitId::from_bytes(&q0_2_b);
+    let b2 = CommitId::from_bytes(&b2_b);
+    let p0_2 = CommitId::from_bytes(&p0_2_b);
+    let h2 = CommitId::from_bytes(&h2_b);
+
+    let err_outside = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![h2.clone(), b2.clone()])),
+                generation: 0..3,
+                parents_range: 0..1,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_is_corruption_err(
+        &err_outside,
+        "MonotonicGenRange parent inversion outside parents_range must fail closed post-yield",
+    );
+
+    // Pre-yield (`generation: 1..3`, `parents_range: 0..1`) falls back cleanly in valid
+    // reverse-topological order (`P0` before `Q0`, `A`, and `root` at depth 2 from `B`).
+    let fallback_outside = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![h2, b2])),
+                generation: 1..3,
+                parents_range: 0..1,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    let expected_set: HashSet<CommitId> = [p0_2, q0_2, a2, root_id].into_iter().collect();
+    assert_eq!(
+        fallback_outside.iter().cloned().collect::<HashSet<_>>(),
+        expected_set
+    );
+    assert_valid_reverse_topo(&idx, &fallback_outside, "MonotonicGenRange fallback case 2").await;
+}
+
+/// Regression test verifying that all three generation-range walkers (`MonotonicGenRange`,
+/// `materialize_range_fallback`, and `eval_dag_range_ids`) bound `GenRangeItem` interval
+/// propagations and fail closed with `StoreError::ResourceExhausted` on an odd-jump multi-parent
+/// DAG well below `DEFAULT_MAX_WALK_COMMITS`, while returning exact results below the cap.
+#[tokio::test]
+async fn test_gen_range_propagation_cap_bounds_all_three_walkers_on_odd_jump_dag() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("oddjump-repo", Some("oddjump-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_id = CommitId::from_bytes(&root_b);
+
+    // Build a 220-commit monotonic DAG where commit `i` has odd-offset parents
+    // `i - 1, i - 3, i - 5, ...` so every path from `head` to `c[k]` shares the same parity
+    // and single-width `GenRangeItem` intervals cannot merge. Total propagations (~437k) exceed
+    // `MAX_REVSET_GEN_RANGE_PROPAGATIONS` (262,144) while distinct commits (220) stay far below
+    // `MAX_ANCESTRY_WALK_COMMITS` (4,096).
+    const N: usize = 220;
+    let mut raw_ids: Vec<Vec<u8>> = Vec::with_capacity(N);
+    let mut commit_ids: Vec<CommitId> = Vec::with_capacity(N);
+    for i in 0..N {
+        let cid_b = make_commit_id_u32((i + 1) as u32);
+        let chid_b = make_change_id_u32((i + 1) as u32);
+        let parents = if i == 0 {
+            vec![root_b.clone()]
+        } else {
+            let mut ps = Vec::with_capacity(i.div_ceil(2));
+            let mut step = 1usize;
+            while step <= i {
+                ps.push(raw_ids[i - step].clone());
+                step += 2;
+            }
+            ps
+        };
+        meta.put_commit(
+            "oddjump-proj",
+            &cid_b,
+            &synthetic_proto_commit(&cid_b, &chid_b, parents),
+            (i + 1) as u64,
+        )
+        .await
+        .unwrap();
+        commit_ids.push(CommitId::from_bytes(&cid_b));
+        raw_ids.push(cid_b);
+    }
+
+    // Legacy `generation == 0` heads routed directly to `materialize_range_fallback` without
+    // polluting the monotonic DAG beneath `commit_ids[10]` or `commit_ids[N - 1]`.
+    let legacy_small_b = make_commit_id_u32(10_001);
+    meta.put_commit(
+        "oddjump-proj",
+        &legacy_small_b,
+        &synthetic_proto_commit(
+            &legacy_small_b,
+            &make_change_id_u32(10_001),
+            vec![raw_ids[10].clone()],
+        ),
+        0,
+    )
+    .await
+    .unwrap();
+    let legacy_small = CommitId::from_bytes(&legacy_small_b);
+
+    let legacy_big_b = make_commit_id_u32(10_002);
+    meta.put_commit(
+        "oddjump-proj",
+        &legacy_big_b,
+        &synthetic_proto_commit(
+            &legacy_big_b,
+            &make_change_id_u32(10_002),
+            vec![raw_ids[N - 1].clone()],
+        ),
+        0,
+    )
+    .await
+    .unwrap();
+    let legacy_big = CommitId::from_bytes(&legacy_big_b);
+
+    let jj_store = make_jj_store(&store, "oddjump-repo", "oddjump-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "oddjump-repo".to_string(),
+        "oddjump-proj".to_string(),
+    );
+
+    // Sanity check below the cap: deduplicated `MonotonicGenRange`, `materialize_range_fallback`,
+    // and `eval_dag_range_ids` all agree on the exact multi-path parity results on `c[0..=10]`.
+    let expected_anc = vec![
+        commit_ids[5].clone(),
+        commit_ids[3].clone(),
+        commit_ids[1].clone(),
+        root_id,
+    ];
+    let mono_small = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![commit_ids[10].clone()])),
+                generation: 5..6,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mono_small, expected_anc);
+
+    let fallback_small = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![legacy_small])),
+                generation: 6..7,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback_small, expected_anc);
+
+    let dag_small = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![commit_ids[0].clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![commit_ids[10].clone()])),
+                generation_from_roots: 5..6,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dag_small,
+        vec![
+            commit_ids[9].clone(),
+            commit_ids[7].clone(),
+            commit_ids[5].clone(),
+        ]
+    );
+
+    let assert_propagation_exhausted = |err: RevsetEvaluationError, label: &str| match err {
+        RevsetEvaluationError::Other(source) => match source.downcast_ref::<StoreError>() {
+            Some(StoreError::ResourceExhausted(msg)) => {
+                assert!(
+                    msg.contains(&revset::MAX_REVSET_GEN_RANGE_PROPAGATIONS.to_string()),
+                    "{label}: expected propagation cap in message, got: {msg}"
+                );
+            }
+            other => panic!(
+                "{label}: expected StoreError::ResourceExhausted, got {other:?} (raw: {source:?})"
+            ),
+        },
+        other => panic!("{label}: expected RevsetEvaluationError::Other, got {other:?}"),
+    };
+
+    // 1. `MonotonicGenRange` (`parents(head, 200)` on monotonic commits).
+    let mono_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![commit_ids[N - 1].clone()])),
+                generation: 200..201,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_propagation_exhausted(mono_err, "MonotonicGenRange odd-jump DAG");
+
+    // 2. `materialize_range_fallback` (`parents(legacy_head, 201)` via Kahn fallback).
+    let fallback_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![legacy_big])),
+                generation: 201..202,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_propagation_exhausted(fallback_err, "materialize_range_fallback odd-jump DAG");
+
+    // 3. `eval_dag_range_ids` (`children(root, 200)`).
+    let dag_err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::DagRange {
+                roots: Box::new(ResolvedExpression::Commits(vec![commit_ids[0].clone()])),
+                heads: Box::new(ResolvedExpression::Commits(vec![commit_ids[N - 1].clone()])),
+                generation_from_roots: 200..201,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_propagation_exhausted(dag_err, "eval_dag_range_ids odd-jump DAG");
+}
+
+/// Regression test verifying `ContainingError::from_revset_err` preserves both `StoreError` and
+/// `IndexWalkBudgetExceeded` wrapped inside
+/// `RevsetEvaluationError::Backend(BackendError::Other(IndexError::Other(...).into()))`.
+#[test]
+fn test_containing_error_preserves_typed_errors_through_backend_index_other() {
+    for err in [
+        StoreError::Unavailable("backend down".into()),
+        StoreError::PermissionDenied("denied".into()),
+        StoreError::DeadlineExceeded("timeout".into()),
+        StoreError::Corruption("corrupt".into()),
+        StoreError::ResourceExhausted("quota".into()),
+    ] {
+        let expected_discriminant = std::mem::discriminant(&err);
+        let wrapped = RevsetEvaluationError::Backend(jj_lib::backend::BackendError::Other(
+            jj_lib::index::IndexError::Other(Box::new(err)).into(),
+        ));
+        let replayed = revset::ContainingError::from_revset_err(&wrapped).to_revset_err();
+        match replayed {
+            RevsetEvaluationError::Other(source) => {
+                let store_err = source
+                    .downcast_ref::<StoreError>()
+                    .expect("expected preserved StoreError through BackendError->IndexError");
+                assert_eq!(std::mem::discriminant(store_err), expected_discriminant);
+            }
+            other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+    }
+
+    for wrapped in [
+        RevsetEvaluationError::Backend(jj_lib::backend::BackendError::Other(
+            jj_lib::index::IndexError::Other(Box::new(IndexWalkBudgetExceeded { limit: 77 }))
+                .into(),
+        )),
+        RevsetEvaluationError::Other(Box::new(jj_lib::index::IndexError::Other(Box::new(
+            IndexWalkBudgetExceeded { limit: 77 },
+        )))),
+    ] {
+        let replayed = revset::ContainingError::from_revset_err(&wrapped).to_revset_err();
+        match replayed {
+            RevsetEvaluationError::Other(source) => {
+                let exceeded = source
+                    .downcast_ref::<IndexWalkBudgetExceeded>()
+                    .expect("expected preserved IndexWalkBudgetExceeded");
+                assert_eq!(exceeded.limit, 77);
+            }
+            other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+    }
+}
+
+/// Regression test verifying `eval_latest_stream` fails immediately with `DeadlineExceeded`
+/// when the active RPC deadline has already expired.
+#[tokio::test]
+async fn test_latest_deadline_check() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::new(meta, blobs));
+    composite
+        .register_repo_in_project("latest-dl-repo", Some("latest-dl-proj"), None)
+        .await
+        .unwrap();
+
+    let settings = test_user_settings();
+    let jj_store = make_jj_store(&composite, "latest-dl-repo", "latest-dl-proj");
+    let loader = RepoLoader::new(
+        settings,
+        jj_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "latest-dl-repo".to_string(),
+            "latest-dl-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "latest-dl-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "latest-dl-repo".to_string(),
+            "latest-dl-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo = loader.load_at_head(None).await.unwrap();
+    let mut tx = repo.start_transaction();
+    let root_id = jj_store.root_commit_id().clone();
+    let t1 = write_tree(&jj_store, &[("f.txt", "hello\n")]).await;
+    let c1 = tx
+        .repo_mut()
+        .new_commit(vec![root_id], MergedTree::resolved(jj_store.clone(), t1))
+        .set_description("c1")
+        .write()
+        .await
+        .unwrap();
+    let _repo = tx.commit("setup latest deadline test").await.unwrap();
+
+    let idx = ServerIndex::with_project_id(
+        composite,
+        "latest-dl-repo".to_string(),
+        "latest-dl-proj".to_string(),
+    );
+    let latest_expr = ResolvedExpression::Latest {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c1.id().clone()])),
+        count: 1,
+    };
+    let expired = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let latest_err = crate::resilience::with_rpc_deadline(Some(expired), async {
+        collect_revset_ids(
+            idx.evaluate_revset(&latest_expr, &jj_store)
+                .unwrap()
+                .as_ref(),
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    match latest_err {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded in Latest, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other in Latest, got {other:?}"),
+    }
+}
+
+/// Verifies `ServerMutableIndex::evaluate_revset` sees uncommitted overlay commits before
+/// `tx.commit()` and promoted commits after, and `with_index_walk_budget` scopes revset walks
+/// per RPC without exhausting a shared `ServerIndex`.
+#[tokio::test]
+async fn test_server_mutable_index_and_task_local_budget_revset_evaluation() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("mut-rs-repo", Some("mut-rs-proj"), None)
+        .await
+        .unwrap();
+
+    let settings = test_user_settings();
+    let jj_store = make_jj_store(&store, "mut-rs-repo", "mut-rs-proj");
+    let loader = RepoLoader::new(
+        settings,
+        jj_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            store.clone(),
+            "mut-rs-repo".to_string(),
+            "mut-rs-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            store.clone(),
+            "mut-rs-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            store.clone(),
+            "mut-rs-repo".to_string(),
+            "mut-rs-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo0 = loader.load_at_head(None).await.unwrap();
+    let root_id = jj_store.root_commit_id().clone();
+
+    let mut tx1 = repo0.start_transaction();
+    let c1 = tx1
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone()),
+        )
+        .set_description("mutable c1\n")
+        .write()
+        .await
+        .unwrap();
+    let tx_anc = collect_revset_ids(
+        tx1.repo()
+            .index()
+            .evaluate_revset(
+                &ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![c1.id().clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tx_anc, vec![c1.id().clone(), root_id.clone()]);
+
+    let repo1 = tx1.commit("commit c1").await.unwrap();
+    let ro_anc = collect_revset_ids(
+        repo1
+            .index()
+            .evaluate_revset(
+                &ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![c1.id().clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                },
+                &jj_store,
+            )
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ro_anc, vec![c1.id().clone(), root_id]);
+
+    // Task-local `with_index_walk_budget` scopes revset walks per RPC on one shared index.
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut chain = Vec::new();
+    for i in 1..=25u32 {
+        let cid = make_commit_id_u32(500 + i);
+        let chid = make_change_id_u32(500 + i);
+        meta.put_commit(
+            "mut-rs-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![parent]),
+            u64::from(i),
+        )
+        .await
+        .unwrap();
+        chain.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+    let head = chain.last().unwrap().clone();
+    let shared_index = ServerIndex::with_budget_and_project(
+        store,
+        "mut-rs-repo".to_string(),
+        "mut-rs-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 1,
+            max_total_walk_visits: 1,
+        }),
+    );
+
+    for _ in 0..5 {
+        let rpc_budget = IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 10,
+            max_total_walk_visits: 20,
+        });
+        let taken: Vec<CommitId> = with_index_walk_budget(rpc_budget, async {
+            let rs = shared_index
+                .evaluate_revset(
+                    &ResolvedExpression::Ancestors {
+                        heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                        generation: GENERATION_RANGE_FULL,
+                        parents_range: PARENTS_RANGE_FULL,
+                    },
+                    &jj_store,
+                )
+                .unwrap();
+            rs.stream().take(5).try_collect().await.unwrap()
+        })
+        .await;
+        assert_eq!(taken.len(), 5);
+    }
+    assert_eq!(shared_index.walk_budget().total_visits(), 0);
+}
+
+/// Regression test for Fix 1 (`eval_dag_range_ids`): checks 1-hop parent monotonicity of
+/// `root_ids` as well as `head_ids`:
+/// 1. On `root(0) <- R2(5) <- L(0) <- R1(5) <- H(10)`, `MonotonicGenRange` now checks 1-hop parent
+///    monotonicity at leaf depth so `H-` itself emits `Unordered(R1)` and `DagRange` emits `[H, L]`.
+/// 2. On a restricted-`parents_range` merge (`R1_m(5) -> [P_ok(2), L_m(0)]`), `first_ancestors`
+///    genuinely emits `Ordered(R1_m)` (since `L_m` is parent 1, outside `0..1`), exercising
+///    `eval_dag_range_ids`'s own 1-hop `root_ids` monotonicity check directly.
+#[tokio::test]
+async fn test_dag_range_checks_root_first_hop_monotonicity() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix1-repo", Some("fix1-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let r2_b = make_commit_id_u32(1);
+    let l_b = make_commit_id_u32(2);
+    let r1_b = make_commit_id_u32(3);
+    let h_b = make_commit_id_u32(4);
+    // Part 1: root(0) <- R2(5) <- L(0) <- R1(5) <- H(10)
+    for (cid, ch_n, parents, g) in [
+        (&r2_b, 1u32, vec![root_b.clone()], 5u64),
+        (&l_b, 2, vec![r2_b.clone()], 0),
+        (&r1_b, 3, vec![l_b.clone()], 5),
+        (&h_b, 4, vec![r1_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix1-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let r2 = CommitId::from_bytes(&r2_b);
+    let l = CommitId::from_bytes(&l_b);
+    let r1 = CommitId::from_bytes(&r1_b);
+    let h = CommitId::from_bytes(&h_b);
+
+    let jj_store = make_jj_store(&store, "fix1-repo", "fix1-proj");
+    let idx = ServerIndex::with_project_id(
+        store.clone(),
+        "fix1-repo".to_string(),
+        "fix1-proj".to_string(),
+    );
+
+    // `H-` (`Ancestors(H, 1..2)`) now verifies 1-hop parent monotonicity at leaf depth,
+    // detects `R1(5) -> L(0)` pre-yield, and falls back to `Unordered(R1)`.
+    let h_parents_expr = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![h.clone()])),
+        generation: 1..2,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let h_parent_events = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        h_parents_expr.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h_parent_events, vec![(r1, false)]);
+
+    let dag_expr = ResolvedExpression::DagRange {
+        roots: Box::new(ResolvedExpression::Union(
+            Box::new(h_parents_expr),
+            Box::new(ResolvedExpression::Commits(vec![r2])),
+        )),
+        heads: Box::new(ResolvedExpression::Commits(vec![h.clone()])),
+        generation_from_roots: 1..2,
+    };
+    let events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), dag_expr.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        events,
+        vec![(h.clone(), false), (l.clone(), false)],
+        "DagRange must detect legacy edge R1(5)->L(0) and include L as Unordered"
+    );
+    let ids = collect_revset_ids(idx.evaluate_revset(&dag_expr, &jj_store).unwrap().as_ref())
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![h, l]);
+
+    // Part 2: restricted `parents_range: 0..1` merge shape where `roots` genuinely arrives
+    // `Ordered`, independently exercising `eval_dag_range_ids`'s 1-hop `root_ids` check:
+    //   P_ok(2) -> root(0), R2_m(5) -> root(0), L_m(0) -> R2_m(5),
+    //   R1_m(5) -> [P_ok(2), L_m(0)], H_m(10) -> R1_m(5).
+    let p_ok_b = make_commit_id_u32(11);
+    let r2_m_b = make_commit_id_u32(12);
+    let l_m_b = make_commit_id_u32(13);
+    let r1_m_b = make_commit_id_u32(14);
+    let h_m_b = make_commit_id_u32(15);
+    for (cid, ch_n, parents, g) in [
+        (&p_ok_b, 11u32, vec![root_b.clone()], 2u64),
+        (&r2_m_b, 12, vec![root_b], 5),
+        (&l_m_b, 13, vec![r2_m_b.clone()], 0),
+        (&r1_m_b, 14, vec![p_ok_b.clone(), l_m_b.clone()], 5),
+        (&h_m_b, 15, vec![r1_m_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix1-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let p_ok = CommitId::from_bytes(&p_ok_b);
+    let r2_m = CommitId::from_bytes(&r2_m_b);
+    let l_m = CommitId::from_bytes(&l_m_b);
+    let r1_m = CommitId::from_bytes(&r1_m_b);
+    let h_m = CommitId::from_bytes(&h_m_b);
+
+    let r1_ordered_expr = ResolvedExpression::Difference(
+        Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![p_ok])),
+            heads: Box::new(ResolvedExpression::Commits(vec![h_m.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: 0..1,
+        }),
+        Box::new(ResolvedExpression::Commits(vec![h_m.clone()])),
+    );
+    let roots_union_expr = ResolvedExpression::Union(
+        Box::new(r1_ordered_expr),
+        Box::new(ResolvedExpression::Commits(vec![r2_m])),
+    );
+    let roots_union_events = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        roots_union_expr.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(roots_union_events.len(), 2);
+    assert!(
+        roots_union_events.iter().all(|(_, ordered)| *ordered),
+        "first_ancestors merge roots union must arrive Ordered to exercise eval_dag_range_ids 1-hop root check: {roots_union_events:?}"
+    );
+    assert!(roots_union_events.iter().any(|(id, _)| id == &r1_m));
+
+    let dag_ordered_roots = ResolvedExpression::DagRange {
+        roots: Box::new(roots_union_expr),
+        heads: Box::new(ResolvedExpression::Commits(vec![h_m.clone()])),
+        generation_from_roots: 1..2,
+    };
+    let events_m = revset::collect_stream_events_for_test(idx, jj_store, dag_ordered_roots)
+        .await
+        .unwrap();
+    assert_eq!(
+        events_m,
+        vec![(h_m, false), (l_m, false)],
+        "eval_dag_range_ids must check 1-hop parents of Ordered root_ids and include L_m as Unordered"
+    );
+}
+
+/// Regression test for Fix 2 (`eval_roots_stream`): when `cand_events` arrive `Ordered` but
+/// `eval_dag_range_ids` discovers a mid-walk non-monotonic edge and returns `Unordered`,
+/// `eval_roots_stream` must emit `StreamEvent::Unordered` so downstream combinators/walkers do
+/// not enter monotonic pruning and fail post-yield.
+#[tokio::test]
+async fn test_roots_propagates_unordered_on_mid_walk_non_monotonic_edge() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix2-repo", Some("fix2-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let p_b = make_commit_id_u32(1);
+    let l2_b = make_commit_id_u32(2);
+    let m_b = make_commit_id_u32(3);
+    let a_b = make_commit_id_u32(4);
+    let l_b = make_commit_id_u32(5);
+    let y_b = make_commit_id_u32(6);
+    let b_b = make_commit_id_u32(7);
+    // root(0) <- P(8) <- L2(0) <- M(1) <- A(2) <- L(0) <- Y(5) <- B(10)
+    // Both `A(2) -> M(1)` and `B(10) -> Y(5)` are 1-hop monotonic, so `Commits([A, B])` emits
+    // `Ordered`, while `eval_dag_range_ids` inside `eval_roots_stream` hits `Y(5) -> L(0)`
+    // mid-walk and falls back to `Unordered`.
+    for (cid, ch_n, parents, g) in [
+        (&p_b, 1u32, vec![root_b.clone()], 8u64),
+        (&l2_b, 2, vec![p_b.clone()], 0),
+        (&m_b, 3, vec![l2_b.clone()], 1),
+        (&a_b, 4, vec![m_b.clone()], 2),
+        (&l_b, 5, vec![a_b.clone()], 0),
+        (&y_b, 6, vec![l_b.clone()], 5),
+        (&b_b, 7, vec![y_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix2-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let root = CommitId::from_bytes(&root_b);
+    let p = CommitId::from_bytes(&p_b);
+    let l2 = CommitId::from_bytes(&l2_b);
+    let m = CommitId::from_bytes(&m_b);
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+
+    let jj_store = make_jj_store(&store, "fix2-repo", "fix2-proj");
+    let idx = ServerIndex::with_project_id(store, "fix2-repo".to_string(), "fix2-proj".to_string());
+
+    let cands_expr = ResolvedExpression::Commits(vec![a.clone(), b.clone()]);
+    let cand_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), cands_expr.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        cand_events,
+        vec![(b, true), (a.clone(), true)],
+        "Commits([A, B]) should arrive Ordered since both 1-hop edges are monotonic"
+    );
+
+    let roots_expr = ResolvedExpression::Roots(Box::new(cands_expr));
+    let root_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), roots_expr.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        root_events,
+        vec![(a.clone(), false)],
+        "eval_roots_stream must emit Unordered after eval_dag_range_ids mid-walk fallback"
+    );
+
+    // Downstream `Ancestors(Roots(Commits([A, B])))` must see `heads_unordered == true` and
+    // succeed via Kahn fallback instead of yielding `Ordered(A)` and failing post-yield at `L2(0)`.
+    let anc_roots = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(roots_expr),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anc_roots, vec![a, m, l2, p, root]);
+}
+
+/// Regression test for Fix 3 (`materialize_range_fallback`): `ancestors(head, 1)` on a legacy
+/// `generation == 0` chain deeper than `max_walk_commits` succeeds via the `reachable.len() <= 1`
+/// fast path without walking the full ancestor closure.
+#[tokio::test]
+async fn test_ancestors_depth1_on_deep_legacy_zero_chain_avoids_closure_walk() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix3-repo", Some("fix3-proj"), None)
+        .await
+        .unwrap();
+
+    const CHAIN_LEN: u32 = 30;
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut head_bytes = Vec::new();
+    for i in 1..=CHAIN_LEN {
+        let cid = make_commit_id_u32(i);
+        let chid = make_change_id_u32(i);
+        counting_meta
+            .put_commit(
+                "fix3-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![parent]),
+                0,
+            )
+            .await
+            .unwrap();
+        head_bytes = cid.clone();
+        parent = cid;
+    }
+    let head = CommitId::from_bytes(&head_bytes);
+
+    let jj_store = make_jj_store(&store, "fix3-repo", "fix3-proj");
+    let budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 5,
+        max_total_walk_visits: 5,
+    });
+    let idx = ServerIndex::with_budget_and_project(
+        store,
+        "fix3-repo".to_string(),
+        "fix3-proj".to_string(),
+        budget.clone(),
+    );
+
+    counting_meta.reset_commit_reads();
+    let ids = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![head.clone()])),
+                generation: 0..1,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids, vec![head]);
+    assert!(
+        budget.total_visits() <= 2,
+        "ancestors(head, 1) on legacy gen=0 chain must not walk ancestor closure (got {} visits)",
+        budget.total_visits()
+    );
+    assert_eq!(
+        counting_meta.commit_reads(),
+        1,
+        "expected only 1 MetadataStore read for head"
+    );
+}
+
+/// Regression test for Fix 4 (`remove_transitive_edges`): encountering a legacy `generation == 0`
+/// node or an inverted parent edge mid-walk must disable generation pruning (and re-enable any
+/// already-pruned work) so valid-generation nodes below `min_generation` are still traversed,
+/// removing redundant transitive edges from `M` while preserving `T1 -> T2` indirect edges.
+#[tokio::test]
+async fn test_stream_graph_remove_transitive_edges_disables_pruning_on_legacy_and_inverted_nodes() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix4-repo", Some("fix4-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+    let jj_store = make_jj_store(&store, "fix4-repo", "fix4-proj");
+    let idx = ServerIndex::with_project_id(store, "fix4-repo".to_string(), "fix4-proj".to_string());
+
+    // Case A: Monotonic 1-hop inputs entering `remove_transitive_edges` with `use_gen_pruning = true`
+    // and `min_generation = 3`:
+    //   M(6) -> [T1(5), E(4)], E(4) -> T2(3) -> root(0),
+    //   T1(5) -> X(4) -> L(0) -> Y(2) -> T2(3).
+    // Visiting `L(0)` must set `use_gen_pruning = false` so `Y(2)` is NOT pruned, removing
+    // transitive `Indirect(T2)` from `M` while preserving `T1 -> Indirect(T2)`.
+    let t2_a = make_commit_id_u32(101);
+    let y_a = make_commit_id_u32(102);
+    let l_a = make_commit_id_u32(103);
+    let x_a = make_commit_id_u32(104);
+    let t1_a = make_commit_id_u32(105);
+    let e_a = make_commit_id_u32(106);
+    let m_a = make_commit_id_u32(107);
+    for (cid, ch_n, parents, g) in [
+        (&t2_a, 101u32, vec![root_b.clone()], 3u64),
+        (&y_a, 102, vec![t2_a.clone()], 2),
+        (&l_a, 103, vec![y_a.clone()], 0),
+        (&x_a, 104, vec![l_a.clone()], 4),
+        (&t1_a, 105, vec![x_a.clone()], 5),
+        (&e_a, 106, vec![t2_a.clone()], 4),
+        (&m_a, 107, vec![t1_a.clone(), e_a.clone()], 6),
+    ] {
+        meta.put_commit(
+            "fix4-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t2 = CommitId::from_bytes(&t2_a);
+    let t1 = CommitId::from_bytes(&t1_a);
+    let m = CommitId::from_bytes(&m_a);
+
+    let expr_a = ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone()]);
+    let ev_a =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), expr_a.clone())
+            .await
+            .unwrap();
+    assert!(
+        ev_a.iter().all(|(_, ordered)| *ordered),
+        "Case A Commits([M, T1, T2]) must enter stream_graph in monotonic mode"
+    );
+    let graph_a: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(&expr_a, &jj_store)
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph_a,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (t1, vec![GraphEdge::indirect(t2.clone())]),
+            (t2, vec![GraphEdge::missing(root.clone())]),
+        ],
+        "Case A: L(0) must disable gen pruning so Y(2)->T2(3) removes M->T2 and keeps T1->T2"
+    );
+
+    // Case B: Direct `T1(5) -> L(0) -> Y(2) -> T2(3)` with `M(6) -> [T1(5), E(4)]`, `E(4) -> T2(3)`.
+    let t2_b = make_commit_id_u32(201);
+    let y_b = make_commit_id_u32(202);
+    let l_b = make_commit_id_u32(203);
+    let t1_b = make_commit_id_u32(204);
+    let e_b = make_commit_id_u32(205);
+    let m_b = make_commit_id_u32(206);
+    for (cid, ch_n, parents, g) in [
+        (&t2_b, 201u32, vec![root_b.clone()], 3u64),
+        (&y_b, 202, vec![t2_b.clone()], 2),
+        (&l_b, 203, vec![y_b.clone()], 0),
+        (&t1_b, 204, vec![l_b.clone()], 5),
+        (&e_b, 205, vec![t2_b.clone()], 4),
+        (&m_b, 206, vec![t1_b.clone(), e_b.clone()], 6),
+    ] {
+        meta.put_commit(
+            "fix4-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t2 = CommitId::from_bytes(&t2_b);
+    let t1 = CommitId::from_bytes(&t1_b);
+    let m = CommitId::from_bytes(&m_b);
+    let graph_b: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone()]),
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph_b,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (t1, vec![GraphEdge::indirect(t2.clone())]),
+            (t2, vec![GraphEdge::missing(root.clone())]),
+        ],
+        "Case B: T1(5)->L(0)->Y(2)->T2(3) must remove transitive M->T2 and preserve T1->T2"
+    );
+
+    // Case C: Inverted valid-generation edge `X(4) -> Z(6) -> Y(2) -> T2(3)` in monotonic mode.
+    let t2_c = make_commit_id_u32(301);
+    let y_c = make_commit_id_u32(302);
+    let z_c = make_commit_id_u32(303);
+    let x_c = make_commit_id_u32(304);
+    let t1_c = make_commit_id_u32(305);
+    let e_c = make_commit_id_u32(306);
+    let m_c = make_commit_id_u32(307);
+    for (cid, ch_n, parents, g) in [
+        (&t2_c, 301u32, vec![root_b.clone()], 3u64),
+        (&y_c, 302, vec![t2_c.clone()], 2),
+        (&z_c, 303, vec![y_c.clone()], 6),
+        (&x_c, 304, vec![z_c.clone()], 4),
+        (&t1_c, 305, vec![x_c.clone()], 5),
+        (&e_c, 306, vec![t2_c.clone()], 4),
+        (&m_c, 307, vec![t1_c.clone(), e_c.clone()], 6),
+    ] {
+        meta.put_commit(
+            "fix4-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t2 = CommitId::from_bytes(&t2_c);
+    let t1 = CommitId::from_bytes(&t1_c);
+    let m = CommitId::from_bytes(&m_c);
+    let graph_c: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone()]),
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph_c,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (t1, vec![GraphEdge::indirect(t2.clone())]),
+            (t2, vec![GraphEdge::missing(root.clone())]),
+        ],
+        "Case C: inverted X(4)->Z(6) must disable gen pruning so Y(2)->T2(3) is traversed"
+    );
+
+    // Case D: Previously-pruned sibling `P_low(2) -> T2(3)` must be re-traversed once `X(4)->L(0)`
+    // disables generation pruning.
+    let t2_d = make_commit_id_u32(401);
+    let p_low_d = make_commit_id_u32(402);
+    let l_d = make_commit_id_u32(403);
+    let x_d = make_commit_id_u32(404);
+    let t1_d = make_commit_id_u32(405);
+    let e_d = make_commit_id_u32(406);
+    let m_d = make_commit_id_u32(407);
+    for (cid, ch_n, parents, g) in [
+        (&t2_d, 401u32, vec![root_b.clone()], 3u64),
+        (&p_low_d, 402, vec![t2_d.clone()], 2),
+        (&l_d, 403, vec![root_b], 0),
+        (&x_d, 404, vec![l_d.clone()], 4),
+        (&t1_d, 405, vec![x_d.clone(), p_low_d.clone()], 5),
+        (&e_d, 406, vec![t2_d.clone()], 4),
+        (&m_d, 407, vec![t1_d.clone(), e_d.clone()], 6),
+    ] {
+        meta.put_commit(
+            "fix4-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t2 = CommitId::from_bytes(&t2_d);
+    let x = CommitId::from_bytes(&x_d);
+    let t1 = CommitId::from_bytes(&t1_d);
+    let m = CommitId::from_bytes(&m_d);
+    let graph_d: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone()]),
+            &jj_store,
+        )
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph_d,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (
+                t1,
+                vec![GraphEdge::missing(x), GraphEdge::indirect(t2.clone())]
+            ),
+            (t2, vec![GraphEdge::missing(root)]),
+        ],
+        "Case D: draining pruned_work when X(4)->L(0) disables pruning must reach P_low(2)->T2(3)"
+    );
+}
+
+/// Regression test for Fix 5 (`ContainingHandle::contains` + `ServerIndex::try_commit_node`):
+/// with `commit_graph_cache_capacity == 0`, querying a commit issues at most 1 `MetadataStore`
+/// read (not 2 from `has_id` + `commit_node`).
+#[tokio::test]
+async fn test_containing_fn_zero_cache_single_store_read() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix5-repo", Some("fix5-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let c1_b = make_commit_id_u32(1);
+    let c2_b = make_commit_id_u32(2);
+    let c3_b = make_commit_id_u32(3);
+    let other_b = make_commit_id_u32(99);
+    for (cid, ch_n, parents, g) in [
+        (&c1_b, 1u32, vec![root_b.clone()], 1u64),
+        (&c2_b, 2, vec![c1_b.clone()], 2),
+        (&c3_b, 3, vec![c2_b.clone()], 3),
+        (&other_b, 99, vec![root_b], 10),
+    ] {
+        counting_meta
+            .put_commit(
+                "fix5-proj",
+                cid,
+                &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+                g,
+            )
+            .await
+            .unwrap();
+    }
+    let c3 = CommitId::from_bytes(&c3_b);
+    let other = CommitId::from_bytes(&other_b);
+    let missing = CommitId::from_bytes(&make_commit_id_u32(999));
+
+    let jj_store = make_jj_store(&store, "fix5-repo", "fix5-proj");
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "fix5-repo".to_string(),
+        "fix5-proj".to_string(),
+        0,
+    );
+    assert_eq!(idx.commit_graph_cache_capacity(), 0);
+
+    let rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let contains = rs.containing_fn();
+
+    // Prime `min_ordered = Some((3, c3))` while keeping the stream unexhausted.
+    assert!(contains(&c3).await.unwrap());
+
+    // Querying an existing commit with higher generation (`other(10)`) short-circuits via
+    // `min_ordered <= target_key` after a SINGLE `try_commit_node` MetadataStore read.
+    counting_meta.reset_commit_reads();
+    assert!(!contains(&other).await.unwrap());
+    assert_eq!(
+        counting_meta.commit_reads(),
+        1,
+        "ContainingHandle::contains with cache_capacity=0 must issue at most 1 store read for an existing commit"
+    );
+
+    // Querying an absent commit ID also issues at most 1 MetadataStore read.
+    counting_meta.reset_commit_reads();
+    assert!(!contains(&missing).await.unwrap());
+    assert_eq!(
+        counting_meta.commit_reads(),
+        1,
+        "ContainingHandle::contains with cache_capacity=0 must issue at most 1 store read for a missing commit"
+    );
+}
+
+/// Regression test for Bug 1A (`remove_transitive_edges`): inverted edges targeting either an
+/// `initial_targets` member (`X(4) -> T2(4)`) or an already-visited node (`X(4) -> Q(4)`) must
+/// still disable generation pruning and drain `pruned_work` so valid-generation nodes below
+/// `min_generation` (`Y(2) -> T3(3)`) are traversed and redundant transitive edges (`M -> T3`)
+/// are removed.
+#[tokio::test]
+async fn test_stream_graph_remove_transitive_edges_checks_initial_targets_and_visited_inversions() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("bug1a-repo", Some("bug1a-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+    let jj_store = make_jj_store(&store, "bug1a-repo", "bug1a-proj");
+    let idx =
+        ServerIndex::with_project_id(store, "bug1a-repo".to_string(), "bug1a-proj".to_string());
+
+    // Case 1: Inversion directly into `initial_targets` (`X(4) -> T2(4)`):
+    //   M(6) -> [T1(5), E2(5), E3(5)], E2(5) -> T2(4), E3(5) -> T3(3),
+    //   T1(5) -> X(4) -> T2(4) -> Y(2) -> T3(3) -> root(0).
+    let t3_1 = make_commit_id_u32(101);
+    let y_1 = make_commit_id_u32(102);
+    let t2_1 = make_commit_id_u32(103);
+    let x_1 = make_commit_id_u32(104);
+    let t1_1 = make_commit_id_u32(105);
+    let e2_1 = make_commit_id_u32(106);
+    let e3_1 = make_commit_id_u32(107);
+    let m_1 = make_commit_id_u32(108);
+    for (cid, ch_n, parents, g) in [
+        (&t3_1, 101u32, vec![root_b.clone()], 3u64),
+        (&y_1, 102, vec![t3_1.clone()], 2),
+        (&t2_1, 103, vec![y_1.clone()], 4),
+        (&x_1, 104, vec![t2_1.clone()], 4),
+        (&t1_1, 105, vec![x_1.clone()], 5),
+        (&e2_1, 106, vec![t2_1.clone()], 5),
+        (&e3_1, 107, vec![t3_1.clone()], 5),
+        (&m_1, 108, vec![t1_1.clone(), e2_1.clone(), e3_1.clone()], 6),
+    ] {
+        meta.put_commit(
+            "bug1a-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t3 = CommitId::from_bytes(&t3_1);
+    let t2 = CommitId::from_bytes(&t2_1);
+    let t1 = CommitId::from_bytes(&t1_1);
+    let m = CommitId::from_bytes(&m_1);
+
+    let expr1 = ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone(), t3.clone()]);
+    let ev1 = revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), expr1.clone())
+        .await
+        .unwrap();
+    assert!(
+        ev1.iter().all(|(_, ordered)| *ordered),
+        "Case 1 Commits([M, T1, T2, T3]) must enter stream_graph in monotonic mode"
+    );
+    let graph1: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(&expr1, &jj_store)
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph1,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (t1, vec![GraphEdge::indirect(t2.clone())]),
+            (t2, vec![GraphEdge::indirect(t3.clone())]),
+            (t3, vec![GraphEdge::missing(root.clone())]),
+        ],
+        "Case 1: inverted edge X(4)->T2(4) into initial_targets must disable pruning and remove transitive M->T3"
+    );
+
+    // Case 2: Inversion into an already-visited non-target node (`X(4) -> Q(4)` after `T1(5) -> Q(4)`):
+    //   M(6) -> [T1(5), E3(5)], E3(5) -> T3(3) -> root(0),
+    //   T1(5) -> [X(4), Y(2), Q(4)], Q(4) -> root(0), X(4) -> Q(4), Y(2) -> T3(3).
+    // LIFO stack visits Q(4) first (valid `4 < 5`), then prunes Y(2) (`2 < min_gen 3`), then
+    // pops X(4) -> Q(4) (`4 >= 4` on already-visited Q), which must drain pruned Y(2)->T3(3).
+    let t3_2 = make_commit_id_u32(201);
+    let y_2 = make_commit_id_u32(202);
+    let q_2 = make_commit_id_u32(203);
+    let x_2 = make_commit_id_u32(204);
+    let t1_2 = make_commit_id_u32(205);
+    let e3_2 = make_commit_id_u32(206);
+    let m_2 = make_commit_id_u32(207);
+    for (cid, ch_n, parents, g) in [
+        (&t3_2, 201u32, vec![root_b.clone()], 3u64),
+        (&y_2, 202, vec![t3_2.clone()], 2),
+        (&q_2, 203, vec![root_b], 4),
+        (&x_2, 204, vec![q_2.clone()], 4),
+        (&t1_2, 205, vec![x_2.clone(), y_2.clone(), q_2.clone()], 5),
+        (&e3_2, 206, vec![t3_2.clone()], 5),
+        (&m_2, 207, vec![t1_2.clone(), e3_2.clone()], 6),
+    ] {
+        meta.put_commit(
+            "bug1a-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t3 = CommitId::from_bytes(&t3_2);
+    let x = CommitId::from_bytes(&x_2);
+    let q = CommitId::from_bytes(&q_2);
+    let t1 = CommitId::from_bytes(&t1_2);
+    let m = CommitId::from_bytes(&m_2);
+
+    let expr2 = ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t3.clone()]);
+    let ev2 = revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), expr2.clone())
+        .await
+        .unwrap();
+    assert!(
+        ev2.iter().all(|(_, ordered)| *ordered),
+        "Case 2 Commits([M, T1, T3]) must enter stream_graph in monotonic mode"
+    );
+    let graph2: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(&expr2, &jj_store)
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph2,
+        vec![
+            (m, vec![GraphEdge::direct(t1.clone())]),
+            (
+                t1,
+                vec![
+                    GraphEdge::missing(x),
+                    GraphEdge::indirect(t3.clone()),
+                    GraphEdge::missing(q),
+                ],
+            ),
+            (t3, vec![GraphEdge::missing(root)]),
+        ],
+        "Case 2: inverted edge X(4)->Q(4) into already-visited node must disable pruning and remove transitive M->T3"
+    );
+}
+
+/// Regression test for Bug 1B (`GraphState::disable_monotonic_pruning` + parent-loop retry):
+/// when parent 0 (`E1(4) -> Y(2) -> T2(3)`) caches `Missing(Y)` while `monotonic == true` and
+/// parent 1 (`X(4) -> L(0) -> T1(3)`) flips `monotonic = false`, clearing `self.edges` and
+/// retrying the parent loop once must emit `[Indirect(T2), Indirect(T1)]` instead of dropping
+/// `T2` behind `[Missing(E1), Indirect(T1)]`.
+#[tokio::test]
+async fn test_stream_graph_retries_parent_loop_and_clears_stale_edges_on_monotonic_flip() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("bug1b-repo", Some("bug1b-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+    let jj_store = make_jj_store(&store, "bug1b-repo", "bug1b-proj");
+    let idx =
+        ServerIndex::with_project_id(store, "bug1b-repo".to_string(), "bug1b-proj".to_string());
+
+    // Graph:
+    //   T1(3) -> root(0), T2(3) -> root(0),
+    //   Y(2) -> T2(3), E1(4) -> Y(2),
+    //   L(0) -> T1(3), X(4) -> L(0),
+    //   M(6) -> [E1(4), X(4)].
+    // `Commits([M, T1, T2])` emits Ordered; while walking `M`, parent 0 (`E1`) sees `Y(2)` below
+    // `min_key (3, _)` and caches `Missing(Y)`. Then parent 1 (`X`) hits `L(0)`, disabling
+    // monotonic pruning and clearing `self.edges`, so retrying `M`'s parent loop discovers
+    // `E1 -> Y -> T2` (`Indirect(T2)`).
+    let t2_b = make_commit_id_u32(101);
+    let t1_b = make_commit_id_u32(102);
+    let y_b = make_commit_id_u32(103);
+    let e1_b = make_commit_id_u32(104);
+    let l_b = make_commit_id_u32(105);
+    let x_b = make_commit_id_u32(106);
+    let m_b = make_commit_id_u32(107);
+    for (cid, ch_n, parents, g) in [
+        (&t2_b, 101u32, vec![root_b.clone()], 3u64),
+        (&t1_b, 102, vec![root_b], 3),
+        (&y_b, 103, vec![t2_b.clone()], 2),
+        (&e1_b, 104, vec![y_b.clone()], 4),
+        (&l_b, 105, vec![t1_b.clone()], 0),
+        (&x_b, 106, vec![l_b.clone()], 4),
+        (&m_b, 107, vec![e1_b.clone(), x_b.clone()], 6),
+    ] {
+        meta.put_commit(
+            "bug1b-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let t2 = CommitId::from_bytes(&t2_b);
+    let t1 = CommitId::from_bytes(&t1_b);
+    let m = CommitId::from_bytes(&m_b);
+
+    let expr = ResolvedExpression::Commits(vec![m.clone(), t1.clone(), t2.clone()]);
+    let ev = revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), expr.clone())
+        .await
+        .unwrap();
+    assert!(
+        ev.iter().all(|(_, ordered)| *ordered),
+        "Commits([M, T1, T2]) must start stream_graph in monotonic mode"
+    );
+
+    let graph: Vec<GraphNode<CommitId>> = idx
+        .evaluate_revset(&expr, &jj_store)
+        .unwrap()
+        .stream_graph()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        graph,
+        vec![
+            (
+                m,
+                vec![
+                    GraphEdge::indirect(t2.clone()),
+                    GraphEdge::indirect(t1.clone()),
+                ],
+            ),
+            (t1, vec![GraphEdge::missing(root.clone())]),
+            (t2, vec![GraphEdge::missing(root)]),
+        ],
+        "M must retry parent loop with cleared edges after X->L(0) flips monotonic=false"
+    );
+}
+
+/// Regression test for Fix 2 (`eval_heads_stream`): checks 1-hop parent monotonicity of all
+/// candidates before calling `heads_with_monotonicity`, so on
+/// `root(0) <- R2(5) <- L(0) <- R1(5) <- H(10)`, `Heads(Union(H-, R2))` returns `[R1]` and
+/// `Heads(Union(Commits([H, R2]), H-))` returns `[H]` (dropping ancestor `R2`).
+#[tokio::test]
+async fn test_heads_stream_checks_first_hop_monotonicity_before_pruning() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix-heads-repo", Some("fix-heads-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let r2_b = make_commit_id_u32(1);
+    let l_b = make_commit_id_u32(2);
+    let r1_b = make_commit_id_u32(3);
+    let h_b = make_commit_id_u32(4);
+    // root(0) <- R2(5) <- L(0) <- R1(5) <- H(10)
+    for (cid, ch_n, parents, g) in [
+        (&r2_b, 1u32, vec![root_b], 5u64),
+        (&l_b, 2, vec![r2_b.clone()], 0),
+        (&r1_b, 3, vec![l_b.clone()], 5),
+        (&h_b, 4, vec![r1_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix-heads-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let r2 = CommitId::from_bytes(&r2_b);
+    let r1 = CommitId::from_bytes(&r1_b);
+    let h = CommitId::from_bytes(&h_b);
+
+    let jj_store = make_jj_store(&store, "fix-heads-repo", "fix-heads-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "fix-heads-repo".to_string(),
+        "fix-heads-proj".to_string(),
+    );
+
+    let h_parents_expr = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![h.clone()])),
+        generation: 1..2,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+
+    // `Heads(Union(H-, R2))` -> `[R1]` (Unordered).
+    let heads_r1_r2 = ResolvedExpression::Heads(Box::new(ResolvedExpression::Union(
+        Box::new(h_parents_expr.clone()),
+        Box::new(ResolvedExpression::Commits(vec![r2.clone()])),
+    )));
+    let events1 =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), heads_r1_r2)
+            .await
+            .unwrap();
+    assert_eq!(
+        events1,
+        vec![(r1, false)],
+        "Heads(Union(H-, R2)) must detect R1(5)->L(0) and drop ancestor R2"
+    );
+
+    // `Heads(Union(Commits([H, R2]), H-))` -> `[H]` (Unordered).
+    let heads_h_r1_r2 = ResolvedExpression::Heads(Box::new(ResolvedExpression::Union(
+        Box::new(ResolvedExpression::Commits(vec![h.clone(), r2])),
+        Box::new(h_parents_expr),
+    )));
+    let events2 =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), heads_h_r1_r2)
+            .await
+            .unwrap();
+    assert_eq!(
+        events2,
+        vec![(h, false)],
+        "Heads(Union(Commits([H, R2]), H-)) must detect R1(5)->L(0) and drop ancestor R2"
+    );
+
+    // Independently exercise `eval_heads_stream`'s own 1-hop check when the candidate union
+    // genuinely arrives `Ordered` via a restricted `parents_range: 0..1` merge:
+    //   P_ok(2) -> root(0), R2_m(5) -> root(0), L_m(0) -> R2_m(5),
+    //   R1_m(5) -> [P_ok(2), L_m(0)], H_m(10) -> R1_m(5).
+    let root_b2 = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let p_ok_b = make_commit_id_u32(11);
+    let r2_m_b = make_commit_id_u32(12);
+    let l_m_b = make_commit_id_u32(13);
+    let r1_m_b = make_commit_id_u32(14);
+    let h_m_b = make_commit_id_u32(15);
+    for (cid, ch_n, parents, g) in [
+        (&p_ok_b, 11u32, vec![root_b2.clone()], 2u64),
+        (&r2_m_b, 12, vec![root_b2], 5),
+        (&l_m_b, 13, vec![r2_m_b.clone()], 0),
+        (&r1_m_b, 14, vec![p_ok_b.clone(), l_m_b.clone()], 5),
+        (&h_m_b, 15, vec![r1_m_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix-heads-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let p_ok = CommitId::from_bytes(&p_ok_b);
+    let r2_m = CommitId::from_bytes(&r2_m_b);
+    let r1_m = CommitId::from_bytes(&r1_m_b);
+    let h_m = CommitId::from_bytes(&h_m_b);
+
+    let r1_ordered_expr = ResolvedExpression::Difference(
+        Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![p_ok])),
+            heads: Box::new(ResolvedExpression::Commits(vec![h_m.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: 0..1,
+        }),
+        Box::new(ResolvedExpression::Commits(vec![h_m])),
+    );
+    let cand_union = ResolvedExpression::Union(
+        Box::new(r1_ordered_expr),
+        Box::new(ResolvedExpression::Commits(vec![r2_m])),
+    );
+    let cand_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), cand_union.clone())
+            .await
+            .unwrap();
+    assert_eq!(cand_events.len(), 2);
+    assert!(
+        cand_events.iter().all(|(_, ordered)| *ordered),
+        "candidates union must arrive Ordered to exercise eval_heads_stream 1-hop check: {cand_events:?}"
+    );
+    let events3 = revset::collect_stream_events_for_test(
+        idx,
+        jj_store,
+        ResolvedExpression::Heads(Box::new(cand_union)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events3,
+        vec![(r1_m, false)],
+        "eval_heads_stream must detect Ordered candidate 1-hop edge R1_m(5)->L_m(0) and drop R2_m"
+    );
+}
+
+/// Regression test for Fix 3 (`eval_fork_point_stream`): when the inner expression emits
+/// `StreamEvent::Unordered`, `eval_fork_point_stream` must preserve `StreamEvent::Unordered` so
+/// downstream `Ancestors(ForkPoint(...))` routes through Kahn fallback instead of failing
+/// post-yield on a deeper non-monotonic edge.
+#[tokio::test]
+async fn test_fork_point_propagates_unordered_from_inner_stream() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fix-fp-repo", Some("fix-fp-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let p_b = make_commit_id_u32(1);
+    let l2_b = make_commit_id_u32(2);
+    let m_b = make_commit_id_u32(3);
+    let a_b = make_commit_id_u32(4);
+    let l_b = make_commit_id_u32(5);
+    let y_b = make_commit_id_u32(6);
+    let b_b = make_commit_id_u32(7);
+    // root(0) <- P(8) <- L2(0) <- M(1) <- A(2) <- L(0) <- Y(5) <- B(10)
+    for (cid, ch_n, parents, g) in [
+        (&p_b, 1u32, vec![root_b.clone()], 8u64),
+        (&l2_b, 2, vec![p_b.clone()], 0),
+        (&m_b, 3, vec![l2_b.clone()], 1),
+        (&a_b, 4, vec![m_b.clone()], 2),
+        (&l_b, 5, vec![a_b.clone()], 0),
+        (&y_b, 6, vec![l_b.clone()], 5),
+        (&b_b, 7, vec![y_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "fix-fp-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let root = CommitId::from_bytes(&root_b);
+    let p = CommitId::from_bytes(&p_b);
+    let l2 = CommitId::from_bytes(&l2_b);
+    let m = CommitId::from_bytes(&m_b);
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+
+    let jj_store = make_jj_store(&store, "fix-fp-repo", "fix-fp-proj");
+    let idx =
+        ServerIndex::with_project_id(store, "fix-fp-repo".to_string(), "fix-fp-proj".to_string());
+
+    let fp_expr = ResolvedExpression::ForkPoint(Box::new(ResolvedExpression::Roots(Box::new(
+        ResolvedExpression::Commits(vec![a.clone(), b]),
+    ))));
+    let fp_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), fp_expr.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        fp_events,
+        vec![(a.clone(), false)],
+        "ForkPoint(Roots(Commits([A, B]))) must propagate Unordered from inner Roots stream"
+    );
+
+    let anc_fp = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(fp_expr),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anc_fp, vec![a, m, l2, p, root]);
+}
+
+/// Regression test for leaf-depth 1-hop parent monotonicity in `MonotonicGenRange`:
+/// 1. Direct inversion `root(0) <- A(1) <- R2(30) <- R1(20) <- H(50)`: `Union(H-, Commits([R2]))`
+///    emits `[R1, R2]` (child before parent) and `.stream_graph()` emits `Direct(R2)`.
+/// 2. Legacy `generation == 0` `root(0) <- R2(5) <- L(0) <- R1(5) <- H(10)` + `H2(10) -> R2(5)`:
+///    - With `id(R2) > id(R1)`: `Union(H-, Commits([R2]))` emits `[R1, R2]` and `.stream_graph()`
+///      emits `Indirect(R2)`; multi-head `Ancestors([H, H2], 1..2)` pops `R2(5)` first and fails
+///      closed post-yield with `StoreError::Corruption` instead of silently emitting `[R2, R1]`.
+///    - With `id(R1) > id(R2)`: `Ancestors([H, H2], 1..2)` detects `R1(5) -> L(0)` pre-yield,
+///      falls back to Kahn, emits `[R1, R2]`, and `.stream_graph()` emits `Indirect(R2)`.
+#[tokio::test]
+async fn test_monotonic_gen_range_leaf_depth_1hop_monotonicity_for_union_and_multi_head() {
+    use jj_lib::graph::GraphEdge;
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("leaf-1hop-repo", Some("leaf-1hop-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+    let jj_store = make_jj_store(&store, "leaf-1hop-repo", "leaf-1hop-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "leaf-1hop-repo".to_string(),
+        "leaf-1hop-proj".to_string(),
+    );
+
+    // Case 1: Direct inversion `root(0) <- A(1) <- R2(30) <- R1(20) <- H(50)`
+    let a_b = make_commit_id_u32(1);
+    let r2_b = make_commit_id_u32(2);
+    let r1_b = make_commit_id_u32(3);
+    let h_b = make_commit_id_u32(4);
+    for (cid, ch_n, parents, g) in [
+        (&a_b, 1u32, vec![root_b.clone()], 1u64),
+        (&r2_b, 2, vec![a_b.clone()], 30),
+        (&r1_b, 3, vec![r2_b.clone()], 20),
+        (&h_b, 4, vec![r1_b.clone()], 50),
+    ] {
+        meta.put_commit(
+            "leaf-1hop-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let a = CommitId::from_bytes(&a_b);
+    let r2 = CommitId::from_bytes(&r2_b);
+    let r1 = CommitId::from_bytes(&r1_b);
+    let h = CommitId::from_bytes(&h_b);
+
+    let union_direct = ResolvedExpression::Union(
+        Box::new(ResolvedExpression::Ancestors {
+            heads: Box::new(ResolvedExpression::Commits(vec![h])),
+            generation: 1..2,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        Box::new(ResolvedExpression::Commits(vec![r2.clone()])),
+    );
+    let rs_direct = idx.evaluate_revset(&union_direct, &jj_store).unwrap();
+    let ids_direct = collect_revset_ids(rs_direct.as_ref()).await.unwrap();
+    assert_eq!(
+        ids_direct,
+        vec![r1.clone(), r2.clone()],
+        "Union(H-, R2) with direct inversion R1(20)->R2(30) must emit child R1 before parent R2"
+    );
+    let graph_direct: Vec<GraphNode<CommitId>> =
+        rs_direct.stream_graph().try_collect().await.unwrap();
+    assert_eq!(
+        graph_direct,
+        vec![
+            (r1, vec![GraphEdge::direct(r2.clone())]),
+            (r2, vec![GraphEdge::missing(a)]),
+        ]
+    );
+
+    // Case 2a: Legacy `generation == 0` with `id(R2) > id(R1)`:
+    //   root(0) <- R2(5) <- L(0) <- R1(5) <- H(10) and R2(5) <- H2(10).
+    let r1_2a_b = make_commit_id_u32(10);
+    let l_2a_b = make_commit_id_u32(11);
+    let r2_2a_b = make_commit_id_u32(20); // id(R2) > id(R1)
+    let h_2a_b = make_commit_id_u32(21);
+    let h2_2a_b = make_commit_id_u32(22);
+    for (cid, ch_n, parents, g) in [
+        (&r2_2a_b, 20u32, vec![root_b.clone()], 5u64),
+        (&l_2a_b, 11, vec![r2_2a_b.clone()], 0),
+        (&r1_2a_b, 10, vec![l_2a_b.clone()], 5),
+        (&h_2a_b, 21, vec![r1_2a_b.clone()], 10),
+        (&h2_2a_b, 22, vec![r2_2a_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "leaf-1hop-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let r1_2a = CommitId::from_bytes(&r1_2a_b);
+    let r2_2a = CommitId::from_bytes(&r2_2a_b);
+    let h_2a = CommitId::from_bytes(&h_2a_b);
+    let h2_2a = CommitId::from_bytes(&h2_2a_b);
+    assert!(r2_2a > r1_2a);
+
+    let union_legacy = ResolvedExpression::Union(
+        Box::new(ResolvedExpression::Ancestors {
+            heads: Box::new(ResolvedExpression::Commits(vec![h_2a.clone()])),
+            generation: 1..2,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        Box::new(ResolvedExpression::Commits(vec![r2_2a.clone()])),
+    );
+    let rs_union_legacy = idx.evaluate_revset(&union_legacy, &jj_store).unwrap();
+    assert_eq!(
+        collect_revset_ids(rs_union_legacy.as_ref()).await.unwrap(),
+        vec![r1_2a.clone(), r2_2a.clone()],
+        "Union(H-, R2) with legacy L(0) and id(R2) > id(R1) must emit child R1 before ancestor R2"
+    );
+    let graph_union_legacy: Vec<GraphNode<CommitId>> =
+        rs_union_legacy.stream_graph().try_collect().await.unwrap();
+    assert_eq!(
+        graph_union_legacy,
+        vec![
+            (r1_2a, vec![GraphEdge::indirect(r2_2a.clone())]),
+            (r2_2a, vec![GraphEdge::missing(root.clone())]),
+        ]
+    );
+
+    // Multi-head `Ancestors([H, H2], 1..2)` with `id(R2) > id(R1)`: `R2(5)` pops before `R1(5)`
+    // and is yielded Ordered, then `R1(5) -> L(0)` is caught post-yield and fails closed with
+    // `StoreError::Corruption` rather than silently emitting `[R2, R1]` or `Missing(L)`.
+    let multi_head_2a = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![h_2a, h2_2a])),
+        generation: 1..2,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let rs_multi_2a = idx.evaluate_revset(&multi_head_2a, &jj_store).unwrap();
+    let err_stream = collect_revset_ids(rs_multi_2a.as_ref()).await.unwrap_err();
+    assert_is_corruption_err(
+        &err_stream,
+        "Ancestors([H, H2], 1..2) with id(R2) > id(R1) must fail closed post-yield",
+    );
+    let err_graph = rs_multi_2a
+        .stream_graph()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_is_corruption_err(
+        &err_graph,
+        "Ancestors([H, H2], 1..2) stream_graph with id(R2) > id(R1) must fail closed post-yield",
+    );
+
+    // Case 2b: Same legacy topology with `id(R1) > id(R2)`: `R1(5)` pops first, catches
+    // `R1(5) -> L(0)` pre-yield, falls back to Kahn, and emits `[R1, R2]` + `Indirect(R2)`.
+    let r2_2b_b = make_commit_id_u32(30);
+    let l_2b_b = make_commit_id_u32(31);
+    let r1_2b_b = make_commit_id_u32(40); // id(R1) > id(R2)
+    let h_2b_b = make_commit_id_u32(41);
+    let h2_2b_b = make_commit_id_u32(42);
+    for (cid, ch_n, parents, g) in [
+        (&r2_2b_b, 30u32, vec![root_b], 5u64),
+        (&l_2b_b, 31, vec![r2_2b_b.clone()], 0),
+        (&r1_2b_b, 40, vec![l_2b_b.clone()], 5),
+        (&h_2b_b, 41, vec![r1_2b_b.clone()], 10),
+        (&h2_2b_b, 42, vec![r2_2b_b.clone()], 10),
+    ] {
+        meta.put_commit(
+            "leaf-1hop-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let r1_2b = CommitId::from_bytes(&r1_2b_b);
+    let r2_2b = CommitId::from_bytes(&r2_2b_b);
+    let h_2b = CommitId::from_bytes(&h_2b_b);
+    let h2_2b = CommitId::from_bytes(&h2_2b_b);
+    assert!(r1_2b > r2_2b);
+
+    let multi_head_2b = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![h_2b, h2_2b])),
+        generation: 1..2,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let rs_multi_2b = idx.evaluate_revset(&multi_head_2b, &jj_store).unwrap();
+    assert_eq!(
+        collect_revset_ids(rs_multi_2b.as_ref()).await.unwrap(),
+        vec![r1_2b.clone(), r2_2b.clone()]
+    );
+    let graph_multi_2b: Vec<GraphNode<CommitId>> =
+        rs_multi_2b.stream_graph().try_collect().await.unwrap();
+    assert_eq!(
+        graph_multi_2b,
+        vec![
+            (r1_2b, vec![GraphEdge::indirect(r2_2b.clone())]),
+            (r2_2b, vec![GraphEdge::missing(root)]),
+        ]
+    );
+}
+
+/// Regression tests for `eval_set_combinator_stream` (no O(N^2) AST cloning, mixed Ordered +
+/// Unordered inputs in both orderings) and `MAX_REVSET_EXPR_DEPTH` enforcement.
+#[tokio::test]
+async fn test_set_combinators_mixed_ordered_unordered_and_expr_depth_cap() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("comb-repo", Some("comb-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    // Monotonic branch: root(0) <- M1(1) <- M2(2) <- M3(3)
+    // Legacy branch:    root(0) <- L1(0) <- L2(0)
+    // Shared merge:     M2(2) + L1(0) -> U(0) (legacy child)
+    let m1_b = make_commit_id_u32(1);
+    let m2_b = make_commit_id_u32(2);
+    let m3_b = make_commit_id_u32(3);
+    let l1_b = make_commit_id_u32(4);
+    let l2_b = make_commit_id_u32(5);
+    let u_b = make_commit_id_u32(6);
+    for (cid, ch_n, parents, g) in [
+        (&m1_b, 1u32, vec![root_b.clone()], 1u64),
+        (&m2_b, 2, vec![m1_b.clone()], 2),
+        (&m3_b, 3, vec![m2_b.clone()], 3),
+        (&l1_b, 4, vec![root_b], 0),
+        (&l2_b, 5, vec![l1_b.clone()], 0),
+        (&u_b, 6, vec![m2_b.clone(), l1_b.clone()], 0),
+    ] {
+        meta.put_commit(
+            "comb-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+    let m1 = CommitId::from_bytes(&m1_b);
+    let m2 = CommitId::from_bytes(&m2_b);
+    let m3 = CommitId::from_bytes(&m3_b);
+    let l1 = CommitId::from_bytes(&l1_b);
+    let u = CommitId::from_bytes(&u_b);
+
+    let jj_store = make_jj_store(&store, "comb-repo", "comb-proj");
+    let idx = ServerIndex::with_project_id(store, "comb-repo".to_string(), "comb-proj".to_string());
+
+    let ordered_expr = ResolvedExpression::Commits(vec![m3.clone(), m2.clone(), m1.clone()]);
+    let unordered_expr = ResolvedExpression::Commits(vec![u.clone(), m2.clone(), l1.clone()]);
+
+    assert!(
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), ordered_expr.clone())
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, ordered)| *ordered)
+    );
+    assert!(
+        revset::collect_stream_events_for_test(
+            idx.clone(),
+            jj_store.clone(),
+            unordered_expr.clone()
+        )
+        .await
+        .unwrap()
+        .iter()
+        .all(|(_, ordered)| !*ordered)
+    );
+
+    // 1. Intersection: (Ordered, Unordered) and (Unordered, Ordered)
+    for (label, lhs, rhs) in [
+        (
+            "inter(ordered, unordered)",
+            ordered_expr.clone(),
+            unordered_expr.clone(),
+        ),
+        (
+            "inter(unordered, ordered)",
+            unordered_expr.clone(),
+            ordered_expr.clone(),
+        ),
+    ] {
+        let events = revset::collect_stream_events_for_test(
+            idx.clone(),
+            jj_store.clone(),
+            ResolvedExpression::Intersection(Box::new(lhs), Box::new(rhs)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events, vec![(m2.clone(), false)], "{label}");
+    }
+
+    // 2. Difference: (Ordered, Unordered) -> [M3, M1] and (Unordered, Ordered) -> [U, L1]
+    let diff_ou = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        ResolvedExpression::Difference(
+            Box::new(ordered_expr.clone()),
+            Box::new(unordered_expr.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff_ou, vec![(m3.clone(), false), (m1.clone(), false)]);
+
+    let diff_uo = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        ResolvedExpression::Difference(Box::new(unordered_expr), Box::new(ordered_expr)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff_uo, vec![(u, false), (l1, false)]);
+
+    // 3. Deeply nested combinator chain within `MAX_REVSET_EXPR_DEPTH` (exact depth 256):
+    //    `(((M3 | M2) ~ M1) ~ M1) ...` (255 nested combinators -> depth 256).
+    let mut deep_ok = ResolvedExpression::Union(
+        Box::new(ResolvedExpression::Commits(vec![m3.clone()])),
+        Box::new(ResolvedExpression::Commits(vec![m2.clone()])),
+    );
+    // Current depth is 2 (Union -> Commits). Add 254 Difference wrappers -> depth 256.
+    for _ in 0..(revset::MAX_REVSET_EXPR_DEPTH - 2) {
+        deep_ok = ResolvedExpression::Difference(
+            Box::new(deep_ok),
+            Box::new(ResolvedExpression::Commits(vec![m1.clone()])),
+        );
+    }
+    let deep_ids = collect_revset_ids(idx.evaluate_revset(&deep_ok, &jj_store).unwrap().as_ref())
+        .await
+        .unwrap();
+    assert_eq!(deep_ids, vec![m3, m2]);
+
+    // 4. Depth `MAX_REVSET_EXPR_DEPTH + 1` (257) fails closed synchronously with
+    //    `StoreError::InvalidArgument` on both `ServerIndex` and `ServerMutableIndex`.
+    let too_deep = ResolvedExpression::Difference(
+        Box::new(deep_ok),
+        Box::new(ResolvedExpression::Commits(vec![m1])),
+    );
+    for (label, err) in [
+        (
+            "ServerIndex",
+            idx.evaluate_revset(&too_deep, &jj_store).unwrap_err(),
+        ),
+        (
+            "ServerMutableIndex",
+            idx.start_modification()
+                .as_index()
+                .evaluate_revset(&too_deep, &jj_store)
+                .unwrap_err(),
+        ),
+    ] {
+        match err {
+            RevsetEvaluationError::Other(source) => {
+                assert!(
+                    matches!(
+                        source.downcast_ref::<StoreError>(),
+                        Some(StoreError::InvalidArgument(_))
+                    ),
+                    "{label}: expected StoreError::InvalidArgument for over-deep revset, got {source:?}"
+                );
+            }
+            other => panic!("{label}: expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+    }
+}
+
+/// Regression test verifying that `fetch_commit_nodes_budgeted` in `revset` charges aggregate
+/// visit budget for all uncharged commits BEFORE fetching any chunk, so multi-chunk requests
+/// that exceed `max_total_walk_visits` perform 0 `MetadataStore` reads.
+#[tokio::test]
+async fn test_revset_fetch_budget_multi_chunk_aggregate_exhaustion_zero_store_reads() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("revset-agg-repo", Some("revset-agg-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut ids = Vec::with_capacity(100);
+    for i in 1..=100u32 {
+        let cid = make_commit_id_u32(i);
+        counting_meta
+            .put_commit(
+                "revset-agg-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &make_change_id_u32(i), vec![root_b.clone()]),
+                1,
+            )
+            .await
+            .unwrap();
+        ids.push(CommitId::from_bytes(&cid));
+    }
+
+    let jj_store = make_jj_store(&store, "revset-agg-repo", "revset-agg-proj");
+    let idx = ServerIndex::with_budget_and_project(
+        store,
+        "revset-agg-repo".to_string(),
+        "revset-agg-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 200,
+            max_total_walk_visits: 80,
+        }),
+    );
+
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        idx.evaluate_revset(&ResolvedExpression::Commits(ids), &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    match err {
+        RevsetEvaluationError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded.limit, 80);
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "multi-chunk aggregate budget exhaustion in revset::fetch_commit_nodes_budgeted must perform 0 store reads"
+    );
+}
+
+/// Regression test for `ContainingHandle` and `eval_reachable_stream`:
+/// 1. `ContainingHandle::contains` charges `record_aggregate_visit()` on probes (zero-cache
+///    absent/high-gen probes fail closed with `IndexWalkBudgetExceeded` and 0 store reads once
+///    exhausted).
+/// 2. Querying a non-root `generation == 0` commit against an `Ordered` stream does not
+///    short-circuit prematurely via `min_ordered <= target_key`.
+/// 3. Concurrent `futures::join!` calls sharing one `containing_fn` return exact answers.
+/// 4. `eval_reachable_stream` downgrades `Ordered` domain events to `Unordered` when `sources`
+///    was unordered so downstream `Ancestors(...)` routes through Kahn fallback cleanly.
+#[tokio::test]
+async fn test_containing_handle_budget_legacy_zero_concurrent_and_reachable_unordered() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("ch-repo", Some("ch-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = CommitId::from_bytes(&root_b);
+    let c1_b = make_commit_id_u32(1);
+    let c2_b = make_commit_id_u32(2);
+    let c3_b = make_commit_id_u32(3);
+    let legacy_other_b = make_commit_id_u32(4);
+    let high_other_b = make_commit_id_u32(5);
+    for (cid, ch_n, parents, g) in [
+        (&c1_b, 1u32, vec![root_b.clone()], 1u64),
+        (&c2_b, 2, vec![c1_b.clone()], 2),
+        (&c3_b, 3, vec![c2_b.clone()], 3),
+        (&legacy_other_b, 4, vec![root_b.clone()], 0),
+        (&high_other_b, 5, vec![root_b.clone()], 10),
+    ] {
+        counting_meta
+            .put_commit(
+                "ch-proj",
+                cid,
+                &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+                g,
+            )
+            .await
+            .unwrap();
+    }
+    let c1 = CommitId::from_bytes(&c1_b);
+    let c2 = CommitId::from_bytes(&c2_b);
+    let c3 = CommitId::from_bytes(&c3_b);
+    let legacy_other = CommitId::from_bytes(&legacy_other_b);
+    let high_other = CommitId::from_bytes(&high_other_b);
+    let missing = CommitId::from_bytes(&make_commit_id_u32(999));
+
+    let jj_store = make_jj_store(&store, "ch-repo", "ch-proj");
+
+    // 1. Repeated absent/high-gen probes honor `max_total_walk_visits` and stop issuing store reads.
+    let tight_idx = ServerIndex::with_project_id_budget_and_cache_capacity(
+        store.clone(),
+        "ch-repo".to_string(),
+        "ch-proj".to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 20,
+            max_total_walk_visits: 7,
+        }),
+        0,
+    );
+    let tight_rs = tight_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let tight_contains = tight_rs.containing_fn();
+    // Prime `min_ordered` (uses 1 probe visit + 2 Commits visits + 2 Ancestors Init visits = 5).
+    assert!(tight_contains(&c3).await.unwrap());
+    assert_eq!(tight_idx.walk_budget().total_visits(), 5);
+    // Remaining 2 aggregate visits cover 2 probes, then the next fails BEFORE hitting MetadataStore.
+    assert!(!tight_contains(&high_other).await.unwrap());
+    assert!(!tight_contains(&missing).await.unwrap());
+    counting_meta.reset_commit_reads();
+    let budget_err = tight_contains(&missing).await.unwrap_err();
+    match budget_err {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                source.downcast_ref::<IndexWalkBudgetExceeded>().is_some(),
+                "expected IndexWalkBudgetExceeded on repeated contains probes, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "budget-exhausted ContainingHandle::contains must fail before querying MetadataStore"
+    );
+
+    // 2. Querying a non-root `generation == 0` commit against an `Ordered` stream drains the
+    //    stream (no premature `min_ordered <= (0, id)` short-circuit) and returns `Ok(false)`.
+    let idx =
+        ServerIndex::with_project_id(store.clone(), "ch-repo".to_string(), "ch-proj".to_string());
+    let anc_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let legacy_contains = anc_rs.containing_fn();
+    assert!(legacy_contains(&c3).await.unwrap());
+    assert!(!legacy_contains(&legacy_other).await.unwrap());
+    // After draining `::c3`, all ancestors are in `st.seen` so `c1` still returns `true`.
+    assert!(legacy_contains(&c1).await.unwrap());
+
+    // 3. Concurrent `futures::join!` calls sharing one `containing_fn`.
+    let conc_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let conc_contains = conc_rs.containing_fn();
+    let (r_c1, r_c2, r_c3, r_high, r_miss, r_root) = futures::join!(
+        conc_contains(&c1),
+        conc_contains(&c2),
+        conc_contains(&c3),
+        conc_contains(&high_other),
+        conc_contains(&missing),
+        conc_contains(&root),
+    );
+    assert!(r_c1.unwrap());
+    assert!(r_c2.unwrap());
+    assert!(r_c3.unwrap());
+    assert!(!r_high.unwrap());
+    assert!(!r_miss.unwrap());
+    assert!(r_root.unwrap());
+
+    // 4. `eval_reachable_stream` propagates `Unordered` from `sources` even when `domain` is `Ordered`:
+    //    root(0) <- P(8) <- L2(0) <- M(1) <- A(2) <- L(0) <- Y(5) <- B(10)
+    let p_b = make_commit_id_u32(51);
+    let l2_b = make_commit_id_u32(52);
+    let m_b = make_commit_id_u32(53);
+    let a_b = make_commit_id_u32(54);
+    let l_b = make_commit_id_u32(55);
+    let y_b = make_commit_id_u32(56);
+    let b_b = make_commit_id_u32(57);
+    for (cid, ch_n, parents, g) in [
+        (&p_b, 51u32, vec![root_b], 8u64),
+        (&l2_b, 52, vec![p_b.clone()], 0),
+        (&m_b, 53, vec![l2_b.clone()], 1),
+        (&a_b, 54, vec![m_b.clone()], 2),
+        (&l_b, 55, vec![a_b.clone()], 0),
+        (&y_b, 56, vec![l_b.clone()], 5),
+        (&b_b, 57, vec![y_b.clone()], 10),
+    ] {
+        counting_meta
+            .put_commit(
+                "ch-proj",
+                cid,
+                &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+                g,
+            )
+            .await
+            .unwrap();
+    }
+    let p = CommitId::from_bytes(&p_b);
+    let l2 = CommitId::from_bytes(&l2_b);
+    let m = CommitId::from_bytes(&m_b);
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+
+    let reachable_expr = ResolvedExpression::Reachable {
+        sources: Box::new(ResolvedExpression::Roots(Box::new(
+            ResolvedExpression::Commits(vec![a.clone(), b]),
+        ))),
+        domain: Box::new(ResolvedExpression::Commits(vec![a.clone()])),
+    };
+    let reach_events = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        reachable_expr.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reach_events,
+        vec![(a.clone(), false)],
+        "eval_reachable_stream must downgrade Ordered domain to Unordered when sources is Unordered"
+    );
+    let anc_reach = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(reachable_expr),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anc_reach, vec![a, m, l2, p, root]);
+}
+
+/// Regression test for simplified unfiltered `HeadsRange` fallback on legacy/non-monotonic graphs
+/// with both empty and non-empty roots and restricted `parents_range`.
+#[tokio::test]
+async fn test_heads_range_unfiltered_non_monotonic_fallback_with_restricted_parents_range() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("hr-fb-repo", Some("hr-fb-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    // Legacy `generation == 0` diamond + side branch:
+    //   root <- A <- B <- M([B, C]), root <- A <- C, root <- A <- D
+    let a_b = make_commit_id_u32(1);
+    let b_b = make_commit_id_u32(2);
+    let c_b = make_commit_id_u32(3);
+    let d_b = make_commit_id_u32(4);
+    let m_b = make_commit_id_u32(5);
+    for (cid, ch_n, parents) in [
+        (&a_b, 1u32, vec![root_b]),
+        (&b_b, 2, vec![a_b.clone()]),
+        (&c_b, 3, vec![a_b.clone()]),
+        (&d_b, 4, vec![a_b.clone()]),
+        (&m_b, 5, vec![b_b.clone(), c_b.clone()]),
+    ] {
+        meta.put_commit(
+            "hr-fb-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            0,
+        )
+        .await
+        .unwrap();
+    }
+    let a = CommitId::from_bytes(&a_b);
+    let b = CommitId::from_bytes(&b_b);
+    let c = CommitId::from_bytes(&c_b);
+    let d = CommitId::from_bytes(&d_b);
+    let m = CommitId::from_bytes(&m_b);
+
+    let jj_store = make_jj_store(&store, "hr-fb-repo", "hr-fb-proj");
+    let idx =
+        ServerIndex::with_project_id(store, "hr-fb-repo".to_string(), "hr-fb-proj".to_string());
+
+    // `heads(B..[M, C, D, A])` with `parents_range: 0..1`:
+    // `A` and `B` are excluded by `::B`; `C` is a DAG ancestor of `M` (via parent 1) so
+    // surviving heads are `{M, D}` as `Unordered`.
+    let hr_expr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![b])),
+        heads: Box::new(ResolvedExpression::Commits(vec![
+            m.clone(),
+            c.clone(),
+            d.clone(),
+            a,
+        ])),
+        parents_range: 0..1,
+        filter: None,
+    };
+    let events = revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), hr_expr)
+        .await
+        .unwrap();
+    assert!(events.iter().all(|(_, ordered)| !*ordered));
+    assert_eq!(
+        events.into_iter().map(|(id, _)| id).collect::<HashSet<_>>(),
+        HashSet::from([m.clone(), d.clone()])
+    );
+
+    // Empty roots with legacy heads `[M, C]` -> `[M]` (Unordered).
+    let hr_empty_roots = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(Vec::new())),
+        heads: Box::new(ResolvedExpression::Commits(vec![m.clone(), c])),
+        parents_range: 0..1,
+        filter: None,
+    };
+    let events_empty = revset::collect_stream_events_for_test(idx, jj_store, hr_empty_roots)
+        .await
+        .unwrap();
+    assert_eq!(events_empty, vec![(m, false)]);
+}
+
+/// Verifies `Revset::count_estimate()` returns `(256, None)` when a revset has `> 256` commits
+/// and exact `(N, Some(N))` below the sampling cap.
+#[tokio::test]
+async fn test_count_estimate_caps_at_256_for_large_revset() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("cnt-repo", Some("cnt-proj"), None)
+        .await
+        .unwrap();
+
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut tip = root_commit_id();
+    for i in 1..=260u32 {
+        let cid = make_commit_id_u32(i);
+        meta.put_commit(
+            "cnt-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &make_change_id_u32(i), vec![parent]),
+            u64::from(i),
+        )
+        .await
+        .unwrap();
+        tip = CommitId::from_bytes(&cid);
+        parent = cid;
+    }
+
+    let jj_store = make_jj_store(&store, "cnt-repo", "cnt-proj");
+    let idx = ServerIndex::with_project_id(store, "cnt-repo".to_string(), "cnt-proj".to_string());
+
+    let large_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    assert_eq!(large_rs.count_estimate().await.unwrap(), (256, None));
+
+    let under_cap_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![tip])),
+                generation: 0..255,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    assert_eq!(
+        under_cap_rs.count_estimate().await.unwrap(),
+        (255, Some(255))
+    );
+}
+
+/// Regression test verifying `check_expr_depth` exhaustively walks embedded
+/// `ResolvedPredicateExpression` (`NotIn`, `Union`, `Set`), `StringExpression`, and
+/// `FilesetExpression` trees inside `FilterWithin` and `HeadsRange`, rejecting trees deeper than
+/// `MAX_REVSET_EXPR_DEPTH` synchronously with `StoreError::InvalidArgument` before cloning while
+/// accepting predicate trees at exact `MAX_REVSET_EXPR_DEPTH`.
+#[tokio::test]
+async fn test_check_expr_depth_enforces_limit_across_predicates_strings_and_filesets() {
+    use jj_lib::fileset::FilesetExpression;
+    use jj_lib::revset::{ResolvedPredicateExpression, RevsetFilterPredicate};
+    use jj_lib::str_util::StringExpression;
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("pred-depth-repo", Some("pred-depth-proj"), None)
+        .await
+        .unwrap();
+
+    let jj_store = make_jj_store(&store, "pred-depth-repo", "pred-depth-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "pred-depth-repo".to_string(),
+        "pred-depth-proj".to_string(),
+    );
+    let root = root_commit_id();
+
+    let assert_depth_rejected = |label: &str, expr: &ResolvedExpression| {
+        for (idx_label, err) in [
+            (
+                "ServerIndex",
+                idx.evaluate_revset(expr, &jj_store).unwrap_err(),
+            ),
+            (
+                "ServerMutableIndex",
+                idx.start_modification()
+                    .as_index()
+                    .evaluate_revset(expr, &jj_store)
+                    .unwrap_err(),
+            ),
+        ] {
+            match err {
+                RevsetEvaluationError::Other(source) => {
+                    assert!(
+                        matches!(
+                            source.downcast_ref::<StoreError>(),
+                            Some(StoreError::InvalidArgument(_))
+                        ),
+                        "{label} ({idx_label}): expected StoreError::InvalidArgument, got {source:?}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "{label} ({idx_label}): expected RevsetEvaluationError::Other, got {other:?}"
+                    )
+                }
+            }
+        }
+    };
+
+    // 1. Nested `ResolvedPredicateExpression` (`NotIn` / `Union`) inside `FilterWithin` and `HeadsRange`.
+    let mut pred_ok = ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Signed);
+    // FilterWithin/HeadsRange (1) -> pred (2); adding `MAX - 2` layers yields exact depth `MAX`.
+    for i in 0..(revset::MAX_REVSET_EXPR_DEPTH - 2) {
+        pred_ok = if i % 2 == 0 {
+            ResolvedPredicateExpression::NotIn(Box::new(pred_ok))
+        } else {
+            ResolvedPredicateExpression::Union(
+                Box::new(pred_ok),
+                Box::new(ResolvedPredicateExpression::Filter(
+                    RevsetFilterPredicate::HasConflict,
+                )),
+            )
+        };
+    }
+    let fw_pred_ok = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+        predicate: pred_ok.clone(),
+    };
+    let fw_rs = idx
+        .evaluate_revset(&fw_pred_ok, &jj_store)
+        .expect("FilterWithin at exact MAX_REVSET_EXPR_DEPTH must pass depth check");
+    let fw_stream_err = collect_revset_ids(fw_rs.as_ref()).await.unwrap_err();
+    assert!(
+        fw_stream_err.to_string().contains("not yet implemented"),
+        "expected unimplemented predicate filter error after passing depth check, got {fw_stream_err}"
+    );
+
+    let hr_pred_ok = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(Vec::new())),
+        heads: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(pred_ok.clone()),
+    };
+    let hr_rs = idx
+        .evaluate_revset(&hr_pred_ok, &jj_store)
+        .expect("HeadsRange filter at exact MAX_REVSET_EXPR_DEPTH must pass depth check");
+    let hr_stream_err = collect_revset_ids(hr_rs.as_ref()).await.unwrap_err();
+    assert!(
+        hr_stream_err.to_string().contains("not yet implemented"),
+        "expected unimplemented predicate filter error after passing depth check, got {hr_stream_err}"
+    );
+
+    let pred_too_deep = ResolvedPredicateExpression::NotIn(Box::new(pred_ok));
+    assert_depth_rejected(
+        "FilterWithin deep predicate",
+        &ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+            predicate: pred_too_deep.clone(),
+        },
+    );
+    assert_depth_rejected(
+        "HeadsRange deep predicate",
+        &ResolvedExpression::HeadsRange {
+            roots: Box::new(ResolvedExpression::Commits(Vec::new())),
+            heads: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+            parents_range: PARENTS_RANGE_FULL,
+            filter: Some(pred_too_deep),
+        },
+    );
+
+    // 2. Nested `ResolvedPredicateExpression::Set(expr)` exceeding depth.
+    let mut set_expr_ok = ResolvedExpression::Commits(vec![root.clone()]);
+    // FilterWithin (1) -> Set (2) -> Commits (3); adding `MAX - 3` wrappers yields exact depth `MAX`.
+    for _ in 0..(revset::MAX_REVSET_EXPR_DEPTH - 3) {
+        set_expr_ok = ResolvedExpression::Heads(Box::new(set_expr_ok));
+    }
+    assert!(
+        idx.evaluate_revset(
+            &ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+                predicate: ResolvedPredicateExpression::Set(Box::new(set_expr_ok.clone())),
+            },
+            &jj_store,
+        )
+        .is_ok(),
+        "FilterWithin::Set at exact MAX_REVSET_EXPR_DEPTH must pass depth check"
+    );
+    let set_expr_too_deep = ResolvedExpression::Heads(Box::new(set_expr_ok));
+    assert_depth_rejected(
+        "FilterWithin deep Set",
+        &ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+            predicate: ResolvedPredicateExpression::Set(Box::new(set_expr_too_deep)),
+        },
+    );
+
+    // 3. Nested `StringExpression` inside `RevsetFilterPredicate::Description`.
+    let mut str_ok = StringExpression::exact("needle");
+    // FilterWithin (1) -> Filter(Description) (2) -> Pattern (3); `MAX - 3` wrappers => exact depth `MAX`.
+    for i in 0..(revset::MAX_REVSET_EXPR_DEPTH - 3) {
+        str_ok = if i % 2 == 0 {
+            StringExpression::NotIn(Box::new(str_ok))
+        } else {
+            StringExpression::Union(Box::new(str_ok), Box::new(StringExpression::exact("x")))
+        };
+    }
+    assert!(
+        idx.evaluate_revset(
+            &ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+                predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Description(
+                    str_ok.clone()
+                )),
+            },
+            &jj_store,
+        )
+        .is_ok(),
+        "FilterWithin Description StringExpression at exact MAX_REVSET_EXPR_DEPTH must pass depth check"
+    );
+    let str_too_deep = StringExpression::NotIn(Box::new(str_ok));
+    assert_depth_rejected(
+        "FilterWithin deep StringExpression",
+        &ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+            predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Description(
+                str_too_deep,
+            )),
+        },
+    );
+
+    // 4. Nested `FilesetExpression` (`UnionAll` / `Difference`) inside `HeadsRange` filter.
+    let mut fs_ok = FilesetExpression::all();
+    // HeadsRange (1) -> Filter(File) (2) -> All (3); `MAX - 3` wrappers => exact depth `MAX`.
+    for i in 0..(revset::MAX_REVSET_EXPR_DEPTH - 3) {
+        fs_ok = if i % 2 == 0 {
+            FilesetExpression::UnionAll(vec![fs_ok, FilesetExpression::none()])
+        } else {
+            FilesetExpression::Difference(Box::new(fs_ok), Box::new(FilesetExpression::none()))
+        };
+    }
+    assert!(
+        idx.evaluate_revset(
+            &ResolvedExpression::HeadsRange {
+                roots: Box::new(ResolvedExpression::Commits(Vec::new())),
+                heads: Box::new(ResolvedExpression::Commits(vec![root.clone()])),
+                parents_range: PARENTS_RANGE_FULL,
+                filter: Some(ResolvedPredicateExpression::Filter(
+                    RevsetFilterPredicate::File(fs_ok.clone()),
+                )),
+            },
+            &jj_store,
+        )
+        .is_ok(),
+        "HeadsRange File FilesetExpression at exact MAX_REVSET_EXPR_DEPTH must pass depth check"
+    );
+    let fs_too_deep =
+        FilesetExpression::Intersection(Box::new(fs_ok), Box::new(FilesetExpression::all()));
+    assert_depth_rejected(
+        "HeadsRange deep FilesetExpression",
+        &ResolvedExpression::HeadsRange {
+            roots: Box::new(ResolvedExpression::Commits(Vec::new())),
+            heads: Box::new(ResolvedExpression::Commits(vec![root])),
+            parents_range: PARENTS_RANGE_FULL,
+            filter: Some(ResolvedPredicateExpression::Filter(
+                RevsetFilterPredicate::File(fs_too_deep),
+            )),
+        },
+    );
+}
+
+/// Regression test verifying `ServerRevset` lazy streams (`stream().commits(&jj_store)`,
+/// `commit_change_ids()`, `stream_graph()`, and `containing_fn()`) neither self-deadlock on a
+/// 1-connection pool when interleaved with tree/diff reads nor drop in-flight DB queries on
+/// early `.take(3)` cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_server_revset_commits_interleaved_diffs_and_early_drop_avoid_pool_deadlock() {
+    use jj_lib::backend::{Commit as JjBackendCommit, CopyId};
+    use jj_lib::matchers::EverythingMatcher;
+    use jj_lib::repo_path::RepoPath;
+    use jj_lib::revset::RevsetStreamExt as _;
+
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+
+    const CHAIN_LEN: usize = 14;
+
+    let meta = Arc::new(PooledMetadataStore::new(
+        1,
+        std::time::Duration::from_millis(2),
+    ));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("revset-pool-repo", Some("revset-pool-proj"), None)
+        .await
+        .unwrap();
+
+    // Seed a 14-commit linear chain with real multi-directory trees so `diff_for_file_system`
+    // performs real `read_tree` DB lookups per yielded commit.
+    let seed_store = make_jj_store(&store, "revset-pool-repo", "revset-pool-proj");
+    let empty_tree = MergedTree::resolved(seed_store.clone(), seed_store.empty_tree_id().clone());
+    let mut parent_id = seed_store.root_commit_id().clone();
+    let mut expected_chain = Vec::with_capacity(CHAIN_LEN);
+    for i in 0..CHAIN_LEN {
+        let mut builder = MergedTreeBuilder::new(empty_tree.clone());
+        for s in 0..2usize {
+            let path_str = format!("dir_{i:02}/sub_{s:02}/file.txt");
+            let path = RepoPath::from_internal_string(&path_str).unwrap();
+            let payload = format!("commit {i:02} subdir {s:02}\n");
+            let fid = seed_store
+                .write_file(path, &mut payload.as_bytes())
+                .await
+                .unwrap();
+            builder.set_or_remove(
+                path.to_owned(),
+                Some(TreeValue::File {
+                    id: fid,
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                }),
+            );
+        }
+        let tree = builder.write_tree().await.unwrap();
+        let commit = JjBackendCommit {
+            parents: vec![parent_id.clone()],
+            predecessors: Vec::new(),
+            root_tree: tree.tree_ids().clone(),
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: ChangeId::from_bytes(&make_change_id_u32((i + 1) as u32)),
+            description: format!("pool chain commit {i:02}\n"),
+            author: make_sig("Test", "test@example.com", 1_700_000_000_000 + i as i64),
+            committer: make_sig("Test", "test@example.com", 1_700_000_000_000 + i as i64),
+            secure_sig: None,
+        };
+        let written = seed_store.write_commit(commit, None).await.unwrap();
+        parent_id = written.id().clone();
+        expected_chain.push(parent_id.clone());
+    }
+    let tip = parent_id;
+    let ancestors_expr = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+        generation: GENERATION_RANGE_FULL,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+
+    // 1) Full `ServerRevset::stream().commits(&jj_store)` with interleaved `parent_tree` +
+    // `diff_for_file_system` on a 1-permit pool, both with pre-warmed `tip` (guarantees
+    // `Buffered(8)` yields `tip` while `ServerRevset::stream()` is mid-fetch on the next ancestor)
+    // and with a completely cold `JjStore`.
+    for prewarm_tip in [true, false] {
+        let jj_store = make_jj_store(&store, "revset-pool-repo", "revset-pool-proj");
+        if prewarm_tip {
+            let _ = jj_store.get_commit_async(&tip).await.unwrap();
+        }
+        let idx = ServerIndex::with_project_id(
+            store.clone(),
+            "revset-pool-repo".to_string(),
+            "revset-pool-proj".to_string(),
+        );
+        let rs = idx.evaluate_revset(&ancestors_expr, &jj_store).unwrap();
+
+        meta.reset_counters();
+        let mut stream = rs.stream().commits(&jj_store);
+        let mut yielded = Vec::new();
+        let mut total_diff_entries = 0usize;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(commit_res) = stream.next().await {
+                let commit = commit_res.unwrap();
+                let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                let tree = commit.tree();
+                let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                while let Some(entry) = diffs.next().await {
+                    let _ = entry.values.unwrap();
+                    total_diff_entries += 1;
+                }
+                yielded.push(commit.id().clone());
+            }
+        })
+        .await
+        .expect(
+            "1-permit ServerRevset::stream().commits() with interleaved diffs must not deadlock",
+        );
+        drop(stream);
+
+        let mut expected_rev = expected_chain.clone();
+        expected_rev.reverse();
+        expected_rev.push(root_commit_id());
+        assert_eq!(yielded, expected_rev);
+        assert!(total_diff_entries >= CHAIN_LEN * 2);
+        assert!(
+            meta.started_index_reads() >= CHAIN_LEN,
+            "expected at least {CHAIN_LEN} index reads, got {}",
+            meta.started_index_reads()
+        );
+        assert!(meta.started_tree_reads() > 0);
+        meta.wait_for_reads_settled().await;
+        assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+        assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+        assert_eq!(meta.completed_tree_reads(), meta.started_tree_reads());
+        assert_eq!(meta.pool_available_permits(), 1);
+    }
+
+    // 2) Early `.take(3)` drop on `ServerRevset::stream().commits(&jj_store)` with interleaved
+    // tree diffs (both pre-warmed `tip` and cold `JjStore`) must finish all in-flight index and
+    // commit DB reads cleanly with zero drops and zero pool deadlock.
+    for prewarm_tip in [true, false] {
+        let jj_store = make_jj_store(&store, "revset-pool-repo", "revset-pool-proj");
+        if prewarm_tip {
+            let _ = jj_store.get_commit_async(&tip).await.unwrap();
+        }
+        let idx = ServerIndex::with_project_id(
+            store.clone(),
+            "revset-pool-repo".to_string(),
+            "revset-pool-proj".to_string(),
+        );
+        let rs = idx.evaluate_revset(&ancestors_expr, &jj_store).unwrap();
+
+        meta.reset_counters();
+        let mut taken = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut stream = rs.stream().commits(&jj_store).take(3);
+            while let Some(commit_res) = stream.next().await {
+                let commit = commit_res.unwrap();
+                let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                let tree = commit.tree();
+                let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                while let Some(entry) = diffs.next().await {
+                    let _ = entry.values.unwrap();
+                }
+                taken.push(commit.id().clone());
+            }
+        })
+        .await
+        .expect("1-permit ServerRevset::stream().commits().take(3) must not deadlock");
+
+        assert_eq!(taken.len(), 3);
+        assert_eq!(taken[0], expected_chain[CHAIN_LEN - 1]);
+        assert_eq!(taken[1], expected_chain[CHAIN_LEN - 2]);
+        assert_eq!(taken[2], expected_chain[CHAIN_LEN - 3]);
+        assert!(meta.started_index_reads() >= 3);
+        meta.wait_for_reads_settled().await;
+        assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+        assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+        assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+        assert_eq!(meta.completed_tree_reads(), meta.started_tree_reads());
+        assert_eq!(meta.pool_available_permits(), 1);
+    }
+
+    // 3) Early `.take(3)` on `commit_change_ids()` (with zero cache capacity so `try_commit_node`
+    // hits storage directly) and `stream_graph()`, plus `containing_fn()` probe dropped early.
+    let jj_store = make_jj_store(&store, "revset-pool-repo", "revset-pool-proj");
+    let uncached_idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "revset-pool-repo".to_string(),
+        "revset-pool-proj".to_string(),
+        0,
+    );
+    let rs = uncached_idx
+        .evaluate_revset(&ancestors_expr, &jj_store)
+        .unwrap();
+
+    meta.reset_counters();
+    let change_pairs: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rs.commit_change_ids().take(3).try_collect(),
+    )
+    .await
+    .expect("commit_change_ids().take(3) must not deadlock")
+    .unwrap();
+    assert_eq!(change_pairs.len(), 3);
+    assert!(meta.started_index_reads() >= 3);
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+    assert_eq!(meta.pool_available_permits(), 1);
+
+    meta.reset_counters();
+    let graph_nodes: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rs.stream_graph().take(3).try_collect(),
+    )
+    .await
+    .expect("stream_graph().take(3) must not deadlock")
+    .unwrap();
+    assert_eq!(graph_nodes.len(), 3);
+    assert!(meta.started_index_reads() >= 3);
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+    assert_eq!(meta.pool_available_permits(), 1);
+
+    meta.reset_counters();
+    let contains = rs.containing_fn();
+    assert!(contains(&expected_chain[CHAIN_LEN - 2]).await.unwrap());
+    drop(contains);
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(meta.completed_commit_reads(), meta.started_commit_reads());
+    assert_eq!(meta.pool_available_permits(), 1);
+}
+
+/// Verifies `ServerIndex` spawn isolation invariants: RPC deadline/metrics propagation, caller-task
+/// `ACTIVE_INDEX_WALK_BUDGET` accounting, clean completion on early drop for both `try_commit_node`
+/// and `commit_nodes_batch_chunked`, cold-init cancellation during `resolve_repo_project`,
+/// separate-semaphore non-starvation against `ServerBackend`, timeout caps, panic capture, and
+/// non-Tokio inline fallback.
+#[tokio::test]
+async fn test_server_index_spawn_isolation_slots_cancellation_timeouts_and_panics() {
+    use jj_lib::backend::{Backend as _, Commit as JjBackendCommit, CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
+
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+
+    let meta = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("idx-iso-repo", Some("idx-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let backend = ServerBackend::with_project(
+        store.clone(),
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+    );
+    let fid = backend
+        .write_file(
+            RepoPath::from_internal_string("f.txt").unwrap(),
+            &mut b"index iso".as_slice(),
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("f.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: fid,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let mut commit_ids = Vec::new();
+    let mut parent = root_commit_id();
+    for i in 1..=3u32 {
+        let (cid, _) = backend
+            .write_commit(
+                JjBackendCommit {
+                    parents: vec![parent],
+                    predecessors: Vec::new(),
+                    root_tree: Merge::resolved(tree_id.clone()),
+                    conflict_labels: Merge::resolved(String::new()),
+                    change_id: ChangeId::from_bytes(&make_change_id_u32(i)),
+                    description: format!("idx iso {i}\n"),
+                    author: make_sig("Alice", "alice@example.com", 1_700_000_000_000 + i as i64),
+                    committer: make_sig("Alice", "alice@example.com", 1_700_000_000_000 + i as i64),
+                    secure_sig: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        parent = cid.clone();
+        commit_ids.push(cid);
+    }
+    let (c1, c2, c3) = (&commit_ids[0], &commit_ids[1], &commit_ids[2]);
+
+    // 1) RPC deadline and metrics propagate into spawned `try_commit_node` and
+    // `commit_nodes_batch_chunked`, while `ACTIVE_INDEX_WALK_BUDGET` stays accounted on the caller.
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let task_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 16,
+        max_total_walk_visits: 32,
+    });
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+        0,
+    );
+    meta.reset_counters();
+    let is_anc = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        with_index_walk_budget(task_budget.clone(), idx.is_ancestor(c1, c3)),
+    )
+    .await
+    .unwrap();
+    assert!(is_anc);
+    assert!(
+        task_budget.total_visits() >= 2,
+        "caller task-local budget must record visits, got {}",
+        task_budget.total_visits()
+    );
+    assert_eq!(idx.walk_budget().total_visits(), 0);
+    assert!(meta.started_index_reads() >= 2);
+    assert!(
+        meta.observed_deadlines
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|d| *d == Some(dl))
+    );
+    assert!(
+        meta.observed_metrics_present
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|present| *present)
+    );
+
+    // 2) Dropping a started `try_commit_node` and `commit_nodes_batch_chunked` while paused at
+    // `index_gate` lets both DB queries complete cleanly with zero mid-flight drops.
+    meta.reset_counters();
+    meta.index_gate.arm();
+    {
+        let entered = meta.index_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(idx.try_commit_node(c1));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated try_commit_node must pause at index_gate, got {res:?}"),
+        }
+        assert_eq!(meta.started_index_reads(), 1);
+    }
+    meta.index_gate.release();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.completed_commit_reads(), 1);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+
+    meta.reset_counters();
+    meta.index_gate.arm();
+    {
+        let entered = meta.index_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let batch_ids = [c1.clone(), c2.clone()];
+        let mut fut = Box::pin(idx.commit_nodes_batch_chunked(&batch_ids));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated batch read must pause at index_gate, got {res:?}"),
+        }
+        assert_eq!(meta.started_index_reads(), 1);
+    }
+    meta.index_gate.release();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.completed_commit_reads(), 1);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+
+    // 3) Cold unpinned `ServerIndex::new` cancelled during `resolve_repo_project` lets repo lookup
+    // finish cleanly and skips the commit / batch DB query.
+    for is_batch in [false, true] {
+        let cold_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let cold_idx = ServerIndex::new(store.clone(), "idx-iso-repo".to_string())
+            .with_index_read_slots(cold_slots.clone());
+        meta.reset_counters();
+        meta.repo_lookup_gate.arm();
+        {
+            let entered = meta.repo_lookup_gate.entered.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
+            let batch_ids = [c1.clone(), c2.clone()];
+            if is_batch {
+                let mut fut = Box::pin(cold_idx.commit_nodes_batch_chunked(&batch_ids));
+                tokio::select! {
+                    biased;
+                    () = &mut entered => {}
+                    res = &mut fut => panic!("cold batch read must pause at repo_lookup_gate, got {res:?}"),
+                }
+            } else {
+                let mut fut = Box::pin(cold_idx.try_commit_node(c1));
+                tokio::select! {
+                    biased;
+                    () = &mut entered => {}
+                    res = &mut fut => panic!("cold try_commit_node must pause at repo_lookup_gate, got {res:?}"),
+                }
+            }
+            assert_eq!(cold_slots.available_permits(), 0);
+        }
+        meta.repo_lookup_gate.release();
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cold_slots.clone().acquire_owned(),
+        )
+        .await
+        .expect("cold cancelled index read must release semaphore slot")
+        .unwrap();
+        drop(permit);
+        assert_eq!(meta.started_index_reads(), 0);
+        assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    }
+
+    // 4) Separate semaphore non-starvation and queued-slot cancellation on `index_read_slots`.
+    let idx_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let gated_idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+        0,
+    )
+    .with_index_read_slots(idx_slots.clone());
+
+    meta.reset_counters();
+    meta.index_gate.arm();
+    let entered = meta.index_gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut r1 = Box::pin(gated_idx.try_commit_node(c1));
+    tokio::select! {
+        biased;
+        () = &mut entered => {}
+        res = &mut r1 => panic!("first index read must pause at index_gate, got {res:?}"),
+    }
+    assert_eq!(idx_slots.available_permits(), 0);
+
+    // Saturating `index_read_slots` must never starve `ServerBackend::read_commit` or `read_tree`.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        backend.read_tree(RepoPath::root(), &tree_id).await.unwrap();
+        backend.read_commit(c1).await.unwrap();
+    })
+    .await
+    .expect("saturating index_read_slots must not starve read_tree or read_commit");
+
+    // Queue and drop `r2` behind `r1`, then release `r1` and run `r3`.
+    {
+        let mut r2 = Box::pin(gated_idx.try_commit_node(c2));
+        tokio::select! {
+            biased;
+            res = &mut r2 => panic!("queued index read must wait on index_read_slots, got {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    meta.index_gate.release();
+    assert!(r1.await.unwrap().is_some());
+    assert!(gated_idx.try_commit_node(c3).await.unwrap().is_some());
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.started_index_reads(), 2);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(idx_slots.available_permits(), 1);
+
+    // 5) Stalled index reads time out cleanly under both `detached_read_timeout` (attached and
+    // caller-dropped -> `Unavailable`) and active `RPC_DEADLINE` (`DeadlineExceeded`), releasing
+    // semaphore permits in every case.
+    let timeout_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let timeout_idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+        0,
+    )
+    .with_index_read_slots(timeout_slots.clone())
+    .with_detached_read_timeout(std::time::Duration::from_millis(50));
+
+    meta.index_gate.arm();
+    let detached_err = timeout_idx.try_commit_node(c1).await.unwrap_err();
+    match detached_err {
+        IndexError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on detached index timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected IndexError::Other on detached index timeout, got {other:?}"),
+    }
+    assert_eq!(timeout_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+
+    {
+        let entered = meta.index_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(timeout_idx.try_commit_node(c1));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected index read to stall at index_gate, got {res:?}"),
+        }
+        assert_eq!(timeout_slots.available_permits(), 0);
+    }
+    let freed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        timeout_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("orphaned stalled index read must time out and release its semaphore permit")
+    .unwrap();
+    drop(freed);
+    meta.wait_for_reads_settled().await;
+
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        timeout_idx.commit_nodes_batch_chunked(std::slice::from_ref(c1)),
+    )
+    .await
+    .unwrap_err();
+    match dl_err {
+        IndexError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded on index RPC deadline, got {source:?}"
+            );
+        }
+        other => panic!("expected IndexError::Other on index RPC deadline, got {other:?}"),
+    }
+    assert_eq!(timeout_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+    meta.index_gate.release();
+
+    // 6) Attached AND detached panics in index reads are caught in-task, increment `panics_total`,
+    // and release the semaphore permit.
+    let panic_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let panic_idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+        0,
+    )
+    .with_index_read_slots(panic_slots.clone());
+
+    *meta.panic_on_commit_id.lock().unwrap() = Some(c1.as_bytes().to_vec());
+    let panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        panic_idx.try_commit_node(c1),
+    )
+    .await
+    .unwrap_err();
+    *meta.panic_on_commit_id.lock().unwrap() = None;
+    match panic_err {
+        IndexError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Backend(_))
+                ),
+                "expected StoreError::Backend on spawned index panic, got {source:?}"
+            );
+        }
+        other => panic!("expected IndexError::Other on spawned index panic, got {other:?}"),
+    }
+    assert_eq!(metrics.snapshot().panics_total, 1);
+    assert_eq!(panic_slots.available_permits(), 1);
+
+    meta.index_gate.arm();
+    {
+        let entered = meta.index_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let batch_ids = [c2.clone()];
+        let mut fut = Box::pin(crate::resilience::with_rpc_context(
+            None,
+            Some(metrics.clone()),
+            panic_idx.commit_nodes_batch_chunked(&batch_ids),
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected index batch read to pause at index_gate, got {res:?}"),
+        }
+        assert_eq!(panic_slots.available_permits(), 0);
+    }
+    *meta.panic_on_commit_id.lock().unwrap() = Some(c2.as_bytes().to_vec());
+    meta.index_gate.release();
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        panic_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("detached panicking index read must release its semaphore permit")
+    .unwrap();
+    drop(permit);
+    *meta.panic_on_commit_id.lock().unwrap() = None;
+    meta.wait_for_reads_settled().await;
+    assert_eq!(metrics.snapshot().panics_total, 2);
+
+    // 7) Non-Tokio fallback executes `try_commit_node` and `commit_nodes_batch_chunked` inline.
+    let sync_idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "idx-iso-repo".to_string(),
+        "idx-iso-proj".to_string(),
+        0,
+    );
+    let sync_c1 = c1.clone();
+    let sync_c2 = c2.clone();
+    let (single_gen, batch_gen) = std::thread::spawn(move || {
+        let single = futures::executor::block_on(sync_idx.try_commit_node(&sync_c1))
+            .unwrap()
+            .unwrap()
+            .generation;
+        let batch = futures::executor::block_on(
+            sync_idx.commit_nodes_batch_chunked(std::slice::from_ref(&sync_c2)),
+        )
+        .unwrap()[&sync_c2]
+            .generation;
+        (single, batch)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(single_gen, 1);
+    assert_eq!(batch_gen, 2);
 }

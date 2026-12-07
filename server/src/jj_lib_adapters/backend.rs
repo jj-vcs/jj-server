@@ -87,6 +87,7 @@ pub(super) enum IsolatedReadKind {
     Tree,
     Commit,
     Operation,
+    Index,
 }
 
 impl IsolatedReadKind {
@@ -95,6 +96,7 @@ impl IsolatedReadKind {
             Self::Tree => "tree",
             Self::Commit => "commit",
             Self::Operation => "operation",
+            Self::Index => "index",
         }
     }
 
@@ -103,6 +105,7 @@ impl IsolatedReadKind {
             Self::Tree => "server backend read_tree",
             Self::Commit => "server backend read_commit",
             Self::Operation => "server op_store read_operation",
+            Self::Index => "server index read_commit_node",
         }
     }
 }
@@ -209,9 +212,10 @@ where
     }
 }
 
-/// Runs a metadata storage lookup (`read_tree`, `read_commit`, or `read_operation`) on an
-/// isolated Tokio task behind `slots` so paused or early-dropped `jj_lib` streams cannot pin or
-/// evict pooled DB connections. Falls back to inline execution when no Tokio runtime is active.
+/// Runs a metadata storage lookup (`read_tree`, `read_commit`, `read_operation`, or
+/// [`ServerIndex`](super::ServerIndex) commit-graph reads) on an isolated Tokio task behind
+/// `slots` so paused or early-dropped `jj_lib` streams cannot pin or evict pooled DB connections.
+/// Falls back to inline execution when no Tokio runtime is active.
 pub(super) async fn run_isolated_metadata_read<T, E, MakeFetch, Fut, MapErr>(
     kind: IsolatedReadKind,
     slots: &Arc<tokio::sync::Semaphore>,
