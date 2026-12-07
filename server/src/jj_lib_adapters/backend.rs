@@ -22,10 +22,11 @@
 //! `Commit.external_ids` on write, outside the Git SHA-1 commit hash.
 //!
 //! # Concurrency and Merge Invariants
-//! Caps `Backend::concurrency()` at `8` and spawn-isolates `read_tree` and `read_commit`
-//! lookups onto independent Tokio tasks behind separate bounded global semaphores and outer
-//! timeouts so paused or early-dropped `MergedTree::diff`, `walk_predecessors`, or revset
-//! commit streams cannot pin, starve, or evict pooled database connections.
+//! Caps `Backend::concurrency()` at `8` and spawn-isolates `read_tree`, `read_commit`,
+//! `read_file` metadata, and `read_symlink` lookups onto independent Tokio tasks behind
+//! separate bounded global semaphores and outer timeouts so paused or early-dropped
+//! `MergedTree::diff`, `walk_predecessors`, or revset streams cannot pin, starve, or evict
+//! pooled database connections (and external blob streaming never holds a metadata slot).
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
@@ -51,7 +52,7 @@ use crate::auth::{CallerIdentity, apply_commit_actor_attribution};
 use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
 };
-use crate::store::{CompositeStore, StoreError, StoreResult};
+use crate::store::{BlobRecord, CompositeStore, StoreError, StoreResult};
 
 /// Per-diff backend concurrency reported to `jj_lib`. `MergedTree::diff` drives up to
 /// `2 * concurrency()` concurrent `read_tree` calls (and `2 * sides * concurrency()` on
@@ -67,6 +68,16 @@ const MAX_INFLIGHT_BACKEND_TREE_READS: usize = 128;
 /// revset commit fetches) and tree diffs can never starve or deadlock each other.
 const MAX_INFLIGHT_BACKEND_COMMIT_READS: usize = 128;
 
+/// Server-wide bound on concurrently executing detached `ServerBackend::read_file` metadata
+/// lookup tasks, kept separate from tree, commit, symlink, op, and index read slots so file
+/// metadata reads never starve or deadlock other reads (object-store streaming runs outside).
+const MAX_INFLIGHT_BACKEND_FILE_READS: usize = 128;
+
+/// Server-wide bound on concurrently executing detached `ServerBackend::read_symlink` tasks,
+/// kept separate from tree, commit, file, op, and index read slots so symlink metadata reads
+/// never starve or deadlock other reads.
+const MAX_INFLIGHT_BACKEND_SYMLINK_READS: usize = 128;
+
 static BACKEND_TREE_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_TREE_READS)));
 
@@ -76,16 +87,29 @@ static BACKEND_COMMIT_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLo
     ))
 });
 
+static BACKEND_FILE_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_FILE_READS)));
+
+static BACKEND_SYMLINK_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        MAX_INFLIGHT_BACKEND_SYMLINK_READS,
+    ))
+});
+
 #[derive(Clone, Copy)]
 enum BackendReadKind {
     Tree,
     Commit,
+    File,
+    Symlink,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum IsolatedReadKind {
     Tree,
     Commit,
+    File,
+    Symlink,
     Operation,
     Index,
 }
@@ -95,6 +119,8 @@ impl IsolatedReadKind {
         match self {
             Self::Tree => "tree",
             Self::Commit => "commit",
+            Self::File => "file",
+            Self::Symlink => "symlink",
             Self::Operation => "operation",
             Self::Index => "index",
         }
@@ -104,6 +130,8 @@ impl IsolatedReadKind {
         match self {
             Self::Tree => "server backend read_tree",
             Self::Commit => "server backend read_commit",
+            Self::File => "server backend read_file",
+            Self::Symlink => "server backend read_symlink",
             Self::Operation => "server op_store read_operation",
             Self::Index => "server index read_commit_node",
         }
@@ -212,10 +240,11 @@ where
     }
 }
 
-/// Runs a metadata storage lookup (`read_tree`, `read_commit`, `read_operation`, or
-/// [`ServerIndex`](super::ServerIndex) commit-graph reads) on an isolated Tokio task behind
-/// `slots` so paused or early-dropped `jj_lib` streams cannot pin or evict pooled DB connections.
-/// Falls back to inline execution when no Tokio runtime is active.
+/// Runs a metadata storage lookup (`read_tree`, `read_commit`, `read_file` metadata,
+/// `read_symlink`, `read_operation`, or [`ServerIndex`](super::ServerIndex) commit-graph reads)
+/// on an isolated Tokio task behind `slots` so paused or early-dropped `jj_lib` streams cannot
+/// pin or evict pooled DB connections. Falls back to inline execution when no Tokio runtime is
+/// active.
 pub(super) async fn run_isolated_metadata_read<T, E, MakeFetch, Fut, MapErr>(
     kind: IsolatedReadKind,
     slots: &Arc<tokio::sync::Semaphore>,
@@ -384,6 +413,68 @@ async fn resolve_project_id_cell<'a>(
     Ok(project_id_cell.get_or_init(|| resolved).as_str())
 }
 
+fn map_file_store_err(id: &FileId, err: StoreError) -> BackendError {
+    match err {
+        StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+            object_type: "file".into(),
+            hash: id.hex(),
+            source: Some(err.into()),
+        },
+        other => BackendError::Other(other.into()),
+    }
+}
+
+async fn fetch_blob_record(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    id: &FileId,
+    mut cancel: ReadCancelToken,
+) -> BackendResult<BlobRecord> {
+    let project_id =
+        resolve_project_id_cell(store, repo_id, project_id_cell, "reading files").await?;
+    if cancel.is_cancelled() {
+        return Err(BackendError::Other(
+            StoreError::Unavailable(
+                "file read cancelled before fetching blob metadata".to_string(),
+            )
+            .into(),
+        ));
+    }
+    store
+        .get_blob_record_in_project(project_id, id.as_bytes())
+        .await
+        .map_err(|e| map_file_store_err(id, e))
+}
+
+async fn fetch_symlink(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    id: &SymlinkId,
+    mut cancel: ReadCancelToken,
+) -> BackendResult<String> {
+    let project_id =
+        resolve_project_id_cell(store, repo_id, project_id_cell, "reading symlinks").await?;
+    if cancel.is_cancelled() {
+        return Err(BackendError::Other(
+            StoreError::Unavailable("symlink read cancelled before fetching symlink".to_string())
+                .into(),
+        ));
+    }
+    store
+        .get_symlink_in_project(project_id, id.as_bytes())
+        .await
+        .map_err(|e| match e {
+            StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+                object_type: "symlink".into(),
+                hash: id.hex(),
+                source: Some(e.into()),
+            },
+            other => BackendError::Other(other.into()),
+        })
+}
+
 async fn fetch_tree(
     store: &CompositeStore,
     repo_id: &str,
@@ -542,6 +633,8 @@ pub struct ServerBackend {
     project_id: Arc<OnceLock<String>>,
     tree_read_slots: Arc<tokio::sync::Semaphore>,
     commit_read_slots: Arc<tokio::sync::Semaphore>,
+    file_read_slots: Arc<tokio::sync::Semaphore>,
+    symlink_read_slots: Arc<tokio::sync::Semaphore>,
     detached_read_timeout: Duration,
     actor_identity: Option<CallerIdentity>,
     detached_cached_read_deadline: bool,
@@ -567,6 +660,8 @@ impl ServerBackend {
             project_id: Arc::new(OnceLock::new()),
             tree_read_slots: Arc::clone(&BACKEND_TREE_READ_SLOTS),
             commit_read_slots: Arc::clone(&BACKEND_COMMIT_READ_SLOTS),
+            file_read_slots: Arc::clone(&BACKEND_FILE_READ_SLOTS),
+            symlink_read_slots: Arc::clone(&BACKEND_SYMLINK_READ_SLOTS),
             detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             actor_identity: None,
             detached_cached_read_deadline: false,
@@ -585,6 +680,8 @@ impl ServerBackend {
             project_id: Arc::new(cell),
             tree_read_slots: Arc::clone(&BACKEND_TREE_READ_SLOTS),
             commit_read_slots: Arc::clone(&BACKEND_COMMIT_READ_SLOTS),
+            file_read_slots: Arc::clone(&BACKEND_FILE_READ_SLOTS),
+            symlink_read_slots: Arc::clone(&BACKEND_SYMLINK_READ_SLOTS),
             detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             actor_identity: None,
             detached_cached_read_deadline: false,
@@ -603,6 +700,18 @@ impl ServerBackend {
     #[cfg(test)]
     pub(crate) fn with_commit_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
         self.commit_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_file_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.file_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_symlink_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.symlink_read_slots = slots;
         self
     }
 
@@ -638,14 +747,26 @@ impl ServerBackend {
         MakeFetch: FnOnce(ReadCancelToken) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = BackendResult<T>> + Send + 'static,
     {
-        let (isolated_kind, slots) = match kind {
-            BackendReadKind::Tree => (IsolatedReadKind::Tree, &self.tree_read_slots),
-            BackendReadKind::Commit => (IsolatedReadKind::Commit, &self.commit_read_slots),
+        let (isolated_kind, slots, detached_deadline) = match kind {
+            BackendReadKind::Tree => (
+                IsolatedReadKind::Tree,
+                &self.tree_read_slots,
+                self.detached_cached_read_deadline,
+            ),
+            BackendReadKind::Commit => (
+                IsolatedReadKind::Commit,
+                &self.commit_read_slots,
+                self.detached_cached_read_deadline,
+            ),
+            BackendReadKind::File => (IsolatedReadKind::File, &self.file_read_slots, false),
+            BackendReadKind::Symlink => {
+                (IsolatedReadKind::Symlink, &self.symlink_read_slots, false)
+            }
         };
         run_isolated_metadata_read(
             isolated_kind,
             slots,
-            self.detached_cached_read_deadline,
+            detached_deadline,
             self.detached_read_timeout,
             |e| BackendError::Other(e.into()),
             make_fetch,
@@ -771,19 +892,20 @@ impl Backend for ServerBackend {
         _path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn futures::AsyncRead + Send>>> {
-        let project_id = self.resolve_project_id("reading files").await?;
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let project_id_cell = Arc::clone(&self.project_id);
+        let file_id = id.clone();
+        let record = self
+            .run_isolated_backend_read(BackendReadKind::File, move |cancel| async move {
+                fetch_blob_record(&store, &repo_id, &project_id_cell, &file_id, cancel).await
+            })
+            .await?;
         let rx = self
             .store
-            .get_file_range_stream(project_id, id.as_bytes(), 0, None)
+            .open_blob_record_range_stream(id.as_bytes(), record, 0, None)
             .await
-            .map_err(|e| match e {
-                StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                    object_type: "file".into(),
-                    hash: id.hex(),
-                    source: Some(e.into()),
-                },
-                other => BackendError::Other(other.into()),
-            })?;
+            .map_err(|e| map_file_store_err(id, e))?;
         Ok(Box::pin(ChannelBytesReader::new(rx)))
     }
 
@@ -807,18 +929,14 @@ impl Backend for ServerBackend {
     }
 
     async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
-        let project_id = self.resolve_project_id("reading symlinks").await?;
-        self.store
-            .get_symlink(project_id, id.as_bytes())
-            .await
-            .map_err(|e| match e {
-                StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                    object_type: "symlink".into(),
-                    hash: id.hex(),
-                    source: Some(e.into()),
-                },
-                other => BackendError::Other(other.into()),
-            })
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let project_id_cell = Arc::clone(&self.project_id);
+        let symlink_id = id.clone();
+        self.run_isolated_backend_read(BackendReadKind::Symlink, move |cancel| async move {
+            fetch_symlink(&store, &repo_id, &project_id_cell, &symlink_id, cancel).await
+        })
+        .await
     }
 
     async fn write_symlink(&self, _path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
