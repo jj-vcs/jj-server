@@ -37,4 +37,6 @@ provider "google" {
 locals {
   p      = var.name_prefix
   labels = { app = "jj-server", setup = local.p }
+  vm     = var.platform == "vm"
+  gke    = var.platform == "gke"
 }

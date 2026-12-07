@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Startup script of the server VM (Container-Optimized OS), rendered by OpenTofu (server.tf)
+# Startup script of the server VM (Container-Optimized OS), rendered by OpenTofu (vm.tf)
 # and run on every boot. It writes the bearer token to a file only the server can read, and
 # (re)starts the server container. The token is read from Secret Manager with the VM's own
 # service account, so it is never in instance metadata, logs, command lines or the container's

@@ -21,6 +21,7 @@ REPO_ROOT="$(cd "$TOFU_DIR/../../.." && pwd)"
 PROJECT=""
 REGION=""            # empty: the setup's region, or europe-west3 for a new setup
 ZONE=""              # empty: the VM's zone, or the first zone of the region for a new VM
+PLATFORM=""          # vm or gke; empty: the setup's platform, or vm for a new setup
 PREFIX="jj-gcp"
 ASSUME_YES=false
 DEFAULT_REGION="europe-west3"
@@ -99,10 +100,24 @@ token_readers_in_state() {
     <<<"$STATE_RESOURCES"
 }
 
+# The platform of the setup in the state read by read_state: vm or gke, or "" for an empty state.
+# Setups made before the platform switch have no platform output; they are all on a VM.
+platform_in_state() {
+  [ -n "$STATE_RESOURCES" ] || return 0
+  local out
+  if out="$(tofu_run output -no-color -raw platform 2>&1)"; then
+    echo "$out"
+  elif grep -q 'Output "platform" not found' <<<"$out"; then
+    echo vm
+  else
+    die "cannot read the setup's platform from its state: $out"
+  fi
+}
+
 # Variables every plan, apply and destroy needs. Callers append to TOFU_VARS.
 set_tofu_vars() {
   TOFU_VARS=(-var "project=$PROJECT" -var "region=$REGION" -var "name_prefix=$PREFIX"
-    -var "zone=$ZONE")
+    -var "platform=$PLATFORM" -var "zone=$ZONE")
 }
 
 # The gcloud account running this script, as an IAM member ("user:..." or "serviceAccount:...").

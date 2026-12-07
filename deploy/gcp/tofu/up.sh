@@ -24,6 +24,7 @@ main() {
   check_tools
   prepare_state_bucket   # the APIs OpenTofu needs, the state bucket, the setup's region
   read_current_setup     # deployed image and zone, the VM's last start, the server's last report
+  choose_platform        # as given, or as deployed, or vm
   choose_zone            # as given, as deployed, or the region's first zone
   check_image_option     # --image must be in the setup's own repository
   apply_setup            # everything except a new VM
@@ -41,6 +42,8 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
   --project ID          Google Cloud project (billing enabled)
   --prefix P            prefix of every resource name (default: jj-gcp)
   --region R            region of a new setup (default: europe-west3); later runs keep it
+  --platform P          vm (one Compute Engine VM) or gke (GKE Autopilot), for a new setup
+                        (default: vm); later runs keep it
   --zone Z              zone of the VM (default: the VM's zone, or the region's first zone)
   --image URI           run this image from the setup's own repository instead of building one
   --rebuild             build a new image from this checkout
@@ -65,6 +68,7 @@ read_options() {
       --project) PROJECT="$(value_of "$@")"; shift 2 ;;
       --prefix) PREFIX="$(value_of "$@")"; shift 2 ;;
       --region) REGION="$(value_of "$@")"; shift 2 ;;
+      --platform) PLATFORM="$(value_of "$@")"; shift 2 ;;
       --zone) ZONE="$(value_of "$@")"; shift 2 ;;
       --image) image="$(value_of "$@")"; shift 2 ;;
       --rebuild) rebuild=true; shift ;;
@@ -80,6 +84,10 @@ read_options() {
   if [ -n "$image" ] && [ "$rebuild" = true ]; then
     die "--image and --rebuild exclude each other"
   fi
+  case "$PLATFORM" in
+    "" | vm | gke) ;;
+    *) die "--platform must be vm or gke, not '$PLATFORM'" ;;
+  esac
 }
 
 # Enables the APIs OpenTofu needs before it can enable the others, and creates the state bucket.
@@ -117,6 +125,20 @@ read_current_setup() {
     deployed_zone="$(tofu_run output -raw zone)"
     vm_before="$(vm_start "$deployed_zone")"
     report_before="$(server_report "$deployed_zone")"
+  fi
+}
+
+# A setup keeps its platform: switching would delete the server and build another one, so a
+# different platform needs another --prefix.
+choose_platform() {
+  local deployed
+  deployed="$(platform_in_state)"
+  if [ -n "$deployed" ] && [ -n "$PLATFORM" ] && [ "$PLATFORM" != "$deployed" ]; then
+    die "the '$PREFIX' setup runs on $deployed; for $PLATFORM, use another --prefix"
+  fi
+  PLATFORM="${PLATFORM:-${deployed:-vm}}"
+  if [ "$PLATFORM" = gke ]; then
+    die "--platform gke is not supported yet"
   fi
 }
 

@@ -32,6 +32,8 @@ resource "google_compute_subnetwork" "cc" {
 
 # Only Google's IAP range may connect, and only to the server VM: SSH and the gRPC port.
 resource "google_compute_firewall" "iap" {
+  count = local.vm ? 1 : 0
+
   name          = "${local.p}-allow-iap"
   network       = google_compute_network.cc.id
   direction     = "INGRESS"
@@ -42,4 +44,10 @@ resource "google_compute_firewall" "iap" {
     protocol = "tcp"
     ports    = ["22", "8080"]
   }
+}
+
+# Setups made before the platform switch have the firewall without an index.
+moved {
+  from = google_compute_firewall.iap
+  to   = google_compute_firewall.iap[0]
 }

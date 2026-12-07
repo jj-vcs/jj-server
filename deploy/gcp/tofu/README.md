@@ -64,7 +64,7 @@ The first run takes 10 to 15 minutes, most of it building the server image (7 to
 | [spanner.tf](spanner.tf) | Spanner instance and database |
 | [storage.tf](storage.tf) | Blob bucket, build bucket, image repository |
 | [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
-| [server.tf](server.tf) | The VM and its [startup script](startup.sh.tftpl) |
+| [vm.tf](vm.tf) | The VM and its [startup script](startup.sh.tftpl) (`--platform vm`) |
 
 All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
 

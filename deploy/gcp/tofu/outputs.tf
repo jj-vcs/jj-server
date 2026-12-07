@@ -21,6 +21,11 @@ output "vm_name" {
   value = "${local.p}-server"
 }
 
+output "platform" {
+  description = "Where the server runs: vm or gke. up.sh and down.sh read it back."
+  value       = var.platform
+}
+
 output "region" {
   value = var.region
 }
@@ -59,8 +64,8 @@ output "auth_token_secret" {
 }
 
 output "tunnel_command" {
-  description = "Forwards 127.0.0.1:8080 to the server through IAP."
-  value       = "gcloud compute start-iap-tunnel ${local.p}-server 8080 --local-host-port=127.0.0.1:8080 --zone=${var.zone} --project=${var.project}"
+  description = "Forwards 127.0.0.1:8080 to the server through IAP (platform vm; empty on gke)."
+  value       = local.vm ? "gcloud compute start-iap-tunnel ${local.p}-server 8080 --local-host-port=127.0.0.1:8080 --zone=${var.zone} --project=${var.project}" : ""
 }
 
 output "token_command" {
