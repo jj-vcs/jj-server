@@ -3204,3 +3204,1024 @@ async fn collect_git_graph_verifies_tree_sha1_in_post_order_after_cycle_detectio
         "expected cycle error before parent SHA-1 mismatch, got: {err}"
     );
 }
+
+#[test]
+fn import_blob_and_symlink_batch_packers_enforce_limits_and_wire_size_parity() {
+    use jj_server_common::backend::{BatchSymlinkItem, BatchWriteRequest};
+    use prost::Message as _;
+
+    assert_eq!(INLINE_BATCH_FILE_MAX_BYTES, 1024 * 1024);
+    assert_eq!(IMPORT_WRITE_FILES_MAX_BYTES, 8 * 1024 * 1024);
+    assert_eq!(IMPORT_BATCH_SYMLINK_MAX_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_BATCH_REQUEST_ENCODED_BYTES, 56 * 1024 * 1024);
+
+    let make_oid = |tag: u8| gix::hash::ObjectId::try_from([tag; 20].as_slice()).unwrap();
+
+    // 1. BlobBatchPacker: eagerly flushes on max_files, splits on raw byte cap, handles 0-byte,
+    //    exact-cap, and oversized singles.
+    {
+        let mut packer = BlobBatchPacker::new(3, 100);
+        assert_eq!(packer.push(make_oid(1), 0), [None, None]);
+        assert_eq!(packer.push(make_oid(2), 0), [None, None]);
+        // Hitting `max_files = 3` flushes immediately without waiting for the next blob or finish().
+        assert_eq!(
+            packer.push(make_oid(3), 0),
+            [None, Some(vec![make_oid(1), make_oid(2), make_oid(3)])]
+        );
+
+        let mut batches = vec![vec![make_oid(1), make_oid(2), make_oid(3)]];
+        for (tag, sz) in [(4, 60), (5, 40), (6, 1), (7, 100)] {
+            batches.extend(packer.push(make_oid(tag), sz).into_iter().flatten());
+        }
+        // Oversized single flushes prior accumulated batch and emits itself eagerly.
+        assert_eq!(
+            packer.push(make_oid(8), 120),
+            [Some(vec![make_oid(7)]), Some(vec![make_oid(8)])]
+        );
+        batches.push(vec![make_oid(7)]);
+        batches.push(vec![make_oid(8)]);
+        assert_eq!(packer.finish(), None);
+
+        assert_eq!(
+            batches,
+            vec![
+                vec![make_oid(1), make_oid(2), make_oid(3)],
+                vec![make_oid(4), make_oid(5)],
+                vec![make_oid(6)],
+                vec![make_oid(7)],
+                vec![make_oid(8)],
+            ]
+        );
+    }
+
+    // 2. SymlinkBatchPacker: exact encoded-len parity (including empty `""` targets exercising the
+    //    proto3 empty-string omission branch), count/byte caps, and oversized fallback.
+    {
+        let mut packer = SymlinkBatchPacker::new("proj-sym", 2, 20, 40, 200);
+        let mut batches = Vec::new();
+        for (tag, target) in [
+            (1, ""),                // 0B -> exercises proto3 `target.is_empty()` branch (paired)
+            (2, "aaaaaaaaaa"),      // 10B -> hits count cap 2 (raw 10B)
+            (3, "bbbbbbbbbb"),      // 10B
+            (4, "ccccccccccccccc"), // 15B -> 25B > 20B splits
+            (5, &"d".repeat(30)),   // 30B > 20B, <= 40B -> solo batch, force_unary=false
+            (6, &"e".repeat(45)),   // 45B > 40B -> solo batch, force_unary=true
+            (7, ""),                // 0B -> solo empty target flushed via finish()
+        ] {
+            batches.extend(
+                packer
+                    .push(make_oid(tag), target.to_string())
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if let Some(b) = packer.finish() {
+            batches.push(b);
+        }
+        assert_eq!(batches.len(), 6);
+        assert_eq!(batches[0].entries.len(), 2);
+        assert_eq!(batches[0].entries[0].1, "");
+        assert!(!batches[0].force_unary);
+        assert_eq!(batches[1].entries.len(), 1);
+        assert_eq!(batches[2].entries.len(), 1);
+        assert_eq!(batches[3].entries.len(), 1);
+        assert!(!batches[3].force_unary);
+        assert_eq!(batches[4].entries.len(), 1);
+        assert!(batches[4].force_unary);
+        assert_eq!(batches[5].entries.len(), 1);
+        assert_eq!(batches[5].entries[0].1, "");
+        assert!(!batches[5].force_unary);
+
+        for batch in &batches {
+            let req = BatchWriteRequest {
+                project_id: "proj-sym".to_string(),
+                symlinks: batch
+                    .entries
+                    .iter()
+                    .map(|(oid, target)| BatchSymlinkItem {
+                        target: target.clone(),
+                        path: String::new(),
+                        expected_symlink_id: Some(oid.as_bytes().to_vec()),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+
+        // Encoded-byte cap forces unary even when raw bytes stay under `server_max_raw_bytes`.
+        let mut tight_packer = SymlinkBatchPacker::new("proj-sym", 4, 100, 100, 40);
+        let emitted: Vec<_> = tight_packer
+            .push(make_oid(9), "twenty-byte-symlink!".to_string())
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].force_unary);
+        let req = BatchWriteRequest {
+            project_id: "proj-sym".to_string(),
+            symlinks: vec![BatchSymlinkItem {
+                target: "twenty-byte-symlink!".to_string(),
+                path: String::new(),
+                expected_symlink_id: Some(make_oid(9).as_bytes().to_vec()),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(emitted[0].encoded_bytes, req.encoded_len());
+        assert!(emitted[0].encoded_bytes > 40);
+    }
+}
+
+#[test]
+fn verify_oid_list_rejects_length_and_digest_mismatches() {
+    let oid_a = gix::hash::ObjectId::try_from([0x11; 20].as_slice()).unwrap();
+    let oid_b = gix::hash::ObjectId::try_from([0x22; 20].as_slice()).unwrap();
+    let oid_c = gix::hash::ObjectId::try_from([0x33; 20].as_slice()).unwrap();
+
+    verify_oid_list(
+        "WriteFiles",
+        "file_ids",
+        &[oid_a.as_bytes().to_vec(), oid_b.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect("matching 1:1 list must succeed");
+
+    let len_err = verify_oid_list(
+        "WriteFiles",
+        "file_ids",
+        &[oid_a.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect_err("truncated response list must fail");
+    assert!(len_err.to_string().contains("returned 1 file_ids for 2"));
+
+    let digest_err = verify_oid_list(
+        "BatchWrite",
+        "symlink_ids",
+        &[oid_a.as_bytes().to_vec(), oid_c.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect_err("mismatched digest must fail");
+    assert!(
+        digest_err
+            .to_string()
+            .contains("symlink_ids[1] SHA-1 mismatch")
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct StrictOrderServerMode {
+    write_files_unimplemented: bool,
+    write_file_stream_unimplemented: bool,
+    batch_write_unimplemented: bool,
+    fail_write_files_resource_exhausted: bool,
+    fail_batch_write_resource_exhausted: bool,
+    corrupt_write_files_response: bool,
+    corrupt_batch_write_symlink_response: bool,
+}
+
+#[derive(Default)]
+struct StrictOrderStoredObjects {
+    files: HashSet<Vec<u8>>,
+    symlinks: HashSet<Vec<u8>>,
+    trees: HashSet<Vec<u8>>,
+    commits: HashSet<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct StrictOrderRpcCounts {
+    write_files: std::sync::atomic::AtomicUsize,
+    write_file_stream: std::sync::atomic::AtomicUsize,
+    write_file: std::sync::atomic::AtomicUsize,
+    batch_write_symlinks: std::sync::atomic::AtomicUsize,
+    write_symlink: std::sync::atomic::AtomicUsize,
+    write_tree: std::sync::atomic::AtomicUsize,
+    write_commit: std::sync::atomic::AtomicUsize,
+}
+
+struct StrictOrderMockBackend {
+    mode: StrictOrderServerMode,
+    stored: Arc<std::sync::Mutex<StrictOrderStoredObjects>>,
+    counts: Arc<StrictOrderRpcCounts>,
+}
+
+impl StrictOrderMockBackend {
+    fn verify_tree_deps(
+        stored: &StrictOrderStoredObjects,
+        entries: &[TreeEntry],
+    ) -> Result<(), Status> {
+        use jj_server_common::backend::tree_value;
+
+        for entry in entries {
+            match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(tree_value::Value::File(f)) => {
+                    if !stored.files.contains(&f.id) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing blob dependency {}",
+                            hex::encode(&f.id)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::SymlinkId(sid)) => {
+                    if !stored.symlinks.contains(sid) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing symlink dependency {}",
+                            hex::encode(sid)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::TreeId(tid)) => {
+                    if tid.as_slice() != EMPTY_TREE_ID_BYTES && !stored.trees.contains(tid) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing child tree dependency {}",
+                            hex::encode(tid)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::GitSubmoduleId(_)) => {}
+                other => {
+                    return Err(Status::invalid_argument(format!(
+                        "unexpected tree entry value: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_commit_deps(
+        stored: &StrictOrderStoredObjects,
+        commit: &Commit,
+    ) -> Result<(), Status> {
+        for tid in &commit.root_tree_id {
+            if tid.as_slice() != EMPTY_TREE_ID_BYTES && !stored.trees.contains(tid) {
+                return Err(Status::failed_precondition(format!(
+                    "missing commit root tree {}",
+                    hex::encode(tid)
+                )));
+            }
+        }
+        for pid in &commit.parent_commit_ids {
+            if pid.as_slice() != ROOT_COMMIT_ID_BYTES && !stored.commits.contains(pid) {
+                return Err(Status::failed_precondition(format!(
+                    "missing parent commit {}",
+                    hex::encode(pid)
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl jj_server_common::backend::backend_service_server::BackendService for StrictOrderMockBackend {
+    type ReadFileStream = futures::stream::Iter<
+        std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
+    >;
+
+    async fn register_project(
+        &self,
+        _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
+        Err(Status::unimplemented("register_project"))
+    }
+
+    async fn register_repository(
+        &self,
+        request: Request<RegisterRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(
+            jj_server_common::backend::RegisterRepositoryResponse {
+                repo_id: req.repo_id.unwrap_or_else(|| "repo".to_string()),
+                project_id: req.project_id,
+            },
+        ))
+    }
+
+    async fn delete_repository(
+        &self,
+        _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
+        Err(Status::unimplemented("delete_repository"))
+    }
+
+    async fn read_commit(
+        &self,
+        _request: Request<ReadCommitRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
+        Err(Status::not_found("not found"))
+    }
+
+    async fn write_commit(
+        &self,
+        request: Request<WriteCommitRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
+        self.counts.write_commit.fetch_add(1, Ordering::SeqCst);
+        let commit = request
+            .into_inner()
+            .commit
+            .ok_or_else(|| Status::invalid_argument("missing commit"))?;
+        let oid = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Commit,
+            &commit.raw_git_commit,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let cid = oid.as_bytes().to_vec();
+        if commit.commit_id != cid {
+            return Err(Status::invalid_argument("commit_id mismatch"));
+        }
+        let mut stored = self.stored.lock().unwrap();
+        Self::verify_commit_deps(&stored, &commit)?;
+        stored.commits.insert(cid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteCommitResponse { commit_id: cid },
+        ))
+    }
+
+    async fn list_commits(
+        &self,
+        _request: Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
+        Err(Status::unimplemented("list_commits"))
+    }
+
+    async fn resolve_commit_prefix(
+        &self,
+        _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status> {
+        Err(Status::unimplemented("resolve_commit_prefix"))
+    }
+
+    async fn resolve_change_prefix(
+        &self,
+        _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status> {
+        Err(Status::unimplemented("resolve_change_prefix"))
+    }
+
+    async fn read_tree(
+        &self,
+        _request: Request<ReadTreeRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
+        Err(Status::unimplemented("read_tree"))
+    }
+
+    async fn write_tree(
+        &self,
+        request: Request<WriteTreeRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
+        self.counts.write_tree.fetch_add(1, Ordering::SeqCst);
+        let req = request.into_inner();
+        let serialized = jj_server_common::validate_and_serialize_git_tree_bytes(&req.entries)
+            .map_err(Status::invalid_argument)?;
+        let tid =
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &serialized)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?
+                .as_bytes()
+                .to_vec();
+        let mut stored = self.stored.lock().unwrap();
+        Self::verify_tree_deps(&stored, &req.entries)?;
+        stored.trees.insert(tid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteTreeResponse { tree_id: tid },
+        ))
+    }
+
+    async fn read_file(
+        &self,
+        _request: Request<ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        Err(Status::unimplemented("read_file"))
+    }
+
+    async fn write_file(
+        &self,
+        request: Request<WriteFileRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
+        self.counts.write_file.fetch_add(1, Ordering::SeqCst);
+        let content = request.into_inner().content;
+        let fid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &content)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+        self.stored.lock().unwrap().files.insert(fid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteFileResponse { file_id: fid },
+        ))
+    }
+
+    async fn write_file_stream(
+        &self,
+        request: Request<tonic::Streaming<WriteFileChunk>>,
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
+        use futures::StreamExt as _;
+
+        self.counts.write_file_stream.fetch_add(1, Ordering::SeqCst);
+        if self.mode.write_file_stream_unimplemented {
+            return Err(Status::unimplemented("write_file_stream disabled"));
+        }
+        let mut stream = request.into_inner();
+        let mut buf = Vec::new();
+        let mut expected = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if expected.is_none() {
+                expected = chunk.expected_file_id;
+            }
+            buf.extend_from_slice(&chunk.chunk);
+        }
+        let fid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+        if let Some(exp) = expected
+            && exp != fid
+        {
+            return Err(Status::invalid_argument("expected_file_id mismatch"));
+        }
+        self.stored.lock().unwrap().files.insert(fid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteFileResponse { file_id: fid },
+        ))
+    }
+
+    async fn read_symlink(
+        &self,
+        _request: Request<ReadSymlinkRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
+        Err(Status::unimplemented("read_symlink"))
+    }
+
+    async fn write_symlink(
+        &self,
+        request: Request<WriteSymlinkRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
+        self.counts.write_symlink.fetch_add(1, Ordering::SeqCst);
+        let target = request.into_inner().target;
+        let sid = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            target.as_bytes(),
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?
+        .as_bytes()
+        .to_vec();
+        self.stored.lock().unwrap().symlinks.insert(sid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteSymlinkResponse { symlink_id: sid },
+        ))
+    }
+
+    async fn write_files(
+        &self,
+        request: Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteFilesResponse>, Status> {
+        self.counts.write_files.fetch_add(1, Ordering::SeqCst);
+        if self.mode.fail_write_files_resource_exhausted {
+            return Err(Status::resource_exhausted("injected quota failure"));
+        }
+        if self.mode.write_files_unimplemented {
+            return Err(Status::unimplemented("write_files disabled"));
+        }
+        let req = request.into_inner();
+        let mut file_ids = Vec::with_capacity(req.files.len());
+        let mut stored = self.stored.lock().unwrap();
+        for item in req.files {
+            let fid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                &item.content,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+            let exp = item
+                .expected_file_id
+                .ok_or_else(|| Status::invalid_argument("expected_file_id must be set"))?;
+            if exp != fid {
+                return Err(Status::invalid_argument("expected_file_id mismatch"));
+            }
+            stored.files.insert(fid.clone());
+            file_ids.push(fid);
+        }
+        if self.mode.corrupt_write_files_response
+            && let Some(first) = file_ids.first_mut()
+            && let Some(byte) = first.first_mut()
+        {
+            *byte ^= 0xff;
+        }
+        Ok(Response::new(
+            jj_server_common::backend::WriteFilesResponse { file_ids },
+        ))
+    }
+
+    async fn batch_write(
+        &self,
+        request: Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<Response<jj_server_common::backend::BatchWriteResponse>, Status> {
+        let req = request.into_inner();
+        if !req.files.is_empty() || !req.trees.is_empty() || !req.commits.is_empty() {
+            return Err(Status::invalid_argument(
+                "unexpected non-symlink items in BatchWrite",
+            ));
+        }
+        if !req.symlinks.is_empty() {
+            self.counts
+                .batch_write_symlinks
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        if self.mode.fail_batch_write_resource_exhausted {
+            return Err(Status::resource_exhausted("injected batch quota failure"));
+        }
+        if self.mode.batch_write_unimplemented {
+            return Err(Status::unimplemented("batch_write disabled"));
+        }
+
+        let mut stored = self.stored.lock().unwrap();
+        let mut symlink_ids = Vec::with_capacity(req.symlinks.len());
+        for item in req.symlinks {
+            let sid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                item.target.as_bytes(),
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+            let exp = item
+                .expected_symlink_id
+                .ok_or_else(|| Status::invalid_argument("expected_symlink_id must be set"))?;
+            if exp != sid {
+                return Err(Status::invalid_argument("expected_symlink_id mismatch"));
+            }
+            stored.symlinks.insert(sid.clone());
+            symlink_ids.push(sid);
+        }
+        if self.mode.corrupt_batch_write_symlink_response {
+            symlink_ids.pop();
+        }
+
+        Ok(Response::new(
+            jj_server_common::backend::BatchWriteResponse {
+                file_ids: Vec::new(),
+                symlink_ids,
+                tree_ids: Vec::new(),
+                commit_ids: Vec::new(),
+                publish: None,
+            },
+        ))
+    }
+}
+
+struct StrictOrderImportOutcome {
+    result: Result<crate::git_bridge::GitImportReport, Box<dyn std::error::Error + Send + Sync>>,
+    stored: Arc<std::sync::Mutex<StrictOrderStoredObjects>>,
+    counts: Arc<StrictOrderRpcCounts>,
+    published_view: Arc<std::sync::Mutex<Option<jj_server_common::op_store::View>>>,
+}
+
+async fn run_strict_order_import(
+    repo_dir: std::path::PathBuf,
+    mode: StrictOrderServerMode,
+    batch_enabled: bool,
+) -> StrictOrderImportOutcome {
+    let stored = Arc::new(std::sync::Mutex::new(StrictOrderStoredObjects::default()));
+    let counts = Arc::new(StrictOrderRpcCounts::default());
+    let backend = StrictOrderMockBackend {
+        mode,
+        stored: Arc::clone(&stored),
+        counts: Arc::clone(&counts),
+    };
+    let published_view = Arc::new(std::sync::Mutex::new(None));
+    let op_store = MockOpStoreService {
+        initial_view: jj_server_common::op_store::View::default(),
+        published_view: Arc::clone(&published_view),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(OpStoreServiceServer::new(op_store))
+            .add_service(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
+            )
+            .serve_with_incoming(incoming),
+    );
+    let result = GitImporter::new(GitImportOptions {
+        git_dir: repo_dir,
+        server_url: url,
+        project_id: Some("proj-batch".to_string()),
+        repo_id: Some("repo-batch".to_string()),
+        create_repo: true,
+    })
+    .run_with_batch_enabled(batch_enabled)
+    .await;
+    StrictOrderImportOutcome {
+        result,
+        stored,
+        counts,
+        published_view,
+    }
+}
+
+/// Builds a bare Git repo exercising DAG-shared subtrees (depth 2 vs depth 5), mixed small
+/// (0B, small, exact 1 MiB) and large (1 MiB + 1024) blobs, symlinks, submodule, legacy
+/// `100664` + `treeNotSorted` tree, and a `jj:trees` conflicted commit.
+fn build_mixed_batched_test_repo(repo_dir: &Path) {
+    let repo = gix::init_bare(repo_dir).unwrap();
+
+    let raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(mode);
+        b.push(b' ');
+        b.extend_from_slice(name);
+        b.push(0);
+        b.extend_from_slice(oid.as_bytes());
+        b
+    };
+    let write_tree = |entries: &[(&[u8], &[u8], gix::hash::ObjectId)]| -> gix::hash::ObjectId {
+        let mut body = Vec::new();
+        for (m, n, oid) in entries {
+            body.extend_from_slice(&raw_entry(m, n, *oid));
+        }
+        repo.objects
+            .write_buf(gix::objs::Kind::Tree, &body)
+            .unwrap()
+    };
+
+    let blob_empty = repo.objects.write_buf(gix::objs::Kind::Blob, b"").unwrap();
+    let blob_small = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"hello batched import\n")
+        .unwrap();
+    let exact_1mib = vec![0x5au8; INLINE_BATCH_FILE_MAX_BYTES];
+    let blob_1mib = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, &exact_1mib)
+        .unwrap();
+    let over_1mib = vec![0xa5u8; INLINE_BATCH_FILE_MAX_BYTES + 1024];
+    let blob_large = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, &over_1mib)
+        .unwrap();
+    let sym_1 = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"../small.txt")
+        .unwrap();
+    let sym_2 = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"empty.txt")
+        .unwrap();
+    let submod_oid =
+        gix::hash::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
+
+    // Shared leaf `L` (height 0) with legacy `100664` + `treeNotSorted` order (`z` before `a`).
+    let leaf_l = write_tree(&[
+        (b"100664", b"z.txt", blob_small),
+        (b"100644", b"a.txt", blob_empty),
+        (b"120000", b"link1", sym_1),
+    ]);
+    // Shared subtree `S` (height 1).
+    let shared_s = write_tree(&[(b"40000", b"leaf", leaf_l)]);
+    // Commit 1: `S` at depth 2 (`R1 -> p1 -> S -> L`) + exact 1 MiB blob + submodule.
+    let p1 = write_tree(&[(b"40000", b"s_shallow", shared_s)]);
+    let r1 = write_tree(&[
+        (b"100644", b"boundary.bin", blob_1mib),
+        (b"40000", b"p1", p1),
+        (b"160000", b"vendor", submod_oid),
+    ]);
+
+    // Commit 2: `S` at depth 5 (`R2 -> a -> b -> c -> d -> S -> L`) + large >1 MiB blob + symlink.
+    let d_tree = write_tree(&[(b"40000", b"s_deep", shared_s)]);
+    let c_tree = write_tree(&[(b"40000", b"d", d_tree)]);
+    let b_tree = write_tree(&[(b"40000", b"c", c_tree)]);
+    let a_tree = write_tree(&[(b"40000", b"b", b_tree)]);
+    let r2 = write_tree(&[
+        (b"40000", b"a", a_tree),
+        (b"100644", b"large.bin", blob_large),
+        (b"120000", b"link2", sym_2),
+    ]);
+
+    // Commit 3: `jj:trees` conflicted commit with synthetic `.jjconflict` tree.
+    let conf_t1 = write_tree(&[(b"100644", b"side1.txt", blob_small)]);
+    let conf_t2 = write_tree(&[(b"100644", b"side2.txt", blob_empty)]);
+    let conf_t3 = write_tree(&[(b"100644", b"side3.txt", blob_1mib)]);
+    let conf_synth = write_tree(&[(b"40000", b"conflict_dir", conf_t1)]);
+
+    let write_commit = |tree: gix::hash::ObjectId,
+                        parents: &[gix::hash::ObjectId],
+                        extra: &[(&str, String)],
+                        msg: &str| {
+        let mut raw = format!("tree {tree}\n");
+        for p in parents {
+            raw.push_str(&format!("parent {p}\n"));
+        }
+        raw.push_str(
+            "author Test <test@example.com> 1730000000 +0000\n\
+             committer Test <test@example.com> 1730000000 +0000\n",
+        );
+        for (k, v) in extra {
+            raw.push_str(&format!("{k} {v}\n"));
+        }
+        raw.push('\n');
+        raw.push_str(msg);
+        repo.objects
+            .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+            .unwrap()
+    };
+
+    let c1 = write_commit(r1, &[], &[], "c1\n");
+    let c2 = write_commit(r2, &[c1], &[], "c2\n");
+    let c3 = write_commit(
+        conf_synth,
+        &[c1, c2],
+        &[("jj:trees", format!("{conf_t1} {conf_t2} {conf_t3}"))],
+        "c3 merge conflict\n",
+    );
+    write_test_git_refs(
+        &repo,
+        vec![(
+            "refs/heads/main".try_into().unwrap(),
+            gix::refs::Target::Object(c3),
+        )],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn git_importer_batches_blobs_and_symlinks_and_falls_back_on_unimplemented() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("batched_src.git");
+    build_mixed_batched_test_repo(&repo_dir);
+
+    // Profile 1: Full batched support (`WriteFiles` + `WriteFileStream` + `BatchWrite` symlinks).
+    let outcome =
+        run_strict_order_import(repo_dir.clone(), StrictOrderServerMode::default(), true).await;
+    let report = outcome.result.expect("full batched import must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(report.symlinks_imported, 2);
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 2: `WriteFiles` returns UNIMPLEMENTED, `WriteFileStream` + `BatchWrite` work.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("WriteFiles UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(outcome.stored.lock().unwrap().files.len(), 4);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 3: `WriteFiles` and `BatchWrite` return UNIMPLEMENTED, `WriteFileStream` works.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("WriteFiles + BatchWrite UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 4: `WriteFiles`, `WriteFileStream`, and `BatchWrite` ALL return UNIMPLEMENTED.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            write_file_stream_unimplemented: true,
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    outcome.result.expect("full unary fallback must succeed");
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 5: Real non-UNIMPLEMENTED errors (`RESOURCE_EXHAUSTED`) must NOT trigger fallback
+    // and must NOT publish a View.
+    let outcome_wf = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_write_files_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_wf = outcome_wf
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from WriteFiles must fail");
+    assert!(err_wf.to_string().contains("injected quota failure"));
+    assert_eq!(
+        outcome_wf.counts.write_file_stream.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome_wf.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_wf.published_view.lock().unwrap().is_none());
+
+    let outcome_bw = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_batch_write_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw = outcome_bw
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from BatchWrite must fail");
+    assert!(err_bw.to_string().contains("injected batch quota failure"));
+    assert_eq!(outcome_bw.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome_bw.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_bw.published_view.lock().unwrap().is_none());
+
+    // Profile 6: Mismatched or truncated batched responses must fail verification without
+    // fallback and without publishing a View.
+    let outcome_wf_bad = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            corrupt_write_files_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_wf_bad = outcome_wf_bad
+        .result
+        .expect_err("mismatched WriteFiles file_ids must fail");
+    assert!(err_wf_bad.to_string().contains("SHA-1 mismatch"));
+    assert_eq!(
+        outcome_wf_bad
+            .counts
+            .write_file_stream
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf_bad.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome_wf_bad.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_wf_bad.published_view.lock().unwrap().is_none());
+
+    let outcome_bw_bad = run_strict_order_import(
+        repo_dir,
+        StrictOrderServerMode {
+            corrupt_batch_write_symlink_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw_bad = outcome_bw_bad
+        .result
+        .expect_err("truncated BatchWrite symlink_ids must fail");
+    assert!(
+        err_bw_bad
+            .to_string()
+            .contains("returned 1 symlink_ids for 2")
+    );
+    assert_eq!(
+        outcome_bw_bad.counts.write_symlink.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_bw_bad.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_bw_bad.published_view.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn git_importer_batch_disabled_opt_out_skips_write_files_and_batch_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("batch_disabled_src.git");
+    build_mixed_batched_test_repo(&repo_dir);
+
+    // With batching disabled (`JJ_SERVER_BATCH_WRITES=0`), neither `WriteFiles` nor `BatchWrite`
+    // is called even though the server supports both; blobs still prefer `WriteFileStream`.
+    let outcome =
+        run_strict_order_import(repo_dir.clone(), StrictOrderServerMode::default(), false).await;
+    let report = outcome
+        .result
+        .expect("import with batching disabled must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(report.symlinks_imported, 2);
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // When `WriteFileStream` is also UNIMPLEMENTED, opt-out still degrades cleanly to `WriteFile`.
+    let outcome = run_strict_order_import(
+        repo_dir,
+        StrictOrderServerMode {
+            write_file_stream_unimplemented: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    outcome
+        .result
+        .expect("batch-disabled import with unary WriteFile fallback must succeed");
+    assert_eq!(outcome.stored.lock().unwrap().files.len(), 4);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+}
