@@ -1858,6 +1858,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                 size_bytes: Some(4),
             })),
         }),
+        ..Default::default()
     }];
     meta.put_tree(&proj_a, &tree_pre, &pre_entries)
         .await
@@ -1873,6 +1874,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                 size_bytes: Some(4),
             })),
         }),
+        ..Default::default()
     }];
     let leaf_entries_alt = vec![TreeEntry {
         name: "alt.txt".to_string(),
@@ -1884,6 +1886,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                 size_bytes: Some(4),
             })),
         }),
+        ..Default::default()
     }];
     let wide_entries: Vec<TreeEntry> = (0..1_050usize)
         .map(|i| TreeEntry {
@@ -1896,6 +1899,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                     size_bytes: Some(4),
                 })),
             }),
+            ..Default::default()
         })
         .collect();
     let parent_entries = vec![
@@ -1904,18 +1908,21 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(tree_empty.clone())),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "leaf".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(tree_leaf.clone())),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "wide".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(tree_wide.clone())),
             }),
+            ..Default::default()
         },
     ];
 
@@ -1931,6 +1938,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                     size_bytes: Some(4),
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "a.txt".to_string(),
@@ -1942,6 +1950,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                     size_bytes: Some(4),
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "a.txt".to_string(),
@@ -1953,6 +1962,7 @@ pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataS
                     size_bytes: Some(20),
                 })),
             }),
+            ..Default::default()
         },
     ];
     let expected_dup_name_entries = vec![dup_name_entries[1].clone(), dup_name_entries[0].clone()];
