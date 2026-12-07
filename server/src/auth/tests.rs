@@ -2023,6 +2023,156 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
         );
     }
 }
+
+#[tokio::test]
+async fn authorized_store_put_commits_batch_rejects_cross_caller_prepared_commits() {
+    use std::collections::HashMap;
+
+    use jj_server_common::backend::{Commit, Signature, Timestamp};
+
+    use crate::store::CompositeStore;
+
+    let raw_store = Arc::new(CompositeStore::in_memory());
+    raw_store
+        .register_project("batch-caller-proj", None)
+        .await
+        .unwrap();
+    let factory = AuthorizedStoreFactory::new(raw_store);
+
+    let make_commit = |desc: &str| Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        description: desc.to_string(),
+        author: Some(Signature {
+            name: "Dev".to_string(),
+            email: "dev@example.com".to_string(),
+            timestamp: Some(Timestamp {
+                millis_since_epoch: 1_700_000_000_000,
+                tz_offset: 0,
+            }),
+        }),
+        committer: Some(Signature {
+            name: "Dev".to_string(),
+            email: "dev@example.com".to_string(),
+            timestamp: Some(Timestamp {
+                millis_since_epoch: 1_700_000_000_000,
+                tz_offset: 0,
+            }),
+        }),
+        predecessors: Vec::new(),
+        conflict_labels: Vec::new(),
+        secure_sig: None,
+        raw_git_commit: Vec::new(),
+        external_ids: HashMap::new(),
+    };
+
+    let caller_a = CallerIdentity {
+        subject: "alice@example.com".to_string(),
+        actor_uid: Some("uid-a".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcUser,
+    };
+    let caller_b = CallerIdentity {
+        subject: "bob@example.com".to_string(),
+        actor_uid: Some("uid-b".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcUser,
+    };
+
+    let writer_a = factory.authorize_write_identity(Some(&caller_a)).unwrap();
+    let writer_b = factory.authorize_write_identity(Some(&caller_b)).unwrap();
+    let writer_unauth = factory.authorize_write_identity(None).unwrap();
+
+    let prepared_a = writer_a
+        .prepare_commit(make_commit("from alice\n"))
+        .unwrap();
+    let prepared_b = writer_b.prepare_commit(make_commit("from bob\n")).unwrap();
+    let prepared_unauth = writer_unauth
+        .prepare_commit(make_commit("from unauth\n"))
+        .unwrap();
+
+    // Passing caller A's PreparedCommit to caller B fails with PermissionDenied (including on
+    // unregistered namespaces, before probing storage).
+    for ns in ["batch-caller-proj", "unregistered-proj"] {
+        let err = writer_b
+            .put_commits_batch(ns, std::slice::from_ref(&prepared_a))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied, "namespace {ns}");
+    }
+
+    // Mixed batch [B, A] on caller B fails upfront without persisting either commit.
+    let err = writer_b
+        .put_commits_batch_for_project(
+            "batch-caller-proj",
+            &[prepared_b.clone(), prepared_a.clone()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    // Authenticated vs unauthenticated mismatches are rejected in both directions.
+    let err = writer_unauth
+        .put_commits_batch("batch-caller-proj", std::slice::from_ref(&prepared_a))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    let err = writer_a
+        .put_commits_batch("batch-caller-proj", std::slice::from_ref(&prepared_unauth))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    let reader = factory.authorize_read_identity(None);
+    assert!(
+        !reader
+            .has_commit("batch-caller-proj", prepared_a.commit_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reader
+            .has_commit("batch-caller-proj", prepared_b.commit_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reader
+            .has_commit("batch-caller-proj", prepared_unauth.commit_id())
+            .await
+            .unwrap()
+    );
+
+    // Caller A's matching handle persists cleanly with A's verified attribution.
+    writer_a
+        .put_commits_batch("batch-caller-proj", std::slice::from_ref(&prepared_a))
+        .await
+        .unwrap();
+    let stored = reader
+        .get_commit("batch-caller-proj", prepared_a.commit_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored
+            .external_ids
+            .get(ACTOR_SUB_EXTERNAL_ID_KEY)
+            .map(Vec::as_slice),
+        Some(b"alice@example.com".as_slice())
+    );
+    assert_eq!(
+        stored
+            .external_ids
+            .get(ACTOR_UID_EXTERNAL_ID_KEY)
+            .map(Vec::as_slice),
+        Some(b"uid-a".as_slice())
+    );
+}
 #[tokio::test]
 async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_suffix_while_blocking_foreign_repo_writes()
  {
