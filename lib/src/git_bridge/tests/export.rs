@@ -6207,3 +6207,207 @@ fn serialize_proto_commit_to_git_matches_jj_server_backend_canonical_bytes() {
     assert!(parsed.extra_headers().find("jj:conflict-labels").is_some());
     assert!(parsed.extra_headers().find("gpgsig").is_some());
 }
+
+#[tokio::test]
+async fn export_tree_recursive_preserves_legacy_modes_and_tree_not_sorted_and_rejects_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init_bare(dir.path()).unwrap();
+
+    let file_bytes = b"legacy file content\n".to_vec();
+    let file_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &file_bytes).unwrap();
+    let link_target = "foo-bar".to_string();
+    let link_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        link_target.as_bytes(),
+    )
+    .unwrap();
+
+    // Build a legacy tree stored in UTF-8 order (`exec.sh`, `foo`, `foo-bar`, `other.txt`,
+    // `padded.txt`, `sym`) whose original Git encoding places `040000 foo` BEFORE `100664 foo-bar`.
+    let legacy_entries = vec![
+        TreeEntry {
+            name: "exec.sh".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100775".to_string()),
+            raw_git_order: Some(2),
+        },
+        TreeEntry {
+            name: "foo".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+        TreeEntry {
+            name: "foo-bar".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+        TreeEntry {
+            name: "other.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100645".to_string()),
+            raw_git_order: Some(3),
+        },
+        TreeEntry {
+            name: "padded.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("0100644".to_string()),
+            raw_git_order: Some(4),
+        },
+        TreeEntry {
+            name: "sym".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(link_oid.as_bytes().to_vec())),
+            }),
+            raw_git_mode: Some("120777".to_string()),
+            raw_git_order: Some(5),
+        },
+    ];
+    let expected_raw_tree =
+        jj_server_common::validate_and_serialize_git_tree_bytes(&legacy_entries).unwrap();
+    let legacy_tree_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &expected_raw_tree,
+    )
+    .unwrap();
+
+    // Invalid legacy trees must fail BEFORE issuing any ReadFile RPC.
+    let tid_bad_mode = vec![0x91; TREE_ID_LENGTH];
+    let tid_bad_order = vec![0x92; TREE_ID_LENGTH];
+    let mut bad_mode_entry = legacy_entries[2].clone();
+    bad_mode_entry.raw_git_mode = Some("100644".to_string());
+    bad_mode_entry.raw_git_order = None;
+
+    let read_file_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut trees = HashMap::new();
+    trees.insert(
+        legacy_tree_oid.as_bytes().to_vec(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: legacy_tree_oid.as_bytes().to_vec(),
+            entries: legacy_entries,
+            next_page_token: String::new(),
+        }]),
+    );
+    trees.insert(
+        tid_bad_mode.clone(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: tid_bad_mode.clone(),
+            entries: vec![bad_mode_entry],
+            next_page_token: String::new(),
+        }]),
+    );
+    trees.insert(
+        tid_bad_order.clone(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: tid_bad_order.clone(),
+            entries: vec![TreeEntry {
+                name: "only.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: file_oid.as_bytes().to_vec(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: None,
+                raw_git_order: Some(0),
+            }],
+            next_page_token: String::new(),
+        }]),
+    );
+
+    let backend = ValidationMockBackendService {
+        commits: HashMap::new(),
+        trees,
+        files: HashMap::from([(file_oid.as_bytes().to_vec(), file_bytes)]),
+        chunked_files: HashMap::new(),
+        symlinks: HashMap::from([(link_oid.as_bytes().to_vec(), link_target)]),
+        read_commit_calls: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        read_tree_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        read_file_calls: Arc::clone(&read_file_calls),
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
+            )
+            .serve_with_incoming(incoming),
+    );
+
+    let ts_repo = repo.into_sync();
+    let mut backend_client = connect_backend_client(url).await.unwrap();
+    let mut state = ExportTreeState::default();
+
+    // Invalid `raw_git_mode` and `raw_git_order` fail closed before fetching child blobs.
+    for (label, tid) in [
+        ("canonical raw_git_mode", &tid_bad_mode),
+        ("1-entry raw_git_order", &tid_bad_order),
+    ] {
+        export_tree_recursive(&ts_repo, &mut backend_client, "proj", tid, &mut state)
+            .await
+            .expect_err(&format!("{label} must fail"));
+        assert_eq!(
+            read_file_calls.load(Ordering::SeqCst),
+            0,
+            "{label}: must fail before fetching child blobs"
+        );
+    }
+
+    // Valid legacy tree exports verbatim with identical raw tree object bytes.
+    export_tree_recursive(
+        &ts_repo,
+        &mut backend_client,
+        "proj",
+        legacy_tree_oid.as_bytes(),
+        &mut state,
+    )
+    .await
+    .expect("legacy Git tree must export cleanly");
+    let local_repo = ts_repo.to_thread_local();
+    let written = local_repo.find_object(legacy_tree_oid).unwrap();
+    assert_eq!(written.kind, gix::object::Kind::Tree);
+    assert_eq!(written.data.as_slice(), expected_raw_tree.as_slice());
+}

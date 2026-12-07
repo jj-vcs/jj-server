@@ -3995,3 +3995,252 @@ async fn test_write_read_and_batch_write_legacy_git_trees_and_reject_malformed()
         );
     }
 }
+
+#[tokio::test]
+async fn test_legacy_git_trees_full_roundtrip_import_read_tree_export_and_fsck() {
+    use gix::prelude::Write as _;
+    use jj_lib::backend::{Backend as _, TreeId, TreeValue as JjTreeValue};
+    use jj_lib::repo_path::{RepoPath, RepoPathComponent};
+    use jj_server_common::backend::backend_service_server::BackendServiceServer;
+    use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+    use jj_server_lib::backend::JjServerBackend;
+    use jj_server_lib::git_bridge::{GitExportOptions, GitExporter, GitImportOptions, GitImporter};
+    use jj_server_lib::util::JjServerConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src_legacy.git");
+    let src_repo = gix::init_bare(&src_dir).unwrap();
+
+    let make_raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(mode);
+        out.push(b' ');
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend_from_slice(oid.as_bytes());
+        out
+    };
+
+    let blob_a = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"alpha\n")
+        .unwrap();
+    let blob_b = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"beta\n")
+        .unwrap();
+    let blob_exec = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"#!/bin/sh\necho hi\n")
+        .unwrap();
+    let link_blob = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"foo-bar")
+        .unwrap();
+
+    // Reverse-order `treeNotSorted` subtree with `100664` and `100775` files.
+    let sub_tree_raw = [
+        make_raw_entry(b"100664", b"z.txt", blob_b),
+        make_raw_entry(b"100775", b"a.sh", blob_exec),
+    ]
+    .concat();
+    let sub_tree_oid = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Tree, &sub_tree_raw)
+        .unwrap();
+
+    // Root tree with `040000` dir `foo` BEFORE `100664` file `foo-bar` (`treeNotSorted`),
+    // `100775` exec file, `100645` non-exec file (owner-exec bit `0o100` is 0), `0100644`
+    // 7-digit zero-padded file, and `120777` symlink.
+    let root_tree_raw = [
+        make_raw_entry(b"040000", b"foo", sub_tree_oid),
+        make_raw_entry(b"100664", b"foo-bar", blob_a),
+        make_raw_entry(b"100775", b"run.sh", blob_exec),
+        make_raw_entry(b"100645", b"world-exec.txt", blob_b),
+        make_raw_entry(b"0100644", b"padded.txt", blob_a),
+        make_raw_entry(b"120777", b"sym", link_blob),
+    ]
+    .concat();
+    let root_tree_oid = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Tree, &root_tree_raw)
+        .unwrap();
+
+    let commit_bytes = format!(
+        "tree {root_tree_oid}\nauthor Legacy Author <legacy@example.com> 1113690036 -0700\ncommitter Legacy Author <legacy@example.com> 1113690036 -0700\n\ninitial 2005-style commit\n"
+    );
+    let commit_oid = src_repo
+        .objects
+        .write_buf(gix::objs::Kind::Commit, commit_bytes.as_bytes())
+        .unwrap();
+    src_repo
+        .edit_reference(gix::refs::transaction::RefEdit {
+            change: gix::refs::transaction::Change::Update {
+                log: gix::refs::transaction::LogChange::default(),
+                expected: gix::refs::transaction::PreviousValue::Any,
+                new: gix::refs::Target::Object(commit_oid),
+            },
+            name: "refs/heads/main".try_into().unwrap(),
+            deref: false,
+        })
+        .unwrap();
+
+    // Serve real `JjServerBackendService` + `JjServerOpStoreService` over TCP.
+    let store = Arc::new(CompositeStore::in_memory());
+    let backend_svc = JjServerBackendService::new(Arc::clone(&store));
+    let op_svc = crate::op_store::JjServerOpStoreService::new(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let server_handle = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(BackendServiceServer::new(backend_svc))
+            .add_service(OpStoreServiceServer::new(op_svc))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+
+    // 1) Import the historical Git repo into JJ Server.
+    let import_report = GitImporter::new(GitImportOptions {
+        git_dir: src_dir.clone(),
+        server_url: server_url.clone(),
+        project_id: Some("proj-legacy".to_string()),
+        repo_id: Some("repo-legacy".to_string()),
+        create_repo: true,
+    })
+    .run()
+    .await
+    .expect("import-git must accept historical modes and treeNotSorted trees");
+    assert_eq!(import_report.commits_imported, 1);
+    assert_eq!(import_report.trees_imported, 2);
+    assert_eq!(import_report.blobs_imported, 3);
+    assert_eq!(import_report.symlinks_imported, 1);
+
+    // 2) Read both trees via `JjServerBackend::read_tree` so client-side SHA-1 verification runs.
+    let jj_backend = JjServerBackend::from_config(JjServerConfig {
+        server_url: server_url.clone(),
+        repo_id: "repo-legacy".to_string(),
+        project_id: Some("proj-legacy".to_string()),
+    });
+    let root_tree = jj_backend
+        .read_tree(
+            RepoPath::root(),
+            &TreeId::from_bytes(root_tree_oid.as_bytes()),
+        )
+        .await
+        .expect("JjServerBackend::read_tree must verify legacy root tree digest");
+    assert_eq!(
+        root_tree
+            .entries()
+            .map(|e| e.name().as_internal_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "foo",
+            "foo-bar",
+            "padded.txt",
+            "run.sh",
+            "sym",
+            "world-exec.txt"
+        ]
+    );
+    assert!(matches!(
+        root_tree.value(RepoPathComponent::new("run.sh").unwrap()),
+        Some(JjTreeValue::File {
+            executable: true,
+            ..
+        })
+    ));
+    for non_exec in ["foo-bar", "padded.txt", "world-exec.txt"] {
+        assert!(
+            matches!(
+                root_tree.value(RepoPathComponent::new(non_exec).unwrap()),
+                Some(JjTreeValue::File {
+                    executable: false,
+                    ..
+                })
+            ),
+            "{non_exec} must be decoded as non-executable"
+        );
+    }
+
+    let sub_tree = jj_backend
+        .read_tree(
+            RepoPath::from_internal_string("foo").unwrap(),
+            &TreeId::from_bytes(sub_tree_oid.as_bytes()),
+        )
+        .await
+        .expect("JjServerBackend::read_tree must verify legacy subtree digest");
+    assert_eq!(
+        sub_tree
+            .entries()
+            .map(|e| e.name().as_internal_str())
+            .collect::<Vec<_>>(),
+        vec!["a.sh", "z.txt"]
+    );
+    assert!(matches!(
+        sub_tree.value(RepoPathComponent::new("a.sh").unwrap()),
+        Some(JjTreeValue::File {
+            executable: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        sub_tree.value(RepoPathComponent::new("z.txt").unwrap()),
+        Some(JjTreeValue::File {
+            executable: false,
+            ..
+        })
+    ));
+
+    // 3) Export back to a fresh bare Git repo and assert byte-for-byte identical raw tree objects.
+    let dst_dir = dir.path().join("dst_legacy.git");
+    let export_report = GitExporter::new(GitExportOptions {
+        git_dir: dst_dir.clone(),
+        server_url: server_url.clone(),
+        repo_id: "repo-legacy".to_string(),
+        project_id: Some("proj-legacy".to_string()),
+        bare: true,
+        force: false,
+    })
+    .run()
+    .await
+    .expect("export-git must round-trip legacy trees verbatim");
+    assert_eq!(export_report.commits_exported, 1);
+    assert_eq!(export_report.trees_exported, 2);
+
+    let dst_repo = gix::open(&dst_dir).unwrap();
+    assert_eq!(
+        dst_repo.find_object(root_tree_oid).unwrap().data.as_slice(),
+        root_tree_raw.as_slice(),
+        "exported root tree bytes must match source byte-for-byte"
+    );
+    assert_eq!(
+        dst_repo.find_object(sub_tree_oid).unwrap().data.as_slice(),
+        sub_tree_raw.as_slice(),
+        "exported subtree bytes must match source byte-for-byte"
+    );
+    assert_eq!(
+        dst_repo.find_object(commit_oid).unwrap().data.as_slice(),
+        commit_bytes.as_bytes(),
+        "exported commit bytes must match source byte-for-byte"
+    );
+
+    // 4) Run `git fsck --full` (downgrading the intentionally preserved `treeNotSorted` to warn).
+    let fsck = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&dst_dir)
+        .args(["-c", "fsck.treeNotSorted=warn", "fsck", "--full"])
+        .output()
+        .expect("git CLI should execute");
+    assert!(
+        fsck.status.success(),
+        "git fsck failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+
+    server_handle.abort();
+}
