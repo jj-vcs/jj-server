@@ -500,6 +500,7 @@ impl JjServerBackendService {
                     )
                     .await?;
                 Some(PublishOperationResponse {
+                    workspace: None,
                     view_id: pub_req.view_id,
                     operation_id: pub_req.op_id,
                     current_op_head_ids,

@@ -1619,6 +1619,7 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
         );
         op_client
             .publish_operation(jj_server_common::op_store::PublishOperationRequest {
+                workspace: None,
                 repo_id: "repo-conflict".to_string(),
                 view: Some(view),
                 operation: Some(jj_server_common::op_store::Operation {
@@ -1891,6 +1892,7 @@ async fn test_export_git_does_not_synthesize_main_when_only_bookmark_is_conflict
         );
         op_client
             .publish_operation(jj_server_common::op_store::PublishOperationRequest {
+                workspace: None,
                 repo_id: "repo-conflicted-main".to_string(),
                 view: Some(view),
                 operation: Some(jj_server_common::op_store::Operation {
@@ -2130,6 +2132,7 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
 
         let pub_resp = op_client
             .publish_operation(jj_server_common::op_store::PublishOperationRequest {
+                workspace: None,
                 repo_id: "repo-race".to_string(),
                 view: Some(view_ws),
                 operation: Some(jj_server_common::op_store::Operation {
@@ -3631,6 +3634,7 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
             );
             op_client
                 .publish_operation(jj_server_common::op_store::PublishOperationRequest {
+                    workspace: None,
                     repo_id: "repo-reimport-bm".to_string(),
                     view: Some(view),
                     operation: Some(jj_server_common::op_store::Operation {

@@ -42,6 +42,7 @@ use jj_server_common::op_store::op_store_service_server::OpStoreService;
 use jj_server_common::op_store::*;
 
 use crate::auth::AuthorizedStoreFactory;
+use crate::auth::{AuthorizedStore, WriteAccess};
 use crate::backend::{validate_digest_len, validate_identifier};
 use crate::hash_utils::{hash_operation, hash_view};
 use crate::metrics::ServerMetrics;
@@ -508,6 +509,20 @@ impl OpStoreService for JjServerOpStoreService {
         validate_operation(&operation)?;
 
         let operation_id = hash_operation(&operation).map_err(tonic::Status::invalid_argument)?;
+        if let Some(update) = req.workspace {
+            return self
+                .publish_operation_with_workspace(
+                    &store,
+                    &req.repo_id,
+                    &view_id,
+                    &view,
+                    &operation_id,
+                    &operation,
+                    &req.old_op_head_ids,
+                    update,
+                )
+                .await;
+        }
         let current_op_head_ids = store
             .publish_operation(
                 &req.repo_id,
@@ -520,6 +535,7 @@ impl OpStoreService for JjServerOpStoreService {
             .await?;
 
         Ok(tonic::Response::new(PublishOperationResponse {
+            workspace: None,
             view_id,
             operation_id,
             current_op_head_ids,
@@ -527,5 +543,84 @@ impl OpStoreService for JjServerOpStoreService {
     }
 }
 
+impl JjServerOpStoreService {
+    /// `PublishOperation` with `workspace`: validates and normalizes the workspace record as
+    /// `UpdateWorkspace` does, takes an empty `commit_id` from the published view, checks that
+    /// its commit and trees exist, then publishes the operation and moves the record in one
+    /// transaction.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_operation_with_workspace(
+        &self,
+        store: &AuthorizedStore<'_, WriteAccess>,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &View,
+        operation_id: &[u8],
+        operation: &Operation,
+        old_op_head_ids: &[Vec<u8>],
+        update: WorkspaceUpdate,
+    ) -> Result<tonic::Response<PublishOperationResponse>, tonic::Status> {
+        const MESSAGE: &str = "PublishOperationRequest.workspace";
+        crate::workspace::validate_expected_operation_id(&update.expected_operation_id, MESSAGE)?;
+        let mut ws = update.workspace.ok_or_else(|| {
+            tonic::Status::invalid_argument(format!("{MESSAGE} must include workspace"))
+        })?;
+        if ws.repo_id != repo_id {
+            return Err(tonic::Status::invalid_argument(format!(
+                "{MESSAGE}.workspace.repo_id must equal repo_id"
+            )));
+        }
+        crate::workspace::normalize_workspace_fields(&mut ws)?;
+        if ws.operation_id != operation_id {
+            return Err(tonic::Status::invalid_argument(format!(
+                "{MESSAGE}.workspace.operation_id must be the published operation's id"
+            )));
+        }
+        if ws.commit_id.is_empty() {
+            ws.commit_id = view
+                .wc_commit_ids
+                .get(&ws.workspace_name)
+                .cloned()
+                .ok_or_else(|| {
+                    tonic::Status::invalid_argument(format!(
+                        "{MESSAGE}.workspace.commit_id is empty and the view has no \
+                         wc_commit_ids entry for '{}'",
+                        ws.workspace_name
+                    ))
+                })?;
+            validate_digest_len(
+                &ws.commit_id,
+                jj_server_common::COMMIT_ID_LENGTH,
+                "view.wc_commit_ids",
+            )?;
+        }
+        let project_id = store
+            .resolve_repo_project(repo_id, "publishing operation")
+            .await?;
+        crate::workspace::check_workspace_objects(store, &project_id, &ws, "publishing operation")
+            .await?;
+        let current_op_head_ids = store
+            .publish_operation_with_workspace_for_project(
+                repo_id,
+                &project_id,
+                view_id,
+                view,
+                operation_id,
+                operation,
+                old_op_head_ids,
+                &ws,
+                &update.expected_operation_id,
+            )
+            .await?;
+        self.metrics
+            .record_workspace_upsert(&ws.repo_id, &ws.workspace_name);
+        Ok(tonic::Response::new(PublishOperationResponse {
+            view_id: view_id.to_vec(),
+            operation_id: operation_id.to_vec(),
+            current_op_head_ids,
+            workspace: Some(ws),
+        }))
+    }
+}
 #[cfg(test)]
 mod tests;
