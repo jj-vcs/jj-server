@@ -2335,27 +2335,30 @@ impl Drop for InFlightReadGuard<'_> {
 }
 
 /// Semaphore-backed `MemoryMetadataStore` wrapper simulating a tiny pooled DB (`max_conns = 1..2`)
-/// to deterministically catch pool self-deadlocks, mid-flight `get_tree`/`get_commit`/`get_operation`
-/// drops, and unbatched `get_blob_sizes_batch` calls.
+/// to deterministically catch pool self-deadlocks, mid-flight `get_tree`/`get_commit`/
+/// `get_commit_with_generation`/`get_commits_with_generations_batch`/`get_operation` drops,
+/// and unbatched `get_blob_sizes_batch` calls.
 pub(crate) struct PooledMetadataStore {
     inner: MemoryMetadataStore,
     pool: Arc<tokio::sync::Semaphore>,
     read_delay: std::time::Duration,
     tree_gate: ReadGate,
     commit_gate: ReadGate,
+    pub(crate) index_gate: ReadGate,
     op_gate: ReadGate,
-    repo_lookup_gate: ReadGate,
+    pub(crate) repo_lookup_gate: ReadGate,
     panic_on_tree_id: std::sync::Mutex<Option<Vec<u8>>>,
-    panic_on_commit_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_commit_id: std::sync::Mutex<Option<Vec<u8>>>,
     panic_on_op_id: std::sync::Mutex<Option<Vec<u8>>>,
-    observed_deadlines: std::sync::Mutex<Vec<Option<std::time::Instant>>>,
-    observed_metrics_present: std::sync::Mutex<Vec<bool>>,
+    pub(crate) observed_deadlines: std::sync::Mutex<Vec<Option<std::time::Instant>>>,
+    pub(crate) observed_metrics_present: std::sync::Mutex<Vec<bool>>,
     active_tree_reads: std::sync::atomic::AtomicUsize,
     started_tree_reads: std::sync::atomic::AtomicUsize,
     completed_tree_reads: std::sync::atomic::AtomicUsize,
     dropped_in_flight_tree_reads: std::sync::atomic::AtomicUsize,
     active_commit_reads: std::sync::atomic::AtomicUsize,
     started_commit_reads: std::sync::atomic::AtomicUsize,
+    started_index_reads: std::sync::atomic::AtomicUsize,
     completed_commit_reads: std::sync::atomic::AtomicUsize,
     dropped_in_flight_commit_reads: std::sync::atomic::AtomicUsize,
     active_op_reads: std::sync::atomic::AtomicUsize,
@@ -2375,6 +2378,7 @@ impl PooledMetadataStore {
             read_delay,
             tree_gate: ReadGate::new(),
             commit_gate: ReadGate::new(),
+            index_gate: ReadGate::new(),
             op_gate: ReadGate::new(),
             repo_lookup_gate: ReadGate::new(),
             panic_on_tree_id: std::sync::Mutex::new(None),
@@ -2388,6 +2392,7 @@ impl PooledMetadataStore {
             dropped_in_flight_tree_reads: std::sync::atomic::AtomicUsize::new(0),
             active_commit_reads: std::sync::atomic::AtomicUsize::new(0),
             started_commit_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_index_reads: std::sync::atomic::AtomicUsize::new(0),
             completed_commit_reads: std::sync::atomic::AtomicUsize::new(0),
             dropped_in_flight_commit_reads: std::sync::atomic::AtomicUsize::new(0),
             active_op_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -2406,6 +2411,7 @@ impl PooledMetadataStore {
         self.completed_tree_reads.store(0, Ordering::SeqCst);
         self.dropped_in_flight_tree_reads.store(0, Ordering::SeqCst);
         self.started_commit_reads.store(0, Ordering::SeqCst);
+        self.started_index_reads.store(0, Ordering::SeqCst);
         self.completed_commit_reads.store(0, Ordering::SeqCst);
         self.dropped_in_flight_commit_reads
             .store(0, Ordering::SeqCst);
@@ -2440,6 +2446,11 @@ impl PooledMetadataStore {
 
     pub(crate) fn started_commit_reads(&self) -> usize {
         self.started_commit_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_index_reads(&self) -> usize {
+        self.started_index_reads
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -2507,6 +2518,51 @@ impl PooledMetadataStore {
             );
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
+    }
+
+    async fn run_pooled_commit_read<T, P, F, Fut>(
+        &self,
+        gate: &ReadGate,
+        is_index_read: bool,
+        should_panic: P,
+        fetch: F,
+    ) -> crate::store::StoreResult<T>
+    where
+        P: FnOnce() -> bool,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = crate::store::StoreResult<T>>,
+    {
+        use std::sync::atomic::Ordering;
+        self.active_commit_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_commit_reads,
+            dropped: &self.dropped_in_flight_commit_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_commit_reads.fetch_add(1, Ordering::SeqCst);
+        if is_index_read {
+            self.started_index_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        gate.wait_if_armed().await;
+        if should_panic() {
+            panic!("injected get_commit panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = fetch().await;
+        guard.completed = true;
+        self.completed_commit_reads.fetch_add(1, Ordering::SeqCst);
+        res
     }
 
     async fn run_pooled_op_read<F, Fut>(
@@ -2620,34 +2676,48 @@ impl MetadataStore for PooledMetadataStore {
         p: &str,
         id: &[u8],
     ) -> crate::store::StoreResult<Option<ProtoCommit>> {
-        use std::sync::atomic::Ordering;
-        self.active_commit_reads.fetch_add(1, Ordering::SeqCst);
-        let mut guard = InFlightReadGuard {
-            active: &self.active_commit_reads,
-            dropped: &self.dropped_in_flight_commit_reads,
-            started: false,
-            completed: false,
-        };
-        let _permit = self.acquire_pool_permit().await?;
-        guard.started = true;
-        self.started_commit_reads.fetch_add(1, Ordering::SeqCst);
-        self.observed_deadlines
-            .lock()
-            .unwrap()
-            .push(crate::resilience::current_rpc_deadline());
-        self.observed_metrics_present
-            .lock()
-            .unwrap()
-            .push(crate::resilience::current_rpc_metrics().is_some());
-        self.commit_gate.wait_if_armed().await;
-        if self.panic_on_commit_id.lock().unwrap().as_deref() == Some(id) {
-            panic!("injected get_commit panic");
+        self.run_pooled_commit_read(
+            &self.commit_gate,
+            false,
+            || self.panic_on_commit_id.lock().unwrap().as_deref() == Some(id),
+            || self.inner.get_commit(p, id),
+        )
+        .await
+    }
+    async fn get_commit_with_generation(
+        &self,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<(ProtoCommit, u64)>> {
+        self.run_pooled_commit_read(
+            &self.index_gate,
+            true,
+            || self.panic_on_commit_id.lock().unwrap().as_deref() == Some(id),
+            || self.inner.get_commit_with_generation(p, id),
+        )
+        .await
+    }
+    async fn get_commits_with_generations_batch(
+        &self,
+        p: &str,
+        ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<HashMap<Vec<u8>, (ProtoCommit, u64)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
         }
-        self.simulate_pooled_read_io().await;
-        let res = self.inner.get_commit(p, id).await;
-        guard.completed = true;
-        self.completed_commit_reads.fetch_add(1, Ordering::SeqCst);
-        res
+        self.run_pooled_commit_read(
+            &self.index_gate,
+            true,
+            || {
+                self.panic_on_commit_id
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|target| ids.iter().any(|id| id.as_slice() == target))
+            },
+            || self.inner.get_commits_with_generations_batch(p, ids),
+        )
+        .await
     }
     async fn get_commit_generation(
         &self,

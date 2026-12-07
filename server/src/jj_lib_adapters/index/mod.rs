@@ -24,10 +24,13 @@
 //! [`IndexWalkBudget`] failing closed with [`IndexWalkBudgetExceeded`], keeps repo-scoped
 //! change-ID indexes bounded to [`MAX_CHANGE_ID_INDEX_COMMITS`], promotes persisted commits
 //! into the bounded commit-graph cache while isolating unpersisted mutations in bounded
-//! [`ServerMutableIndex`] `BTreeMap` overlays until [`ServerIndexStore::write_index`], and
-//! surfaces missing or malformed rows as [`StoreError::Corruption`].
+//! [`ServerMutableIndex`] `BTreeMap` overlays until [`ServerIndexStore::write_index`],
+//! spawn-isolates commit-graph storage reads behind `BACKEND_INDEX_READ_SLOTS` so paused or
+//! early-dropped revset streams cannot pin or evict pooled DB connections, and surfaces
+//! missing or malformed rows as [`StoreError::Corruption`].
 
 mod change_id;
+mod revset;
 #[cfg(test)]
 mod tests;
 
@@ -36,7 +39,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::LocalBoxStream;
@@ -52,6 +56,7 @@ use jj_lib::revset::{ResolvedExpression, Revset, RevsetContainingFn, RevsetEvalu
 use jj_lib::store::Store as JjStore;
 
 use super::BoundedCache;
+use super::backend::{IsolatedReadKind, ReadCancelToken, run_isolated_metadata_read};
 use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
 use change_id::{ChangeIdIndexCache, new_change_id_index_cache};
 
@@ -59,6 +64,18 @@ pub use change_id::{MAX_CHANGE_ID_INDEX_COMMITS, ServerChangeIdIndex};
 
 const COMMIT_GRAPH_CACHE_CAPACITY: usize = 65_536;
 const GRAPH_FETCH_BATCH_SIZE: usize = 64;
+
+/// Server-wide bound on concurrently executing detached [`ServerIndex`] commit-graph read tasks,
+/// kept separate from `BACKEND_TREE_READ_SLOTS`, `BACKEND_COMMIT_READ_SLOTS`, and
+/// `BACKEND_OP_READ_SLOTS` so revset/index graph walks can never starve or deadlock tree, commit,
+/// or operation reads.
+const MAX_INFLIGHT_BACKEND_INDEX_READS: usize = 128;
+
+static BACKEND_INDEX_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        MAX_INFLIGHT_BACKEND_INDEX_READS,
+    ))
+});
 
 /// Hard upper bound on unpersisted in-memory overlay entries held by [`ServerMutableIndex`]
 /// or promoted through [`ServerIndexStore::write_index`].
@@ -333,6 +350,16 @@ pub(super) fn is_root_commit_id(commit_id: &CommitId) -> bool {
     commit_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES
 }
 
+/// Returns whether `generation` is a valid strictly-monotonic generation number for
+/// `commit_id` (`0` only for the virtual root commit, `1..u64::MAX` for non-root commits).
+pub(super) fn is_valid_generation(commit_id: &CommitId, generation: u64) -> bool {
+    if is_root_commit_id(commit_id) {
+        generation == 0
+    } else {
+        generation > 0 && generation < u64::MAX
+    }
+}
+
 /// Effective generation for ancestry pruning: non-root legacy `generation == 0` rows are
 /// treated as unknown (`u64::MAX`) so pruning never skips valid ancestors.
 pub(super) fn effective_generation(commit_id: &CommitId, generation: u64) -> u64 {
@@ -467,6 +494,63 @@ impl PartialOrd for GenCommitNode {
     }
 }
 
+async fn resolve_project_id_cell<'a>(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &'a OnceLock<String>,
+) -> IndexResult<&'a str> {
+    if let Some(pid) = project_id_cell.get() {
+        return Ok(pid.as_str());
+    }
+    let resolved = store
+        .resolve_repo_project(repo_id, "indexing server commits")
+        .await
+        .map_err(|e| IndexError::Other(e.into()))?;
+    Ok(project_id_cell.get_or_init(|| resolved).as_str())
+}
+
+async fn fetch_commit_node(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    commit_id: &CommitId,
+    mut cancel: ReadCancelToken,
+) -> IndexResult<Option<(jj_server_common::backend::Commit, u64)>> {
+    let project_id = resolve_project_id_cell(store, repo_id, project_id_cell).await?;
+    if cancel.is_cancelled() {
+        return Err(IndexError::Other(
+            StoreError::Unavailable("index read cancelled before fetching commit".to_string())
+                .into(),
+        ));
+    }
+    store
+        .get_commit_with_generation_in_project(project_id, commit_id.as_bytes())
+        .await
+        .map_err(|e| IndexError::Other(e.into()))
+}
+
+async fn fetch_commit_nodes_batch(
+    store: &CompositeStore,
+    repo_id: &str,
+    project_id_cell: &OnceLock<String>,
+    miss_bytes: &[Vec<u8>],
+    mut cancel: ReadCancelToken,
+) -> IndexResult<HashMap<Vec<u8>, (jj_server_common::backend::Commit, u64)>> {
+    let project_id = resolve_project_id_cell(store, repo_id, project_id_cell).await?;
+    if cancel.is_cancelled() {
+        return Err(IndexError::Other(
+            StoreError::Unavailable(
+                "index read cancelled before fetching commit batch".to_string(),
+            )
+            .into(),
+        ));
+    }
+    store
+        .get_commits_with_generations_batch_in_project(project_id, miss_bytes)
+        .await
+        .map_err(|e| IndexError::Other(e.into()))
+}
+
 /// Graph-aware [`Index`] backed by [`CompositeStore`] commit headers and generation
 /// numbers, supporting commit/change prefix resolution, batched frontier prefetching,
 /// mutable transaction overlays, and task-local per-RPC visit budgets.
@@ -476,6 +560,8 @@ pub struct ServerIndex {
     repo_id: Arc<String>,
     project_id: Arc<OnceLock<String>>,
     budget: IndexWalkBudget,
+    index_read_slots: Arc<tokio::sync::Semaphore>,
+    detached_read_timeout: Duration,
     commit_graph_cache: CommitGraphCache,
     change_id_cache: ChangeIdIndexCache,
     overlay: CommitOverlay,
@@ -516,6 +602,8 @@ impl ServerIndex {
             repo_id: Arc::new(repo_id),
             project_id: Arc::new(OnceLock::new()),
             budget,
+            index_read_slots: Arc::clone(&BACKEND_INDEX_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
                 COMMIT_GRAPH_CACHE_CAPACITY,
             ))),
@@ -578,6 +666,8 @@ impl ServerIndex {
             repo_id: Arc::new(repo_id),
             project_id: Arc::new(cell),
             budget,
+            index_read_slots: Arc::clone(&BACKEND_INDEX_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
                 commit_graph_cache_capacity,
             ))),
@@ -599,6 +689,18 @@ impl ServerIndex {
     #[cfg(test)]
     pub(super) fn with_max_overlay_commits(mut self, max_overlay_commits: usize) -> Self {
         self.max_overlay_commits = max_overlay_commits;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_index_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.index_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_detached_read_timeout(mut self, timeout: Duration) -> Self {
+        self.detached_read_timeout = timeout;
         self
     }
 
@@ -661,24 +763,39 @@ impl ServerIndex {
     }
 
     async fn resolve_project_id(&self) -> IndexResult<&str> {
-        if let Some(pid) = self.project_id.get() {
-            return Ok(pid.as_str());
-        }
-        let resolved = self
-            .store
-            .resolve_repo_project(&self.repo_id, "indexing server commits")
-            .await
-            .map_err(|e| IndexError::Other(e.into()))?;
-        Ok(self.project_id.get_or_init(|| resolved).as_str())
+        resolve_project_id_cell(&self.store, &self.repo_id, &self.project_id).await
     }
 
-    pub(super) async fn commit_node(&self, commit_id: &CommitId) -> IndexResult<CommitGraphNode> {
+    async fn run_isolated_index_read<T, MakeFetch, Fut>(
+        &self,
+        make_fetch: MakeFetch,
+    ) -> IndexResult<T>
+    where
+        T: Send + 'static,
+        MakeFetch: FnOnce(ReadCancelToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = IndexResult<T>> + Send + 'static,
+    {
+        run_isolated_metadata_read(
+            IsolatedReadKind::Index,
+            &self.index_read_slots,
+            false,
+            self.detached_read_timeout,
+            |e| IndexError::Other(e.into()),
+            make_fetch,
+        )
+        .await
+    }
+
+    pub(super) async fn try_commit_node(
+        &self,
+        commit_id: &CommitId,
+    ) -> IndexResult<Option<CommitGraphNode>> {
         Self::check_rpc_deadline()?;
         if is_root_commit_id(commit_id) {
-            return Ok(root_commit_node());
+            return Ok(Some(root_commit_node()));
         }
         if let Some(node) = self.overlay.get(commit_id) {
-            return Ok(node.clone());
+            return Ok(Some(node.clone()));
         }
         if let Some(entry) = self
             .commit_graph_cache
@@ -687,24 +804,21 @@ impl ServerIndex {
             .get(commit_id)
             .cloned()
         {
-            return Ok(entry);
+            return Ok(Some(entry));
         }
 
-        let project_id = self.resolve_project_id().await?;
-        let (proto_commit, generation) = self
-            .store
-            .get_commit_with_generation_in_project(project_id, commit_id.as_bytes())
-            .await
-            .map_err(|e| IndexError::Other(e.into()))?
-            .ok_or_else(|| {
-                IndexError::Other(
-                    StoreError::Corruption(format!(
-                        "corrupt commit graph: missing commit {} in project {project_id}",
-                        commit_id.hex()
-                    ))
-                    .into(),
-                )
-            })?;
+        let store = Arc::clone(&self.store);
+        let repo_id = Arc::clone(&self.repo_id);
+        let project_id_cell = Arc::clone(&self.project_id);
+        let cid = commit_id.clone();
+        let Some((proto_commit, generation)) = self
+            .run_isolated_index_read(move |cancel| async move {
+                fetch_commit_node(&store, &repo_id, &project_id_cell, &cid, cancel).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
         let node = validate_stored_commit_node(commit_id, &proto_commit, generation)
             .map_err(|e| IndexError::Other(e.into()))?;
 
@@ -712,13 +826,27 @@ impl ServerIndex {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(commit_id.clone(), node.clone());
-        Ok(node)
+        Ok(Some(node))
+    }
+
+    pub(super) async fn commit_node(&self, commit_id: &CommitId) -> IndexResult<CommitGraphNode> {
+        if let Some(node) = self.try_commit_node(commit_id).await? {
+            return Ok(node);
+        }
+        let project_id = self.resolve_project_id().await?;
+        Err(IndexError::Other(
+            StoreError::Corruption(format!(
+                "corrupt commit graph: missing commit {} in project {project_id}",
+                commit_id.hex()
+            ))
+            .into(),
+        ))
     }
 
     /// Resolves commit graph nodes for `ids`, deduplicating and serving hits from the virtual
     /// root, in-memory overlay, and commit-graph cache before fetching only true cache misses in
     /// bounded chunks of `GRAPH_FETCH_BATCH_SIZE` (checking the RPC deadline before each chunk).
-    async fn commit_nodes_batch_chunked(
+    pub(super) async fn commit_nodes_batch_chunked(
         &self,
         ids: &[CommitId],
     ) -> IndexResult<HashMap<CommitId, CommitGraphNode>> {
@@ -771,19 +899,29 @@ impl ServerIndex {
             return Ok(out);
         }
 
-        let project_id = self.resolve_project_id().await?;
         for chunk in misses.chunks(GRAPH_FETCH_BATCH_SIZE) {
             Self::check_rpc_deadline()?;
             let miss_bytes: Vec<Vec<u8>> = chunk.iter().map(|c| c.as_bytes().to_vec()).collect();
+            let store = Arc::clone(&self.store);
+            let repo_id = Arc::clone(&self.repo_id);
+            let project_id_cell = Arc::clone(&self.project_id);
             let fetched = self
-                .store
-                .get_commits_with_generations_batch_in_project(project_id, &miss_bytes)
-                .await
-                .map_err(|e| IndexError::Other(e.into()))?;
+                .run_isolated_index_read(move |cancel| async move {
+                    fetch_commit_nodes_batch(
+                        &store,
+                        &repo_id,
+                        &project_id_cell,
+                        &miss_bytes,
+                        cancel,
+                    )
+                    .await
+                })
+                .await?;
 
             let mut validated = Vec::with_capacity(chunk.len());
             for cid in chunk {
                 let Some((proto_commit, generation)) = fetched.get(cid.as_bytes()) else {
+                    let project_id = self.resolve_project_id().await?;
                     return Err(IndexError::Other(
                         StoreError::Corruption(format!(
                             "corrupt commit graph: missing commit {} in project {project_id}",
@@ -1108,40 +1246,7 @@ impl Index for ServerIndex {
     }
 
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool> {
-        Self::check_rpc_deadline()?;
-        if is_root_commit_id(commit_id) {
-            return Ok(true);
-        }
-        if self.overlay.contains_key(commit_id) {
-            return Ok(true);
-        }
-        if self
-            .commit_graph_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(commit_id)
-            .is_some()
-        {
-            return Ok(true);
-        }
-        let project_id = self.resolve_project_id().await?;
-        match self
-            .store
-            .get_commit_with_generation_in_project(project_id, commit_id.as_bytes())
-            .await
-            .map_err(|e| IndexError::Other(e.into()))?
-        {
-            Some((proto_commit, generation)) => {
-                let node = validate_stored_commit_node(commit_id, &proto_commit, generation)
-                    .map_err(|e| IndexError::Other(e.into()))?;
-                self.commit_graph_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(commit_id.clone(), node);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(self.try_commit_node(commit_id).await?.is_some())
     }
 
     async fn is_ancestor(
@@ -1360,10 +1465,10 @@ impl Index for ServerIndex {
 
     fn evaluate_revset(
         &self,
-        _expression: &ResolvedExpression,
-        _store: &Arc<JjStore>,
+        expression: &ResolvedExpression,
+        store: &Arc<JjStore>,
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
-        Ok(Box::new(EmptyRevset))
+        revset::evaluate(self.clone(), Arc::clone(store), expression)
     }
 }
 
@@ -1447,6 +1552,8 @@ impl ServerMutableIndex {
             repo_id: Arc::clone(&self.parent.repo_id),
             project_id: Arc::clone(&self.parent.project_id),
             budget: self.parent.budget.clone(),
+            index_read_slots: Arc::clone(&self.parent.index_read_slots),
+            detached_read_timeout: self.parent.detached_read_timeout,
             commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
             change_id_cache: Arc::clone(&self.change_id_cache),
             overlay,
@@ -1473,6 +1580,8 @@ impl ServerMutableIndex {
             repo_id: Arc::clone(&self.parent.repo_id),
             project_id: Arc::clone(&self.parent.project_id),
             budget: self.parent.budget.clone(),
+            index_read_slots: Arc::clone(&self.parent.index_read_slots),
+            detached_read_timeout: self.parent.detached_read_timeout,
             commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
             change_id_cache: new_change_id_index_cache(),
             overlay,
@@ -1542,10 +1651,10 @@ impl Index for ServerMutableIndex {
 
     fn evaluate_revset(
         &self,
-        _expression: &ResolvedExpression,
-        _store: &Arc<JjStore>,
+        expression: &ResolvedExpression,
+        store: &Arc<JjStore>,
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
-        Ok(Box::new(EmptyRevset))
+        revset::evaluate(self.snapshot(), Arc::clone(store), expression)
     }
 }
 
@@ -1582,21 +1691,7 @@ impl MutableIndex for ServerMutableIndex {
         // into `CompositeStore` before `MutableIndex::add_commit` runs. Cache persisted
         // commits in the bounded `commit_graph_cache` instead of accumulating them in the
         // in-memory overlay across chained transactions.
-        let project_id = self.parent.resolve_project_id().await?;
-        if let Some((proto_commit, generation)) = self
-            .parent
-            .store
-            .get_commit_with_generation_in_project(project_id, commit.id().as_bytes())
-            .await
-            .map_err(|e| IndexError::Other(e.into()))?
-        {
-            let node = validate_stored_commit_node(commit.id(), &proto_commit, generation)
-                .map_err(|e| IndexError::Other(e.into()))?;
-            self.parent
-                .commit_graph_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(commit.id().clone(), node);
+        if self.parent.try_commit_node(commit.id()).await?.is_some() {
             return Ok(());
         }
 
