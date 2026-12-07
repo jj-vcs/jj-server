@@ -18,15 +18,17 @@
 //! Small trees commit parent `Trees` and interleaved `TreeEntries` rows together;
 //! wide trees (>4,000 entries or >8 MiB estimated mutation bytes) insert an unready
 //! parent, stream entry chunks under Spanner's mutation count and byte ceilings, and
-//! flip `Ready = true` on the final batch.
+//! flip `Ready = true` on the final batch. Multi-tree batches split at subtree
+//! boundaries and recover `Ready = FALSE` conflicts before advancing to parent chunks.
 //!
 //! # Concurrency and Merge Invariants
 //! `Commits`, `Trees`, `TreeEntries`, and `Symlinks` use first-writer-wins insert-only
 //! semantics (wide trees stream missing entries while `Ready = FALSE` and never modify a
-//! `Ready = TRUE` tree); `put_blob_record` and `add_blob_replica_location` merge replica
-//! locations in `Serializable` transactions.
+//! `Ready = TRUE` tree); `put_blob_record`, `put_blob_records_batch`, and
+//! `add_blob_replica_location` merge replica locations in `Serializable` transactions.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement;
@@ -45,16 +47,46 @@ use super::codec::{
 };
 use super::schema::commit_inserted_at_shard;
 use super::{SpannerMetadataStore, TxAction, UNNEST_BATCH_SIZE};
-use crate::store::{BlobRecord, CommitId, StoreError, StoreResult};
+use crate::store::{
+    BlobRecord, CommitId, StoreError, StoreResult, merge_blob_records_by_id,
+    merge_replicated_locations, tree_references_any_id,
+};
 
 /// Maximum UTF-8 byte length permitted for `TreeEntries.Name` (`STRING(1024)` in Spanner).
 pub(super) const MAX_SPANNER_TREE_ENTRY_NAME_BYTES: usize = 1_024;
 /// Maximum `TreeEntries` rows buffered in a single Spanner write-only transaction.
 pub(super) const MAX_TREE_ENTRIES_PER_BATCH: usize = 4_000;
-/// Maximum estimated mutation payload bytes per Spanner `TreeEntries` commit batch.
-pub(super) const MAX_TREE_MUTATION_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum estimated mutation payload bytes per Spanner batch commit across commits, trees,
+/// symlinks, and blobs.
+pub(super) const MAX_MUTATION_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum `Commits` rows buffered in a single Spanner write-only transaction.
+pub(super) const MAX_COMMITS_PER_BATCH: usize = 2_000;
+/// Maximum `Symlinks` rows buffered in a single Spanner write-only transaction.
+pub(super) const MAX_SYMLINKS_PER_BATCH: usize = 4_000;
+/// Maximum `Blobs` (+ `ProjectBlobs`) pairs buffered in a single Spanner read-write transaction.
+pub(super) const MAX_BLOBS_PER_BATCH: usize = 2_000;
+
+pub(super) const MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES: usize = 8;
+const COMMIT_MUTATION_ROW_OVERHEAD_BYTES: usize = 128;
 
 const MUTATION_ROW_OVERHEAD_BYTES: usize = 64;
+const REPLICATED_LOCATION_FRAMING_BYTES: usize = 8;
+
+/// Returns `true` when a batch write that hit `AlreadyExists` should retry as a smaller batch
+/// rather than falling back to sequential single-row writes.
+///
+/// Retries continue up to [`MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES`] as long as filtering out
+/// already-committed rows strictly shrank the remaining batch. If an attempt makes zero progress
+/// or hits the retry cap, the caller falls back immediately to single-row writes.
+pub(super) fn should_retry_batch_after_already_exists(
+    attempt: usize,
+    prev_len: usize,
+    remaining_len: usize,
+) -> bool {
+    remaining_len > 0
+        && remaining_len < prev_len
+        && attempt < MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES
+}
 
 fn base64_encoded_len(raw_len: usize) -> usize {
     raw_len.div_ceil(3).saturating_mul(4)
@@ -82,7 +114,7 @@ pub(super) fn estimate_tree_entry_mutation_bytes(
 
 /// Validates every tree entry against Spanner's `Name STRING(1024)` schema ceiling and
 /// partitions `entries` into batches bounded by both [`MAX_TREE_ENTRIES_PER_BATCH`] and
-/// [`MAX_TREE_MUTATION_BATCH_BYTES`] (accounting for the parent `Trees` row mutation).
+/// [`MAX_MUTATION_BATCH_BYTES`] (accounting for the parent `Trees` row mutation).
 pub(super) fn plan_tree_entry_batches<'a>(
     project_id: &str,
     tree_id: &[u8],
@@ -93,7 +125,7 @@ pub(super) fn plan_tree_entry_batches<'a>(
         tree_id,
         entries,
         MAX_TREE_ENTRIES_PER_BATCH,
-        MAX_TREE_MUTATION_BATCH_BYTES,
+        MAX_MUTATION_BATCH_BYTES,
     )
 }
 
@@ -138,6 +170,264 @@ pub(super) fn plan_tree_entry_batches_with_limits<'a>(
         batch_bytes = batch_bytes.saturating_add(entry_bytes);
     }
     batches.push(&entries[start..]);
+    Ok(batches)
+}
+
+pub(super) fn estimate_commit_mutation_bytes(
+    project_id: &str,
+    commit_id: &[u8],
+    commit: &Commit,
+) -> usize {
+    project_id
+        .len()
+        .saturating_add(base64_encoded_len(commit_id.len()))
+        .saturating_add(base64_encoded_len(commit.change_id.len()))
+        .saturating_add(base64_encoded_len(commit.encoded_len()))
+        .saturating_add(COMMIT_MUTATION_ROW_OVERHEAD_BYTES)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn plan_commit_batches_with_limits<'a>(
+    project_id: &str,
+    commits: &'a [(&'a [u8], &'a Commit, u64)],
+    max_commits: usize,
+    max_batch_bytes: usize,
+) -> StoreResult<Vec<Vec<(&'a [u8], &'a Commit, i64)>>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::with_capacity(commits.len());
+    let mut deduped: Vec<(&'a [u8], &'a Commit, i64)> = Vec::with_capacity(commits.len());
+    for &(commit_id, commit, generation) in commits {
+        let gen_i64 = i64::try_from(generation).map_err(|_| {
+            StoreError::InvalidArgument(format!("commit generation {generation} exceeds i64::MAX"))
+        })?;
+        if seen.insert(commit_id) {
+            deduped.push((commit_id, commit, gen_i64));
+        }
+    }
+
+    let max_commits = max_commits.max(1);
+    let mut batches: Vec<Vec<(&'a [u8], &'a Commit, i64)>> = Vec::new();
+    let mut current: Vec<(&'a [u8], &'a Commit, i64)> = Vec::new();
+    let mut current_bytes = 0usize;
+    for (commit_id, commit, gen_i64) in deduped {
+        let row_bytes = estimate_commit_mutation_bytes(project_id, commit_id, commit);
+        if !current.is_empty()
+            && (current.len() >= max_commits
+                || current_bytes.saturating_add(row_bytes) > max_batch_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(row_bytes);
+        current.push((commit_id, commit, gen_i64));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+pub(super) fn estimate_symlink_mutation_bytes(
+    project_id: &str,
+    symlink_id: &[u8],
+    target: &str,
+) -> usize {
+    project_id
+        .len()
+        .saturating_add(base64_encoded_len(symlink_id.len()))
+        .saturating_add(target.len())
+        .saturating_add(MUTATION_ROW_OVERHEAD_BYTES)
+}
+
+pub(super) fn plan_symlink_batches_with_limits<'a>(
+    project_id: &str,
+    symlinks: &'a [(&'a [u8], &'a str)],
+    max_symlinks: usize,
+    max_batch_bytes: usize,
+) -> Vec<Vec<(&'a [u8], &'a str)>> {
+    if symlinks.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::with_capacity(symlinks.len());
+    let max_symlinks = max_symlinks.max(1);
+    let mut batches: Vec<Vec<(&'a [u8], &'a str)>> = Vec::new();
+    let mut current: Vec<(&'a [u8], &'a str)> = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for &(symlink_id, target) in symlinks {
+        if !seen.insert(symlink_id) {
+            continue;
+        }
+        let row_bytes = estimate_symlink_mutation_bytes(project_id, symlink_id, target);
+        if !current.is_empty()
+            && (current.len() >= max_symlinks
+                || current_bytes.saturating_add(row_bytes) > max_batch_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(row_bytes);
+        current.push((symlink_id, target));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+#[derive(Debug)]
+pub(super) enum SpannerTreeBatchStep<'a> {
+    NormalChunk(Vec<(&'a [u8], &'a [TreeEntry])>),
+    WideTree(&'a [u8], &'a [TreeEntry]),
+}
+
+/// Validates every tree entry name length and partitions leaf-first `trees` into independent
+/// multi-tree chunks and wide-tree steps so every `NormalChunk` contains zero internal
+/// parent-child subtree references and fits under Spanner's mutation row and byte ceilings.
+pub(super) fn plan_tree_batch_steps_with_limits<'a>(
+    project_id: &str,
+    trees: &'a [(&'a [u8], &'a [TreeEntry])],
+    max_rows: usize,
+    max_batch_bytes: usize,
+) -> StoreResult<Vec<SpannerTreeBatchStep<'a>>> {
+    for &(_, entries) in trees {
+        for entry in entries {
+            if entry.name.len() > MAX_SPANNER_TREE_ENTRY_NAME_BYTES {
+                return Err(StoreError::InvalidArgument(format!(
+                    "tree entry name length {} exceeds Spanner TreeEntries limit of {} bytes",
+                    entry.name.len(),
+                    MAX_SPANNER_TREE_ENTRY_NAME_BYTES
+                )));
+            }
+        }
+    }
+    if trees.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_rows = max_rows.max(1);
+    let mut seen = HashSet::with_capacity(trees.len());
+    let mut steps: Vec<SpannerTreeBatchStep<'a>> = Vec::new();
+    let mut pending: Vec<(&'a [u8], &'a [TreeEntry])> = Vec::new();
+    let mut pending_ids: HashSet<&'a [u8]> = HashSet::new();
+    let mut pending_rows = 0usize;
+    let mut pending_bytes = 0usize;
+
+    for &(tree_id, entries) in trees {
+        if !seen.insert(tree_id) {
+            continue;
+        }
+        let mut seen_names = HashSet::with_capacity(entries.len());
+        let mut tree_rows = 1usize;
+        let mut tree_bytes = estimate_tree_parent_mutation_bytes(project_id, tree_id);
+        for entry in entries {
+            if seen_names.insert(entry.name.as_str()) {
+                tree_rows = tree_rows.saturating_add(1);
+                tree_bytes = tree_bytes.saturating_add(estimate_tree_entry_mutation_bytes(
+                    project_id, tree_id, entry,
+                ));
+            }
+        }
+        if seen_names.len() > 1 && (tree_rows > max_rows || tree_bytes > max_batch_bytes) {
+            if !pending.is_empty() {
+                steps.push(SpannerTreeBatchStep::NormalChunk(std::mem::take(
+                    &mut pending,
+                )));
+                pending_ids.clear();
+                pending_rows = 0;
+                pending_bytes = 0;
+            }
+            steps.push(SpannerTreeBatchStep::WideTree(tree_id, entries));
+            continue;
+        }
+
+        let depends_on_pending = tree_references_any_id(entries, &pending_ids);
+        if !pending.is_empty()
+            && (depends_on_pending
+                || pending_rows.saturating_add(tree_rows) > max_rows
+                || pending_bytes.saturating_add(tree_bytes) > max_batch_bytes)
+        {
+            steps.push(SpannerTreeBatchStep::NormalChunk(std::mem::take(
+                &mut pending,
+            )));
+            pending_ids.clear();
+            pending_rows = 0;
+            pending_bytes = 0;
+        }
+        pending.push((tree_id, entries));
+        pending_ids.insert(tree_id);
+        pending_rows = pending_rows.saturating_add(tree_rows);
+        pending_bytes = pending_bytes.saturating_add(tree_bytes);
+    }
+
+    if !pending.is_empty() {
+        steps.push(SpannerTreeBatchStep::NormalChunk(pending));
+    }
+    Ok(steps)
+}
+
+pub(super) fn estimate_blob_mutation_bytes(project_id: &str, record: &BlobRecord) -> usize {
+    let bid_b64 = base64_encoded_len(record.blob_id.len());
+    let inline_b64 = record
+        .inline_content
+        .as_ref()
+        .map_or(0, |b| base64_encoded_len(b.len()));
+    let primary_len = record.primary_location.as_ref().map_or(0, String::len);
+    let repl_len = record.replicated_locations.iter().fold(0usize, |acc, loc| {
+        acc.saturating_add(loc.len())
+            .saturating_add(REPLICATED_LOCATION_FRAMING_BYTES)
+    });
+    let blob_row = bid_b64
+        .saturating_add(inline_b64)
+        .saturating_add(primary_len)
+        .saturating_add(repl_len)
+        .saturating_add(MUTATION_ROW_OVERHEAD_BYTES);
+    let link_row = project_id
+        .len()
+        .saturating_add(bid_b64)
+        .saturating_add(MUTATION_ROW_OVERHEAD_BYTES);
+    blob_row.saturating_add(link_row)
+}
+
+pub(super) fn plan_blob_batches_with_limits(
+    project_id: &str,
+    records: &[BlobRecord],
+    max_blobs: usize,
+    max_batch_bytes: usize,
+) -> StoreResult<Vec<Vec<BlobRecord>>> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    for record in records {
+        i64::try_from(record.content_size).map_err(|_| {
+            StoreError::InvalidArgument(format!(
+                "blob content_size {} exceeds i64::MAX",
+                record.content_size
+            ))
+        })?;
+    }
+    let merged = merge_blob_records_by_id(records, true);
+    let max_blobs = max_blobs.max(1);
+    let mut batches: Vec<Vec<BlobRecord>> = Vec::new();
+    let mut current: Vec<BlobRecord> = Vec::new();
+    let mut current_bytes = 0usize;
+    for rec in merged {
+        let row_bytes = estimate_blob_mutation_bytes(project_id, &rec);
+        if !current.is_empty()
+            && (current.len() >= max_blobs
+                || current_bytes.saturating_add(row_bytes) > max_batch_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(row_bytes);
+        current.push(rec);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
     Ok(batches)
 }
 
@@ -316,6 +606,91 @@ impl SpannerMetadataStore {
             }
         })
         .await
+    }
+
+    pub(super) async fn put_commits_batch_impl(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        let batches = plan_commit_batches_with_limits(
+            project_id,
+            commits,
+            MAX_COMMITS_PER_BATCH,
+            MAX_MUTATION_BATCH_BYTES,
+        )?;
+        if batches.is_empty() {
+            return Ok(());
+        }
+        for mut remaining in batches {
+            for attempt in 0..=MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES {
+                let written = crate::resilience::run_with_rpc_deadline("Spanner write", async {
+                    let mutations: Vec<Mutation> = remaining
+                        .iter()
+                        .map(|&(cid, commit, gen_i64)| {
+                            build_commit_mutation(
+                                project_id,
+                                cid,
+                                commit,
+                                gen_i64,
+                                commit_inserted_at_shard(cid),
+                            )
+                        })
+                        .collect();
+                    match self.wo_transaction()?.build().write(mutations).await {
+                        Ok(_) => Ok(true),
+                        Err(err) if is_already_exists(&err) => Ok(false),
+                        Err(err) => Err(map_spanner_err(err)),
+                    }
+                })
+                .await?;
+                if written {
+                    break;
+                }
+                let prev_len = remaining.len();
+                let ids: Vec<Vec<u8>> = remaining.iter().map(|(cid, _, _)| cid.to_vec()).collect();
+                let existing =
+                    Box::pin(self.find_existing_commits_batch_impl(project_id, &ids)).await?;
+                remaining.retain(|(cid, _, _)| !existing.contains(*cid));
+                if remaining.is_empty() {
+                    break;
+                }
+                if !should_retry_batch_after_already_exists(attempt, prev_len, remaining.len()) {
+                    for (cid, commit, gen_i64) in remaining {
+                        Box::pin(self.put_commit_impl(project_id, cid, commit, gen_i64 as u64))
+                            .await?;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn find_existing_commits_batch_impl(
+        &self,
+        project_id: &str,
+        ids: &[Vec<u8>],
+    ) -> StoreResult<HashSet<Vec<u8>>> {
+        let mut existing = HashSet::new();
+        for id_chunk in ids.chunks(UNNEST_BATCH_SIZE) {
+            crate::resilience::run_with_rpc_deadline("Spanner read", async {
+                let stmt = Statement::builder(
+                    "SELECT CommitId FROM Commits
+                     WHERE ProjectId = @project_id AND CommitId IN UNNEST(@ids)",
+                )
+                .add_param("project_id", project_id)
+                .add_param("ids", id_chunk.to_vec());
+                let mut rs = self.single_use_query(stmt).await?;
+                while let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? {
+                    let cid: Vec<u8> = row.get("CommitId").map_err(map_spanner_err)?;
+                    existing.insert(cid);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(existing)
     }
 
     pub(super) async fn list_commit_ids_impl(
@@ -742,6 +1117,126 @@ impl SpannerMetadataStore {
         .await
     }
 
+    async fn query_tree_readiness_batch_impl(
+        &self,
+        project_id: &str,
+        ids: &[Vec<u8>],
+    ) -> StoreResult<(HashSet<Vec<u8>>, HashSet<Vec<u8>>)> {
+        let mut ready_ids = HashSet::new();
+        let mut unready_ids = HashSet::new();
+        for id_chunk in ids.chunks(UNNEST_BATCH_SIZE) {
+            crate::resilience::run_with_rpc_deadline("Spanner read", async {
+                let stmt = Statement::builder(
+                    "SELECT TreeId, Ready FROM Trees
+                     WHERE ProjectId = @project_id AND TreeId IN UNNEST(@ids)",
+                )
+                .add_param("project_id", project_id)
+                .add_param("ids", id_chunk.to_vec());
+                let mut rs = self.single_use_query(stmt).await?;
+                while let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? {
+                    let tid: Vec<u8> = row.get("TreeId").map_err(map_spanner_err)?;
+                    let ready: bool = row.get("Ready").map_err(map_spanner_err)?;
+                    if ready {
+                        ready_ids.insert(tid);
+                    } else {
+                        unready_ids.insert(tid);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok((ready_ids, unready_ids))
+    }
+
+    pub(super) async fn put_trees_batch_impl(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        let steps = plan_tree_batch_steps_with_limits(
+            project_id,
+            trees,
+            MAX_TREE_ENTRIES_PER_BATCH,
+            MAX_MUTATION_BATCH_BYTES,
+        )?;
+        if steps.is_empty() {
+            return Ok(());
+        }
+        for step in steps {
+            match step {
+                SpannerTreeBatchStep::WideTree(tree_id, entries) => {
+                    Box::pin(self.put_tree_impl(project_id, tree_id, entries)).await?;
+                }
+                SpannerTreeBatchStep::NormalChunk(mut remaining) => {
+                    for attempt in 0..=MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES {
+                        let written =
+                            crate::resilience::run_with_rpc_deadline("Spanner write", async {
+                                let mut mutations = Vec::new();
+                                for &(tid, entries) in &remaining {
+                                    // Parent row in Trees MUST precede interleaved child rows in
+                                    // TreeEntries.
+                                    mutations
+                                        .push(build_tree_insert_mutation(project_id, tid, true));
+                                    let mut seen_names = HashSet::with_capacity(entries.len());
+                                    for entry in entries {
+                                        if seen_names.insert(entry.name.as_str()) {
+                                            mutations.push(build_tree_entry_insert_mutation(
+                                                project_id, tid, entry,
+                                            ));
+                                        }
+                                    }
+                                }
+                                match self.wo_transaction()?.build().write(mutations).await {
+                                    Ok(_) => Ok(true),
+                                    Err(err) if is_already_exists(&err) => Ok(false),
+                                    Err(err) => Err(map_spanner_err(err)),
+                                }
+                            })
+                            .await?;
+                        if written {
+                            break;
+                        }
+                        let prev_len = remaining.len();
+                        let ids: Vec<Vec<u8>> =
+                            remaining.iter().map(|(tid, _)| tid.to_vec()).collect();
+                        let (ready_ids, unready_ids) =
+                            Box::pin(self.query_tree_readiness_batch_impl(project_id, &ids))
+                                .await?;
+
+                        // Recover every `Ready = FALSE` tree BEFORE advancing to any
+                        // subsequent chunk that may contain a parent tree.
+                        if !unready_ids.is_empty() {
+                            for &(tid, entries) in &remaining {
+                                if unready_ids.contains(tid) {
+                                    Box::pin(self.put_tree_impl(project_id, tid, entries)).await?;
+                                }
+                            }
+                        }
+
+                        remaining.retain(|(tid, _)| {
+                            !ready_ids.contains(*tid) && !unready_ids.contains(*tid)
+                        });
+                        if remaining.is_empty() {
+                            break;
+                        }
+                        if !should_retry_batch_after_already_exists(
+                            attempt,
+                            prev_len,
+                            remaining.len(),
+                        ) {
+                            for (tid, entries) in remaining {
+                                Box::pin(self.put_tree_impl(project_id, tid, entries)).await?;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn find_existing_trees_impl(
         &self,
         project_id: &str,
@@ -807,6 +1302,55 @@ impl SpannerMetadataStore {
             }
         })
         .await
+    }
+
+    pub(super) async fn put_symlinks_batch_impl(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        let batches = plan_symlink_batches_with_limits(
+            project_id,
+            symlinks,
+            MAX_SYMLINKS_PER_BATCH,
+            MAX_MUTATION_BATCH_BYTES,
+        );
+        if batches.is_empty() {
+            return Ok(());
+        }
+        for mut remaining in batches {
+            for attempt in 0..=MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES {
+                let written = crate::resilience::run_with_rpc_deadline("Spanner write", async {
+                    let mutations: Vec<Mutation> = remaining
+                        .iter()
+                        .map(|&(sid, target)| build_symlink_mutation(project_id, sid, target))
+                        .collect();
+                    match self.wo_transaction()?.build().write(mutations).await {
+                        Ok(_) => Ok(true),
+                        Err(err) if is_already_exists(&err) => Ok(false),
+                        Err(err) => Err(map_spanner_err(err)),
+                    }
+                })
+                .await?;
+                if written {
+                    break;
+                }
+                let prev_len = remaining.len();
+                let ids: Vec<Vec<u8>> = remaining.iter().map(|(sid, _)| sid.to_vec()).collect();
+                let existing = Box::pin(self.find_existing_symlinks_impl(project_id, &ids)).await?;
+                remaining.retain(|(sid, _)| !existing.contains(*sid));
+                if remaining.is_empty() {
+                    break;
+                }
+                if !should_retry_batch_after_already_exists(attempt, prev_len, remaining.len()) {
+                    for (sid, target) in remaining {
+                        Box::pin(self.put_symlink_impl(project_id, sid, target)).await?;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn find_existing_symlinks_impl(
@@ -979,6 +1523,95 @@ impl SpannerMetadataStore {
         })
         .await
         .map_err(map_spanner_err)?
+    }
+
+    pub(super) async fn put_blob_records_batch_impl(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        let batches = plan_blob_batches_with_limits(
+            project_id,
+            records,
+            MAX_BLOBS_PER_BATCH,
+            MAX_MUTATION_BATCH_BYTES,
+        )?;
+        for batch in batches {
+            let project_id_owned = project_id.to_string();
+            let batch = Arc::new(batch);
+            self.run_rw_tx(async move |tx| {
+                let ids: Vec<Vec<u8>> = batch.iter().map(|r| r.blob_id.clone()).collect();
+                let mut existing: HashMap<Vec<u8>, (bool, Option<String>, Vec<String>)> =
+                    HashMap::new();
+                for id_chunk in ids.chunks(UNNEST_BATCH_SIZE) {
+                    let stmt = Statement::builder(
+                        "SELECT BlobId, (InlineContent IS NULL) AS InlineIsNull, PrimaryLocation, ReplicatedLocations
+                         FROM Blobs
+                         WHERE BlobId IN UNNEST(@ids)",
+                    )
+                    .add_param("ids", id_chunk.to_vec())
+                    .build();
+                    let mut rs = tx.execute_query(stmt).await?;
+                    while let Some(row) = rs.next().await.transpose()? {
+                        let bid: Vec<u8> = row.get("BlobId")?;
+                        let inline_is_null: bool = row.get("InlineIsNull")?;
+                        let prev_primary: Option<String> = row.get("PrimaryLocation")?;
+                        let prev_locs: Vec<String> = row.get("ReplicatedLocations")?;
+                        existing.insert(bid, (inline_is_null, prev_primary, prev_locs));
+                    }
+                }
+
+                let mut mutations = Vec::with_capacity(batch.len().saturating_mul(2));
+                for rec in batch.iter() {
+                    if let Some((inline_is_null, prev_primary, mut prev_locs)) =
+                        existing.remove(&rec.blob_id)
+                    {
+                        let locs_changed =
+                            merge_replicated_locations(&mut prev_locs, &rec.replicated_locations);
+                        let inline_changed = inline_is_null && rec.inline_content.is_some();
+                        let primary_changed =
+                            prev_primary.is_none() && rec.primary_location.is_some();
+                        if inline_changed || primary_changed || locs_changed {
+                            // Update only changed columns so unchanged `InlineContent` bytes are
+                            // not re-sent over the wire or counted against mutation byte caps.
+                            let mut builder = Mutation::new_update_builder("Blobs")
+                                .set("BlobId")
+                                .to(&rec.blob_id);
+                            if inline_changed
+                                && let Some(inl) = rec.inline_content.as_deref()
+                            {
+                                builder = builder.set("InlineContent").to(inl);
+                            }
+                            if primary_changed {
+                                builder = builder.set("PrimaryLocation").to(&rec.primary_location);
+                            }
+                            if locs_changed {
+                                builder = builder.set("ReplicatedLocations").to(&prev_locs);
+                            }
+                            mutations.push(builder.build());
+                        }
+                    } else {
+                        let incoming_inline = rec.inline_content.as_ref().map(|b| b.to_vec());
+                        mutations.push(build_blob_upsert_mutation(
+                            &rec.blob_id,
+                            rec.content_size as i64,
+                            &incoming_inline,
+                            &rec.primary_location,
+                            &rec.replicated_locations,
+                        ));
+                    }
+                    mutations.push(build_project_blob_upsert_mutation(
+                        &project_id_owned,
+                        &rec.blob_id,
+                    ));
+                }
+                tx.buffer(mutations)?;
+                Ok(TxAction::Commit(()))
+            })
+            .await
+            .map_err(map_spanner_err)??;
+        }
+        Ok(())
     }
 
     pub(super) async fn add_blob_replica_location_impl(
