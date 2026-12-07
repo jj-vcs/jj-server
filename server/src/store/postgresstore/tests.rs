@@ -3542,3 +3542,387 @@ async fn list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries() {
         .unwrap();
     assert!(tail_ids.is_empty() && !tail_has_more);
 }
+
+#[tokio::test]
+async fn postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 8,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!(
+                "skipping postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: {err}"
+            );
+            return;
+        }
+    };
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("pg-batch-{suffix}");
+    let missing_proj = format!("pg-missing-{suffix}");
+    store.register_project(&proj_id, None).await.unwrap();
+
+    // 1. Seed a crashed/interrupted `ready = FALSE` child tree directly in PostgreSQL, hold a
+    //    `FOR UPDATE` lock on that row in a second connection, and run `put_trees_batch` with
+    //    [child, sibling_leaf, parent_referencing_child]. Chunk 1 must commit `sibling` and block
+    //    recovering `child` while `parent` stays invisible, proving `child` recovers to
+    //    `ready = TRUE` BEFORE `parent` commits as `ready = TRUE`.
+    let child_id = vec![0xa1; jj_server_common::TREE_ID_LENGTH];
+    let sibling_id = vec![0xa2; jj_server_common::TREE_ID_LENGTH];
+    let parent_id = vec![0xa3; jj_server_common::TREE_ID_LENGTH];
+    let file_id = vec![0xa4; jj_server_common::FILE_ID_LENGTH];
+    {
+        let client = store.checkout_client_for_test().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO trees (project_id, tree_id, ready) VALUES ($1, $2, FALSE)",
+                &[&proj_id, &child_id],
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        store.get_tree(&proj_id, &child_id).await.unwrap().is_none(),
+        "unready child tree must stay hidden before batch recovery"
+    );
+
+    let child_entries = vec![TreeEntry {
+        name: "child.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(5),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let sibling_entries = vec![TreeEntry {
+        name: "sib.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(5),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let parent_entries = vec![
+        TreeEntry {
+            name: "child_dir".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(child_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "sib_dir".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(sibling_id.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    let mut locker_client = store.checkout_client_for_test().await.unwrap();
+    let locker_pid: i32 = locker_client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let locker_tx = locker_client.transaction().await.unwrap();
+    locker_tx
+        .query_one(
+            "SELECT 1 FROM trees WHERE project_id = $1 AND tree_id = $2 FOR UPDATE",
+            &[&proj_id, &child_id],
+        )
+        .await
+        .unwrap();
+
+    let batch_task = {
+        let store = store.clone();
+        let proj = proj_id.clone();
+        let child_id = child_id.clone();
+        let sibling_id = sibling_id.clone();
+        let parent_id = parent_id.clone();
+        let child_entries = child_entries.clone();
+        let sibling_entries = sibling_entries.clone();
+        let parent_entries = parent_entries.clone();
+        tokio::spawn(async move {
+            store
+                .put_trees_batch(
+                    &proj,
+                    &[
+                        (child_id.as_slice(), child_entries.as_slice()),
+                        (sibling_id.as_slice(), sibling_entries.as_slice()),
+                        (parent_id.as_slice(), parent_entries.as_slice()),
+                    ],
+                )
+                .await
+        })
+    };
+
+    // Wait until `put_trees_batch` is blocked on our `FOR UPDATE` lock while recovering `child_id`.
+    let observer = store.checkout_client_for_test().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: i64 = observer
+            .query_one(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&locker_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "put_trees_batch never reached FOR UPDATE recovery lock on child_id"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(observer);
+
+    // Chunk 1's CTE already committed `sibling_id`, `child_id` is still unready, and `parent_id`
+    // MUST NOT have committed yet.
+    assert_eq!(
+        store.get_tree(&proj_id, &sibling_id).await.unwrap(),
+        Some(sibling_entries.clone()),
+        "sibling leaf in chunk 1 should commit before child recovery completes"
+    );
+    assert!(
+        store.get_tree(&proj_id, &child_id).await.unwrap().is_none(),
+        "locked unready child must remain hidden while recovery is blocked"
+    );
+    assert!(
+        store
+            .get_tree(&proj_id, &parent_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "parent tree must not commit before unready child recovery completes"
+    );
+
+    locker_tx.rollback().await.unwrap();
+    drop(locker_client);
+    batch_task.await.unwrap().unwrap();
+
+    assert_eq!(
+        store.get_tree(&proj_id, &child_id).await.unwrap(),
+        Some(child_entries),
+        "unready child tree must be recovered with all entries"
+    );
+    assert_eq!(
+        store.get_tree(&proj_id, &sibling_id).await.unwrap(),
+        Some(sibling_entries)
+    );
+    assert_eq!(
+        store.get_tree(&proj_id, &parent_id).await.unwrap(),
+        Some(parent_entries)
+    );
+
+    // 1b. `put_symlinks_batch` rejects NUL bytes before executing SQL (neither valid nor invalid
+    //     entry in the batch is persisted).
+    let valid_sym_id = vec![0xa5; jj_server_common::SYMLINK_ID_LENGTH];
+    let bad_sym_id = vec![0xa6; jj_server_common::SYMLINK_ID_LENGTH];
+    let nul_err = store
+        .put_symlinks_batch(
+            &proj_id,
+            &[
+                (valid_sym_id.as_slice(), "../valid-target"),
+                (bad_sym_id.as_slice(), "bad\0target"),
+            ],
+        )
+        .await
+        .expect_err("symlink batch containing a NUL byte must fail");
+    assert!(
+        matches!(nul_err, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for NUL symlink target, got {nul_err:?}"
+    );
+    assert!(
+        store
+            .get_symlink(&proj_id, &valid_sym_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre-validation failure must not persist earlier symlinks in the batch"
+    );
+    assert!(
+        store
+            .get_symlink(&proj_id, &bad_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Unregistered project FK violations (SQLSTATE 23503) map to StoreError::RepoNotFound
+    //    across all four batch write methods, including Step-2 existing-blob linking.
+    let commit_id = vec![0xb1; jj_server_common::COMMIT_ID_LENGTH];
+    let commit = Commit {
+        commit_id: commit_id.clone(),
+        change_id: vec![0xb2; jj_server_common::CHANGE_ID_LENGTH],
+        ..Default::default()
+    };
+    assert!(matches!(
+        store
+            .put_commits_batch(&missing_proj, &[(commit_id.as_slice(), &commit, 1)])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        store
+            .put_trees_batch(&missing_proj, &[(child_id.as_slice(), &[])])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    let sym_id = vec![0xb3; jj_server_common::SYMLINK_ID_LENGTH];
+    assert!(matches!(
+        store
+            .put_symlinks_batch(&missing_proj, &[(sym_id.as_slice(), "../target")])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    let mut fresh_blob_id = vec![0xb4; jj_server_common::FILE_ID_LENGTH];
+    fresh_blob_id[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let fresh_blob = BlobRecord {
+        blob_id: fresh_blob_id.clone(),
+        content_size: 3,
+        inline_content: Some(bytes::Bytes::from_static(b"abc")),
+        primary_location: None,
+        replicated_locations: Vec::new(),
+    };
+    // Fast-path CTE FK violation on brand-new blob.
+    assert!(matches!(
+        store
+            .put_blob_records_batch(&missing_proj, std::slice::from_ref(&fresh_blob))
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    // Persist the blob under the valid project first, then link it to missing_proj so Step 2
+    // (`run_tx_with_retry`) also maps FK 23503 -> RepoNotFound.
+    store
+        .put_blob_records_batch(&proj_id, std::slice::from_ref(&fresh_blob))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .put_blob_records_batch(&missing_proj, std::slice::from_ref(&fresh_blob))
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+
+    // 3. Concurrent overlapping `put_blob_records_batch` replica merges on the same blobs
+    //    preserve existing `inline_content` and union every worker's `replicated_locations`
+    //    without lost updates or deadlocks.
+    let mut shared_blobs: Vec<Vec<u8>> = Vec::with_capacity(8);
+    for i in 0u8..8 {
+        let mut bid = vec![0xc0 + i; jj_server_common::FILE_ID_LENGTH];
+        bid[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+        shared_blobs.push(bid);
+    }
+    let seed_records: Vec<BlobRecord> = shared_blobs
+        .iter()
+        .enumerate()
+        .map(|(i, bid)| BlobRecord {
+            blob_id: bid.clone(),
+            content_size: 4,
+            inline_content: if i % 2 == 0 {
+                Some(bytes::Bytes::from_static(b"keep"))
+            } else {
+                None
+            },
+            primary_location: Some("gs://seed".to_string()),
+            replicated_locations: vec!["gs://seed".to_string()],
+        })
+        .collect();
+    store
+        .put_blob_records_batch(&proj_id, &seed_records)
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let store = store.clone();
+        let proj = proj_id.clone();
+        let blobs = shared_blobs.clone();
+        handles.push(tokio::spawn(async move {
+            let mut batch: Vec<BlobRecord> = blobs
+                .iter()
+                .map(|bid| BlobRecord {
+                    blob_id: bid.clone(),
+                    content_size: 999,
+                    inline_content: Some(bytes::Bytes::from(format!("w{worker:03}"))),
+                    primary_location: Some(format!("gs://w{worker}")),
+                    replicated_locations: vec![format!("gs://replica-{worker}")],
+                })
+                .collect();
+            if worker % 2 == 1 {
+                batch.reverse();
+            }
+            store.put_blob_records_batch(&proj, &batch).await
+        }));
+    }
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    for (i, bid) in shared_blobs.iter().enumerate() {
+        let rec = store
+            .get_blob_record(&proj_id, bid)
+            .await
+            .unwrap()
+            .expect("concurrently merged blob must exist");
+        assert_eq!(rec.content_size, 4);
+        assert_eq!(rec.primary_location.as_deref(), Some("gs://seed"));
+        if i % 2 == 0 {
+            assert_eq!(rec.inline_content, Some(bytes::Bytes::from_static(b"keep")));
+        } else {
+            assert!(
+                rec.inline_content.is_some(),
+                "previously absent inline_content must be filled by one concurrent writer"
+            );
+        }
+        assert_eq!(
+            rec.replicated_locations,
+            vec![
+                "gs://replica-0".to_string(),
+                "gs://replica-1".to_string(),
+                "gs://replica-2".to_string(),
+                "gs://replica-3".to_string(),
+                "gs://seed".to_string(),
+            ]
+        );
+    }
+}

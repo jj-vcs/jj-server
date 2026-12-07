@@ -699,7 +699,7 @@ impl CompositeStore {
             }
         }
 
-        let generation = if has_unknown_parent_gen || max_parent_gen >= u64::MAX - 1 {
+        let generation = if has_unknown_parent_gen || max_parent_gen >= i64::MAX as u64 {
             0
         } else {
             max_parent_gen + 1

@@ -166,6 +166,19 @@ pub(crate) fn merge_blob_records_by_id(
     merged
 }
 
+/// Returns `true` when any `TreeId` entry in `entries` references a tree present in `ids`.
+pub(crate) fn tree_references_any_id(entries: &[TreeEntry], ids: &HashSet<&[u8]>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    entries.iter().any(|entry| {
+        matches!(
+            entry.value.as_ref().and_then(|v| v.value.as_ref()),
+            Some(tree_value::Value::TreeId(child_id)) if ids.contains(child_id.as_slice())
+        )
+    })
+}
+
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     fn backend_name(&self) -> &'static str;

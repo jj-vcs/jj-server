@@ -3291,7 +3291,7 @@ async fn test_composite_put_commit_generation_merge_in_isolation_and_sparse_batc
                 &make_change_id_u32(5),
                 vec![root_b.clone()],
             ),
-            u64::MAX,
+            i64::MAX as u64,
         )
         .await
         .unwrap();
@@ -3314,7 +3314,7 @@ async fn test_composite_put_commit_generation_merge_in_isolation_and_sparse_batc
             .await
             .unwrap(),
         Some(0),
-        "put_commit with u64::MAX parent must normalize child generation to 0"
+        "put_commit with i64::MAX parent must normalize child generation to 0"
     );
 
     // 2. `ServerMutableIndex::merge_in` rejects mismatched `repo_id` and mismatched `project_id`.

@@ -27,7 +27,7 @@
 //! and widen incremental re-scans (without losing commits); deployments assume a dedicated cluster
 //! or bounded transaction durations, reinforced on this pool by session timeouts in `pool.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jj_server_common::backend::Commit;
 use prost::Message as _;
@@ -43,7 +43,7 @@ use super::pool::{
     RollbackOutcome, apply_tx_statement_timeout, finish_failed_tx, is_healthy_pg_error,
     is_healthy_pg_result, rollback_with_deadline, run_pg_bounded,
 };
-use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
+use super::{MAX_BATCH_PAYLOAD_BYTES, PostgresMetadataStore, UNNEST_BATCH_SIZE};
 use crate::store::{CommitId, StoreError, StoreResult};
 
 impl PostgresMetadataStore {
@@ -304,6 +304,105 @@ impl PostgresMetadataStore {
             }
             return Err(map_pg_err(err));
         }
+        Ok(())
+    }
+
+    pub(super) async fn put_commits_batch_impl(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::with_capacity(commits.len());
+        let mut deduped: Vec<(&[u8], &[u8], i64, Vec<u8>)> = Vec::with_capacity(commits.len());
+        for &(commit_id, commit, generation) in commits {
+            let gen_i64 = i64::try_from(generation).map_err(|_| {
+                StoreError::InvalidArgument(format!(
+                    "commit generation {generation} exceeds i64::MAX"
+                ))
+            })?;
+            if seen.insert(commit_id) {
+                deduped.push((
+                    commit_id,
+                    commit.change_id.as_slice(),
+                    gen_i64,
+                    commit.encode_to_vec(),
+                ));
+            }
+        }
+
+        // Partition into chunks preserving parent-first order across chunks; sort by commit_id
+        // within each atomic INSERT statement so overlapping concurrent batches acquire PK locks
+        // in canonical order.
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut start = 0usize;
+        let mut chunk_bytes = 0usize;
+        for (idx, item) in deduped.iter().enumerate() {
+            let row_bytes = item.3.len();
+            let chunk_len = idx - start;
+            if chunk_len > 0
+                && (chunk_len >= UNNEST_BATCH_SIZE
+                    || chunk_bytes.saturating_add(row_bytes) > MAX_BATCH_PAYLOAD_BYTES)
+            {
+                ranges.push(start..idx);
+                start = idx;
+                chunk_bytes = 0;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(row_bytes);
+        }
+        ranges.push(start..deduped.len());
+
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "INSERT INTO commits (project_id, commit_id, change_id, generation, proto_bytes)
+                 SELECT $1, cid, chg, gen, proto
+                 FROM UNNEST($2::BYTEA[], $3::BYTEA[], $4::BIGINT[], $5::BYTEA[])
+                   AS t(cid, chg, gen, proto)
+                 ON CONFLICT (project_id, commit_id) DO NOTHING",
+            )
+            .await?;
+
+        for range in ranges {
+            let mut order: Vec<usize> = range.collect();
+            order.sort_by(|&a, &b| deduped[a].0.cmp(deduped[b].0));
+            let mut commit_ids: Vec<&[u8]> = Vec::with_capacity(order.len());
+            let mut change_ids: Vec<&[u8]> = Vec::with_capacity(order.len());
+            let mut generations: Vec<i64> = Vec::with_capacity(order.len());
+            let mut protos: Vec<&[u8]> = Vec::with_capacity(order.len());
+            for idx in order {
+                let (cid, chg, gen_i64, proto) = &deduped[idx];
+                commit_ids.push(*cid);
+                change_ids.push(*chg);
+                generations.push(*gen_i64);
+                protos.push(proto.as_slice());
+            }
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client().execute(
+                    &stmt,
+                    &[&project_id, &commit_ids, &change_ids, &generations, &protos],
+                ),
+            )
+            .await?;
+            match res {
+                Ok(_) => conn.disarm_cancel_on_drop(),
+                Err(err) => {
+                    conn.mark_clean_if_db_error(&err);
+                    if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+                        return Err(StoreError::RepoNotFound {
+                            repo_id: project_id.to_string(),
+                            action: "writing commit".to_string(),
+                        });
+                    }
+                    return Err(map_pg_err(err));
+                }
+            }
+        }
+        conn.mark_clean();
         Ok(())
     }
 
