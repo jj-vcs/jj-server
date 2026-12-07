@@ -19,7 +19,10 @@
 //! File uploads stream in `FILE_STREAM_CHUNK_SIZE` chunks through `WriteFileStream`
 //! with transparent fallback to unary `WriteFile` when an older server returns
 //! `UNIMPLEMENTED`. Tree and blob reads verify Git SHA-1 digests (including legacy
-//! `raw_git_mode` / `raw_git_order` trees) before returning bytes or `Tree` values to `jj_lib`.
+//! `raw_git_mode` / `raw_git_order` trees) before returning bytes or `Tree` values to
+//! `jj_lib`. `read_file_range`, for clients outside `jj_lib`, passes chunks on as they
+//! arrive: a read of a whole file ends in an error after its bytes on a mismatch, and a
+//! partial read isn't checked.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Caps buffered `ReadFile` and `WriteFile` streams at `MAX_STREAM_FILE_BYTES` (512 MiB),
@@ -321,93 +324,34 @@ pub(super) fn optional_repo_path_hint(path: &RepoPath) -> String {
 }
 
 impl JjServerBackend {
+    /// Reads all of file `id` into memory, failing once it exceeds `max_bytes`,
+    /// and checks it against `id`.
     pub(super) async fn read_file_with_max_bytes(
         &self,
         path: &RepoPath,
         id: &FileId,
         max_bytes: usize,
     ) -> BackendResult<Vec<u8>> {
-        if let Some(batcher) = &self.batcher
-            && let Some(staged) = batcher.get_staged_file(id.as_bytes())
-        {
-            if staged.len() > max_bytes {
+        // Not checked as it streams: checked below, from this one buffer.
+        let mut chunks = self.file_chunks(path, id, 0, None, false).await?;
+        let mut content = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if content
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|n| n > max_bytes)
+            {
                 return Err(BackendError::Other(
-                    format!("ReadFile exceeded maximum allowed size of {max_bytes} bytes").into(),
+                    format!(
+                        "ReadFile exceeded maximum allowed size of {max_bytes} bytes for file {}",
+                        id.hex()
+                    )
+                    .into(),
                 ));
             }
-            verify_git_blob_digest(&staged, id.as_bytes(), "ReadFile")?;
-            return Ok(staged.to_vec());
+            content.extend_from_slice(&chunk);
         }
-
-        let server_url = self.server_url.clone();
-        let project_id = self.project_id.clone();
-        let file_id_bytes = id.to_bytes().to_vec();
-        let file_id_hex = id.hex();
-        let path_str = optional_repo_path_hint(path);
-
-        let content = run_on_tokio(async move {
-            let mut client = crate::util::connect_backend_client(server_url).await?;
-            let res = client
-                .read_file(tonic::Request::new(jj_server_common::backend::ReadFileRequest {
-                    project_id,
-                    file_id: file_id_bytes,
-                    offset: 0,
-                    max_bytes: 0,
-                    path: path_str,
-                }))
-                .await;
-
-            let mut stream = match res {
-                Ok(r) => r.into_inner(),
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    return Err(Box::new(BackendError::ObjectNotFound {
-                        object_type: "file".into(),
-                        hash: file_id_hex,
-                        source: Some(status.into()),
-                    })
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                Err(status) => {
-                    return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-
-            let mut content = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(status) if status.code() == tonic::Code::NotFound => {
-                        return Err(Box::new(BackendError::ObjectNotFound {
-                            object_type: "file".into(),
-                            hash: file_id_hex.clone(),
-                            source: Some(status.into()),
-                        })
-                            as Box<dyn std::error::Error + Send + Sync>);
-                    }
-                    Err(status) => {
-                        return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
-                    }
-                };
-                if content
-                    .len()
-                    .checked_add(chunk.chunk.len())
-                    .is_none_or(|n| n > max_bytes)
-                {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "ReadFile exceeded maximum allowed size of {max_bytes} bytes for file {file_id_hex}"
-                    )))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                content.extend_from_slice(&chunk.chunk);
-            }
-            Ok(content)
-        })
-        .await
-        .map_err(|e| match e.downcast::<BackendError>() {
-            Ok(err) => *err,
-            Err(e) => BackendError::Other(e),
-        })?;
-
         verify_git_blob_digest(&content, id.as_bytes(), "ReadFile")?;
         Ok(content)
     }
@@ -652,11 +596,23 @@ impl JjServerBackend {
             return Ok(Tree::from_sorted_entries(vec![]));
         }
 
+        let proto_entries = self.read_tree_proto_entries(path, id).await?;
+        verify_git_tree_digest(&proto_entries, id)?;
+        tree_from_proto_entries(proto_entries)
+    }
+
+    /// The entries of tree `id` as the server stores them: from the write
+    /// batcher if the tree is staged there, or else from `ReadTree`, all pages.
+    /// Not verified against `id`; callers verify them with `verify_git_tree_digest`.
+    async fn read_tree_proto_entries(
+        &self,
+        path: &RepoPath,
+        id: &TreeId,
+    ) -> BackendResult<Vec<jj_server_common::backend::TreeEntry>> {
         if let Some(batcher) = &self.batcher
             && let Some(staged_entries) = batcher.get_staged_tree(id.as_bytes())
         {
-            verify_git_tree_digest(&staged_entries, id)?;
-            return tree_from_proto_entries(staged_entries);
+            return Ok(staged_entries);
         }
 
         let server_url = self.server_url.clone();
@@ -734,9 +690,7 @@ impl JjServerBackend {
             Ok(err) => *err,
             Err(e) => BackendError::Other(e),
         })?;
-
-        verify_git_tree_digest(&proto_entries, id)?;
-        tree_from_proto_entries(proto_entries)
+        Ok(proto_entries)
     }
 
     pub(super) async fn write_tree_rpc(
@@ -787,5 +741,275 @@ impl JjServerBackend {
             "WriteTree response tree_id",
         )?;
         Ok(TreeId::from_bytes(&tree_id_bytes))
+    }
+}
+
+/// The chunks of a file that [`JjServerBackend::read_file_range`] streams.
+pub type FileChunks = futures::stream::BoxStream<'static, BackendResult<Vec<u8>>>;
+
+/// How many chunks [`JjServerBackend::read_file_range`] reads ahead of its
+/// caller.
+const RANGE_READ_AHEAD_CHUNKS: usize = 4;
+
+/// Reads that jj-lib's [`Backend`] has no place for. jj-lib's tree type has no
+/// file sizes, and its `read_file` reads a whole file from the start, while
+/// jj-server stores a size with every file entry of a tree and serves byte
+/// ranges. A client that serves files to a file system (a virtual file system
+/// over a jj workspace, say) uses these to answer `stat` and partial reads
+/// without downloading files.
+impl JjServerBackend {
+    /// The sizes of the files directly in tree `id`, as the server stores them
+    /// with the tree, keyed by file id. Reads the tree like
+    /// [`Backend::read_tree`] (one `ReadTree`, all pages; a tree staged in the
+    /// write batcher needs no call) and reads no file content.
+    ///
+    /// A file staged in the write batcher has its staged length, which wins
+    /// over the server's size (that can't be checked). A file with neither is
+    /// left out. A tree staged in the write batcher has no sizes from the
+    /// server, so only its staged files have one: until the batch is flushed,
+    /// files it shares with the server, or too large to stage, are left out.
+    /// Subtrees, symlinks and submodules are left out. The entries are
+    /// verified against `id` as in `read_tree`, since the sizes are keyed by
+    /// the ids they name.
+    pub async fn read_tree_file_sizes(
+        &self,
+        path: &RepoPath,
+        id: &TreeId,
+    ) -> BackendResult<std::collections::HashMap<FileId, u64>> {
+        if *id == self.empty_tree_id {
+            return Ok(std::collections::HashMap::new());
+        }
+        let proto_entries = self.read_tree_proto_entries(path, id).await?;
+        let staged_size = |file_id: &[u8]| {
+            self.batcher
+                .as_ref()
+                .and_then(|batcher| batcher.get_staged_file(file_id))
+                .map(|staged| staged.len() as u64)
+        };
+        let mut sizes = std::collections::HashMap::new();
+        for entry in &proto_entries {
+            let Some(Some(jj_server_common::backend::tree_value::Value::File(file))) =
+                entry.value.as_ref().map(|value| value.value.as_ref())
+            else {
+                continue;
+            };
+            let Some(size) = staged_size(&file.id).or(file.size_bytes) else {
+                continue;
+            };
+            match sizes.entry(FileId::from_bytes(&file.id)) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(size);
+                }
+                std::collections::hash_map::Entry::Occupied(occupied)
+                    if *occupied.get() != size =>
+                {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadTree gave file {} two sizes, {} and {size}",
+                            occupied.key().hex(),
+                            occupied.get()
+                        )
+                        .into(),
+                    ));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+            }
+        }
+        verify_git_tree_digest(&proto_entries, id)?;
+        tree_from_proto_entries(proto_entries)?;
+        Ok(sizes)
+    }
+
+    /// Streams `length` bytes of file `id` from byte `offset`, or to the end of
+    /// the file if `length` is `None`. Chunks are passed on as the server sends
+    /// them (64 KiB each), so the first arrives before the file is read and a
+    /// partial read costs only its range. The stream never yields more than
+    /// `length` bytes, whatever the server sends. A range that starts at or
+    /// past the end of the file is empty. A file staged in the write batcher
+    /// needs no call. Dropping the stream ends the call to the server.
+    ///
+    /// A read of the whole file is checked against `id` once it has been read:
+    /// on a mismatch, the stream ends with an error after the bytes. A read is
+    /// of the whole file if it starts at 0 and has no `length`, or ends before
+    /// its `length` (it reached the end of the file). The check holds the read
+    /// in memory, up to the same 512 MiB as [`Backend::read_file`]. Any other
+    /// read is not checked, since a Git blob id covers the whole file only;
+    /// that includes one from 0 whose `length` is exactly the file's.
+    pub async fn read_file_range(
+        &self,
+        path: &RepoPath,
+        id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+    ) -> BackendResult<FileChunks> {
+        self.file_chunks(path, id, offset, length, true).await
+    }
+
+    /// [`Self::read_file_range`], with the check of a whole read against `id`
+    /// left to the caller if `check_whole` is false (as `read_file` does, from
+    /// the one buffer it collects anyway).
+    async fn file_chunks(
+        &self,
+        path: &RepoPath,
+        id: &FileId,
+        offset: u64,
+        length: Option<u64>,
+        check_whole: bool,
+    ) -> BackendResult<FileChunks> {
+        if length == Some(0) {
+            return Ok(stream::empty().boxed());
+        }
+        // A read from 0 may turn out to be of the whole file: keep it (up to
+        // the cap) to check it if it does.
+        let check = check_whole
+            && offset == 0
+            && length.is_none_or(|length| length <= MAX_STREAM_FILE_BYTES as u64);
+
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_file(id.as_bytes())
+        {
+            if check && length.is_none_or(|length| length > staged.len() as u64) {
+                verify_git_blob_digest(&staged, id.as_bytes(), "ReadFile")?;
+            }
+            let len = staged.len() as u64;
+            let start = offset.min(len);
+            let end = length.map_or(len, |length| start.saturating_add(length).min(len));
+            if start == end {
+                return Ok(stream::empty().boxed());
+            }
+            // Both are at most `len`, a `usize`.
+            let range = start as usize..end as usize;
+            return Ok(stream::iter([Ok(staged[range].to_vec())]).boxed());
+        }
+
+        let server_url = self.server_url.clone();
+        let project_id = self.project_id.clone();
+        let file_id_bytes = id.to_bytes().to_vec();
+        let file_id_hex = id.hex();
+        let path_str = optional_repo_path_hint(path);
+
+        let chunks = run_on_tokio(async move {
+            let mut client = crate::util::connect_backend_client(server_url).await?;
+            let res = client
+                .read_file(tonic::Request::new(
+                    jj_server_common::backend::ReadFileRequest {
+                        project_id,
+                        file_id: file_id_bytes.clone(),
+                        offset,
+                        max_bytes: length.unwrap_or(0),
+                        path: path_str,
+                    },
+                ))
+                .await;
+            let mut stream = match res {
+                Ok(r) => r.into_inner(),
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    return Err(Box::new(BackendError::ObjectNotFound {
+                        object_type: "file".into(),
+                        hash: file_id_hex,
+                        source: Some(status.into()),
+                    })
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                // The range starts past the end of the file. A whole read
+                // starts at 0, which is never past the end: there the file
+                // must be the empty one.
+                Err(status) if status.code() == tonic::Code::OutOfRange => {
+                    if check {
+                        verify_git_blob_digest(b"", &file_id_bytes, "ReadFile").map_err(|err| {
+                            Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+                        })?;
+                    }
+                    return Ok(None);
+                }
+                Err(status) => {
+                    return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
+
+            // Read on the shared runtime, which drives the connection, and
+            // hand the chunks over to the caller's executor.
+            let (tx, rx) = tokio::sync::mpsc::channel(RANGE_READ_AHEAD_CHUNKS);
+            tokio::spawn(async move {
+                // Keeps the channel to the server while the stream is read.
+                let _client = client;
+                let mut content = check.then(Vec::new);
+                let mut remaining = length.unwrap_or(u64::MAX);
+                while remaining > 0 {
+                    let chunk = tokio::select! {
+                        // The caller dropped the stream: dropping `stream`
+                        // ends the call, even while the server sends nothing.
+                        () = tx.closed() => return,
+                        chunk = stream.next() => chunk,
+                    };
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    let mut chunk = match chunk {
+                        Ok(chunk) => chunk.chunk,
+                        Err(status) => {
+                            let err = if status.code() == tonic::Code::NotFound {
+                                BackendError::ObjectNotFound {
+                                    object_type: "file".into(),
+                                    hash: file_id_hex,
+                                    source: Some(status.into()),
+                                }
+                            } else {
+                                BackendError::Other(status.into())
+                            };
+                            tx.send(Err(err)).await.ok();
+                            return;
+                        }
+                    };
+                    // A server that sends more than asked for: keep only the
+                    // range.
+                    if chunk.len() as u64 > remaining {
+                        chunk.truncate(remaining as usize);
+                    }
+                    remaining -= chunk.len() as u64;
+                    if let Some(content) = &mut content {
+                        if content
+                            .len()
+                            .checked_add(chunk.len())
+                            .is_none_or(|n| n > MAX_STREAM_FILE_BYTES)
+                        {
+                            let err = BackendError::Other(
+                                format!(
+                                    "ReadFile exceeded maximum allowed size of \
+                                     {MAX_STREAM_FILE_BYTES} bytes for file {file_id_hex}"
+                                )
+                                .into(),
+                            );
+                            tx.send(Err(err)).await.ok();
+                            return;
+                        }
+                        content.extend_from_slice(&chunk);
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        // The caller dropped the stream.
+                        return;
+                    }
+                }
+                // The read is of the whole file if it ended before its length.
+                if let Some(content) = content
+                    && (length.is_none() || remaining > 0)
+                    && let Err(err) = verify_git_blob_digest(&content, &file_id_bytes, "ReadFile")
+                {
+                    tx.send(Err(err)).await.ok();
+                }
+            });
+            Ok(Some(rx))
+        })
+        .await
+        .map_err(|e| match e.downcast::<BackendError>() {
+            Ok(err) => *err,
+            Err(e) => BackendError::Other(e),
+        })?;
+
+        Ok(match chunks {
+            // A tokio receiver can be polled from any executor.
+            Some(mut chunks) => stream::poll_fn(move |cx| chunks.poll_recv(cx)).boxed(),
+            None => stream::empty().boxed(),
+        })
     }
 }

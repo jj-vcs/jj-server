@@ -602,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "futures 0.3.32",
  "hex",
  "jj-cli",
  "jj-lib",
