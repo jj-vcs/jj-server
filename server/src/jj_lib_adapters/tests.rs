@@ -2336,8 +2336,8 @@ impl Drop for InFlightReadGuard<'_> {
 
 /// Semaphore-backed `MemoryMetadataStore` wrapper simulating a tiny pooled DB (`max_conns = 1..2`)
 /// to deterministically catch pool self-deadlocks, mid-flight `get_tree`/`get_commit`/
-/// `get_commit_with_generation`/`get_commits_with_generations_batch`/`get_operation` drops,
-/// and unbatched `get_blob_sizes_batch` calls.
+/// `get_commit_with_generation`/`get_commits_with_generations_batch`/`get_operation`/
+/// `get_blob_record`/`get_symlink` drops, and unbatched `get_blob_sizes_batch` calls.
 pub(crate) struct PooledMetadataStore {
     inner: MemoryMetadataStore,
     pool: Arc<tokio::sync::Semaphore>,
@@ -2346,10 +2346,14 @@ pub(crate) struct PooledMetadataStore {
     commit_gate: ReadGate,
     pub(crate) index_gate: ReadGate,
     op_gate: ReadGate,
+    pub(crate) blob_gate: ReadGate,
+    pub(crate) symlink_gate: ReadGate,
     pub(crate) repo_lookup_gate: ReadGate,
     panic_on_tree_id: std::sync::Mutex<Option<Vec<u8>>>,
     pub(crate) panic_on_commit_id: std::sync::Mutex<Option<Vec<u8>>>,
     panic_on_op_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_blob_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_symlink_id: std::sync::Mutex<Option<Vec<u8>>>,
     pub(crate) observed_deadlines: std::sync::Mutex<Vec<Option<std::time::Instant>>>,
     pub(crate) observed_metrics_present: std::sync::Mutex<Vec<bool>>,
     active_tree_reads: std::sync::atomic::AtomicUsize,
@@ -2365,6 +2369,14 @@ pub(crate) struct PooledMetadataStore {
     started_op_reads: std::sync::atomic::AtomicUsize,
     completed_op_reads: std::sync::atomic::AtomicUsize,
     dropped_in_flight_op_reads: std::sync::atomic::AtomicUsize,
+    active_blob_reads: std::sync::atomic::AtomicUsize,
+    started_blob_reads: std::sync::atomic::AtomicUsize,
+    completed_blob_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_blob_reads: std::sync::atomic::AtomicUsize,
+    active_symlink_reads: std::sync::atomic::AtomicUsize,
+    started_symlink_reads: std::sync::atomic::AtomicUsize,
+    completed_symlink_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_symlink_reads: std::sync::atomic::AtomicUsize,
     blob_record_calls: std::sync::atomic::AtomicUsize,
     blob_size_calls: std::sync::atomic::AtomicUsize,
     blob_size_batch_lens: std::sync::Mutex<Vec<usize>>,
@@ -2380,10 +2392,14 @@ impl PooledMetadataStore {
             commit_gate: ReadGate::new(),
             index_gate: ReadGate::new(),
             op_gate: ReadGate::new(),
+            blob_gate: ReadGate::new(),
+            symlink_gate: ReadGate::new(),
             repo_lookup_gate: ReadGate::new(),
             panic_on_tree_id: std::sync::Mutex::new(None),
             panic_on_commit_id: std::sync::Mutex::new(None),
             panic_on_op_id: std::sync::Mutex::new(None),
+            panic_on_blob_id: std::sync::Mutex::new(None),
+            panic_on_symlink_id: std::sync::Mutex::new(None),
             observed_deadlines: std::sync::Mutex::new(Vec::new()),
             observed_metrics_present: std::sync::Mutex::new(Vec::new()),
             active_tree_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -2399,6 +2415,14 @@ impl PooledMetadataStore {
             started_op_reads: std::sync::atomic::AtomicUsize::new(0),
             completed_op_reads: std::sync::atomic::AtomicUsize::new(0),
             dropped_in_flight_op_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
             blob_record_calls: std::sync::atomic::AtomicUsize::new(0),
             blob_size_calls: std::sync::atomic::AtomicUsize::new(0),
             blob_size_batch_lens: std::sync::Mutex::new(Vec::new()),
@@ -2418,6 +2442,13 @@ impl PooledMetadataStore {
         self.started_op_reads.store(0, Ordering::SeqCst);
         self.completed_op_reads.store(0, Ordering::SeqCst);
         self.dropped_in_flight_op_reads.store(0, Ordering::SeqCst);
+        self.started_blob_reads.store(0, Ordering::SeqCst);
+        self.completed_blob_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_blob_reads.store(0, Ordering::SeqCst);
+        self.started_symlink_reads.store(0, Ordering::SeqCst);
+        self.completed_symlink_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_symlink_reads
+            .store(0, Ordering::SeqCst);
         self.blob_record_calls.store(0, Ordering::SeqCst);
         self.blob_size_calls.store(0, Ordering::SeqCst);
         self.blob_size_batch_lens.lock().unwrap().clear();
@@ -2479,6 +2510,36 @@ impl PooledMetadataStore {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub(crate) fn started_blob_reads(&self) -> usize {
+        self.started_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_blob_reads(&self) -> usize {
+        self.completed_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_blob_reads(&self) -> usize {
+        self.dropped_in_flight_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_symlink_reads(&self) -> usize {
+        self.started_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_symlink_reads(&self) -> usize {
+        self.completed_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_symlink_reads(&self) -> usize {
+        self.dropped_in_flight_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn blob_record_calls(&self) -> usize {
         self.blob_record_calls
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2509,6 +2570,14 @@ impl PooledMetadataStore {
                 > 0
             || self
                 .active_op_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            || self
+                .active_blob_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            || self
+                .active_symlink_reads
                 .load(std::sync::atomic::Ordering::SeqCst)
                 > 0
         {
@@ -2812,9 +2881,34 @@ impl MetadataStore for PooledMetadataStore {
         self.inner.find_existing_trees(p, ids).await
     }
     async fn get_symlink(&self, p: &str, id: &[u8]) -> crate::store::StoreResult<Option<String>> {
+        use std::sync::atomic::Ordering;
+        self.active_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_symlink_reads,
+            dropped: &self.dropped_in_flight_symlink_reads,
+            started: false,
+            completed: false,
+        };
         let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.symlink_gate.wait_if_armed().await;
+        if self.panic_on_symlink_id.lock().unwrap().as_deref() == Some(id) {
+            panic!("injected get_symlink panic");
+        }
         self.simulate_pooled_read_io().await;
-        self.inner.get_symlink(p, id).await
+        let res = self.inner.get_symlink(p, id).await;
+        guard.completed = true;
+        self.completed_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        res
     }
     async fn put_symlink(&self, p: &str, id: &[u8], t: &str) -> crate::store::StoreResult<()> {
         self.inner.put_symlink(p, id, t).await
@@ -2831,11 +2925,35 @@ impl MetadataStore for PooledMetadataStore {
         p: &str,
         id: &[u8],
     ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        use std::sync::atomic::Ordering;
+        self.active_blob_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_blob_reads,
+            dropped: &self.dropped_in_flight_blob_reads,
+            started: false,
+            completed: false,
+        };
         let _permit = self.acquire_pool_permit().await?;
-        self.blob_record_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard.started = true;
+        self.started_blob_reads.fetch_add(1, Ordering::SeqCst);
+        self.blob_record_calls.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.blob_gate.wait_if_armed().await;
+        if self.panic_on_blob_id.lock().unwrap().as_deref() == Some(id) {
+            panic!("injected get_blob_record panic");
+        }
         self.simulate_pooled_read_io().await;
-        self.inner.get_blob_record(p, id).await
+        let res = self.inner.get_blob_record(p, id).await;
+        guard.completed = true;
+        self.completed_blob_reads.fetch_add(1, Ordering::SeqCst);
+        res
     }
     async fn get_blob_sizes_batch(
         &self,
@@ -4226,10 +4344,17 @@ async fn test_isolated_metadata_read_cold_init_cancel() {
         )
         .await
         .unwrap();
+    let cold_sym_id = init_backend
+        .write_symlink(
+            RepoPath::from_internal_string("link").unwrap(),
+            "target/cold-cancel",
+        )
+        .await
+        .unwrap();
     let cold_tree = Tree::from_sorted_entries(vec![(
         RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
         TreeValue::File {
-            id: cold_fid,
+            id: cold_fid.clone(),
             executable: false,
             copy_id: CopyId::placeholder(),
         },
@@ -4345,8 +4470,8 @@ async fn test_isolated_metadata_read_cold_init_cancel() {
 
     // 2c) Cold unpinned `read_operation` cancelled during `ensure_repo_registered` skips `get_operation`.
     let op_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let cold_op_store =
-        ServerOpStore::new(store, "cold-repo".to_string()).with_op_read_slots(op_slots.clone());
+    let cold_op_store = ServerOpStore::new(store.clone(), "cold-repo".to_string())
+        .with_op_read_slots(op_slots.clone());
     meta.reset_counters();
     meta.repo_lookup_gate.arm();
     {
@@ -4371,4 +4496,605 @@ async fn test_isolated_metadata_read_cold_init_cancel() {
     .unwrap();
     drop(p);
     assert_eq!(meta.started_op_reads(), 0);
+
+    // 2d) Cold `read_file` cancelled during `resolve_repo_project` skips `get_blob_record`.
+    let file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_file_backend = ServerBackend::new(store.clone(), "cold-repo".to_string())
+        .with_file_read_slots(file_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(
+            cold_file_backend
+                .read_file(RepoPath::from_internal_string("a.txt").unwrap(), &cold_fid),
+        );
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!(
+                "cold read_file must pause at repo_lookup_gate, got err={:?}",
+                res.err()
+            ),
+        }
+        assert_eq!(file_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        file_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_file must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_blob_reads(), 0);
+
+    // 2e) Cold `read_symlink` cancelled during `resolve_repo_project` skips `get_symlink`.
+    let symlink_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_symlink_backend = ServerBackend::new(store, "cold-repo".to_string())
+        .with_symlink_read_slots(symlink_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(cold_symlink_backend.read_symlink(
+            RepoPath::from_internal_string("link").unwrap(),
+            &cold_sym_id,
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("cold read_symlink must pause at repo_lookup_gate, got {res:?}"),
+        }
+        assert_eq!(symlink_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        symlink_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_symlink must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_symlink_reads(), 0);
+}
+
+#[tokio::test]
+async fn test_server_backend_read_file_and_read_symlink_spawn_isolation() {
+    use bytes::Bytes;
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::{CopyId, FileId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+    use tokio::sync::mpsc;
+
+    use crate::store::{BlobRecord, BlobStore, StoreResult};
+
+    struct GatedBlobStore {
+        inner: MemoryBlobStore,
+        stream_open_gate: ReadGate,
+    }
+
+    #[async_trait]
+    impl BlobStore for GatedBlobStore {
+        fn location_id(&self) -> &str {
+            "gated-mem"
+        }
+
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            self.inner.put_blob(blob_id, data).await
+        }
+
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+
+        async fn get_blob_range(
+            &self,
+            blob_id: &[u8],
+            offset: u64,
+            length: Option<u64>,
+        ) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob_range(blob_id, offset, length).await
+        }
+
+        async fn get_blob_range_stream(
+            self: Arc<Self>,
+            record: BlobRecord,
+            offset: u64,
+            length: Option<u64>,
+        ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+            self.stream_open_gate.wait_if_armed().await;
+            let Some(bytes) = self
+                .inner
+                .get_blob_range(&record.blob_id, offset, length)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let (tx, rx) = mpsc::channel(4);
+            if !bytes.is_empty() {
+                let _ = tx.send(Ok(bytes)).await;
+            }
+            Ok(Some(rx))
+        }
+    }
+
+    let meta = Arc::new(PooledMetadataStore::new(1, std::time::Duration::ZERO));
+    let blobs = Arc::new(GatedBlobStore {
+        inner: MemoryBlobStore::new(),
+        stream_open_gate: ReadGate::new(),
+    });
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        blobs.clone(),
+        CompositeStoreConfig {
+            inline_blob_threshold: 16,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fs-iso-repo", Some("fs-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let seed = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    );
+    let inline_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &mut b"inline-ok".as_slice(),
+        )
+        .await
+        .unwrap();
+    let external_payload = b"external-blob-payload-exceeding-16-bytes";
+    let external_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("ext.txt").unwrap(),
+            &mut external_payload.as_slice(),
+        )
+        .await
+        .unwrap();
+    let empty_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("empty.txt").unwrap(),
+            &mut b"".as_slice(),
+        )
+        .await
+        .unwrap();
+    let sym_id = seed
+        .write_symlink(
+            RepoPath::from_internal_string("sym").unwrap(),
+            "dir/target.txt",
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("inline.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: inline_fid.clone(),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = seed.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let (commit_id, _) = seed
+        .write_commit(
+            Commit {
+                parents: vec![CommitId::from_bytes(
+                    &jj_server_common::ROOT_COMMIT_ID_BYTES,
+                )],
+                predecessors: Vec::new(),
+                root_tree: jj_lib::merge::Merge::resolved(tree_id.clone()),
+                conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+                change_id: ChangeId::from_bytes(&[0x88; jj_server_common::CHANGE_ID_LENGTH]),
+                description: "fs iso\n".to_string(),
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                committer: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                secure_sig: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1) Even with `with_detached_cached_read_deadline(true)`, `read_file` and `read_symlink`
+    // keep `detached_cached_read_deadline = false` so active RPC deadlines & metrics propagate.
+    let detached_backend = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true);
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    meta.reset_counters();
+    let mut reader = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &inline_fid,
+        ),
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"inline-ok");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    meta.reset_counters();
+    let target = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sym_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(target, "dir/target.txt");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    // 2) Object-store HTTP/range-stream opening runs OUTSIDE the metadata-read semaphore and
+    // DB pool: pausing `GatedBlobStore::get_blob_range_stream` leaves both `file_read_slots`
+    // (capacity 1) and the 1-permit DB pool completely free for concurrent metadata reads.
+    let file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let sym_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let tree_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let split_backend = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    )
+    .with_file_read_slots(file_slots.clone())
+    .with_symlink_read_slots(sym_slots.clone())
+    .with_tree_read_slots(tree_slots.clone())
+    .with_commit_read_slots(commit_slots.clone());
+
+    meta.reset_counters();
+    blobs.stream_open_gate.arm();
+    let stream_entered = blobs.stream_open_gate.entered.notified();
+    tokio::pin!(stream_entered);
+    stream_entered.as_mut().enable();
+    let mut ext_fut = Box::pin(split_backend.read_file(
+        RepoPath::from_internal_string("ext.txt").unwrap(),
+        &external_fid,
+    ));
+    tokio::select! {
+        biased;
+        () = &mut stream_entered => {}
+        res = &mut ext_fut => panic!(
+            "external read_file must pause in BlobStore, got err={:?}",
+            res.err()
+        ),
+    }
+    assert_eq!(
+        file_slots.available_permits(),
+        1,
+        "BlobStore I/O must not hold file_read_slots"
+    );
+    assert_eq!(
+        meta.pool_available_permits(),
+        1,
+        "BlobStore I/O must not hold a DB pool connection"
+    );
+    // Another `read_file` (inline), `read_symlink`, `read_tree`, and `read_commit` all succeed
+    // while `ext_fut` is stalled in object-store streaming.
+    let mut inline_r = split_backend
+        .read_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &inline_fid,
+        )
+        .await
+        .unwrap();
+    let mut inline_got = Vec::new();
+    inline_r.read_to_end(&mut inline_got).await.unwrap();
+    assert_eq!(inline_got, b"inline-ok");
+    assert_eq!(
+        split_backend
+            .read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sym_id)
+            .await
+            .unwrap(),
+        "dir/target.txt"
+    );
+    split_backend
+        .read_tree(RepoPath::root(), &tree_id)
+        .await
+        .unwrap();
+    split_backend.read_commit(&commit_id).await.unwrap();
+
+    blobs.stream_open_gate.release();
+    let mut ext_r = ext_fut.await.unwrap();
+    let mut ext_got = Vec::new();
+    ext_r.read_to_end(&mut ext_got).await.unwrap();
+    assert_eq!(ext_got, external_payload);
+
+    // 3) Dropping started `read_file` and `read_symlink` mid-metadata-read completes cleanly with
+    // zero drops, and separate semaphores never starve each other or tree/commit reads.
+    let meta2 = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store2 = Arc::new(CompositeStore::with_config(
+        meta2.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 16,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store2
+        .register_repo_in_project("fs-iso2-repo", Some("fs-iso2-proj"), None)
+        .await
+        .unwrap();
+    let seed2 = ServerBackend::with_project(
+        store2.clone(),
+        "fs-iso2-repo".to_string(),
+        "fs-iso2-proj".to_string(),
+    );
+    let f2 = seed2
+        .write_file(
+            RepoPath::from_internal_string("f.txt").unwrap(),
+            &mut b"hello".as_slice(),
+        )
+        .await
+        .unwrap();
+    let s2 = seed2
+        .write_symlink(RepoPath::from_internal_string("s").unwrap(), "dest")
+        .await
+        .unwrap();
+    let t2 = seed2
+        .write_tree(
+            RepoPath::root(),
+            &Tree::from_sorted_entries(vec![(
+                RepoPathComponentBuf::new("f.txt".to_string()).unwrap(),
+                TreeValue::File {
+                    id: f2.clone(),
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+
+    let fs_file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let fs_sym_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let iso2 = ServerBackend::with_project(
+        store2.clone(),
+        "fs-iso2-repo".to_string(),
+        "fs-iso2-proj".to_string(),
+    )
+    .with_file_read_slots(fs_file_slots.clone())
+    .with_symlink_read_slots(fs_sym_slots.clone());
+
+    meta2.reset_counters();
+    meta2.blob_gate.arm();
+    {
+        let entered = meta2.blob_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut =
+            Box::pin(iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!(
+                "gated read_file must pause at blob_gate, got err={:?}",
+                res.err()
+            ),
+        }
+        assert_eq!(fs_file_slots.available_permits(), 0);
+        // Saturating `file_read_slots` never starves `read_symlink` or `read_tree`.
+        assert_eq!(
+            iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2)
+                .await
+                .unwrap(),
+            "dest"
+        );
+        iso2.read_tree(RepoPath::root(), &t2).await.unwrap();
+        // Queue and drop a second `read_file` waiting on `file_read_slots`.
+        {
+            let mut queued =
+                Box::pin(iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2));
+            tokio::select! {
+                biased;
+                res = &mut queued => panic!(
+                    "queued read_file must wait on file_read_slots, got err={:?}",
+                    res.err()
+                ),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    meta2.blob_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(meta2.started_blob_reads(), 1);
+    assert_eq!(meta2.completed_blob_reads(), 1);
+    assert_eq!(meta2.dropped_in_flight_blob_reads(), 0);
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    meta2.reset_counters();
+    meta2.symlink_gate.arm();
+    {
+        let entered = meta2.symlink_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut =
+            Box::pin(iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated read_symlink must pause at symlink_gate, got {res:?}"),
+        }
+        assert_eq!(fs_sym_slots.available_permits(), 0);
+        // Saturating `symlink_read_slots` never starves `read_file` or `read_tree`.
+        let _ = iso2
+            .read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2)
+            .await
+            .unwrap();
+        iso2.read_tree(RepoPath::root(), &t2).await.unwrap();
+    }
+    meta2.symlink_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(meta2.started_symlink_reads(), 1);
+    assert_eq!(meta2.completed_symlink_reads(), 1);
+    assert_eq!(meta2.dropped_in_flight_symlink_reads(), 0);
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+
+    // 4) Active RPC deadline -> DeadlineExceeded, panic -> Backend + panics_total, permits freed.
+    meta2.blob_gate.arm();
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let file_dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2),
+    )
+    .await
+    .err()
+    .expect("stalled read_file must fail on RPC deadline");
+    assert!(
+        matches!(
+            file_dl_err,
+            BackendError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected DeadlineExceeded for stalled read_file, got {file_dl_err:?}"
+    );
+    meta2.blob_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    meta2.symlink_gate.arm();
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let sym_dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            sym_dl_err,
+            BackendError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected DeadlineExceeded for stalled read_symlink, got {sym_dl_err:?}"
+    );
+    meta2.symlink_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+
+    *meta2.panic_on_blob_id.lock().unwrap() = Some(f2.as_bytes().to_vec());
+    let file_panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2),
+    )
+    .await
+    .err()
+    .expect("panicking read_file must return error");
+    *meta2.panic_on_blob_id.lock().unwrap() = None;
+    assert!(matches!(
+        file_panic_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Backend(_)))
+    ));
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    *meta2.panic_on_symlink_id.lock().unwrap() = Some(s2.as_bytes().to_vec());
+    let sym_panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2),
+    )
+    .await
+    .unwrap_err();
+    *meta2.panic_on_symlink_id.lock().unwrap() = None;
+    assert!(matches!(
+        sym_panic_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Backend(_)))
+    ));
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+    assert_eq!(metrics.snapshot().panics_total, 2);
+
+    // 5) Missing file / missing symlink preserve `BackendError::ObjectNotFound`, and NUL-byte
+    // symlink target preserves `StoreError::Corruption`.
+    let missing_fid = FileId::from_bytes(&[0xfe; jj_server_common::FILE_ID_LENGTH]);
+    assert!(matches!(
+        iso2.read_file(RepoPath::root(), &missing_fid).await,
+        Err(BackendError::ObjectNotFound { .. })
+    ));
+    let missing_sid = SymlinkId::from_bytes(&[0xfd; jj_server_common::SYMLINK_ID_LENGTH]);
+    assert!(matches!(
+        iso2.read_symlink(RepoPath::root(), &missing_sid).await,
+        Err(BackendError::ObjectNotFound { .. })
+    ));
+    let corrupt_sid = [0xfc; jj_server_common::SYMLINK_ID_LENGTH];
+    meta2
+        .put_symlink("fs-iso2-proj", &corrupt_sid, "bad\0sym")
+        .await
+        .unwrap();
+    let corrupt_err = iso2
+        .read_symlink(RepoPath::root(), &SymlinkId::from_bytes(&corrupt_sid))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        corrupt_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Corruption(_)))
+    ));
+
+    // 6) Non-Tokio inline fallback for `read_symlink` and empty `read_file`.
+    let sync_backend =
+        ServerBackend::with_project(store, "fs-iso-repo".to_string(), "fs-iso-proj".to_string());
+    let sync_sym = sym_id.clone();
+    let sync_empty = empty_fid.clone();
+    let (got_sym, got_empty) = std::thread::spawn(move || {
+        futures::executor::block_on(async {
+            let sym = sync_backend
+                .read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sync_sym)
+                .await
+                .unwrap();
+            let mut r = sync_backend
+                .read_file(
+                    RepoPath::from_internal_string("empty.txt").unwrap(),
+                    &sync_empty,
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).await.unwrap();
+            (sym, buf)
+        })
+    })
+    .join()
+    .unwrap();
+    assert_eq!(got_sym, "dir/target.txt");
+    assert!(got_empty.is_empty());
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Core DAG and set `jj_lib` revset evaluation engine over [`ServerIndex`].
+//! Full `jj_lib` revset evaluation engine over [`ServerIndex`].
 //!
 //! # Ordering, Pruning, and Budget Invariants
 //! Streams revsets lazily in descending `(generation, commit_id)` reverse-topological order
@@ -22,7 +22,10 @@
 //! emitting ordered items, disables generation pruning and falls back to bounded Kahn
 //! reverse-topological sorting; mid-walk inversions discovered after ordered emission fail
 //! closed with [`StoreError::Corruption`]. Every graph visit charges the active
-//! `IndexWalkBudget` and checks the RPC deadline.
+//! `IndexWalkBudget` and checks the RPC deadline. Predicate filters and read-only bounded
+//! tree/blob diffing live in `filter`.
+
+mod filter;
 
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
@@ -57,6 +60,18 @@ use super::{
     is_valid_generation, root_commit_id,
 };
 use crate::store::StoreError;
+#[cfg(not(test))]
+use filter::RevsetDiffLimits;
+use filter::{
+    CompiledPredicate, RevsetDiffBudget, compile_predicate, eval_compiled_predicate,
+    eval_filter_within_stream,
+};
+#[cfg(test)]
+pub(super) use filter::{
+    MAX_REVSET_CONFLICT_TERMS, MAX_REVSET_DIFF_ENTRIES, MAX_REVSET_DIFF_FILE_READS,
+    MAX_REVSET_DIFF_SIDE_BYTES, MAX_REVSET_DIFF_TOTAL_BYTES, MAX_REVSET_DIFF_TREE_READS,
+    RevsetDiffLimits,
+};
 
 /// Upper bound of commits sampled by [`Revset::count_estimate`] before returning an open
 /// `(lower, None)` bound, keeping estimates bounded on huge repositories.
@@ -71,12 +86,6 @@ pub(super) const MAX_REVSET_EXPR_DEPTH: usize = 256;
 /// Bounds CPU and memory on multi-parent DAGs whose alternating path lengths prevent intervals
 /// from merging.
 pub(super) const MAX_REVSET_GEN_RANGE_PROPAGATIONS: usize = 262_144;
-
-fn predicate_filters_unimplemented_err() -> RevsetEvaluationError {
-    RevsetEvaluationError::Other(
-        "revset predicate filters are not yet implemented in ServerIndex".into(),
-    )
-}
 
 fn index_err_to_revset_err(err: IndexError) -> RevsetEvaluationError {
     match err {
@@ -127,6 +136,7 @@ type EventStream = LocalBoxStream<'static, Result<StreamEvent, RevsetEvaluationE
 struct RevsetContext {
     index: ServerIndex,
     store: Arc<JjStore>,
+    diff_budget: RevsetDiffBudget,
 }
 
 fn check_expr_depth(root: &ResolvedExpression) -> Result<(), RevsetEvaluationError> {
@@ -305,7 +315,24 @@ pub(super) fn evaluate(
     Ok(Box::new(ServerRevset {
         index,
         store,
+        diff_limits: RevsetDiffLimits::default(),
         expression: expression.clone(),
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn evaluate_with_diff_limits(
+    index: ServerIndex,
+    store: Arc<JjStore>,
+    expression: ResolvedExpression,
+    diff_limits: RevsetDiffLimits,
+) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
+    check_expr_depth(&expression)?;
+    Ok(Box::new(ServerRevset {
+        index,
+        store,
+        diff_limits,
+        expression,
     }))
 }
 
@@ -316,7 +343,11 @@ pub(super) async fn collect_stream_events_for_test(
     expression: ResolvedExpression,
 ) -> Result<Vec<(CommitId, bool)>, RevsetEvaluationError> {
     check_expr_depth(&expression)?;
-    let ctx = RevsetContext { index, store };
+    let ctx = RevsetContext {
+        index,
+        store,
+        diff_budget: RevsetDiffBudget::new(RevsetDiffLimits::default()),
+    };
     let events = collect_events(&ctx, expression).await?;
     Ok(events
         .into_iter()
@@ -330,6 +361,7 @@ pub(super) async fn collect_stream_events_for_test(
 pub(super) struct ServerRevset {
     index: ServerIndex,
     store: Arc<JjStore>,
+    diff_limits: RevsetDiffLimits,
     expression: ResolvedExpression,
 }
 
@@ -338,6 +370,7 @@ impl ServerRevset {
         RevsetContext {
             index: self.index.clone(),
             store: self.store.clone(),
+            diff_budget: RevsetDiffBudget::new(self.diff_limits),
         }
     }
 }
@@ -734,9 +767,10 @@ fn eval_expr_stream(ctx: RevsetContext, expr: ResolvedExpression) -> EventStream
         ResolvedExpression::Difference(expr1, expr2) => {
             eval_set_combinator_stream(SetCombinator::Difference, ctx, *expr1, *expr2)
         }
-        ResolvedExpression::FilterWithin { .. } => {
-            stream::once(async { Err(predicate_filters_unimplemented_err()) }).boxed_local()
-        }
+        ResolvedExpression::FilterWithin {
+            candidates,
+            predicate,
+        } => eval_filter_within_stream(ctx, *candidates, predicate),
     }
 }
 
@@ -2431,12 +2465,9 @@ fn eval_heads_range_stream(
     ctx: RevsetContext,
     roots_expr: ResolvedExpression,
     heads_expr: ResolvedExpression,
-    _parents_range: Range<u32>,
+    parents_range: Range<u32>,
     filter: Option<ResolvedPredicateExpression>,
 ) -> EventStream {
-    if filter.is_some() {
-        return stream::once(async { Err(predicate_filters_unimplemented_err()) }).boxed_local();
-    }
     stream::once(async move {
         let root_events = collect_events(&ctx, roots_expr).await?;
         let roots_unordered = root_events
@@ -2460,6 +2491,8 @@ fn eval_heads_range_stream(
             return Ok::<_, RevsetEvaluationError>(events_from_vec(Vec::new()));
         }
 
+        let compiled_filter = filter.as_ref().map(|p| compile_predicate(&ctx, p));
+        let mut predicate_cache: HashMap<CommitId, bool> = HashMap::new();
         let mut walk_visits = 0usize;
         let mut charged = HashSet::new();
 
@@ -2491,6 +2524,9 @@ fn eval_heads_range_stream(
                     &root_ids,
                     &head_ids,
                     &init_nodes,
+                    &parents_range,
+                    compiled_filter.as_ref(),
+                    &mut predicate_cache,
                     &mut walk_visits,
                     &mut charged,
                 )
@@ -2502,22 +2538,91 @@ fn eval_heads_range_stream(
             }
         }
 
-        // Non-monotonic fallback (unfiltered): every commit in `roots..heads` is an ancestor of
-        // some commit in `head_ids \ ::root_ids`, so `heads(roots..heads) == heads(head_ids \ ::root_ids)`.
-        let surviving_heads = if root_ids.is_empty() {
-            head_ids
-        } else {
-            let unwanted =
-                collect_ancestor_closure(&ctx.index, &root_ids, &mut walk_visits, &mut charged)
+        let heads = if let Some(pred) = compiled_filter.as_ref() {
+            // Non-monotonic fallback (filtered): materialize the range in full reverse-topological
+            // order and exclude all ancestors of each matched head (reusing cached predicate
+            // decisions from the monotonic attempt). When `parents_range != PARENTS_RANGE_FULL`,
+            // also walk parents outside `range_nodes` so shadowed commits in `range_commits` skip
+            // predicate evaluation just like `heads_range_monotonic` and `DefaultIndex`.
+            let mut propagated_ranges = 0usize;
+            let range_commits = materialize_range_fallback(
+                &ctx.index,
+                &root_ids,
+                &head_ids,
+                &GENERATION_RANGE_FULL,
+                &parents_range,
+                &mut walk_visits,
+                &mut charged,
+                &mut propagated_ranges,
+            )
+            .await?;
+            let range_nodes = fetch_commit_nodes_budgeted(
+                &ctx.index,
+                &range_commits,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await?;
+            let expand_out_of_range =
+                parents_range != PARENTS_RANGE_FULL && range_commits.len() > 1;
+            let mut excluded: HashSet<CommitId> = HashSet::new();
+            let mut matching = Vec::new();
+            for cid in range_commits {
+                ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
+                if excluded.contains(&cid) {
+                    exclude_parents_for_heads_range_fallback(
+                        &ctx.index,
+                        &range_nodes[&cid].parents,
+                        &range_nodes,
+                        &root_set,
+                        expand_out_of_range,
+                        &mut excluded,
+                        &mut walk_visits,
+                        &mut charged,
+                    )
                     .await?;
-            head_ids
-                .into_iter()
-                .filter(|id| !unwanted.contains_key(id))
-                .collect()
-        };
-        let heads =
+                    continue;
+                }
+                let matched = if let Some(&cached) = predicate_cache.get(&cid) {
+                    cached
+                } else {
+                    let res = eval_compiled_predicate(&ctx, pred, &cid).await?;
+                    predicate_cache.insert(cid.clone(), res);
+                    res
+                };
+                if matched {
+                    exclude_parents_for_heads_range_fallback(
+                        &ctx.index,
+                        &range_nodes[&cid].parents,
+                        &range_nodes,
+                        &root_set,
+                        expand_out_of_range,
+                        &mut excluded,
+                        &mut walk_visits,
+                        &mut charged,
+                    )
+                    .await?;
+                    matching.push(cid);
+                }
+            }
+            matching
+        } else {
+            // Non-monotonic fallback (unfiltered): every commit in `roots..heads` is an ancestor of
+            // some commit in `head_ids \ ::root_ids`, so `heads(roots..heads) == heads(head_ids \ ::root_ids)`.
+            let surviving_heads = if root_ids.is_empty() {
+                head_ids
+            } else {
+                let unwanted =
+                    collect_ancestor_closure(&ctx.index, &root_ids, &mut walk_visits, &mut charged)
+                        .await?;
+                head_ids
+                    .into_iter()
+                    .filter(|id| !unwanted.contains_key(id))
+                    .collect()
+            };
             compute_heads_unpruned(&ctx.index, &surviving_heads, &mut walk_visits, &mut charged)
-                .await?;
+                .await?
+        };
         Ok(events_from_vec(
             heads.into_iter().map(StreamEvent::Unordered).collect(),
         ))
@@ -2526,11 +2631,56 @@ fn eval_heads_range_stream(
     .boxed_local()
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn exclude_parents_for_heads_range_fallback(
+    index: &ServerIndex,
+    parents: &[CommitId],
+    range_nodes: &HashMap<CommitId, CommitGraphNode>,
+    root_set: &HashSet<CommitId>,
+    expand_out_of_range: bool,
+    excluded: &mut HashSet<CommitId>,
+    walk_visits: &mut usize,
+    charged: &mut HashSet<CommitId>,
+) -> Result<(), RevsetEvaluationError> {
+    let mut wave = Vec::new();
+    for p in parents {
+        if excluded.insert(p.clone())
+            && expand_out_of_range
+            && !range_nodes.contains_key(p)
+            && !root_set.contains(p)
+            && !is_root_commit_id(p)
+        {
+            wave.push(p.clone());
+        }
+    }
+    while !wave.is_empty() {
+        let fetched = fetch_commit_nodes_budgeted(index, &wave, walk_visits, charged).await?;
+        let mut next_wave = Vec::new();
+        for cid in wave {
+            for gp in &fetched[&cid].parents {
+                if excluded.insert(gp.clone())
+                    && !range_nodes.contains_key(gp)
+                    && !root_set.contains(gp)
+                    && !is_root_commit_id(gp)
+                {
+                    next_wave.push(gp.clone());
+                }
+            }
+        }
+        wave = next_wave;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn heads_range_monotonic(
     ctx: &RevsetContext,
     root_ids: &[CommitId],
     head_ids: &[CommitId],
     init_nodes: &HashMap<CommitId, CommitGraphNode>,
+    parents_range: &Range<u32>,
+    filter: Option<&CompiledPredicate>,
+    predicate_cache: &mut HashMap<CommitId, bool>,
     walk_visits: &mut usize,
     charged: &mut HashSet<CommitId>,
 ) -> Result<Option<Vec<GenCommitNode>>, RevsetEvaluationError> {
@@ -2577,38 +2727,82 @@ async fn heads_range_monotonic(
             continue;
         }
 
+        let matched = match filter {
+            Some(pred) => {
+                if let Some(&cached) = predicate_cache.get(&curr.1) {
+                    cached
+                } else {
+                    let res = eval_compiled_predicate(ctx, pred, &curr.1).await?;
+                    predicate_cache.insert(curr.1.clone(), res);
+                    res
+                }
+            }
+            None => true,
+        };
         let node = ctx
             .index
             .commit_node(&curr.1)
             .await
             .map_err(index_err_to_revset_err)?;
 
-        // Exclude ALL ancestors of a matched head, matching
-        // `CompositeCommitIndex::heads_from_range_and_filter`.
-        let mut to_fetch = Vec::new();
-        for p in &node.parents {
-            if let Some(&p_gen) = unwanted_seen.get(p) {
-                if !is_valid_generation(p, p_gen) || p_gen >= curr.0 {
-                    return Ok(None);
-                }
-            } else {
-                to_fetch.push(p.clone());
-            }
-        }
-        if !to_fetch.is_empty() {
-            let fetched =
-                fetch_commit_nodes_budgeted(&ctx.index, &to_fetch, walk_visits, charged).await?;
-            for p in to_fetch {
-                let p_gen = fetched[&p].generation;
-                if !is_valid_generation(&p, p_gen) || p_gen >= curr.0 {
-                    return Ok(None);
-                }
-                if unwanted_seen.insert(p.clone(), p_gen).is_none() {
-                    unwanted_heap.push(GenCommitNode(p_gen, p));
+        if matched {
+            // Exclude ALL ancestors of a matched head (not just `parents_range`), matching
+            // `CompositeCommitIndex::heads_from_range_and_filter`.
+            let mut to_fetch = Vec::new();
+            for p in &node.parents {
+                if let Some(&p_gen) = unwanted_seen.get(p) {
+                    if !is_valid_generation(p, p_gen) || p_gen >= curr.0 {
+                        return Ok(None);
+                    }
+                } else {
+                    to_fetch.push(p.clone());
                 }
             }
+            if !to_fetch.is_empty() {
+                let fetched =
+                    fetch_commit_nodes_budgeted(&ctx.index, &to_fetch, walk_visits, charged)
+                        .await?;
+                for p in to_fetch {
+                    let p_gen = fetched[&p].generation;
+                    if !is_valid_generation(&p, p_gen) || p_gen >= curr.0 {
+                        return Ok(None);
+                    }
+                    if unwanted_seen.insert(p.clone(), p_gen).is_none() {
+                        unwanted_heap.push(GenCommitNode(p_gen, p));
+                    }
+                }
+            }
+            found_heads.push(curr);
+        } else {
+            for p in &node.parents {
+                if let Some(&p_gen) = wanted_seen.get(p).or_else(|| unwanted_seen.get(p))
+                    && (!is_valid_generation(p, p_gen) || p_gen >= curr.0)
+                {
+                    return Ok(None);
+                }
+            }
+            let slice = filter_parents_by_range(&node.parents, parents_range);
+            let mut to_fetch = Vec::new();
+            for p in slice {
+                if !wanted_seen.contains_key(p) && !unwanted_seen.contains_key(p) {
+                    to_fetch.push(p.clone());
+                }
+            }
+            if !to_fetch.is_empty() {
+                let fetched =
+                    fetch_commit_nodes_budgeted(&ctx.index, &to_fetch, walk_visits, charged)
+                        .await?;
+                for p in to_fetch {
+                    let p_gen = fetched[&p].generation;
+                    if !is_valid_generation(&p, p_gen) || p_gen >= curr.0 {
+                        return Ok(None);
+                    }
+                    if wanted_seen.insert(p.clone(), p_gen).is_none() {
+                        wanted_heap.push(GenCommitNode(p_gen, p));
+                    }
+                }
+            }
         }
-        found_heads.push(curr);
     }
     Ok(Some(found_heads))
 }

@@ -329,25 +329,26 @@ impl CompositeStore {
             .await
     }
 
-    pub async fn get_file_range_stream(
+    pub(crate) async fn get_blob_record_in_project(
         &self,
-        namespace_id: &str,
+        project_id: &str,
         file_id: &[u8],
-        offset: u64,
-        max_bytes: Option<u64>,
-    ) -> StoreResult<mpsc::Receiver<StoreResult<Bytes>>> {
-        let project_id = self
-            .resolve_project_namespace(namespace_id, "reading files")
-            .await?;
-
-        let record = self
-            .metadata
-            .get_blob_record(&project_id, file_id)
+    ) -> StoreResult<BlobRecord> {
+        self.metadata
+            .get_blob_record(project_id, file_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
                 message: "file should have been present in commit storage".to_string(),
-            })?;
+            })
+    }
 
+    pub(crate) async fn open_blob_record_range_stream(
+        &self,
+        file_id: &[u8],
+        record: BlobRecord,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> StoreResult<mpsc::Receiver<StoreResult<Bytes>>> {
         if offset > record.content_size {
             return Err(StoreError::OutOfRange(format!(
                 "requested read at offset {offset}, file size is {}",
@@ -373,6 +374,25 @@ impl CompositeStore {
                     hex::encode(file_id)
                 ))
             })
+    }
+
+    pub async fn get_file_range_stream(
+        &self,
+        namespace_id: &str,
+        file_id: &[u8],
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> StoreResult<mpsc::Receiver<StoreResult<Bytes>>> {
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "reading files")
+            .await?;
+
+        let record = self
+            .get_blob_record_in_project(&project_id, file_id)
+            .await?;
+
+        self.open_blob_record_range_stream(file_id, record, offset, max_bytes)
+            .await
     }
 
     /// Returns `(total_size, stream)` for a byte-range read without fetching blob bytes when
@@ -511,9 +531,17 @@ impl CompositeStore {
         let project_id = self
             .resolve_project_namespace(namespace_id, "reading symlinks")
             .await?;
+        self.get_symlink_in_project(&project_id, symlink_id).await
+    }
+
+    pub(crate) async fn get_symlink_in_project(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+    ) -> StoreResult<String> {
         let target = self
             .metadata
-            .get_symlink(&project_id, symlink_id)
+            .get_symlink(project_id, symlink_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
                 message: "symlink should have been present in commit storage".to_string(),

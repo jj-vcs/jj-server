@@ -76,8 +76,8 @@ pub(super) struct BuiltChangeIdIndex {
 ///   [`PrefixResolution::SingleMatch`] even if an unindexed older commit beyond the cutoff
 ///   shares that prefix.
 /// - A divergent change with one commit inside the 4,096-commit window and another beyond it
-///   returns only the indexed visible target(s); callers checking divergence should account
-///   for this recency window.
+///   returns only the indexed visible target(s), so the `divergent()` revset predicate only
+///   detects divergence within this 4,096-commit window.
 /// - [`ChangeIdIndex::shortest_unique_prefix_len`] clamps its result to at least 12 hex
 ///   characters when truncated so callers emit collision-resistant prefixes.
 /// - If `heads.len()` exceeds the active `IndexWalkBudget`'s `max_walk_commits` (default
@@ -108,7 +108,6 @@ impl ServerChangeIdIndex {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn from_head_slice(index: ServerIndex, heads: &[CommitId]) -> Self {
         Self::new(index, &mut heads.iter())
     }
@@ -302,8 +301,10 @@ impl ServerChangeIdIndex {
 
 #[async_trait]
 impl ChangeIdIndex for ServerChangeIdIndex {
-    /// Resolves `prefix` against the up to [`MAX_CHANGE_ID_INDEX_COMMITS`] most recent
-    /// commits reachable from `heads`. See [`ServerChangeIdIndex`] for truncation semantics.
+    /// Resolves `prefix` against the up to [`MAX_CHANGE_ID_INDEX_COMMITS`] (4,096) most recent
+    /// commits reachable from `heads`. When truncated, short change-ID prefixes do not inspect
+    /// older unindexed commits and `divergent()` only sees divergence within this 4,096-commit
+    /// window. See [`ServerChangeIdIndex`] for full truncation semantics.
     async fn resolve_prefix(
         &self,
         prefix: &HexPrefix,

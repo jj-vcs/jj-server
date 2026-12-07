@@ -22,6 +22,7 @@ use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, Signature, Timestamp
 use jj_lib::commit::Commit as JjCommit;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::fileset::FilesetExpression;
 use jj_lib::graph::{GraphEdge, GraphNode};
 use jj_lib::index::{ChangeIdIndex as _, Index as _};
 use jj_lib::index_store::IndexStore as _;
@@ -31,12 +32,14 @@ use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::repo::{ReadonlyRepo, Repo as _, RepoLoader};
 use jj_lib::revset::{
-    GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, ResolvedExpression, ResolvedPredicateExpression,
-    RevsetAliasesMap, RevsetDiagnostics, RevsetEvaluationError, RevsetExtensions,
-    RevsetParseContext, RevsetWorkspaceContext, SymbolResolver, SymbolResolverExtension, parse,
+    DiffMatchSide, GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, ResolvedExpression,
+    ResolvedPredicateExpression, RevsetAliasesMap, RevsetDiagnostics, RevsetEvaluationError,
+    RevsetExtensions, RevsetFilterExtension, RevsetFilterPredicate, RevsetParseContext,
+    RevsetWorkspaceContext, SymbolResolver, SymbolResolverExtension, parse,
 };
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::str_util::{StringExpression, StringPattern};
 use jj_lib::ui_path::RepoPathUiConverter;
 use jj_server_common::backend::Commit as ProtoCommit;
 
@@ -117,6 +120,15 @@ fn make_change_id_u32(n: u32) -> Vec<u8> {
     bytes[0..4].copy_from_slice(&n.wrapping_mul(0x9e37_79b9).to_be_bytes());
     bytes[12..16].copy_from_slice(&n.to_be_bytes());
     bytes
+}
+
+#[derive(Debug)]
+struct SuffixDescriptionExtension(String);
+
+impl RevsetFilterExtension for SuffixDescriptionExtension {
+    fn matches_commit(&self, commit: &JjCommit) -> bool {
+        commit.description().trim_end().ends_with(&self.0)
+    }
 }
 
 fn make_fake_commit(
@@ -3549,6 +3561,14 @@ async fn write_tree(store: &Arc<JjStore>, files: &[(&str, &str)]) -> jj_lib::bac
 }
 
 fn eval_revset_str(repo: &ReadonlyRepo, revset_str: &str) -> Result<Box<dyn Revset>, String> {
+    eval_revset_str_with_email(repo, revset_str, "test@example.com")
+}
+
+fn eval_revset_str_with_email(
+    repo: &ReadonlyRepo,
+    revset_str: &str,
+    user_email: &str,
+) -> Result<Box<dyn Revset>, String> {
     let aliases_map = RevsetAliasesMap::new();
     let path_converter = RepoPathUiConverter::Fs {
         cwd: std::path::PathBuf::from("/"),
@@ -3566,7 +3586,7 @@ fn eval_revset_str(repo: &ReadonlyRepo, revset_str: &str) -> Result<Box<dyn Revs
     let context = RevsetParseContext {
         aliases_map: &aliases_map,
         local_variables: HashMap::new(),
-        user_email: "test@example.com",
+        user_email,
         current_time,
         default_ignored_remote: None,
         fileset_aliases_map: &fileset_aliases_map,
@@ -3606,6 +3626,16 @@ async fn assert_valid_reverse_topo(index: &dyn Index, order: &[CommitId], label:
 
 async fn collect_revset_ids(revset: &dyn Revset) -> Result<Vec<CommitId>, RevsetEvaluationError> {
     revset.stream().try_collect().await
+}
+
+/// Evaluates a `DefaultIndexStore` oracle revset without Tokio's cooperative scheduling budget:
+/// `jj-default-index` wraps async `Backend::read_file` streams inside synchronous
+/// `pollster::block_on`, which livelocks if Tokio's 128-poll coop budget exhausts inside
+/// `mpsc::Receiver::poll_recv`. `ServerIndex` is purely async and always runs constrained.
+async fn collect_default_revset_ids(
+    revset: &dyn Revset,
+) -> Result<Vec<CommitId>, RevsetEvaluationError> {
+    tokio::task::unconstrained(collect_revset_ids(revset)).await
 }
 
 /// Builds a rich DAG with linear chains, diamonds, 3-parent octopus merges, forks,
@@ -3937,6 +3967,8 @@ async fn test_differential_parity_against_default_index_store() {
         "heads(a::m1)",
         "heads(a..m2)",
         "heads(b..conflict)",
+        "heads(a..m2 & author(\"Alice\"))",
+        "heads(b..conflict & author(\"Bob\"))",
         "roots(all())",
         "roots(a | d | m2)",
         "roots(b | c | m1)",
@@ -3951,6 +3983,30 @@ async fn test_differential_parity_against_default_index_store() {
         "coalesce(none(), m2)",
         "coalesce(b, c)",
         "coalesce(none(), none())",
+        "merges()",
+        "empty()",
+        "~empty()",
+        "conflicts()",
+        "divergent()",
+        "signed()",
+        "mine()",
+        "description(substring:\"feat\")",
+        "description(substring:\"three parents\")",
+        "subject(exact:\"merge octopus\")",
+        "subject(substring:\"initial\")",
+        "author(\"Alice\")",
+        "author_name(\"Bob\")",
+        "author_email(\"carol@example.com\")",
+        "author_date(after:\"2024-01-04T00:00:00Z\")",
+        "committer(\"Dave\")",
+        "committer_date(before:\"2024-01-03T00:00:00Z\")",
+        "files(\"a.txt\")",
+        "files(\"dir/\")",
+        "diff_lines(\"beta-added\")",
+        "diff_lines(\"line2\")",
+        "diff_lines(\"carol-x\", \"dir/x.txt\")",
+        "diff_lines_added(\"beta-added\")",
+        "diff_lines_removed(\"line2\")",
         "bisect(a::d)",
         "bisect(::d)",
         "exactly(m2, 1)",
@@ -3958,6 +4014,8 @@ async fn test_differential_parity_against_default_index_store() {
         "::d | ::c",
         "::m1 & ::div1",
         "::m2 ~ ::m1",
+        "(::m2 & author(\"Alice\")) | conflicts()",
+        "(a..m2) & ~merges()",
     ];
 
     let all_commit_ids = [
@@ -3982,7 +4040,7 @@ async fn test_differential_parity_against_default_index_store() {
         let srv_rs = eval_revset_str(&server_repo, query)
             .unwrap_or_else(|e| panic!("server eval failed on `{query}`: {e}"));
 
-        let def_ids = collect_revset_ids(def_rs.as_ref()).await.unwrap();
+        let def_ids = collect_default_revset_ids(def_rs.as_ref()).await.unwrap();
         let srv_ids = collect_revset_ids(srv_rs.as_ref()).await.unwrap();
 
         let def_set: HashSet<CommitId> = def_ids.iter().cloned().collect();
@@ -3995,7 +4053,7 @@ async fn test_differential_parity_against_default_index_store() {
 
         assert_eq!(
             srv_rs.is_empty().await.unwrap(),
-            def_rs.is_empty().await.unwrap(),
+            tokio::task::unconstrained(def_rs.is_empty()).await.unwrap(),
             "is_empty mismatch on `{query}`"
         );
         let (srv_lo, srv_hi) = srv_rs.count_estimate().await.unwrap();
@@ -4007,7 +4065,9 @@ async fn test_differential_parity_against_default_index_store() {
         );
 
         let def_pairs: HashMap<CommitId, ChangeId> =
-            def_rs.commit_change_ids().try_collect().await.unwrap();
+            tokio::task::unconstrained(def_rs.commit_change_ids().try_collect())
+                .await
+                .unwrap();
         let srv_pairs: HashMap<CommitId, ChangeId> =
             srv_rs.commit_change_ids().try_collect().await.unwrap();
         assert_eq!(
@@ -4020,7 +4080,7 @@ async fn test_differential_parity_against_default_index_store() {
         for cid in all_commit_ids.iter().chain(std::iter::once(&unknown_id)) {
             assert_eq!(
                 srv_contains(cid).await.unwrap(),
-                def_contains(cid).await.unwrap(),
+                tokio::task::unconstrained(def_contains(cid)).await.unwrap(),
                 "containing_fn mismatch on `{query}` for {}",
                 cid.hex()
             );
@@ -4075,6 +4135,23 @@ async fn test_differential_parity_against_default_index_store() {
         assert_valid_reverse_topo(server_repo.index(), &srv_ids, label).await;
     }
 
+    // Non-empty `mine()` parity when `user_email` matches commits in the DAG.
+    {
+        let def_mine =
+            eval_revset_str_with_email(&default_repo, "mine()", "alice@example.com").unwrap();
+        let srv_mine =
+            eval_revset_str_with_email(&server_repo, "mine()", "alice@example.com").unwrap();
+        let def_ids = collect_default_revset_ids(def_mine.as_ref()).await.unwrap();
+        let srv_ids = collect_revset_ids(srv_mine.as_ref()).await.unwrap();
+        assert!(!def_ids.is_empty(), "alice@example.com must match commits");
+        assert_eq!(
+            srv_ids.iter().cloned().collect::<HashSet<_>>(),
+            def_ids.iter().cloned().collect::<HashSet<_>>(),
+            "mine() mismatch for alice@example.com"
+        );
+        assert_valid_reverse_topo(server_repo.index(), &srv_ids, "mine() [alice]").await;
+    }
+
     // `exactly` error parity (too many and too few).
     for bad_exact in ["exactly(all(), 1)", "exactly(none(), 2)"] {
         let def_res = match eval_revset_str(&default_repo, bad_exact) {
@@ -4100,6 +4177,7 @@ async fn test_differential_parity_against_default_index_store() {
         "all()",
         "::m2",
         "b..m2",
+        "author(\"Alice\")",
         "a | m2",
         "a | d | c | m2",
         "conflict | a",
@@ -4185,24 +4263,50 @@ async fn test_differential_parity_against_default_index_store() {
                 generation_from_roots: 4..5,
             },
         ),
+        (
+            "diff_lines_left(line2)",
+            ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(visible_heads.clone())),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+                    text: StringExpression::pattern(StringPattern::substring("line2")),
+                    files: FilesetExpression::all(),
+                    side: DiffMatchSide::Left,
+                }),
+            },
+        ),
+        (
+            "diff_lines_right(line2)",
+            ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(visible_heads.clone())),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+                    text: StringExpression::pattern(StringPattern::substring("line2")),
+                    files: FilesetExpression::all(),
+                    side: DiffMatchSide::Right,
+                }),
+            },
+        ),
+        (
+            "extension_predicate",
+            ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(visible_heads.clone())),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Extension(
+                    Arc::new(SuffixDescriptionExtension("tag-end".to_string())),
+                )),
+            },
+        ),
     ];
-
-    // Predicate filter expressions (`FilterWithin` and filtered `HeadsRange`) fail cleanly
-    // until predicate filters are implemented.
-    for filter_query in [
-        "author(\"Alice\")",
-        "empty()",
-        "heads(a..m2 & author(\"Alice\"))",
-    ] {
-        let srv_rs = eval_revset_str(&server_repo, filter_query)
-            .unwrap_or_else(|e| panic!("expected lazy Revset handle for `{filter_query}`: {e}"));
-        let err = collect_revset_ids(srv_rs.as_ref()).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("revset predicate filters are not yet implemented in ServerIndex"),
-            "unexpected error for `{filter_query}`: {err}"
-        );
-    }
 
     for (label, expr) in direct_exprs {
         let def_rs = default_repo
@@ -4213,7 +4317,7 @@ async fn test_differential_parity_against_default_index_store() {
             .index()
             .evaluate_revset(&expr, server_repo.store())
             .unwrap();
-        let def_set: HashSet<CommitId> = collect_revset_ids(def_rs.as_ref())
+        let def_set: HashSet<CommitId> = collect_default_revset_ids(def_rs.as_ref())
             .await
             .unwrap()
             .into_iter()
@@ -4912,29 +5016,32 @@ async fn test_heads_and_heads_range_handle_mid_walk_zero_and_inverted_edges() {
     .unwrap();
     assert_eq!(rs_heads_range, vec![d.clone()]);
 
-    // Filtered `HeadsRange` fails cleanly until predicate filters are implemented.
-    let rs_heads_range_filtered_err = collect_revset_ids(
-        idx.evaluate_revset(
-            &ResolvedExpression::HeadsRange {
-                roots: Box::new(ResolvedExpression::Commits(vec![x])),
-                heads: Box::new(ResolvedExpression::Commits(vec![m])),
-                parents_range: PARENTS_RANGE_FULL,
-                filter: Some(ResolvedPredicateExpression::Set(Box::new(
-                    ResolvedExpression::Commits(vec![b, d]),
-                ))),
-            },
-            &jj_store,
-        )
-        .unwrap()
-        .as_ref(),
+    // `ResolvedExpression::HeadsRange` with filter selecting only `{B, D}` in `X..M` must
+    // return `[D]` (dropping `B` via unpruned closure) as `StreamEvent::Unordered`.
+    let filtered_heads_range_expr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![x])),
+        heads: Box::new(ResolvedExpression::Commits(vec![m])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(ResolvedPredicateExpression::Set(Box::new(
+            ResolvedExpression::Commits(vec![b, d.clone()]),
+        ))),
+    };
+    let rs_heads_range_filtered = collect_revset_ids(
+        idx.evaluate_revset(&filtered_heads_range_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
     )
     .await
-    .unwrap_err();
-    assert!(
-        rs_heads_range_filtered_err
-            .to_string()
-            .contains("revset predicate filters are not yet implemented in ServerIndex")
-    );
+    .unwrap();
+    assert_eq!(rs_heads_range_filtered, vec![d.clone()]);
+    let filtered_events = revset::collect_stream_events_for_test(
+        idx.clone(),
+        jj_store.clone(),
+        filtered_heads_range_expr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered_events, vec![(d, false)]);
 }
 
 /// Regression test for:
@@ -6592,10 +6699,260 @@ fn test_containing_error_preserves_typed_errors_through_backend_index_other() {
     }
 }
 
-/// Regression test verifying `eval_latest_stream` fails immediately with `DeadlineExceeded`
-/// when the active RPC deadline has already expired.
+/// `AsyncRead` wrapper that caps per-poll reads and counts every byte pulled from the stream.
+struct CountingAsyncRead {
+    inner: std::pin::Pin<Box<dyn futures::AsyncRead + Send>>,
+    bytes_read: Arc<AtomicUsize>,
+    max_chunk: usize,
+}
+
+impl futures::AsyncRead for CountingAsyncRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let cap = buf.len().min(self.max_chunk);
+        match self.inner.as_mut().poll_read(cx, &mut buf[..cap]) {
+            std::task::Poll::Ready(Ok(n)) => {
+                self.bytes_read.fetch_add(n, Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum InjectedReadFileError {
+    None,
+    IoDeadlineExceeded,
+    Unsupported,
+}
+
+/// `jj_lib::backend::Backend` wrapper around [`ServerBackend`] that counts `write_file`,
+/// `read_file`, `read_symlink`, and `read_tree` calls, optionally forbids all writes, tracks
+/// streamed read bytes, and can inject `read_file` errors.
+#[derive(Debug)]
+struct GuardedTestBackend {
+    inner: ServerBackend,
+    forbid_writes: Arc<AtomicBool>,
+    stall_tree_reads: Arc<AtomicBool>,
+    write_file_calls: Arc<AtomicUsize>,
+    file_read_calls: Arc<AtomicUsize>,
+    symlink_read_calls: Arc<AtomicUsize>,
+    tree_read_calls: Arc<AtomicUsize>,
+    file_bytes_read: Arc<AtomicUsize>,
+    read_chunk_cap: usize,
+    injected_read_error: Arc<std::sync::Mutex<InjectedReadFileError>>,
+    sync_symlink_sleep_ms: Arc<AtomicUsize>,
+}
+
+impl GuardedTestBackend {
+    fn new(inner: ServerBackend) -> Self {
+        Self {
+            inner,
+            forbid_writes: Arc::new(AtomicBool::new(false)),
+            stall_tree_reads: Arc::new(AtomicBool::new(false)),
+            write_file_calls: Arc::new(AtomicUsize::new(0)),
+            file_read_calls: Arc::new(AtomicUsize::new(0)),
+            symlink_read_calls: Arc::new(AtomicUsize::new(0)),
+            tree_read_calls: Arc::new(AtomicUsize::new(0)),
+            file_bytes_read: Arc::new(AtomicUsize::new(0)),
+            read_chunk_cap: 64 * 1024,
+            injected_read_error: Arc::new(std::sync::Mutex::new(InjectedReadFileError::None)),
+            sync_symlink_sleep_ms: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl jj_lib::backend::Backend for GuardedTestBackend {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn commit_id_length(&self) -> usize {
+        self.inner.commit_id_length()
+    }
+    fn change_id_length(&self) -> usize {
+        self.inner.change_id_length()
+    }
+    fn root_commit_id(&self) -> &CommitId {
+        self.inner.root_commit_id()
+    }
+    fn root_change_id(&self) -> &ChangeId {
+        self.inner.root_change_id()
+    }
+    fn empty_tree_id(&self) -> &jj_lib::backend::TreeId {
+        self.inner.empty_tree_id()
+    }
+    fn concurrency(&self) -> usize {
+        self.inner.concurrency()
+    }
+    async fn read_file(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        id: &jj_lib::backend::FileId,
+    ) -> jj_lib::backend::BackendResult<std::pin::Pin<Box<dyn futures::AsyncRead + Send>>> {
+        self.file_read_calls.fetch_add(1, Ordering::SeqCst);
+        let injected = self.injected_read_error.lock().unwrap().clone();
+        match injected {
+            InjectedReadFileError::None => {}
+            InjectedReadFileError::IoDeadlineExceeded => {
+                let io_err = std::io::Error::other(StoreError::DeadlineExceeded(
+                    "injected stream deadline".to_string(),
+                ));
+                return Err(jj_lib::backend::BackendError::ReadFile {
+                    path: path.to_owned(),
+                    id: id.clone(),
+                    source: io_err.into(),
+                });
+            }
+            InjectedReadFileError::Unsupported => {
+                return Err(jj_lib::backend::BackendError::Unsupported(
+                    "injected unsupported read".to_string(),
+                ));
+            }
+        }
+        let inner = self.inner.read_file(path, id).await?;
+        Ok(Box::pin(CountingAsyncRead {
+            inner,
+            bytes_read: Arc::clone(&self.file_bytes_read),
+            max_chunk: self.read_chunk_cap,
+        }))
+    }
+    async fn write_file(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        contents: &mut (dyn futures::AsyncRead + Send + Unpin),
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::FileId> {
+        self.write_file_calls.fetch_add(1, Ordering::SeqCst);
+        if self.forbid_writes.load(Ordering::SeqCst) {
+            return Err(jj_lib::backend::BackendError::Other(
+                StoreError::PermissionDenied(
+                    "read-only revset evaluation forbade write_file".into(),
+                )
+                .into(),
+            ));
+        }
+        self.inner.write_file(path, contents).await
+    }
+    async fn read_symlink(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        id: &jj_lib::backend::SymlinkId,
+    ) -> jj_lib::backend::BackendResult<String> {
+        self.symlink_read_calls.fetch_add(1, Ordering::SeqCst);
+        let sleep_ms = self.sync_symlink_sleep_ms.load(Ordering::SeqCst);
+        if sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms as u64));
+        }
+        self.inner.read_symlink(path, id).await
+    }
+    async fn write_symlink(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        target: &str,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::SymlinkId> {
+        if self.forbid_writes.load(Ordering::SeqCst) {
+            return Err(jj_lib::backend::BackendError::Other(
+                StoreError::PermissionDenied("read-only backend forbade write_symlink".into())
+                    .into(),
+            ));
+        }
+        self.inner.write_symlink(path, target).await
+    }
+    async fn read_copy(
+        &self,
+        id: &jj_lib::backend::CopyId,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::CopyHistory> {
+        self.inner.read_copy(id).await
+    }
+    async fn write_copy(
+        &self,
+        copy: &jj_lib::backend::CopyHistory,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::CopyId> {
+        if self.forbid_writes.load(Ordering::SeqCst) {
+            return Err(jj_lib::backend::BackendError::Other(
+                StoreError::PermissionDenied("read-only backend forbade write_copy".into()).into(),
+            ));
+        }
+        self.inner.write_copy(copy).await
+    }
+    async fn get_related_copies(
+        &self,
+        copy_id: &jj_lib::backend::CopyId,
+    ) -> jj_lib::backend::BackendResult<Vec<jj_lib::backend::RelatedCopy>> {
+        self.inner.get_related_copies(copy_id).await
+    }
+    async fn read_tree(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        id: &jj_lib::backend::TreeId,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::Tree> {
+        self.tree_read_calls.fetch_add(1, Ordering::SeqCst);
+        if self.stall_tree_reads.load(Ordering::SeqCst) {
+            futures::future::pending::<()>().await;
+        }
+        self.inner.read_tree(path, id).await
+    }
+    async fn write_tree(
+        &self,
+        path: &jj_lib::repo_path::RepoPath,
+        contents: &jj_lib::backend::Tree,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::TreeId> {
+        if self.forbid_writes.load(Ordering::SeqCst) {
+            return Err(jj_lib::backend::BackendError::Other(
+                StoreError::PermissionDenied("read-only backend forbade write_tree".into()).into(),
+            ));
+        }
+        self.inner.write_tree(path, contents).await
+    }
+    async fn read_commit(
+        &self,
+        id: &CommitId,
+    ) -> jj_lib::backend::BackendResult<jj_lib::backend::Commit> {
+        self.inner.read_commit(id).await
+    }
+    async fn write_commit(
+        &self,
+        contents: jj_lib::backend::Commit,
+        sign_with: Option<&mut jj_lib::backend::SigningFn>,
+    ) -> jj_lib::backend::BackendResult<(CommitId, jj_lib::backend::Commit)> {
+        if self.forbid_writes.load(Ordering::SeqCst) {
+            return Err(jj_lib::backend::BackendError::Other(
+                StoreError::PermissionDenied("read-only backend forbade write_commit".into())
+                    .into(),
+            ));
+        }
+        self.inner.write_commit(contents, sign_with).await
+    }
+    fn get_copy_records(
+        &self,
+        paths: Option<&[RepoPathBuf]>,
+        root: &CommitId,
+        head: &CommitId,
+    ) -> jj_lib::backend::BackendResult<
+        futures::stream::BoxStream<'_, jj_lib::backend::BackendResult<jj_lib::backend::CopyRecord>>,
+    > {
+        self.inner.get_copy_records(paths, root, head)
+    }
+    async fn gc(
+        &self,
+        heads: &[CommitId],
+        keep_newer: std::time::SystemTime,
+    ) -> jj_lib::backend::BackendResult<()> {
+        self.inner.gc(heads, keep_newer).await
+    }
+}
+
+/// Regression tests for:
+/// 1. `eval_latest_stream` honoring an expired RPC deadline inside its candidate loop.
+/// 2. `ContainingError::from_revset_err` extracting `StoreError` through
+///    `RevsetEvaluationError::Backend(BackendError::ReadFile { source: io::Error(StoreError) })`
+///    and preserving the inner `BackendError` display text for non-`StoreError` backend failures.
 #[tokio::test]
-async fn test_latest_deadline_check() {
+async fn test_latest_deadline_check_and_containing_backend_error_preservation() {
     let meta = Arc::new(MemoryMetadataStore::new());
     let blobs = Arc::new(MemoryBlobStore::new());
     let composite = Arc::new(CompositeStore::new(meta, blobs));
@@ -6605,7 +6962,17 @@ async fn test_latest_deadline_check() {
         .unwrap();
 
     let settings = test_user_settings();
-    let jj_store = make_jj_store(&composite, "latest-dl-repo", "latest-dl-proj");
+    let backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "latest-dl-repo".to_string(),
+        "latest-dl-proj".to_string(),
+    ));
+    let injected = Arc::clone(&backend.injected_read_error);
+    let jj_store = JjStore::new(
+        Box::new(backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
     let loader = RepoLoader::new(
         settings,
         jj_store.clone(),
@@ -6673,6 +7040,49 @@ async fn test_latest_deadline_check() {
         }
         other => panic!("expected RevsetEvaluationError::Other in Latest, got {other:?}"),
     }
+
+    // 2a. `ContainingHandle` extracts `StoreError::DeadlineExceeded` from
+    //     `RevsetEvaluationError::Backend(BackendError::ReadFile { source: io::Error(StoreError) })`
+    //     and replays it as a typed `StoreError` on subsequent calls.
+    let diff_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c1.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("hello")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+    *injected.lock().unwrap() = InjectedReadFileError::IoDeadlineExceeded;
+    let rs_deadline = idx.evaluate_revset(&diff_expr, &jj_store).unwrap();
+    let contains_deadline = rs_deadline.containing_fn();
+    let _first = contains_deadline(c1.id()).await.unwrap_err();
+    *injected.lock().unwrap() = InjectedReadFileError::None;
+    let replayed = contains_deadline(c1.id()).await.unwrap_err();
+    match replayed {
+        RevsetEvaluationError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected sticky StoreError::DeadlineExceeded from BackendError::ReadFile->io::Error, got {source:?}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other on sticky replay, got {other:?}"),
+    }
+
+    // 2b. Non-`StoreError` backend error preserves `{err}: {be}` text on sticky replay.
+    *injected.lock().unwrap() = InjectedReadFileError::Unsupported;
+    let rs_unsup = idx.evaluate_revset(&diff_expr, &jj_store).unwrap();
+    let contains_unsup = rs_unsup.containing_fn();
+    let _first_unsup = contains_unsup(c1.id()).await.unwrap_err();
+    *injected.lock().unwrap() = InjectedReadFileError::None;
+    let replayed_unsup = contains_unsup(c1.id()).await.unwrap_err();
+    let msg = replayed_unsup.to_string();
+    assert!(
+        msg.contains("injected unsupported read"),
+        "sticky replay must preserve inner BackendError message, got: {msg}"
+    );
 }
 
 /// Verifies `ServerMutableIndex::evaluate_revset` sees uncommitted overlay commits before
@@ -8883,6 +9293,16 @@ async fn test_check_expr_depth_enforces_limit_across_predicates_strings_and_file
                     .evaluate_revset(expr, &jj_store)
                     .unwrap_err(),
             ),
+            (
+                "evaluate_with_diff_limits",
+                revset::evaluate_with_diff_limits(
+                    idx.clone(),
+                    jj_store.clone(),
+                    expr.clone(),
+                    revset::RevsetDiffLimits::default(),
+                )
+                .unwrap_err(),
+            ),
         ] {
             match err {
                 RevsetEvaluationError::Other(source) => {
@@ -8925,11 +9345,8 @@ async fn test_check_expr_depth_enforces_limit_across_predicates_strings_and_file
     let fw_rs = idx
         .evaluate_revset(&fw_pred_ok, &jj_store)
         .expect("FilterWithin at exact MAX_REVSET_EXPR_DEPTH must pass depth check");
-    let fw_stream_err = collect_revset_ids(fw_rs.as_ref()).await.unwrap_err();
-    assert!(
-        fw_stream_err.to_string().contains("not yet implemented"),
-        "expected unimplemented predicate filter error after passing depth check, got {fw_stream_err}"
-    );
+    let fw_ids = collect_revset_ids(fw_rs.as_ref()).await.unwrap();
+    assert_eq!(fw_ids, vec![root.clone()]);
 
     let hr_pred_ok = ResolvedExpression::HeadsRange {
         roots: Box::new(ResolvedExpression::Commits(Vec::new())),
@@ -8940,11 +9357,8 @@ async fn test_check_expr_depth_enforces_limit_across_predicates_strings_and_file
     let hr_rs = idx
         .evaluate_revset(&hr_pred_ok, &jj_store)
         .expect("HeadsRange filter at exact MAX_REVSET_EXPR_DEPTH must pass depth check");
-    let hr_stream_err = collect_revset_ids(hr_rs.as_ref()).await.unwrap_err();
-    assert!(
-        hr_stream_err.to_string().contains("not yet implemented"),
-        "expected unimplemented predicate filter error after passing depth check, got {hr_stream_err}"
-    );
+    let hr_ids = collect_revset_ids(hr_rs.as_ref()).await.unwrap();
+    assert_eq!(hr_ids, vec![root.clone()]);
 
     let pred_too_deep = ResolvedPredicateExpression::NotIn(Box::new(pred_ok));
     assert_depth_rejected(
@@ -9719,4 +10133,2808 @@ async fn test_server_index_spawn_isolation_slots_cancellation_timeouts_and_panic
     .unwrap();
     assert_eq!(single_gen, 1);
     assert_eq!(batch_gen, 2);
+}
+
+/// Regression test verifying that revset `empty()`, `files(...)`, and `diff_lines(...)` on merge
+/// commits whose parent trees have a trivially-resolvable file conflict perform ZERO `write_file`
+/// calls on a read-only backend and match `DefaultIndexStore` identically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revset_diff_merge_conflict_resolution_is_strictly_read_only_and_matches_default() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::new(meta, blobs));
+    composite
+        .register_repo_in_project("ro-diff-repo", Some("ro-diff-proj"), None)
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_user_settings();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+
+    let default_backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "ro-diff-repo".to_string(),
+        "ro-diff-proj".to_string(),
+    ));
+    let default_write_calls = Arc::clone(&default_backend.write_file_calls);
+    let default_store = JjStore::new(
+        Box::new(default_backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+
+    let default_loader = RepoLoader::new(
+        settings.clone(),
+        default_store,
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "ro-diff-repo".to_string(),
+            "ro-diff-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "ro-diff-repo".to_string(),
+        )),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let default_repo = default_loader.load_at_head(None).await.unwrap();
+    let mut tx = default_repo.start_transaction();
+    let store = tx.repo().store().clone();
+    let root_id = store.root_commit_id().clone();
+
+    // Base A, branch B (edits top), branch C (edits bottom), branch D (conflicts with B on top).
+    let tree_a = write_tree(
+        &store,
+        &[("shared.txt", "line1\nline2\nline3\nline4\nline5\n")],
+    )
+    .await;
+    let c_a = tx
+        .repo_mut()
+        .new_commit(vec![root_id], MergedTree::resolved(store.clone(), tree_a))
+        .set_description("base")
+        .write()
+        .await
+        .unwrap();
+
+    let tree_b = write_tree(
+        &store,
+        &[("shared.txt", "line1-from-B\nline2\nline3\nline4\nline5\n")],
+    )
+    .await;
+    let c_b = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_b),
+        )
+        .set_description("branch B")
+        .write()
+        .await
+        .unwrap();
+
+    let tree_c = write_tree(
+        &store,
+        &[("shared.txt", "line1\nline2\nline3\nline4\nline5-from-C\n")],
+    )
+    .await;
+    let c_c = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_c),
+        )
+        .set_description("branch C")
+        .write()
+        .await
+        .unwrap();
+
+    let tree_d = write_tree(
+        &store,
+        &[("shared.txt", "line1-from-D\nline2\nline3\nline4\nline5\n")],
+    )
+    .await;
+    let c_d = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(store.clone(), tree_d),
+        )
+        .set_description("branch D")
+        .write()
+        .await
+        .unwrap();
+
+    // M_empty: clean auto-merge of B + C with no extra edits.
+    let tree_m_empty = write_tree(
+        &store,
+        &[(
+            "shared.txt",
+            "line1-from-B\nline2\nline3\nline4\nline5-from-C\n",
+        )],
+    )
+    .await;
+    let c_m_empty = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_b.id().clone(), c_c.id().clone()],
+            MergedTree::resolved(store.clone(), tree_m_empty),
+        )
+        .set_description("clean empty merge")
+        .write()
+        .await
+        .unwrap();
+
+    // M_edit: clean auto-merge of B + C plus an extra edit on line3.
+    let tree_m_edit = write_tree(
+        &store,
+        &[(
+            "shared.txt",
+            "line1-from-B\nline2\nline3-merge-edit\nline4\nline5-from-C\n",
+        )],
+    )
+    .await;
+    let c_m_edit = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_b.id().clone(), c_c.id().clone()],
+            MergedTree::resolved(store.clone(), tree_m_edit),
+        )
+        .set_description("merge with extra edit")
+        .write()
+        .await
+        .unwrap();
+
+    // M_unresolved: conflicting parents B + D manually resolved to `line1-resolved`.
+    let tree_m_resolved = write_tree(
+        &store,
+        &[("shared.txt", "line1-resolved\nline2\nline3\nline4\nline5\n")],
+    )
+    .await;
+    let c_m_resolved = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_b.id().clone(), c_d.id().clone()],
+            MergedTree::resolved(store.clone(), tree_m_resolved),
+        )
+        .set_description("manual conflict resolution")
+        .write()
+        .await
+        .unwrap();
+
+    let default_repo = tx.commit("setup merge conflicts").await.unwrap();
+
+    // Build ServerIndex repo backed by a STRICTLY READ-ONLY backend that fails on any write_file.
+    let ro_backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "ro-diff-repo".to_string(),
+        "ro-diff-proj".to_string(),
+    ));
+    ro_backend.forbid_writes.store(true, Ordering::SeqCst);
+    let ro_write_calls = Arc::clone(&ro_backend.write_file_calls);
+    let ro_store = JjStore::new(
+        Box::new(ro_backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let server_loader = RepoLoader::new(
+        settings,
+        ro_store,
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "ro-diff-repo".to_string(),
+            "ro-diff-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "ro-diff-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite,
+            "ro-diff-repo".to_string(),
+            "ro-diff-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let server_repo = server_loader
+        .load_at(default_repo.operation())
+        .await
+        .unwrap();
+
+    default_write_calls.store(0, Ordering::SeqCst);
+    ro_write_calls.store(0, Ordering::SeqCst);
+
+    let queries = [
+        "empty()",
+        "files(\"shared.txt\")",
+        "diff_lines(\"line3-merge-edit\", \"shared.txt\")",
+        "diff_lines(\"line1-from-B\", \"shared.txt\")",
+        "diff_lines(\"line5-from-C\", \"shared.txt\")",
+        "diff_lines(\"line1-resolved\", \"shared.txt\")",
+    ];
+
+    for q in queries {
+        let def_ids =
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+                .await
+                .unwrap();
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            srv_ids.len(),
+            def_ids.len(),
+            "ServerIndex length must match DefaultIndexStore for query {q:?}"
+        );
+        assert_eq!(
+            srv_ids.iter().cloned().collect::<HashSet<_>>(),
+            def_ids.iter().cloned().collect::<HashSet<_>>(),
+            "ServerIndex commit set must match DefaultIndexStore for query {q:?}"
+        );
+        assert_valid_reverse_topo(server_repo.index(), &srv_ids, q).await;
+    }
+
+    // Spot-check key semantic assertions.
+    let empty_ids = collect_revset_ids(eval_revset_str(&server_repo, "empty()").unwrap().as_ref())
+        .await
+        .unwrap();
+    assert!(empty_ids.contains(c_m_empty.id()));
+    assert!(!empty_ids.contains(c_m_edit.id()));
+    assert!(!empty_ids.contains(c_m_resolved.id()));
+
+    let merge_edit_ids = collect_revset_ids(
+        eval_revset_str(
+            &server_repo,
+            "diff_lines(\"line3-merge-edit\", \"shared.txt\")",
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(merge_edit_ids, vec![c_m_edit.id().clone()]);
+
+    assert_eq!(
+        ro_write_calls.load(Ordering::SeqCst),
+        0,
+        "ServerIndex revset evaluation must perform ZERO store.write_file calls"
+    );
+    assert!(
+        default_write_calls.load(Ordering::SeqCst) > 0,
+        "sanity check: DefaultIndexStore's resolve_file_values exercises write_file on these merges"
+    );
+}
+
+/// Regression test verifying bounded revset diff reads:
+/// 1. Oversized file (`> MAX_REVSET_DIFF_SIDE_BYTES`) on `diff_lines(...)` fails closed with
+///    `StoreError::ResourceExhausted` before reading the full blob.
+/// 2. Cumulative total byte budget fails closed with `StoreError::ResourceExhausted`.
+/// 3. High-arity conflict exceeding `max_conflict_terms` fails closed with zero blob reads.
+#[tokio::test]
+async fn test_revset_diff_bounds_enforce_side_total_and_conflict_term_caps() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta,
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("bounds-repo", Some("bounds-proj"), None)
+        .await
+        .unwrap();
+
+    let settings = test_user_settings();
+    let backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "bounds-repo".to_string(),
+        "bounds-proj".to_string(),
+    ));
+    let file_read_calls = Arc::clone(&backend.file_read_calls);
+    let file_bytes_read = Arc::clone(&backend.file_bytes_read);
+    let jj_store = JjStore::new(
+        Box::new(backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+
+    let loader = RepoLoader::new(
+        settings,
+        jj_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "bounds-repo".to_string(),
+            "bounds-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "bounds-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "bounds-repo".to_string(),
+            "bounds-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo = loader.load_at_head(None).await.unwrap();
+    let mut tx = repo.start_transaction();
+    let root_id = jj_store.root_commit_id().clone();
+
+    // 1. Oversized blob: MAX_REVSET_DIFF_SIDE_BYTES + 256 KiB.
+    let big_size = revset::MAX_REVSET_DIFF_SIDE_BYTES + 256 * 1024;
+    let big_payload = "a".repeat(big_size);
+    let big_tree = write_tree(&jj_store, &[("big.txt", &big_payload)]).await;
+    let c_big = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(jj_store.clone(), big_tree),
+        )
+        .set_description("oversized blob")
+        .write()
+        .await
+        .unwrap();
+
+    // 2. Two small commits (900 bytes each) for cumulative total-budget exhaustion.
+    let small_payload_1 = "x".repeat(900);
+    let small_payload_2 = "y".repeat(900);
+    let t_s1 = write_tree(&jj_store, &[("s1.txt", &small_payload_1)]).await;
+    let c_s1 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(jj_store.clone(), t_s1),
+        )
+        .set_description("small 1")
+        .write()
+        .await
+        .unwrap();
+    let t_s2 = write_tree(&jj_store, &[("s2.txt", &small_payload_2)]).await;
+    let c_s2 = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(jj_store.clone(), t_s2),
+        )
+        .set_description("small 2")
+        .write()
+        .await
+        .unwrap();
+
+    // 3. Merge commit with a 3-term file conflict for conflict-term-limit testing.
+    let t_base = write_tree(&jj_store, &[("c.txt", "base\n")]).await;
+    let c_base = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id],
+            MergedTree::resolved(jj_store.clone(), t_base),
+        )
+        .set_description("conflict base")
+        .write()
+        .await
+        .unwrap();
+    let t_l = write_tree(&jj_store, &[("c.txt", "left\n")]).await;
+    let c_l = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_base.id().clone()],
+            MergedTree::resolved(jj_store.clone(), t_l),
+        )
+        .set_description("conflict left")
+        .write()
+        .await
+        .unwrap();
+    let t_r = write_tree(&jj_store, &[("c.txt", "right\n")]).await;
+    let c_r = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_base.id().clone()],
+            MergedTree::resolved(jj_store.clone(), t_r),
+        )
+        .set_description("conflict right")
+        .write()
+        .await
+        .unwrap();
+    let t_m = write_tree(&jj_store, &[("c.txt", "merged\n")]).await;
+    let c_merge = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_l.id().clone(), c_r.id().clone()],
+            MergedTree::resolved(jj_store.clone(), t_m),
+        )
+        .set_description("conflict merge")
+        .write()
+        .await
+        .unwrap();
+
+    let _repo = tx.commit("setup bounded diff tests").await.unwrap();
+    let idx = ServerIndex::with_project_id(
+        composite,
+        "bounds-repo".to_string(),
+        "bounds-proj".to_string(),
+    );
+
+    let assert_resource_exhausted =
+        |err: RevsetEvaluationError, label: &str, expected_substr: &str| match err {
+            RevsetEvaluationError::Other(source) => {
+                let Some(StoreError::ResourceExhausted(msg)) = source.downcast_ref::<StoreError>()
+                else {
+                    panic!("{label}: expected StoreError::ResourceExhausted, got {source:?}");
+                };
+                assert!(
+                    msg.contains(expected_substr),
+                    "{label}: expected message containing {expected_substr:?}, got {msg:?}"
+                );
+            }
+            other => panic!("{label}: expected RevsetEvaluationError::Other, got {other:?}"),
+        };
+
+    // Case 1: Oversized file fails closed with ResourceExhausted before reading the full blob.
+    file_bytes_read.store(0, Ordering::SeqCst);
+    let oversized_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_big.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("needle")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+    let err = collect_revset_ids(
+        idx.evaluate_revset(&oversized_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_resource_exhausted(err, "oversized diff_lines blob", "per-side limit");
+    let streamed = file_bytes_read.load(Ordering::SeqCst);
+    assert!(
+        streamed > 0,
+        "oversized blob check must have actually streamed bytes"
+    );
+    assert!(
+        streamed <= revset::MAX_REVSET_DIFF_SIDE_BYTES + 1,
+        "bounded read must stop at side_cap + 1 ({}), read {streamed} of {big_size} bytes",
+        revset::MAX_REVSET_DIFF_SIDE_BYTES + 1
+    );
+
+    // Case 2: Cumulative total budget across two 900-byte commits exceeds total_cap = 1500.
+    let total_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![
+            c_s1.id().clone(),
+            c_s2.id().clone(),
+        ])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("never-matches")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+    let total_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        total_expr,
+        revset::RevsetDiffLimits {
+            side_cap: 1024,
+            total_cap: 1500,
+            max_file_reads: revset::MAX_REVSET_DIFF_FILE_READS,
+            max_conflict_terms: revset::MAX_REVSET_CONFLICT_TERMS,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let total_err = collect_revset_ids(total_rs.as_ref()).await.unwrap_err();
+    assert_resource_exhausted(
+        total_err,
+        "cumulative revset diff total budget",
+        "total input budget",
+    );
+
+    // Case 3: Conflict with 3 simplified terms exceeds max_conflict_terms = 1 with 0 blob reads.
+    file_read_calls.store(0, Ordering::SeqCst);
+    let conflict_files_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_merge.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::File(
+            FilesetExpression::all(),
+        )),
+    };
+    let conflict_rs = revset::evaluate_with_diff_limits(
+        idx,
+        jj_store,
+        conflict_files_expr,
+        revset::RevsetDiffLimits {
+            side_cap: revset::MAX_REVSET_DIFF_SIDE_BYTES,
+            total_cap: revset::MAX_REVSET_DIFF_TOTAL_BYTES,
+            max_file_reads: revset::MAX_REVSET_DIFF_FILE_READS,
+            max_conflict_terms: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let conflict_err = collect_revset_ids(conflict_rs.as_ref()).await.unwrap_err();
+    assert_resource_exhausted(conflict_err, "conflict term limit", "simplified terms");
+    assert_eq!(
+        file_read_calls.load(Ordering::SeqCst),
+        0,
+        "conflict exceeding max_conflict_terms must fail closed before reading any blobs"
+    );
+}
+
+/// Regression test verifying `RevsetDiffLimits::max_file_reads` caps store blob/symlink reads
+/// before issuing them so commits with many 0-byte files or symlinks fail closed without doing
+/// unbounded reads, and succeed once the cap covers the file count.
+#[tokio::test]
+async fn test_revset_diff_max_file_reads_bounds_empty_files_and_symlinks() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta,
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("reads-cap-repo", Some("reads-cap-proj"), None)
+        .await
+        .unwrap();
+
+    let settings = test_user_settings();
+    let backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "reads-cap-repo".to_string(),
+        "reads-cap-proj".to_string(),
+    ));
+    let file_read_calls = Arc::clone(&backend.file_read_calls);
+    let symlink_read_calls = Arc::clone(&backend.symlink_read_calls);
+    let jj_store = JjStore::new(
+        Box::new(backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+
+    let loader = RepoLoader::new(
+        settings,
+        jj_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "reads-cap-repo".to_string(),
+            "reads-cap-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "reads-cap-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "reads-cap-repo".to_string(),
+            "reads-cap-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo = loader.load_at_head(None).await.unwrap();
+    let mut tx = repo.start_transaction();
+    let root_id = jj_store.root_commit_id().clone();
+
+    // Commit adding 12 empty (0-byte) files.
+    const NUM_EMPTY_FILES: usize = 12;
+    let empty_paths: Vec<String> = (0..NUM_EMPTY_FILES)
+        .map(|i| format!("empty_{i:02}.txt"))
+        .collect();
+    let empty_entries: Vec<(&str, &str)> = empty_paths.iter().map(|p| (p.as_str(), "")).collect();
+    let empty_tree = write_tree(&jj_store, &empty_entries).await;
+    let c_empty_files = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(jj_store.clone(), empty_tree),
+        )
+        .set_description("many empty files")
+        .write()
+        .await
+        .unwrap();
+
+    // Commit adding 6 symlinks.
+    const NUM_SYMLINKS: usize = 6;
+    let mut sym_builder = MergedTreeBuilder::new(jj_store.empty_merged_tree());
+    for i in 0..NUM_SYMLINKS {
+        let path =
+            jj_lib::repo_path::RepoPathBuf::from_internal_string(format!("link_{i:02}")).unwrap();
+        let sym_id = jj_store
+            .write_symlink(&path, &format!("target_{i}"))
+            .await
+            .unwrap();
+        sym_builder.set_or_remove(path, Some(TreeValue::Symlink(sym_id)));
+    }
+    let sym_tree = sym_builder.write_tree().await.unwrap();
+    let c_symlinks = tx
+        .repo_mut()
+        .new_commit(vec![root_id], sym_tree)
+        .set_description("many symlinks")
+        .write()
+        .await
+        .unwrap();
+
+    let _repo = tx.commit("setup file read cap tests").await.unwrap();
+    let idx = ServerIndex::with_project_id(
+        composite,
+        "reads-cap-repo".to_string(),
+        "reads-cap-proj".to_string(),
+    );
+
+    let empty_files_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![
+            c_empty_files.id().clone(),
+        ])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("needle")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+
+    // Tight cap K = 4 < 12: fails closed before the 5th read with ResourceExhausted.
+    file_read_calls.store(0, Ordering::SeqCst);
+    let tight_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        empty_files_expr.clone(),
+        revset::RevsetDiffLimits {
+            max_file_reads: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tight_err = collect_revset_ids(tight_rs.as_ref()).await.unwrap_err();
+    match tight_err {
+        RevsetEvaluationError::Other(source) => {
+            let Some(StoreError::ResourceExhausted(msg)) = source.downcast_ref::<StoreError>()
+            else {
+                panic!("expected StoreError::ResourceExhausted, got {source:?}");
+            };
+            assert!(
+                msg.contains("file read budget of 4"),
+                "expected file read budget message, got: {msg}"
+            );
+        }
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    }
+    assert_eq!(
+        file_read_calls.load(Ordering::SeqCst),
+        4,
+        "must fail closed before issuing the (K+1)th store.read_file call"
+    );
+
+    // Zero cap K = 0: fails closed with zero store.read_file calls.
+    file_read_calls.store(0, Ordering::SeqCst);
+    let zero_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        empty_files_expr.clone(),
+        revset::RevsetDiffLimits {
+            max_file_reads: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let zero_err = collect_revset_ids(zero_rs.as_ref()).await.unwrap_err();
+    assert!(
+        matches!(
+            zero_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::ResourceExhausted(_)))
+        ),
+        "expected ResourceExhausted for max_file_reads=0, got {zero_err:?}"
+    );
+    assert_eq!(
+        file_read_calls.load(Ordering::SeqCst),
+        0,
+        "max_file_reads=0 must issue zero store.read_file calls"
+    );
+
+    // Sufficient cap K = 12 == N: succeeds cleanly after reading all 12 empty files.
+    file_read_calls.store(0, Ordering::SeqCst);
+    let ok_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        empty_files_expr,
+        revset::RevsetDiffLimits {
+            max_file_reads: NUM_EMPTY_FILES,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ok_ids = collect_revset_ids(ok_rs.as_ref()).await.unwrap();
+    assert!(ok_ids.is_empty());
+    assert_eq!(file_read_calls.load(Ordering::SeqCst), NUM_EMPTY_FILES);
+
+    // Symlink reads are also bounded by max_file_reads before hitting store.read_symlink.
+    let symlinks_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_symlinks.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("never-matches")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+    symlink_read_calls.store(0, Ordering::SeqCst);
+    let sym_tight_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        symlinks_expr.clone(),
+        revset::RevsetDiffLimits {
+            max_file_reads: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sym_err = collect_revset_ids(sym_tight_rs.as_ref()).await.unwrap_err();
+    assert!(
+        matches!(
+            sym_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::ResourceExhausted(_)))
+        ),
+        "expected ResourceExhausted for symlink max_file_reads=2, got {sym_err:?}"
+    );
+    assert_eq!(
+        symlink_read_calls.load(Ordering::SeqCst),
+        2,
+        "must fail closed before issuing the 3rd store.read_symlink call"
+    );
+
+    symlink_read_calls.store(0, Ordering::SeqCst);
+    let sym_ok_rs = revset::evaluate_with_diff_limits(
+        idx,
+        jj_store,
+        symlinks_expr,
+        revset::RevsetDiffLimits {
+            max_file_reads: NUM_SYMLINKS,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sym_ok_ids = collect_revset_ids(sym_ok_rs.as_ref()).await.unwrap();
+    assert!(sym_ok_ids.is_empty());
+    assert_eq!(symlink_read_calls.load(Ordering::SeqCst), NUM_SYMLINKS);
+}
+
+/// Verifies `FilterWithin` and filtered `HeadsRange` preserve `StreamEvent::Ordered` on monotonic
+/// DAGs, propagate `StreamEvent::Unordered` on non-monotonic DAGs, and propagate fail-closed
+/// `StoreError::Corruption` through `FilterWithin` on mid-walk post-yield inversions.
+#[tokio::test]
+async fn test_filter_within_and_heads_range_preserve_ordered_and_unordered_events() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("flt-ord-repo", Some("flt-ord-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    // Monotonic chain: root(0) <- M1(1) <- M2(2) <- M3(3)
+    let m1_b = make_commit_id_u32(1);
+    let m2_b = make_commit_id_u32(2);
+    let m3_b = make_commit_id_u32(3);
+    // First-hop inverted chain (pre-yield Unordered fallback): root(0) <- U1(1) <- U2(10) <- U3(5)
+    let u1_b = make_commit_id_u32(11);
+    let u2_b = make_commit_id_u32(12);
+    let u3_b = make_commit_id_u32(13);
+    // Mid-walk inverted chain (valid 1-hop, inverted 2nd hop): root(0) <- I1(10) <- I2(5) <- I3(12)
+    let i1_b = make_commit_id_u32(21);
+    let i2_b = make_commit_id_u32(22);
+    let i3_b = make_commit_id_u32(23);
+    for (cid, ch_n, parents, g) in [
+        (&m1_b, 1u32, vec![root_b.clone()], 1u64),
+        (&m2_b, 2, vec![m1_b.clone()], 2),
+        (&m3_b, 3, vec![m2_b.clone()], 3),
+        (&u1_b, 11, vec![root_b.clone()], 1),
+        (&u2_b, 12, vec![u1_b.clone()], 10),
+        (&u3_b, 13, vec![u2_b.clone()], 5),
+        (&i1_b, 21, vec![root_b.clone()], 10),
+        (&i2_b, 22, vec![i1_b.clone()], 5),
+        (&i3_b, 23, vec![i2_b.clone()], 12),
+    ] {
+        meta.put_commit(
+            "flt-ord-proj",
+            cid,
+            &synthetic_proto_commit(cid, &make_change_id_u32(ch_n), parents),
+            g,
+        )
+        .await
+        .unwrap();
+    }
+
+    let m1 = CommitId::from_bytes(&m1_b);
+    let m2 = CommitId::from_bytes(&m2_b);
+    let m3 = CommitId::from_bytes(&m3_b);
+    let u1 = CommitId::from_bytes(&u1_b);
+    let u2 = CommitId::from_bytes(&u2_b);
+    let u3 = CommitId::from_bytes(&u3_b);
+    let i1 = CommitId::from_bytes(&i1_b);
+    let i2 = CommitId::from_bytes(&i2_b);
+    let i3 = CommitId::from_bytes(&i3_b);
+
+    let jj_store = make_jj_store(&store, "flt-ord-repo", "flt-ord-proj");
+    let idx = ServerIndex::with_project_id(
+        store,
+        "flt-ord-repo".to_string(),
+        "flt-ord-proj".to_string(),
+    );
+
+    // Monotonic FilterWithin preserves Ordered(true).
+    let mono_filter = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![m1.clone()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![m3.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::ParentCount(1..2)),
+    };
+    let mono_filter_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), mono_filter)
+            .await
+            .unwrap();
+    assert_eq!(
+        mono_filter_events,
+        vec![(m3.clone(), true), (m2.clone(), true)]
+    );
+
+    // Monotonic filtered HeadsRange preserves Ordered(true).
+    let mono_hr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![m1])),
+        heads: Box::new(ResolvedExpression::Commits(vec![m3])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(ResolvedPredicateExpression::Set(Box::new(
+            ResolvedExpression::Commits(vec![m2.clone()]),
+        ))),
+    };
+    let mono_hr_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), mono_hr)
+            .await
+            .unwrap();
+    assert_eq!(mono_hr_events, vec![(m2, true)]);
+
+    // Pre-yield non-monotonic FilterWithin propagates Unordered(false).
+    let unord_filter = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![u1])),
+            heads: Box::new(ResolvedExpression::Commits(vec![u3.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::ParentCount(1..2)),
+    };
+    let unord_filter_events =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), unord_filter)
+            .await
+            .unwrap();
+    assert_eq!(unord_filter_events, vec![(u3, false), (u2, false)]);
+
+    // Mid-walk inverted FilterWithin over lazy Range fails closed with StoreError::Corruption.
+    let mid_inv_filter = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![i1.clone()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![i3.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::ParentCount(1..2)),
+    };
+    let mid_inv_err =
+        revset::collect_stream_events_for_test(idx.clone(), jj_store.clone(), mid_inv_filter)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(
+            mid_inv_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Corruption(_)))
+        ),
+        "expected fail-closed StoreError::Corruption through FilterWithin, got {mid_inv_err:?}"
+    );
+
+    // Mid-walk inverted filtered HeadsRange falls back cleanly and emits Unordered(false).
+    let inv_hr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![i1])),
+        heads: Box::new(ResolvedExpression::Commits(vec![i3])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(ResolvedPredicateExpression::Set(Box::new(
+            ResolvedExpression::Commits(vec![i2.clone()]),
+        ))),
+    };
+    let inv_hr_events = revset::collect_stream_events_for_test(idx, jj_store, inv_hr)
+        .await
+        .unwrap();
+    assert_eq!(inv_hr_events, vec![(i2, false)]);
+}
+
+/// Regression test verifying:
+/// 1. `max_tree_reads` bounds `store.get_tree` calls on deep/wide subtrees with a non-matching
+///    glob matcher for both `files(...)` and `diff_lines(...)`, and an expired RPC deadline
+///    aborts even when `ServerBackend::with_detached_cached_read_deadline(true)` is enabled.
+/// 2. `max_diff_entries` bounds non-blob entries (`GitSubmodule`) with zero blob reads.
+/// 3. File-vs-directory replacements and conflicts match `DefaultIndexStore` identically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revset_diff_tree_reads_diff_entries_deadline_and_file_dir_parity() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta,
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("td-repo", Some("td-proj"), None)
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_user_settings();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+
+    let write_store = make_jj_store(&composite, "td-repo", "td-proj");
+    let default_loader = RepoLoader::new(
+        settings.clone(),
+        write_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "td-repo".to_string(),
+            "td-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "td-repo".to_string(),
+        )),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let default_repo = default_loader.load_at_head(None).await.unwrap();
+    let mut tx = default_repo.start_transaction();
+    let root_id = write_store.root_commit_id().clone();
+
+    // 1. Wide/deep subtree commit: root + 4 outer dirs + 8 inner dirs = 13 unique non-empty trees.
+    let mut wide_files: Vec<(String, String)> = Vec::new();
+    for d in 0..4 {
+        for s in 0..2 {
+            wide_files.push((format!("dir_{d}/sub_{s}/leaf.txt"), format!("v-{d}-{s}\n")));
+        }
+    }
+    let wide_refs: Vec<(&str, &str)> = wide_files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let wide_tree = write_tree(&write_store, &wide_refs).await;
+    let c_wide = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(write_store.clone(), wide_tree),
+        )
+        .set_description("wide subtrees")
+        .write()
+        .await
+        .unwrap();
+
+    // 2. Non-blob commit: 10 GitSubmodule entries (0 blob reads).
+    const NUM_SUBMODULES: usize = 10;
+    let mut sub_builder = MergedTreeBuilder::new(write_store.empty_merged_tree());
+    for i in 0..NUM_SUBMODULES {
+        let path = RepoPathBuf::from_internal_string(format!("submod_{i:02}")).unwrap();
+        let sub_id = CommitId::from_bytes(&make_commit_id_u32(100 + i as u32));
+        sub_builder.set_or_remove(path, Some(TreeValue::GitSubmodule(sub_id)));
+    }
+    let sub_tree = sub_builder.write_tree().await.unwrap();
+    let c_submods = tx
+        .repo_mut()
+        .new_commit(vec![root_id.clone()], sub_tree)
+        .set_description("submodules")
+        .write()
+        .await
+        .unwrap();
+
+    // 3. File-vs-directory replacement and conflict commits for DefaultIndexStore parity.
+    let t_fd_base = write_tree(
+        &write_store,
+        &[("item", "file-body\n"), ("swap/inner.txt", "dir-body\n")],
+    )
+    .await;
+    let c_fd_base = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id],
+            MergedTree::resolved(write_store.clone(), t_fd_base),
+        )
+        .set_description("file-dir base")
+        .write()
+        .await
+        .unwrap();
+
+    let t_fd_replace = write_tree(
+        &write_store,
+        &[("item/child.txt", "new-child\n"), ("swap", "now-file\n")],
+    )
+    .await;
+    let _c_fd_replace = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_fd_base.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_fd_replace),
+        )
+        .set_description("file-dir replace")
+        .write()
+        .await
+        .unwrap();
+
+    let t_fd_side_a = write_tree(
+        &write_store,
+        &[("item", "file-body-a\n"), ("swap/inner.txt", "dir-body\n")],
+    )
+    .await;
+    let c_fd_side_a = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_fd_base.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_fd_side_a),
+        )
+        .set_description("file-dir side a")
+        .write()
+        .await
+        .unwrap();
+
+    let t_fd_side_b = write_tree(
+        &write_store,
+        &[("item/b.txt", "from-b\n"), ("swap/inner.txt", "dir-body\n")],
+    )
+    .await;
+    let c_fd_side_b = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_fd_base.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_fd_side_b),
+        )
+        .set_description("file-dir side b")
+        .write()
+        .await
+        .unwrap();
+
+    let t_fd_resolved = write_tree(
+        &write_store,
+        &[
+            ("item", "resolved-item\n"),
+            ("swap/inner.txt", "dir-body\n"),
+        ],
+    )
+    .await;
+    let _c_fd_merge = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_fd_side_a.id().clone(), c_fd_side_b.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_fd_resolved),
+        )
+        .set_description("file-dir conflict merge")
+        .write()
+        .await
+        .unwrap();
+
+    let default_repo = tx.commit("setup tree/entry/file-dir tests").await.unwrap();
+
+    // Fresh cold-cache read-only backend with detached cached read deadlines.
+    let make_cold_store = || {
+        let backend = GuardedTestBackend::new(
+            ServerBackend::with_project(
+                Arc::clone(&composite),
+                "td-repo".to_string(),
+                "td-proj".to_string(),
+            )
+            .with_detached_cached_read_deadline(true),
+        );
+        backend.forbid_writes.store(true, Ordering::SeqCst);
+        let tree_reads = Arc::clone(&backend.tree_read_calls);
+        let file_reads = Arc::clone(&backend.file_read_calls);
+        let store = JjStore::new(
+            Box::new(backend),
+            signer_from_settings(&settings).unwrap(),
+            settings.merge_options().unwrap(),
+        );
+        (store, tree_reads, file_reads)
+    };
+
+    let idx = ServerIndex::with_project_id(
+        composite.clone(),
+        "td-repo".to_string(),
+        "td-proj".to_string(),
+    );
+
+    let defaults = revset::RevsetDiffLimits::default();
+    assert_eq!(defaults.max_tree_reads, revset::MAX_REVSET_DIFF_TREE_READS);
+    assert_eq!(defaults.max_diff_entries, revset::MAX_REVSET_DIFF_ENTRIES);
+
+    // Non-matching recursive glob forces traversal of all 13 subtrees without matching any leaf.
+    let non_matching_glob = FilesetExpression::pattern(jj_lib::fileset::FilePattern::FileGlob {
+        dir: RepoPathBuf::root(),
+        pattern: Box::new(jj_lib::matchers::PathGlobPattern::parse("**/nonexistent.txt").unwrap()),
+    });
+    let wide_files_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_wide.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::File(
+            non_matching_glob.clone(),
+        )),
+    };
+    let wide_diff_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_wide.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("needle")),
+            files: non_matching_glob,
+            side: DiffMatchSide::Either,
+        }),
+    };
+
+    for (label, expr) in [
+        ("files(glob)", wide_files_expr.clone()),
+        ("diff_lines(glob)", wide_diff_expr),
+    ] {
+        let (cold_store, tree_reads, _) = make_cold_store();
+        let rs = revset::evaluate_with_diff_limits(
+            idx.clone(),
+            cold_store,
+            expr.clone(),
+            revset::RevsetDiffLimits {
+                max_tree_reads: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = collect_revset_ids(rs.as_ref()).await.unwrap_err();
+        match err {
+            RevsetEvaluationError::Other(source) => {
+                let Some(StoreError::ResourceExhausted(msg)) = source.downcast_ref::<StoreError>()
+                else {
+                    panic!("{label}: expected ResourceExhausted, got {source:?}");
+                };
+                assert!(
+                    msg.contains("tree read budget of 3"),
+                    "{label}: expected tree read budget error, got {msg:?}"
+                );
+            }
+            other => panic!("{label}: expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+        assert_eq!(
+            tree_reads.load(Ordering::SeqCst),
+            3,
+            "{label}: must fail closed before issuing the 4th store.read_tree call"
+        );
+
+        // Zero cap fails with 0 tree reads.
+        let (cold_store_zero, tree_reads_zero, _) = make_cold_store();
+        let rs_zero = revset::evaluate_with_diff_limits(
+            idx.clone(),
+            cold_store_zero,
+            expr.clone(),
+            revset::RevsetDiffLimits {
+                max_tree_reads: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err_zero = collect_revset_ids(rs_zero.as_ref()).await.unwrap_err();
+        assert!(
+            matches!(
+                err_zero,
+                RevsetEvaluationError::Other(ref s)
+                    if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::ResourceExhausted(_)))
+            ),
+            "{label}: expected ResourceExhausted for max_tree_reads=0, got {err_zero:?}"
+        );
+        assert_eq!(tree_reads_zero.load(Ordering::SeqCst), 0);
+
+        // Sufficient cap (13 trees) succeeds.
+        let (cold_store_ok, tree_reads_ok, _) = make_cold_store();
+        let rs_ok = revset::evaluate_with_diff_limits(
+            idx.clone(),
+            cold_store_ok,
+            expr,
+            revset::RevsetDiffLimits {
+                max_tree_reads: 13,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids_ok = collect_revset_ids(rs_ok.as_ref()).await.unwrap();
+        assert!(ids_ok.is_empty());
+        assert_eq!(tree_reads_ok.load(Ordering::SeqCst), 13);
+    }
+
+    // Detached cached read deadline still aborts promptly when RPC deadline is expired.
+    {
+        let (cold_store, tree_reads, _) = make_cold_store();
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let err = crate::resilience::with_rpc_deadline(Some(expired), async {
+            collect_revset_ids(
+                idx.evaluate_revset(&wide_files_expr, &cold_store)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RevsetEvaluationError::Other(ref s)
+                    if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+            ),
+            "expected DeadlineExceeded even with detached_cached_read_deadline=true, got {err:?}"
+        );
+        assert_eq!(tree_reads.load(Ordering::SeqCst), 0);
+    }
+
+    // In-flight `tokio::time::timeout` path of `await_with_rpc_deadline`: a short non-zero RPC
+    // deadline aborts a stalled `read_tree` promptly even with detached cached read deadlines.
+    {
+        let backend = GuardedTestBackend::new(
+            ServerBackend::with_project(
+                Arc::clone(&composite),
+                "td-repo".to_string(),
+                "td-proj".to_string(),
+            )
+            .with_detached_cached_read_deadline(true),
+        );
+        backend.forbid_writes.store(true, Ordering::SeqCst);
+        backend.stall_tree_reads.store(true, Ordering::SeqCst);
+        let tree_reads = Arc::clone(&backend.tree_read_calls);
+        let stalled_store = JjStore::new(
+            Box::new(backend),
+            signer_from_settings(&settings).unwrap(),
+            settings.merge_options().unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let err = crate::resilience::with_rpc_deadline(Some(deadline), async {
+            collect_revset_ids(
+                idx.evaluate_revset(&wide_files_expr, &stalled_store)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "in-flight read_tree deadline must abort promptly, took {elapsed:?}"
+        );
+        assert!(
+            tree_reads.load(Ordering::SeqCst) >= 1,
+            "expected read_tree to start before the in-flight deadline fired"
+        );
+        match err {
+            RevsetEvaluationError::Other(source) => {
+                let Some(StoreError::DeadlineExceeded(msg)) = source.downcast_ref::<StoreError>()
+                else {
+                    panic!("expected DeadlineExceeded during in-flight read_tree, got {source:?}");
+                };
+                assert!(
+                    msg.contains("during revset diff read_tree"),
+                    "expected in-flight timeout message, got {msg:?}"
+                );
+            }
+            other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+    }
+
+    // `max_diff_entries` bounds non-blob GitSubmodule entries with 0 blob reads.
+    {
+        let (cold_store, _, file_reads) = make_cold_store();
+        let sub_expr = ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Commits(vec![c_submods.id().clone()])),
+            predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+                text: StringExpression::pattern(StringPattern::substring("needle")),
+                files: FilesetExpression::all(),
+                side: DiffMatchSide::Either,
+            }),
+        };
+        let rs_tight = revset::evaluate_with_diff_limits(
+            idx.clone(),
+            cold_store.clone(),
+            sub_expr.clone(),
+            revset::RevsetDiffLimits {
+                max_diff_entries: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = collect_revset_ids(rs_tight.as_ref()).await.unwrap_err();
+        match err {
+            RevsetEvaluationError::Other(source) => {
+                let Some(StoreError::ResourceExhausted(msg)) = source.downcast_ref::<StoreError>()
+                else {
+                    panic!("expected ResourceExhausted for max_diff_entries, got {source:?}");
+                };
+                assert!(
+                    msg.contains("diff entry budget of 4"),
+                    "expected diff entry budget error, got {msg:?}"
+                );
+            }
+            other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+        assert_eq!(file_reads.load(Ordering::SeqCst), 0);
+
+        let rs_ok = revset::evaluate_with_diff_limits(
+            idx,
+            cold_store,
+            sub_expr,
+            revset::RevsetDiffLimits {
+                max_diff_entries: NUM_SUBMODULES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids_ok = collect_revset_ids(rs_ok.as_ref()).await.unwrap();
+        assert!(ids_ok.is_empty());
+        assert_eq!(file_reads.load(Ordering::SeqCst), 0);
+    }
+
+    // File-vs-directory replacement & conflict parity against DefaultIndexStore (strictly read-only).
+    {
+        let (ro_store, _, _) = make_cold_store();
+        let server_loader = RepoLoader::new(
+            settings,
+            ro_store,
+            Arc::new(ServerWorkspaceStore),
+            Arc::new(ServerOpStore::with_project_id(
+                composite.clone(),
+                "td-repo".to_string(),
+                "td-proj".to_string(),
+            )),
+            Arc::new(ServerOpHeadsStore::new(
+                composite.clone(),
+                "td-repo".to_string(),
+            )),
+            Arc::new(ServerIndexStore::with_project_id(
+                composite,
+                "td-repo".to_string(),
+                "td-proj".to_string(),
+            )),
+            Arc::new(ServerSubmoduleStore),
+        );
+        let server_repo = server_loader
+            .load_at(default_repo.operation())
+            .await
+            .unwrap();
+
+        for q in [
+            "empty()",
+            "files(\"item\")",
+            "files(\"item/child.txt\")",
+            "files(\"item/b.txt\")",
+            "files(\"swap\")",
+            "files(\"swap/inner.txt\")",
+            "diff_lines(\"new-child\")",
+            "diff_lines(\"now-file\")",
+            "diff_lines(\"dir-body\")",
+            "diff_lines(\"file-body\")",
+            "diff_lines(\"resolved-item\")",
+        ] {
+            let def_ids =
+                collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+                    .await
+                    .unwrap();
+            let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+                .await
+                .unwrap();
+            assert_eq!(
+                srv_ids.iter().cloned().collect::<HashSet<_>>(),
+                def_ids.iter().cloned().collect::<HashSet<_>>(),
+                "file-vs-directory parity mismatch on `{q}`:\nserver={srv_ids:?}\ndefault={def_ids:?}"
+            );
+            assert_valid_reverse_topo(server_repo.index(), &srv_ids, q).await;
+        }
+    }
+}
+
+/// Regression test verifying:
+/// 1. `has_diff_from_parent` streams equality against clean auto-merged parent content so a merge
+///    replacing a small file with a `> MAX_REVSET_DIFF_SIDE_BYTES` file matches `files(...)` and
+///    is non-empty without tripping `side_cap`.
+/// 2. `matches_diff_from_parent` short-circuits mode-only (`chmod +x`) changes when `FileId` is
+///    identical, performing zero blob reads even on `> MAX_REVSET_DIFF_SIDE_BYTES` files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_has_diff_from_parent_streaming_equality_and_mode_only_short_circuit() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta,
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            ..Default::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("seq-repo", Some("seq-proj"), None)
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_user_settings();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+
+    let write_store = make_jj_store(&composite, "seq-repo", "seq-proj");
+    let default_loader = RepoLoader::new(
+        settings.clone(),
+        write_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "seq-repo".to_string(),
+            "seq-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "seq-repo".to_string(),
+        )),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let default_repo = default_loader.load_at_head(None).await.unwrap();
+    let mut tx = default_repo.start_transaction();
+    let root_id = write_store.root_commit_id().clone();
+
+    // Base A, clean branches B and C (disjoint edits -> clean ~50-byte auto-merge).
+    let t_a = write_tree(&write_store, &[("shared.txt", "l1\nl2\nl3\nl4\nl5\n")]).await;
+    let c_a = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id.clone()],
+            MergedTree::resolved(write_store.clone(), t_a),
+        )
+        .set_description("base")
+        .write()
+        .await
+        .unwrap();
+    let t_b = write_tree(&write_store, &[("shared.txt", "l1-B\nl2\nl3\nl4\nl5\n")]).await;
+    let c_b = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_b),
+        )
+        .set_description("branch B")
+        .write()
+        .await
+        .unwrap();
+    let t_c = write_tree(&write_store, &[("shared.txt", "l1\nl2\nl3\nl4\nl5-C\n")]).await;
+    let c_c = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_a.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_c),
+        )
+        .set_description("branch C")
+        .write()
+        .await
+        .unwrap();
+
+    // Merge commit M replaces shared.txt with a > MAX_REVSET_DIFF_SIDE_BYTES file sharing the
+    // exact auto-merged prefix so streaming equality must detect the length mismatch.
+    let mut oversized = String::from("l1-B\nl2\nl3\nl4\nl5-C\n");
+    oversized.push_str(&"z".repeat(revset::MAX_REVSET_DIFF_SIDE_BYTES + 64 * 1024));
+    let t_m_big = write_tree(&write_store, &[("shared.txt", &oversized)]).await;
+    let c_m_big = tx
+        .repo_mut()
+        .new_commit(
+            vec![c_b.id().clone(), c_c.id().clone()],
+            MergedTree::resolved(write_store.clone(), t_m_big),
+        )
+        .set_description("merge replaced with oversized file")
+        .write()
+        .await
+        .unwrap();
+
+    // Oversized file commit + mode-only (`chmod +x`) child commit.
+    let big_path = RepoPathBuf::from_internal_string("big_exec.txt").unwrap();
+    let big_bytes = "q".repeat(revset::MAX_REVSET_DIFF_SIDE_BYTES + 64 * 1024);
+    let big_fid = write_store
+        .write_file(&big_path, &mut big_bytes.as_bytes())
+        .await
+        .unwrap();
+    let mut b_nonexec = MergedTreeBuilder::new(write_store.empty_merged_tree());
+    b_nonexec.set_or_remove(
+        big_path.clone(),
+        Some(TreeValue::File {
+            id: big_fid.clone(),
+            executable: false,
+            copy_id: jj_lib::backend::CopyId::placeholder(),
+        }),
+    );
+    let t_nonexec = b_nonexec.write_tree().await.unwrap();
+    let c_big_base = tx
+        .repo_mut()
+        .new_commit(vec![root_id], t_nonexec)
+        .set_description("big non-exec")
+        .write()
+        .await
+        .unwrap();
+
+    let mut b_exec = MergedTreeBuilder::new(write_store.empty_merged_tree());
+    b_exec.set_or_remove(
+        big_path,
+        Some(TreeValue::File {
+            id: big_fid,
+            executable: true,
+            copy_id: jj_lib::backend::CopyId::placeholder(),
+        }),
+    );
+    let t_exec = b_exec.write_tree().await.unwrap();
+    let c_chmod = tx
+        .repo_mut()
+        .new_commit(vec![c_big_base.id().clone()], t_exec)
+        .set_description("chmod +x on oversized file")
+        .write()
+        .await
+        .unwrap();
+
+    let default_repo = tx
+        .commit("setup streaming eq and chmod tests")
+        .await
+        .unwrap();
+
+    let ro_backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "seq-repo".to_string(),
+        "seq-proj".to_string(),
+    ));
+    ro_backend.forbid_writes.store(true, Ordering::SeqCst);
+    let file_reads = Arc::clone(&ro_backend.file_read_calls);
+    let bytes_read = Arc::clone(&ro_backend.file_bytes_read);
+    let ro_store = JjStore::new(
+        Box::new(ro_backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let server_loader = RepoLoader::new(
+        settings,
+        ro_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "seq-repo".to_string(),
+            "seq-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "seq-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "seq-repo".to_string(),
+            "seq-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let server_repo = server_loader
+        .load_at(default_repo.operation())
+        .await
+        .unwrap();
+
+    // 1. Streaming equality: `files("shared.txt")` matches `c_m_big` and `empty()` excludes it,
+    //    matching DefaultIndexStore and reading far fewer bytes than MAX_REVSET_DIFF_SIDE_BYTES.
+    bytes_read.store(0, Ordering::SeqCst);
+    for q in ["files(\"shared.txt\")", "empty()"] {
+        let def_ids =
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+                .await
+                .unwrap();
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            srv_ids.iter().cloned().collect::<HashSet<_>>(),
+            def_ids.iter().cloned().collect::<HashSet<_>>(),
+            "streaming equality parity mismatch on `{q}`"
+        );
+    }
+    let files_ids = collect_revset_ids(
+        eval_revset_str(&server_repo, "files(\"shared.txt\")")
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(files_ids.contains(c_m_big.id()));
+    let empty_ids = collect_revset_ids(eval_revset_str(&server_repo, "empty()").unwrap().as_ref())
+        .await
+        .unwrap();
+    assert!(!empty_ids.contains(c_m_big.id()));
+    let total_streamed = bytes_read.load(Ordering::SeqCst);
+    assert!(
+        total_streamed > 0 && total_streamed < 8192,
+        "streaming equality should stop at expected.len() + 1, read {total_streamed} bytes"
+    );
+
+    // 2. Mode-only (`chmod +x`) on oversized file: `diff_lines` reads 0 blobs and returns empty,
+    //    while `files("big_exec.txt")` matches `c_chmod` with 0 blob reads.
+    let idx =
+        ServerIndex::with_project_id(composite, "seq-repo".to_string(), "seq-proj".to_string());
+    file_reads.store(0, Ordering::SeqCst);
+    let chmod_diff_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_chmod.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("q")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+    let chmod_diff_ids = collect_revset_ids(
+        idx.evaluate_revset(&chmod_diff_expr, &ro_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(chmod_diff_ids.is_empty());
+    assert_eq!(
+        file_reads.load(Ordering::SeqCst),
+        0,
+        "mode-only FileId-identical diff must skip reading both blobs"
+    );
+
+    let chmod_files_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![c_chmod.id().clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::File(
+            FilesetExpression::all(),
+        )),
+    };
+    let chmod_files_ids = collect_revset_ids(
+        idx.evaluate_revset(&chmod_files_expr, &ro_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chmod_files_ids, vec![c_chmod.id().clone()]);
+    assert_eq!(file_reads.load(Ordering::SeqCst), 0);
+}
+
+/// Regression test verifying filtered `HeadsRange` non-monotonic fallback:
+/// 1. Reuses cached predicate decisions from `heads_range_monotonic` on a mid-walk inverted graph
+///    so commits are not re-evaluated or double-charged against `RevsetDiffBudget`.
+/// 2. Skips evaluating ancestors shadowed by a matched head on a legacy `generation == 0` chain
+///    even when the shadowed ancestor contains an oversized `> MAX_REVSET_DIFF_SIDE_BYTES` file.
+#[tokio::test]
+async fn test_heads_range_fallback_caches_predicates_and_skips_shadowed_ancestors() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("hr-fb-repo", Some("hr-fb-proj"), None)
+        .await
+        .unwrap();
+
+    let settings = test_user_settings();
+    let backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "hr-fb-repo".to_string(),
+        "hr-fb-proj".to_string(),
+    ));
+    let file_reads = Arc::clone(&backend.file_read_calls);
+    let jj_store = JjStore::new(
+        Box::new(backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+
+    let put_commit_with_tree = |cid_b: &[u8],
+                                ch_n: u32,
+                                parents: Vec<Vec<u8>>,
+                                tree_id: &jj_lib::backend::TreeId,
+                                generation: u64| {
+        let meta = Arc::clone(&meta);
+        let mut proto = synthetic_proto_commit(cid_b, &make_change_id_u32(ch_n), parents);
+        proto.root_tree_id = vec![tree_id.as_bytes().to_vec()];
+        let cid_vec = cid_b.to_vec();
+        async move {
+            meta.put_commit("hr-fb-proj", &cid_vec, &proto, generation)
+                .await
+                .unwrap();
+        }
+    };
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_id = CommitId::from_bytes(&root_b);
+
+    // Case 1: Mid-walk inverted chain `root(0) <- I1(10) <- I2(5) <- I3(12)`.
+    // - I1 has an oversized blob (> side_cap) that must NEVER be evaluated because I2 shadows it.
+    // - I2 adds a 200-byte file containing "match-on-i2".
+    // - I3 adds a 900-byte file that does NOT contain "match-on-i2".
+    // Under total_cap=1500 and max_file_reads=2, re-evaluating I3/I2 on fallback would fail.
+    let big_body = "B".repeat(revset::MAX_REVSET_DIFF_SIDE_BYTES + 64 * 1024);
+    let t_i1 = write_tree(&jj_store, &[("old.txt", &big_body)]).await;
+    let i2_body = format!("match-on-i2\n{}", "m".repeat(188));
+    let t_i2 = write_tree(&jj_store, &[("old.txt", &big_body), ("i2.txt", &i2_body)]).await;
+    let i3_body = "x".repeat(900);
+    let t_i3 = write_tree(
+        &jj_store,
+        &[
+            ("old.txt", &big_body),
+            ("i2.txt", &i2_body),
+            ("i3.txt", &i3_body),
+        ],
+    )
+    .await;
+
+    let i1_b = make_commit_id_u32(1);
+    let i2_b = make_commit_id_u32(2);
+    let i3_b = make_commit_id_u32(3);
+    put_commit_with_tree(&i1_b, 1, vec![root_b.clone()], &t_i1, 10).await;
+    put_commit_with_tree(&i2_b, 2, vec![i1_b.clone()], &t_i2, 5).await;
+    put_commit_with_tree(&i3_b, 3, vec![i2_b.clone()], &t_i3, 12).await;
+
+    let i2_id = CommitId::from_bytes(&i2_b);
+    let i3_id = CommitId::from_bytes(&i3_b);
+
+    let idx = ServerIndex::with_project_id(
+        composite,
+        "hr-fb-repo".to_string(),
+        "hr-fb-proj".to_string(),
+    );
+
+    file_reads.store(0, Ordering::SeqCst);
+    let inv_hr_expr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![root_id.clone()])),
+        heads: Box::new(ResolvedExpression::Commits(vec![i3_id])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(ResolvedPredicateExpression::Filter(
+            RevsetFilterPredicate::DiffLines {
+                text: StringExpression::pattern(StringPattern::substring("match-on-i2")),
+                files: FilesetExpression::all(),
+                side: DiffMatchSide::Either,
+            },
+        )),
+    };
+    let inv_rs = revset::evaluate_with_diff_limits(
+        idx.clone(),
+        jj_store.clone(),
+        inv_hr_expr,
+        revset::RevsetDiffLimits {
+            side_cap: 1024,
+            total_cap: 1500,
+            max_file_reads: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inv_heads = collect_revset_ids(inv_rs.as_ref()).await.unwrap();
+    assert_eq!(inv_heads, vec![i2_id]);
+    assert_eq!(
+        file_reads.load(Ordering::SeqCst),
+        2,
+        "I3 and I2 must each be evaluated once (cached across fallback), and I1 skipped"
+    );
+
+    // Case 2: Legacy generation == 0 chain `root(0) <- OLD(0, oversized) <- HEAD(0, matches)`.
+    let t_old = write_tree(&jj_store, &[("huge.txt", &big_body)]).await;
+    let t_head = write_tree(
+        &jj_store,
+        &[("huge.txt", &big_body), ("head.txt", "hit-line\n")],
+    )
+    .await;
+    let old_b = make_commit_id_u32(11);
+    let head_b = make_commit_id_u32(12);
+    put_commit_with_tree(&old_b, 11, vec![root_b.clone()], &t_old, 0).await;
+    put_commit_with_tree(&head_b, 12, vec![old_b], &t_head, 0).await;
+    let head_id = CommitId::from_bytes(&head_b);
+
+    file_reads.store(0, Ordering::SeqCst);
+    let legacy_hr_expr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![root_id.clone()])),
+        heads: Box::new(ResolvedExpression::Commits(vec![head_id.clone()])),
+        parents_range: PARENTS_RANGE_FULL,
+        filter: Some(ResolvedPredicateExpression::Filter(
+            RevsetFilterPredicate::DiffLines {
+                text: StringExpression::pattern(StringPattern::substring("hit-line")),
+                files: FilesetExpression::all(),
+                side: DiffMatchSide::Either,
+            },
+        )),
+    };
+    let legacy_heads = collect_revset_ids(
+        idx.evaluate_revset(&legacy_hr_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy_heads, vec![head_id]);
+    assert_eq!(
+        file_reads.load(Ordering::SeqCst),
+        1,
+        "legacy HeadsRange fallback must skip evaluating shadowed ancestor OLD"
+    );
+
+    // Case 3: Legacy generation == 0 graph with restricted `parents_range: 0..1` where matched
+    // head M shadows oversized ancestors Y1 (directly via secondary parent P1 outside 0..1) and
+    // Y2 (transitively via first parent P0 -> secondary parent P2 outside 0..1).
+    let t_empty = jj_store.empty_tree_id().clone();
+    let t_y1 = write_tree(&jj_store, &[("y1_huge.txt", &big_body)]).await;
+    let t_y2 = write_tree(&jj_store, &[("y2_huge.txt", &big_body)]).await;
+    let t_m = write_tree(&jj_store, &[("m_hit.txt", "hit-line\n")]).await;
+
+    let y1_b = make_commit_id_u32(21);
+    let p1_b = make_commit_id_u32(22);
+    let y2_b = make_commit_id_u32(23);
+    let p2_b = make_commit_id_u32(24);
+    let q0_b = make_commit_id_u32(25);
+    let p0_b = make_commit_id_u32(26);
+    let m_b = make_commit_id_u32(27);
+
+    put_commit_with_tree(&y1_b, 21, vec![root_b.clone()], &t_y1, 0).await;
+    put_commit_with_tree(&p1_b, 22, vec![y1_b.clone()], &t_empty, 0).await;
+    put_commit_with_tree(&y2_b, 23, vec![root_b.clone()], &t_y2, 0).await;
+    put_commit_with_tree(&p2_b, 24, vec![y2_b.clone()], &t_empty, 0).await;
+    put_commit_with_tree(&q0_b, 25, vec![root_b], &t_empty, 0).await;
+    put_commit_with_tree(&p0_b, 26, vec![q0_b, p2_b], &t_empty, 0).await;
+    put_commit_with_tree(&m_b, 27, vec![p0_b, p1_b], &t_m, 0).await;
+
+    let y1_id = CommitId::from_bytes(&y1_b);
+    let y2_id = CommitId::from_bytes(&y2_b);
+    let m_id = CommitId::from_bytes(&m_b);
+
+    file_reads.store(0, Ordering::SeqCst);
+    let restricted_hr_expr = ResolvedExpression::HeadsRange {
+        roots: Box::new(ResolvedExpression::Commits(vec![root_id])),
+        heads: Box::new(ResolvedExpression::Commits(vec![
+            m_id.clone(),
+            y1_id,
+            y2_id,
+        ])),
+        parents_range: 0..1,
+        filter: Some(ResolvedPredicateExpression::Filter(
+            RevsetFilterPredicate::DiffLines {
+                text: StringExpression::pattern(StringPattern::substring("hit-line")),
+                files: FilesetExpression::all(),
+                side: DiffMatchSide::Either,
+            },
+        )),
+    };
+    let restricted_heads = collect_revset_ids(
+        idx.evaluate_revset(&restricted_hr_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restricted_heads, vec![m_id]);
+    assert_eq!(
+        file_reads.load(Ordering::SeqCst),
+        1,
+        "restricted parents_range HeadsRange fallback must skip oversized ancestors Y1/Y2 shadowed via out-of-range parents"
+    );
+}
+
+/// Differential parity test against `DefaultIndexStore` for a 5-term subtree conflict containing
+/// canceled file terms (`adds = [Tree(T1), File(F1), Tree(T2)], removes = [File(F1), None]`),
+/// covering both absent-vs-conflict and resolved-tree-vs-conflict diffs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revset_diff_five_term_tree_conflict_with_canceled_file_terms_parity() {
+    use jj_lib::conflict_labels::ConflictLabels;
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let composite = Arc::new(CompositeStore::new(meta, blobs));
+    composite
+        .register_repo_in_project("five-term-repo", Some("five-term-proj"), None)
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_user_settings();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+
+    let write_store = JjStore::new(
+        Box::new(ServerBackend::with_project(
+            Arc::clone(&composite),
+            "five-term-repo".to_string(),
+            "five-term-proj".to_string(),
+        )),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let default_loader = RepoLoader::new(
+        settings.clone(),
+        write_store.clone(),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "five-term-repo".to_string(),
+            "five-term-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "five-term-repo".to_string(),
+        )),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let base_repo = default_loader
+        .load_at_head(None)
+        .await
+        .expect("load empty repo");
+    let mut tx = base_repo.start_transaction();
+    let root_id = base_repo.store().root_commit_id().clone();
+
+    // Build root trees for the 5-term merge at `dir`:
+    // adds = [Tree(T1), File(F1), Tree(T2)], removes = [File(F1), None].
+    let root_t1 = write_tree(&write_store, &[("dir/a.txt", "alpha-from-t1\n")]).await;
+    let root_f1 = write_tree(&write_store, &[("dir", "canceled-file-f1\n")]).await;
+    let root_t2 = write_tree(&write_store, &[("dir/b.txt", "beta-from-t2\n")]).await;
+    let root_t3 = write_tree(&write_store, &[("dir/c.txt", "gamma-from-t3\n")]).await;
+    let root_empty = write_store.empty_tree_id().clone();
+
+    let five_term_root = MergedTree::new(
+        write_store.clone(),
+        Merge::from_vec(vec![root_t1, root_f1.clone(), root_f1, root_empty, root_t2]),
+        ConflictLabels::unlabeled(),
+    );
+
+    // Case A: absent -> 5-term conflict.
+    let _c_from_empty = tx
+        .repo_mut()
+        .new_commit(vec![root_id.clone()], five_term_root.clone())
+        .set_description("five-term conflict from root")
+        .write()
+        .await
+        .unwrap();
+
+    // Case B: resolved Tree(T3) -> 5-term conflict (directly exercises `load_trees_bounded`).
+    let c_tree_parent = tx
+        .repo_mut()
+        .new_commit(
+            vec![root_id],
+            MergedTree::resolved(write_store.clone(), root_t3),
+        )
+        .set_description("resolved dir tree parent")
+        .write()
+        .await
+        .unwrap();
+    let _c_from_tree = tx
+        .repo_mut()
+        .new_commit(vec![c_tree_parent.id().clone()], five_term_root)
+        .set_description("five-term conflict over resolved tree")
+        .write()
+        .await
+        .unwrap();
+
+    let default_repo = tx.commit("setup five-term conflict parity").await.unwrap();
+
+    let ro_backend = GuardedTestBackend::new(ServerBackend::with_project(
+        Arc::clone(&composite),
+        "five-term-repo".to_string(),
+        "five-term-proj".to_string(),
+    ));
+    ro_backend.forbid_writes.store(true, Ordering::SeqCst);
+    let ro_store = JjStore::new(
+        Box::new(ro_backend),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let server_loader = RepoLoader::new(
+        settings,
+        ro_store,
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "five-term-repo".to_string(),
+            "five-term-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "five-term-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite,
+            "five-term-repo".to_string(),
+            "five-term-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let server_repo = server_loader
+        .load_at(default_repo.operation())
+        .await
+        .unwrap();
+
+    for q in [
+        "empty()",
+        "files(\"dir\")",
+        "files(\"dir/a.txt\")",
+        "files(\"dir/b.txt\")",
+        "files(\"dir/c.txt\")",
+        "diff_lines(\"alpha-from-t1\")",
+        "diff_lines(\"beta-from-t2\")",
+        "diff_lines(\"gamma-from-t3\")",
+        "diff_lines(\"canceled-file-f1\")",
+    ] {
+        let def_ids =
+            collect_default_revset_ids(eval_revset_str(&default_repo, q).unwrap().as_ref())
+                .await
+                .unwrap();
+        let srv_ids = collect_revset_ids(eval_revset_str(&server_repo, q).unwrap().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            srv_ids.iter().cloned().collect::<HashSet<_>>(),
+            def_ids.iter().cloned().collect::<HashSet<_>>(),
+            "five-term conflict parity mismatch on `{q}`:\nserver={srv_ids:?}\ndefault={def_ids:?}"
+        );
+        assert_valid_reverse_topo(server_repo.index(), &srv_ids, q).await;
+    }
+}
+
+/// Anti-cheat 1-permit `PooledMetadataStore::new(1, 2ms)` regression test proving that lazy
+/// `ServerRevset` predicate evaluation (`diff_lines(...)` on inline blobs, external blobs, and
+/// symlinks, plus `files(...)` / `empty()` on cleanly-mergeable 3-way file conflicts) driven
+/// through `ServerRevset::stream().commits(&jj_store)` (`Buffered(8)`) with interleaved tree
+/// diffs AND early `.take(3)` cancellation never deadlocks a 1-connection DB pool or drops
+/// in-flight blob, symlink, commit, or tree DB queries.
+#[tokio::test]
+async fn test_server_revset_filter_diff_and_conflict_reads_avoid_pool_deadlock() {
+    use jj_lib::backend::{Commit as JjBackendCommit, CopyId};
+    use jj_lib::fileset::FilePattern;
+    use jj_lib::matchers::EverythingMatcher;
+    use jj_lib::repo_path::RepoPath;
+    use jj_lib::revset::RevsetStreamExt as _;
+
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+
+    const CHAIN_LEN: usize = 10;
+    const MERGE_ROUNDS: usize = 10;
+
+    let meta = Arc::new(PooledMetadataStore::new(
+        1,
+        std::time::Duration::from_millis(2),
+    ));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 64,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("filter-pool-repo", Some("filter-pool-proj"), None)
+        .await
+        .unwrap();
+
+    let seed_store = make_jj_store(&store, "filter-pool-repo", "filter-pool-proj");
+    let empty_tree = MergedTree::resolved(seed_store.clone(), seed_store.empty_tree_id().clone());
+
+    // (a) Seed a 10-commit linear chain where each commit modifies:
+    //   - an inline file (<= 64 bytes) under `inline/d_XX/small.txt`
+    //   - an external blob (> 64 bytes) under `ext/d_XX/large.txt`
+    //   - a symlink under `sym/d_XX/link`
+    let mut parent_id = seed_store.root_commit_id().clone();
+    let mut diff_chain = Vec::with_capacity(CHAIN_LEN);
+    let mut sample_inline_fid = None;
+    let mut sample_external_fid = None;
+    for i in 0..CHAIN_LEN {
+        let mut builder = MergedTreeBuilder::new(empty_tree.clone());
+
+        let inline_path_str = format!("inline/d_{i:02}/small.txt");
+        let inline_path = RepoPath::from_internal_string(&inline_path_str).unwrap();
+        let inline_body = format!("inline-hit-{i:02}\n");
+        assert!(inline_body.len() <= 64);
+        let inline_fid = seed_store
+            .write_file(inline_path, &mut inline_body.as_bytes())
+            .await
+            .unwrap();
+        sample_inline_fid.get_or_insert_with(|| inline_fid.clone());
+        builder.set_or_remove(
+            inline_path.to_owned(),
+            Some(TreeValue::File {
+                id: inline_fid,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+
+        let ext_path_str = format!("ext/d_{i:02}/large.txt");
+        let ext_path = RepoPath::from_internal_string(&ext_path_str).unwrap();
+        let ext_body = format!("ext-hit-{i:02}\n{}\n", "e".repeat(96));
+        assert!(ext_body.len() > 64);
+        let ext_fid = seed_store
+            .write_file(ext_path, &mut ext_body.as_bytes())
+            .await
+            .unwrap();
+        sample_external_fid.get_or_insert_with(|| ext_fid.clone());
+        builder.set_or_remove(
+            ext_path.to_owned(),
+            Some(TreeValue::File {
+                id: ext_fid,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+
+        let sym_path_str = format!("sym/d_{i:02}/link");
+        let sym_path = RepoPath::from_internal_string(&sym_path_str).unwrap();
+        let sym_target = format!("targets/sym-hit-{i:02}");
+        let sym_id = seed_store
+            .write_symlink(sym_path, &sym_target)
+            .await
+            .unwrap();
+        builder.set_or_remove(sym_path.to_owned(), Some(TreeValue::Symlink(sym_id)));
+
+        let tree = builder.write_tree().await.unwrap();
+        let written = seed_store
+            .write_commit(
+                JjBackendCommit {
+                    parents: vec![parent_id.clone()],
+                    predecessors: Vec::new(),
+                    root_tree: tree.tree_ids().clone(),
+                    conflict_labels: Merge::resolved(String::new()),
+                    change_id: ChangeId::from_bytes(&make_change_id_u32((i + 1) as u32)),
+                    description: format!("filter pool diff commit {i:02}\n"),
+                    author: make_sig("Test", "test@example.com", 1_700_000_000_000 + i as i64),
+                    committer: make_sig("Test", "test@example.com", 1_700_000_000_000 + i as i64),
+                    secure_sig: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        parent_id = written.id().clone();
+        diff_chain.push(parent_id.clone());
+    }
+    let diff_tip = parent_id;
+
+    // Anti-cheat sanity check: inline fixture is truly stored inline, external fixture out-of-line.
+    let inline_rec = meta
+        .get_blob_record("filter-pool-proj", sample_inline_fid.unwrap().as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        inline_rec.inline_content.is_some(),
+        "inline fixture must be stored inline"
+    );
+    let ext_rec = meta
+        .get_blob_record("filter-pool-proj", sample_external_fid.unwrap().as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ext_rec.inline_content.is_none(),
+        "external fixture must be stored out-of-line"
+    );
+
+    let mut expected_diff_rev = diff_chain.clone();
+    expected_diff_rev.reverse();
+
+    let assert_clean_pool = |meta: &PooledMetadataStore, label: &str| {
+        assert_eq!(
+            meta.dropped_in_flight_blob_reads(),
+            0,
+            "{label}: dropped in-flight blob reads"
+        );
+        assert_eq!(
+            meta.dropped_in_flight_symlink_reads(),
+            0,
+            "{label}: dropped in-flight symlink reads"
+        );
+        assert_eq!(
+            meta.dropped_in_flight_commit_reads(),
+            0,
+            "{label}: dropped in-flight commit reads"
+        );
+        assert_eq!(
+            meta.dropped_in_flight_tree_reads(),
+            0,
+            "{label}: dropped in-flight tree reads"
+        );
+        assert_eq!(
+            meta.completed_blob_reads(),
+            meta.started_blob_reads(),
+            "{label}: completed vs started blob reads"
+        );
+        assert_eq!(
+            meta.completed_symlink_reads(),
+            meta.started_symlink_reads(),
+            "{label}: completed vs started symlink reads"
+        );
+        assert_eq!(
+            meta.completed_commit_reads(),
+            meta.started_commit_reads(),
+            "{label}: completed vs started commit reads"
+        );
+        assert_eq!(
+            meta.completed_tree_reads(),
+            meta.started_tree_reads(),
+            "{label}: completed vs started tree reads"
+        );
+        assert_eq!(
+            meta.pool_available_permits(),
+            1,
+            "{label}: pool permit leaked"
+        );
+    };
+
+    let diff_cases = [
+        (
+            "diff_lines inline blob",
+            "inline-hit-",
+            "inline",
+            true,
+            false,
+        ),
+        ("diff_lines external blob", "ext-hit-", "ext", true, false),
+        ("diff_lines symlink", "sym-hit-", "sym", false, true),
+    ];
+
+    for (label, needle, dir_prefix, expect_blobs, expect_symlinks) in diff_cases {
+        let expr = ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![diff_tip.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            }),
+            predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+                text: StringExpression::pattern(StringPattern::substring(needle)),
+                files: FilesetExpression::pattern(FilePattern::PrefixPath(
+                    RepoPathBuf::from_internal_string(dir_prefix).unwrap(),
+                )),
+                side: DiffMatchSide::Either,
+            }),
+        };
+
+        // Full stream + interleaved diffs, and early `.take(3)` + interleaved diffs.
+        for take_cap in [None, Some(3usize)] {
+            let jj_store = make_jj_store(&store, "filter-pool-repo", "filter-pool-proj");
+            let idx = ServerIndex::with_project_id(
+                store.clone(),
+                "filter-pool-repo".to_string(),
+                "filter-pool-proj".to_string(),
+            );
+            let rs = idx.evaluate_revset(&expr, &jj_store).unwrap();
+
+            meta.reset_counters();
+            let mut yielded = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let base_stream = rs.stream().commits(&jj_store);
+                if let Some(cap) = take_cap {
+                    let mut stream = base_stream.take(cap);
+                    while let Some(commit_res) = stream.next().await {
+                        let commit = commit_res.unwrap();
+                        let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                        let tree = commit.tree();
+                        let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                        while let Some(entry) = diffs.next().await {
+                            let _ = entry.values.unwrap();
+                        }
+                        yielded.push(commit.id().clone());
+                    }
+                } else {
+                    let mut stream = base_stream;
+                    while let Some(commit_res) = stream.next().await {
+                        let commit = commit_res.unwrap();
+                        let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                        let tree = commit.tree();
+                        let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                        while let Some(entry) = diffs.next().await {
+                            let _ = entry.values.unwrap();
+                        }
+                        yielded.push(commit.id().clone());
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label} (take={take_cap:?}) deadlocked 1-permit metadata pool")
+            });
+
+            match take_cap {
+                Some(cap) => assert_eq!(yielded, expected_diff_rev[..cap], "{label} take({cap})"),
+                None => assert_eq!(yielded, expected_diff_rev, "{label} full"),
+            }
+            if expect_blobs {
+                assert!(
+                    meta.started_blob_reads() >= yielded.len(),
+                    "{label} (take={take_cap:?}): expected blob reads >= {}, got {}",
+                    yielded.len(),
+                    meta.started_blob_reads()
+                );
+            }
+            if expect_symlinks {
+                assert!(
+                    meta.started_symlink_reads() >= yielded.len(),
+                    "{label} (take={take_cap:?}): expected symlink reads >= {}, got {}",
+                    yielded.len(),
+                    meta.started_symlink_reads()
+                );
+            }
+            assert!(meta.started_tree_reads() > 0);
+            meta.wait_for_reads_settled().await;
+            assert_clean_pool(&meta, &format!("{label} take={take_cap:?}"));
+        }
+    }
+
+    // (b) Seed a 10-round chain of cleanly-mergeable 3-way file conflicts (both inline and
+    // external blobs). Even rounds have clean empty merges (`empty()` matches); odd rounds add
+    // an extra edit on top of the clean merge (`files("conflict")` matches the merge itself).
+    let mut prev_merge = seed_store.root_commit_id().clone();
+    let mut expected_empty_merges = Vec::new();
+    let mut expected_modified_merges = Vec::new();
+    let mut next_change_n = 100u32;
+    let write_single_file_tree = |seed_store: Arc<JjStore>,
+                                  ext_path: String,
+                                  ext_body: String,
+                                  inline_path: String,
+                                  inline_body: String| async move {
+        let empty = MergedTree::resolved(seed_store.clone(), seed_store.empty_tree_id().clone());
+        let mut builder = MergedTreeBuilder::new(empty);
+        let ep = RepoPath::from_internal_string(&ext_path).unwrap();
+        let efid = seed_store
+            .write_file(ep, &mut ext_body.as_bytes())
+            .await
+            .unwrap();
+        builder.set_or_remove(
+            ep.to_owned(),
+            Some(TreeValue::File {
+                id: efid,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        let ip = RepoPath::from_internal_string(&inline_path).unwrap();
+        let ifid = seed_store
+            .write_file(ip, &mut inline_body.as_bytes())
+            .await
+            .unwrap();
+        builder.set_or_remove(
+            ip.to_owned(),
+            Some(TreeValue::File {
+                id: ifid,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        builder.write_tree().await.unwrap()
+    };
+
+    for i in 0..MERGE_ROUNDS {
+        let ext_path = format!("conflict/d_{i:02}/shared.txt");
+        let inline_path = format!("conflict/d_{i:02}/tiny.txt");
+        let pad = "p".repeat(64);
+        let base_ext = format!("top-{i:02}\n{pad}\nmid-a\nmid-b\nbot-{i:02}\n");
+        let a_ext = format!("top-{i:02}-A\n{pad}\nmid-a\nmid-b\nbot-{i:02}\n");
+        let b_ext = format!("top-{i:02}\n{pad}\nmid-a\nmid-b\nbot-{i:02}-B\n");
+        let merged_ext = if i % 2 == 0 {
+            format!("top-{i:02}-A\n{pad}\nmid-a\nmid-b\nbot-{i:02}-B\n")
+        } else {
+            format!("top-{i:02}-A\n{pad}\nmid-a-edited\nmid-b\nbot-{i:02}-B\n")
+        };
+
+        let base_inline = format!("a{i}\nb\nc\nd\ne{i}\n");
+        let a_inline = format!("a{i}A\nb\nc\nd\ne{i}\n");
+        let b_inline = format!("a{i}\nb\nc\nd\ne{i}B\n");
+        let merged_inline = format!("a{i}A\nb\nc\nd\ne{i}B\n");
+
+        let t_base = write_single_file_tree(
+            seed_store.clone(),
+            ext_path.clone(),
+            base_ext,
+            inline_path.clone(),
+            base_inline,
+        )
+        .await;
+        let t_a = write_single_file_tree(
+            seed_store.clone(),
+            ext_path.clone(),
+            a_ext,
+            inline_path.clone(),
+            a_inline,
+        )
+        .await;
+        let t_b = write_single_file_tree(
+            seed_store.clone(),
+            ext_path.clone(),
+            b_ext,
+            inline_path.clone(),
+            b_inline,
+        )
+        .await;
+        let t_m = write_single_file_tree(
+            seed_store.clone(),
+            ext_path,
+            merged_ext,
+            inline_path,
+            merged_inline,
+        )
+        .await;
+
+        let make_commit = |parents: Vec<CommitId>, tree: MergedTree, desc: String, n: u32| {
+            let seed = seed_store.clone();
+            async move {
+                seed.write_commit(
+                    JjBackendCommit {
+                        parents,
+                        predecessors: Vec::new(),
+                        root_tree: tree.tree_ids().clone(),
+                        conflict_labels: Merge::resolved(String::new()),
+                        change_id: ChangeId::from_bytes(&make_change_id_u32(n)),
+                        description: desc,
+                        author: make_sig("Test", "test@example.com", 1_700_000_000_000 + n as i64),
+                        committer: make_sig(
+                            "Test",
+                            "test@example.com",
+                            1_700_000_000_000 + n as i64,
+                        ),
+                        secure_sig: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+                .id()
+                .clone()
+            }
+        };
+
+        let c_base = make_commit(
+            vec![prev_merge],
+            t_base,
+            format!("base {i}\n"),
+            next_change_n,
+        )
+        .await;
+        next_change_n += 1;
+        let c_a = make_commit(
+            vec![c_base.clone()],
+            t_a,
+            format!("side-a {i}\n"),
+            next_change_n,
+        )
+        .await;
+        next_change_n += 1;
+        let c_b = make_commit(vec![c_base], t_b, format!("side-b {i}\n"), next_change_n).await;
+        next_change_n += 1;
+        let c_m = make_commit(vec![c_a, c_b], t_m, format!("merge {i}\n"), next_change_n).await;
+        next_change_n += 1;
+
+        if i % 2 == 0 {
+            expected_empty_merges.push(c_m.clone());
+        } else {
+            expected_modified_merges.push(c_m.clone());
+        }
+        prev_merge = c_m;
+    }
+    let merge_tip = prev_merge;
+
+    let conflict_cases = [
+        (
+            "empty() on clean 3-way file conflicts",
+            ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![merge_tip.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                predicate: ResolvedPredicateExpression::NotIn(Box::new(
+                    ResolvedPredicateExpression::Filter(RevsetFilterPredicate::File(
+                        FilesetExpression::all(),
+                    )),
+                )),
+            },
+            true,
+        ),
+        (
+            "files(conflict) on clean 3-way file conflicts",
+            ResolvedExpression::FilterWithin {
+                candidates: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![merge_tip])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::File(
+                    FilesetExpression::pattern(FilePattern::PrefixPath(
+                        RepoPathBuf::from_internal_string("conflict").unwrap(),
+                    )),
+                )),
+            },
+            false,
+        ),
+    ];
+
+    for (label, expr, is_empty_query) in conflict_cases {
+        for take_cap in [None, Some(3usize)] {
+            let jj_store = make_jj_store(&store, "filter-pool-repo", "filter-pool-proj");
+            let idx = ServerIndex::with_project_id(
+                store.clone(),
+                "filter-pool-repo".to_string(),
+                "filter-pool-proj".to_string(),
+            );
+            let rs = idx.evaluate_revset(&expr, &jj_store).unwrap();
+
+            meta.reset_counters();
+            let mut yielded = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let base_stream = rs.stream().commits(&jj_store);
+                if let Some(cap) = take_cap {
+                    let mut stream = base_stream.take(cap);
+                    while let Some(commit_res) = stream.next().await {
+                        let commit = commit_res.unwrap();
+                        let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                        let tree = commit.tree();
+                        let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                        while let Some(entry) = diffs.next().await {
+                            let _ = entry.values.unwrap();
+                        }
+                        yielded.push(commit.id().clone());
+                    }
+                } else {
+                    let mut stream = base_stream;
+                    while let Some(commit_res) = stream.next().await {
+                        let commit = commit_res.unwrap();
+                        let parent_tree = commit.parent_tree(&idx).await.unwrap();
+                        let tree = commit.tree();
+                        let mut diffs = parent_tree.diff_for_file_system(&tree, &EverythingMatcher);
+                        while let Some(entry) = diffs.next().await {
+                            let _ = entry.values.unwrap();
+                        }
+                        yielded.push(commit.id().clone());
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label} (take={take_cap:?}) deadlocked 1-permit metadata pool")
+            });
+
+            if let Some(cap) = take_cap {
+                assert_eq!(yielded.len(), cap, "{label} take({cap})");
+            } else if is_empty_query {
+                let mut expected_empty = expected_empty_merges.clone();
+                expected_empty.reverse();
+                expected_empty.push(root_commit_id());
+                assert_eq!(yielded, expected_empty, "{label} full");
+            } else {
+                for m in &expected_modified_merges {
+                    assert!(
+                        yielded.contains(m),
+                        "{label}: modified merge commit must match files(conflict)"
+                    );
+                }
+                for m in &expected_empty_merges {
+                    assert!(
+                        !yielded.contains(m),
+                        "{label}: clean empty merge commit must not match files(conflict)"
+                    );
+                }
+            }
+            assert!(
+                meta.started_blob_reads() >= 4,
+                "{label} (take={take_cap:?}): expected 3-way merge blob reads, got {}",
+                meta.started_blob_reads()
+            );
+            assert!(meta.started_tree_reads() > 0);
+            meta.wait_for_reads_settled().await;
+            assert_clean_pool(&meta, &format!("{label} take={take_cap:?}"));
+        }
+    }
+}
+
+/// Verifies `await_with_rpc_deadline` runs safely on a non-Tokio executor (`futures::executor`)
+/// when an active RPC deadline is scoped: active deadlines succeed without panicking in
+/// `tokio::time::timeout`, already-expired deadlines fail closed before storage reads, and
+/// deadlines expiring during inline polling fail closed via the post-poll deadline check.
+#[test]
+fn test_revset_await_with_rpc_deadline_non_tokio_executor_safety() {
+    use jj_lib::backend::Commit as JjBackendCommit;
+    use jj_lib::repo_path::RepoPath;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    futures::executor::block_on(async {
+        store
+            .register_repo_in_project("nontokio-dl-repo", Some("nontokio-dl-proj"), None)
+            .await
+            .unwrap();
+    });
+
+    let seed_store = make_jj_store(&store, "nontokio-dl-repo", "nontokio-dl-proj");
+    let sym_commit_id = futures::executor::block_on(async {
+        let empty = MergedTree::resolved(seed_store.clone(), seed_store.empty_tree_id().clone());
+        let mut builder = MergedTreeBuilder::new(empty);
+        let sym_path = RepoPath::from_internal_string("dir/link").unwrap();
+        let sym_id = seed_store
+            .write_symlink(sym_path, "target/non-tokio-hit")
+            .await
+            .unwrap();
+        builder.set_or_remove(sym_path.to_owned(), Some(TreeValue::Symlink(sym_id)));
+        let tree = builder.write_tree().await.unwrap();
+        seed_store
+            .write_commit(
+                JjBackendCommit {
+                    parents: vec![seed_store.root_commit_id().clone()],
+                    predecessors: Vec::new(),
+                    root_tree: tree.tree_ids().clone(),
+                    conflict_labels: Merge::resolved(String::new()),
+                    change_id: ChangeId::from_bytes(&make_change_id_u32(77)),
+                    description: "non-tokio deadline commit\n".to_string(),
+                    author: make_sig("Alice", "alice@example.com", 1_700_000_000_000),
+                    committer: make_sig("Alice", "alice@example.com", 1_700_000_000_000),
+                    secure_sig: None,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .id()
+            .clone()
+    });
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test must run outside any Tokio runtime"
+    );
+
+    let settings = test_user_settings();
+    let idx = ServerIndex::with_project_id(
+        store.clone(),
+        "nontokio-dl-repo".to_string(),
+        "nontokio-dl-proj".to_string(),
+    );
+
+    let desc_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![sym_commit_id.clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Description(
+            StringExpression::pattern(StringPattern::substring("non-tokio deadline")),
+        )),
+    };
+    let sym_diff_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![sym_commit_id.clone()])),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::DiffLines {
+            text: StringExpression::pattern(StringPattern::substring("non-tokio-hit")),
+            files: FilesetExpression::all(),
+            side: DiffMatchSide::Either,
+        }),
+    };
+
+    // 1) Active future deadline on non-Tokio executor succeeds without panicking.
+    let future_dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (desc_ids, sym_ids) = futures::executor::block_on(crate::resilience::with_rpc_deadline(
+        Some(future_dl),
+        async {
+            let jj_store = make_jj_store(&store, "nontokio-dl-repo", "nontokio-dl-proj");
+            let d =
+                collect_revset_ids(idx.evaluate_revset(&desc_expr, &jj_store).unwrap().as_ref())
+                    .await
+                    .unwrap();
+            let s = collect_revset_ids(
+                idx.evaluate_revset(&sym_diff_expr, &jj_store)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+            .unwrap();
+            (d, s)
+        },
+    ));
+    assert_eq!(desc_ids, vec![sym_commit_id.clone()]);
+    assert_eq!(sym_ids, vec![sym_commit_id.clone()]);
+
+    // 2) Already-expired deadline fails closed before storage reads.
+    let expired_dl = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let backend_expired = GuardedTestBackend::new(ServerBackend::with_project(
+        store.clone(),
+        "nontokio-dl-repo".to_string(),
+        "nontokio-dl-proj".to_string(),
+    ));
+    let sym_calls_expired = Arc::clone(&backend_expired.symlink_read_calls);
+    let store_expired = JjStore::new(
+        Box::new(backend_expired),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let expired_err = futures::executor::block_on(crate::resilience::with_rpc_deadline(
+        Some(expired_dl),
+        async {
+            collect_revset_ids(
+                idx.evaluate_revset(&sym_diff_expr, &store_expired)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+        },
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            expired_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected DeadlineExceeded for expired non-Tokio deadline, got {expired_err:?}"
+    );
+    assert_eq!(sym_calls_expired.load(Ordering::SeqCst), 0);
+
+    // 3) Deadline that expires during inline `fut.await` fails closed via post-poll check.
+    let backend_slow = GuardedTestBackend::new(ServerBackend::with_project(
+        store,
+        "nontokio-dl-repo".to_string(),
+        "nontokio-dl-proj".to_string(),
+    ));
+    backend_slow
+        .sync_symlink_sleep_ms
+        .store(50, Ordering::SeqCst);
+    let sym_calls_slow = Arc::clone(&backend_slow.symlink_read_calls);
+    let store_slow = JjStore::new(
+        Box::new(backend_slow),
+        signer_from_settings(&settings).unwrap(),
+        settings.merge_options().unwrap(),
+    );
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(15);
+    let mid_err = futures::executor::block_on(crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        async {
+            collect_revset_ids(
+                idx.evaluate_revset(&sym_diff_expr, &store_slow)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .await
+        },
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            mid_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected post-poll DeadlineExceeded on non-Tokio executor, got {mid_err:?}"
+    );
+    assert_eq!(sym_calls_slow.load(Ordering::SeqCst), 1);
 }
