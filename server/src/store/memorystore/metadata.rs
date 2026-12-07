@@ -34,8 +34,36 @@ use jj_server_common::workspace::WorkspaceState;
 
 use super::{CommitId, MemoryMetadataStore, OpId, RepoMeta, StoredCommit};
 use crate::store::{
-    BlobRecord, MetadataStore, StoreError, StoreResult, verify_optional_repo_project,
+    BlobRecord, MetadataStore, StoreError, StoreResult, merge_blob_records_by_id,
+    merge_replicated_locations, verify_optional_repo_project,
 };
+
+#[cfg(test)]
+impl MemoryMetadataStore {
+    /// Test helper that inserts a commit with an arbitrary raw `u64` generation (such as
+    /// `u64::MAX`) without enforcing the SQL-compatible `i64::MAX` upper bound.
+    pub(crate) fn insert_commit_raw_generation_for_test(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+        commit: &Commit,
+        generation: u64,
+    ) {
+        let mut commits = self.commits.lock().unwrap();
+        commits
+            .entry(project_id.to_string())
+            .or_default()
+            .entry(commit_id.to_vec())
+            .or_insert_with(|| {
+                let seq = self.next_commit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                StoredCommit {
+                    commit: commit.clone(),
+                    generation,
+                    seq,
+                }
+            });
+    }
+}
 
 #[async_trait]
 impl MetadataStore for MemoryMetadataStore {
@@ -243,6 +271,9 @@ impl MetadataStore for MemoryMetadataStore {
         commit: &Commit,
         generation: u64,
     ) -> StoreResult<()> {
+        i64::try_from(generation).map_err(|_| {
+            StoreError::InvalidArgument(format!("commit generation {generation} exceeds i64::MAX"))
+        })?;
         let mut commits = self.commits.lock().unwrap();
         commits
             .entry(project_id.to_string())
@@ -256,6 +287,36 @@ impl MetadataStore for MemoryMetadataStore {
                     seq,
                 }
             });
+        Ok(())
+    }
+
+    async fn put_commits_batch(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        for &(_, _, generation) in commits {
+            i64::try_from(generation).map_err(|_| {
+                StoreError::InvalidArgument(format!(
+                    "commit generation {generation} exceeds i64::MAX"
+                ))
+            })?;
+        }
+        let mut stored = self.commits.lock().unwrap();
+        let proj = stored.entry(project_id.to_string()).or_default();
+        for &(commit_id, commit, generation) in commits {
+            proj.entry(commit_id.to_vec()).or_insert_with(|| {
+                let seq = self.next_commit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                StoredCommit {
+                    commit: commit.clone(),
+                    generation,
+                    seq,
+                }
+            });
+        }
         Ok(())
     }
 
@@ -384,6 +445,37 @@ impl MetadataStore for MemoryMetadataStore {
         Ok(())
     }
 
+    async fn put_trees_batch(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        if trees.is_empty() {
+            return Ok(());
+        }
+        let mut seen_trees = HashSet::with_capacity(trees.len());
+        let mut prepared: Vec<(Vec<u8>, Vec<TreeEntry>)> = Vec::with_capacity(trees.len());
+        for &(tree_id, entries) in trees {
+            if !seen_trees.insert(tree_id) {
+                continue;
+            }
+            let mut seen_names = HashSet::with_capacity(entries.len());
+            let mut sorted: Vec<TreeEntry> = entries
+                .iter()
+                .filter(|e| seen_names.insert(e.name.as_str()))
+                .cloned()
+                .collect();
+            sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            prepared.push((tree_id.to_vec(), sorted));
+        }
+        let mut stored = self.trees.lock().unwrap();
+        let proj = stored.entry(project_id.to_string()).or_default();
+        for (tree_id, sorted) in prepared {
+            proj.entry(tree_id).or_insert(sorted);
+        }
+        Ok(())
+    }
+
     async fn find_existing_trees(
         &self,
         project_id: &str,
@@ -424,6 +516,23 @@ impl MetadataStore for MemoryMetadataStore {
             .or_default()
             .entry(symlink_id.to_vec())
             .or_insert_with(|| target.to_string());
+        Ok(())
+    }
+
+    async fn put_symlinks_batch(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        if symlinks.is_empty() {
+            return Ok(());
+        }
+        let mut stored = self.symlinks.lock().unwrap();
+        let proj = stored.entry(project_id.to_string()).or_default();
+        for &(symlink_id, target) in symlinks {
+            proj.entry(symlink_id.to_vec())
+                .or_insert_with(|| target.to_string());
+        }
         Ok(())
     }
 
@@ -486,6 +595,12 @@ impl MetadataStore for MemoryMetadataStore {
     }
 
     async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
+        i64::try_from(record.content_size).map_err(|_| {
+            StoreError::InvalidArgument(format!(
+                "blob content_size {} exceeds i64::MAX",
+                record.content_size
+            ))
+        })?;
         let mut project_blobs = self.project_blobs.lock().unwrap();
         let mut blobs = self.blobs.lock().unwrap();
         blobs
@@ -508,6 +623,49 @@ impl MetadataStore for MemoryMetadataStore {
             .entry(project_id.to_string())
             .or_default()
             .insert(record.blob_id.clone());
+        Ok(())
+    }
+
+    async fn put_blob_records_batch(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for record in records {
+            i64::try_from(record.content_size).map_err(|_| {
+                StoreError::InvalidArgument(format!(
+                    "blob content_size {} exceeds i64::MAX",
+                    record.content_size
+                ))
+            })?;
+        }
+        let merged = merge_blob_records_by_id(records, false);
+        // Preserve lock order `project_blobs` -> `blobs`.
+        let mut project_blobs = self.project_blobs.lock().unwrap();
+        let mut blobs = self.blobs.lock().unwrap();
+        let proj_set = project_blobs.entry(project_id.to_string()).or_default();
+        for record in merged {
+            let blob_id = record.blob_id.clone();
+            blobs
+                .entry(blob_id.clone())
+                .and_modify(|existing| {
+                    if existing.primary_location.is_none() {
+                        existing.primary_location = record.primary_location.clone();
+                    }
+                    if existing.inline_content.is_none() {
+                        existing.inline_content = record.inline_content.clone();
+                    }
+                    merge_replicated_locations(
+                        &mut existing.replicated_locations,
+                        &record.replicated_locations,
+                    );
+                })
+                .or_insert(record);
+            proj_set.insert(blob_id);
+        }
         Ok(())
     }
 

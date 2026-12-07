@@ -1445,6 +1445,668 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
     );
 }
 
+/// Parameterized contract suite exercising multi-row batch writes (`put_blob_records_batch`,
+/// `put_symlinks_batch`, `put_trees_batch`, `put_commits_batch`) against any [`MetadataStore`]:
+/// empty batches, in-batch duplicates, partial pre-existing overlap, idempotent replays,
+/// wide-tree interleaving, blob location merging, and 500-commit generation chains.
+pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataStore) {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let proj_a = format!("batch-a-{suffix}");
+    let proj_b = format!("batch-b-{suffix}");
+    meta.register_project(&proj_a, None).await.unwrap();
+    meta.register_project(&proj_b, None).await.unwrap();
+
+    // 0. Empty batches are clean no-ops.
+    meta.put_blob_records_batch(&proj_a, &[]).await.unwrap();
+    meta.put_symlinks_batch(&proj_a, &[]).await.unwrap();
+    meta.put_trees_batch(&proj_a, &[]).await.unwrap();
+    meta.put_commits_batch(&proj_a, &[]).await.unwrap();
+
+    // 1. Symlinks batch: duplicates inside one batch + partial overlap + idempotent replay.
+    let sym_pre = vec![0x10; jj_server_common::SYMLINK_ID_LENGTH];
+    let sym_new_1 = vec![0x11; jj_server_common::SYMLINK_ID_LENGTH];
+    let sym_new_2 = vec![0x12; jj_server_common::SYMLINK_ID_LENGTH];
+    meta.put_symlink(&proj_a, &sym_pre, "../pre-existing")
+        .await
+        .unwrap();
+    let sym_batch = vec![
+        (sym_pre.as_slice(), "../should-not-overwrite"),
+        (sym_new_1.as_slice(), "../first-in-batch"),
+        (sym_new_1.as_slice(), "../dup-in-batch"),
+        (sym_new_2.as_slice(), "../second-new"),
+    ];
+    meta.put_symlinks_batch(&proj_a, &sym_batch).await.unwrap();
+    meta.put_symlinks_batch(&proj_a, &sym_batch).await.unwrap();
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_pre)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../pre-existing"),
+        "{}: put_symlinks_batch must preserve pre-existing symlink",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_new_1)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../first-in-batch"),
+        "{}: put_symlinks_batch must keep first duplicate in batch",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_new_2)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../second-new"),
+        "{}: put_symlinks_batch must persist all unique symlinks",
+        meta.backend_name()
+    );
+
+    // 2. Blob records batch: inline + out-of-line + duplicate IDs inside one batch +
+    //    pre-existing partial overlap + cross-project linking + replicated_locations merge.
+    let mut blob_pre = vec![0x20; jj_server_common::FILE_ID_LENGTH];
+    blob_pre[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_inline = vec![0x21; jj_server_common::FILE_ID_LENGTH];
+    blob_inline[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_dup = vec![0x22; jj_server_common::FILE_ID_LENGTH];
+    blob_dup[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_fresh = vec![0x23; jj_server_common::FILE_ID_LENGTH];
+    blob_fresh[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+
+    meta.put_blob_record(
+        &proj_a,
+        &BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 12,
+            inline_content: None,
+            primary_location: Some("gs://origin".to_string()),
+            replicated_locations: vec!["gs://origin".to_string()],
+        },
+    )
+    .await
+    .unwrap();
+
+    let blob_batch = vec![
+        BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 999,
+            inline_content: Some(Bytes::from_static(b"0123456789ab")),
+            primary_location: Some("gs://should-not-win".to_string()),
+            replicated_locations: vec![
+                "gs://replica-z".to_string(),
+                "gs://origin".to_string(),
+                "gs://replica-a".to_string(),
+            ],
+        },
+        BlobRecord {
+            blob_id: blob_inline.clone(),
+            content_size: 4,
+            inline_content: Some(Bytes::from_static(b"tiny")),
+            primary_location: None,
+            replicated_locations: Vec::new(),
+        },
+        BlobRecord {
+            blob_id: blob_dup.clone(),
+            content_size: 7,
+            inline_content: None,
+            primary_location: None,
+            replicated_locations: vec!["gs://loc-b".to_string()],
+        },
+        BlobRecord {
+            blob_id: blob_dup.clone(),
+            content_size: 77,
+            inline_content: Some(Bytes::from_static(b"1234567")),
+            primary_location: Some("gs://loc-a".to_string()),
+            replicated_locations: vec!["gs://loc-a".to_string(), "gs://loc-b".to_string()],
+        },
+        BlobRecord {
+            blob_id: blob_fresh.clone(),
+            content_size: 20,
+            inline_content: None,
+            primary_location: Some("s3://bucket/\"quoted\"".to_string()),
+            replicated_locations: vec!["s3://bucket/\"quoted\"".to_string()],
+        },
+    ];
+    meta.put_blob_records_batch(&proj_a, &blob_batch)
+        .await
+        .unwrap();
+    // Idempotent repeat batch write.
+    meta.put_blob_records_batch(&proj_a, &blob_batch)
+        .await
+        .unwrap();
+
+    let got_pre = meta
+        .get_blob_record(&proj_a, &blob_pre)
+        .await
+        .unwrap()
+        .expect("pre-existing blob must remain visible");
+    assert_eq!(got_pre.content_size, 12);
+    assert_eq!(got_pre.primary_location.as_deref(), Some("gs://origin"));
+    assert_eq!(
+        got_pre.inline_content,
+        Some(Bytes::from_static(b"0123456789ab")),
+        "{}: absent inline_content should be populated on merge",
+        meta.backend_name()
+    );
+    let assert_locations_eq = |actual: &[String], expected: &[&str], label: &str| {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{}: {label} replicated_locations must be deduplicated (got {actual:?})",
+            meta.backend_name()
+        );
+        let mut sorted_actual = actual.to_vec();
+        sorted_actual.sort();
+        let mut sorted_expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        sorted_expected.sort();
+        assert_eq!(
+            sorted_actual,
+            sorted_expected,
+            "{}: {label} replicated_locations mismatch",
+            meta.backend_name()
+        );
+    };
+    assert_locations_eq(
+        &got_pre.replicated_locations,
+        &["gs://origin", "gs://replica-a", "gs://replica-z"],
+        "pre-existing blob",
+    );
+
+    // Updating an already-inlined blob with new primary/replica locations and conflicting
+    // inline_content must preserve the existing inline_content bytes (first-writer-wins) while
+    // merging primary_location and replicated_locations.
+    meta.put_blob_records_batch(
+        &proj_a,
+        &[BlobRecord {
+            blob_id: blob_inline.clone(),
+            content_size: 404,
+            inline_content: Some(Bytes::from_static(b"NOPE")),
+            primary_location: Some("gs://inline-primary".to_string()),
+            replicated_locations: vec![
+                "gs://inline-replica-b".to_string(),
+                "gs://inline-replica-a".to_string(),
+            ],
+        }],
+    )
+    .await
+    .unwrap();
+    let got_inline = meta
+        .get_blob_record(&proj_a, &blob_inline)
+        .await
+        .unwrap()
+        .expect("inline blob must exist");
+    assert_eq!(got_inline.content_size, 4);
+    assert_eq!(got_inline.inline_content, Some(Bytes::from_static(b"tiny")));
+    assert_eq!(
+        got_inline.primary_location.as_deref(),
+        Some("gs://inline-primary")
+    );
+    assert_locations_eq(
+        &got_inline.replicated_locations,
+        &["gs://inline-replica-a", "gs://inline-replica-b"],
+        "inline blob",
+    );
+
+    let got_dup = meta
+        .get_blob_record(&proj_a, &blob_dup)
+        .await
+        .unwrap()
+        .expect("in-batch duplicate blob must merge cleanly");
+    assert_eq!(got_dup.content_size, 7);
+    assert_eq!(got_dup.primary_location.as_deref(), Some("gs://loc-a"));
+    assert_eq!(got_dup.inline_content, Some(Bytes::from_static(b"1234567")));
+    assert_locations_eq(
+        &got_dup.replicated_locations,
+        &["gs://loc-a", "gs://loc-b"],
+        "in-batch duplicate blob",
+    );
+
+    let got_fresh = meta
+        .get_blob_record(&proj_a, &blob_fresh)
+        .await
+        .unwrap()
+        .expect("fresh blob must exist");
+    assert_eq!(
+        got_fresh.replicated_locations,
+        vec!["s3://bucket/\"quoted\"".to_string()]
+    );
+
+    // Cross-project batch link of an already-existing global blob grants proj_b ownership
+    // without leaking other proj_a blobs.
+    meta.put_blob_records_batch(
+        &proj_b,
+        &[BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 12,
+            inline_content: None,
+            primary_location: Some("gs://origin".to_string()),
+            replicated_locations: vec!["gs://origin".to_string()],
+        }],
+    )
+    .await
+    .unwrap();
+    let got_pre_b = meta
+        .get_blob_record(&proj_b, &blob_pre)
+        .await
+        .unwrap()
+        .expect("cross-project batch link must make blob visible in proj_b");
+    assert_eq!(got_pre_b.content_size, 12);
+    assert_eq!(got_pre_b.primary_location.as_deref(), Some("gs://origin"));
+    assert_eq!(
+        got_pre_b.inline_content,
+        Some(Bytes::from_static(b"0123456789ab"))
+    );
+    assert_locations_eq(
+        &got_pre_b.replicated_locations,
+        &["gs://origin", "gs://replica-a", "gs://replica-z"],
+        "cross-project linked blob",
+    );
+    assert!(
+        meta.get_blob_record(&proj_b, &blob_fresh)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_symlink(&proj_b, &sym_new_1)
+            .await
+            .unwrap()
+            .is_none(),
+        "{}: batch-written symlinks must stay isolated to proj_a",
+        meta.backend_name()
+    );
+    assert!(matches!(
+        meta.put_blob_records_batch(
+            &proj_a,
+            &[BlobRecord {
+                blob_id: vec![0x2f; jj_server_common::FILE_ID_LENGTH],
+                content_size: (i64::MAX as u64) + 1,
+                inline_content: None,
+                primary_location: None,
+                replicated_locations: Vec::new(),
+            }],
+        )
+        .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    // 3. Trees batch: empty tree + leaf trees + wide tree (> 1_000 entries) interleaved +
+    //    parent tree referencing leaves and wide tree + duplicates + partial overlap.
+    let tree_pre = vec![0x30; jj_server_common::TREE_ID_LENGTH];
+    let tree_empty = vec![0x31; jj_server_common::TREE_ID_LENGTH];
+    let tree_leaf = vec![0x32; jj_server_common::TREE_ID_LENGTH];
+    let tree_wide = vec![0x33; jj_server_common::TREE_ID_LENGTH];
+    let tree_parent = vec![0x34; jj_server_common::TREE_ID_LENGTH];
+
+    let pre_entries = vec![TreeEntry {
+        name: "keep.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+    }];
+    meta.put_tree(&proj_a, &tree_pre, &pre_entries)
+        .await
+        .unwrap();
+
+    let leaf_entries = vec![TreeEntry {
+        name: "a.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+    }];
+    let leaf_entries_alt = vec![TreeEntry {
+        name: "alt.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+    }];
+    let wide_entries: Vec<TreeEntry> = (0..1_050usize)
+        .map(|i| TreeEntry {
+            name: format!("entry_{i:04}.txt"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+        })
+        .collect();
+    let parent_entries = vec![
+        TreeEntry {
+            name: "empty".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_empty.clone())),
+            }),
+        },
+        TreeEntry {
+            name: "leaf".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_leaf.clone())),
+            }),
+        },
+        TreeEntry {
+            name: "wide".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_wide.clone())),
+            }),
+        },
+    ];
+
+    let tree_dup_names = vec![0x35; jj_server_common::TREE_ID_LENGTH];
+    let dup_name_entries = vec![
+        TreeEntry {
+            name: "z.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+        },
+        TreeEntry {
+            name: "a.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+        },
+        TreeEntry {
+            name: "a.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_fresh.clone(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(20),
+                })),
+            }),
+        },
+    ];
+    let expected_dup_name_entries = vec![dup_name_entries[1].clone(), dup_name_entries[0].clone()];
+
+    let tree_batch: Vec<(&[u8], &[TreeEntry])> = vec![
+        (tree_pre.as_slice(), leaf_entries_alt.as_slice()),
+        (tree_empty.as_slice(), &[]),
+        (tree_leaf.as_slice(), leaf_entries.as_slice()),
+        (tree_leaf.as_slice(), leaf_entries_alt.as_slice()),
+        (tree_wide.as_slice(), wide_entries.as_slice()),
+        (tree_parent.as_slice(), parent_entries.as_slice()),
+        (tree_dup_names.as_slice(), dup_name_entries.as_slice()),
+    ];
+    meta.put_trees_batch(&proj_a, &tree_batch).await.unwrap();
+    // Idempotent repeat batch write.
+    meta.put_trees_batch(&proj_a, &tree_batch).await.unwrap();
+
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_pre).await.unwrap(),
+        Some(pre_entries)
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_empty).await.unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_leaf).await.unwrap(),
+        Some(leaf_entries)
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_dup_names).await.unwrap(),
+        Some(expected_dup_name_entries),
+        "{}: put_trees_batch must keep first duplicate entry.name and sort by UTF-8 bytes",
+        meta.backend_name()
+    );
+    let fetched_wide = meta
+        .get_tree(&proj_a, &tree_wide)
+        .await
+        .unwrap()
+        .expect("wide tree must exist");
+    assert_eq!(fetched_wide, wide_entries);
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_parent).await.unwrap(),
+        Some(parent_entries)
+    );
+    assert!(
+        meta.get_tree(&proj_b, &tree_leaf).await.unwrap().is_none(),
+        "{}: batch-written trees must stay isolated to proj_a",
+        meta.backend_name()
+    );
+
+    // 4. Commits batch: 500-commit linear chain + duplicates + partial pre-existing overlap +
+    //    generation monotonicity + idempotent repeat.
+    let mut chain_ids: Vec<Vec<u8>> = Vec::with_capacity(500);
+    let mut chain_commits: Vec<Commit> = Vec::with_capacity(500);
+    for i in 0u64..500 {
+        let mut cid = vec![0x40; jj_server_common::COMMIT_ID_LENGTH];
+        cid[12..20].copy_from_slice(&i.to_be_bytes());
+        let parent_id = if i == 0 {
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        } else {
+            chain_ids[(i - 1) as usize].clone()
+        };
+        let commit = Commit {
+            commit_id: cid.clone(),
+            change_id: vec![0x41; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![parent_id],
+            root_tree_id: vec![tree_parent.clone()],
+            description: format!("chain-{i}"),
+            ..Default::default()
+        };
+        chain_ids.push(cid);
+        chain_commits.push(commit);
+    }
+
+    let wm_before = meta.current_commit_watermark(&proj_a).await.unwrap();
+    // Seed first 50 commits before batching 25..500 (overlapping 25..50 with altered descriptions).
+    let pre_batch: Vec<(&[u8], &Commit, u64)> = (0..50usize)
+        .map(|i| (chain_ids[i].as_slice(), &chain_commits[i], (i as u64) + 1))
+        .collect();
+    meta.put_commits_batch(&proj_a, &pre_batch).await.unwrap();
+    let wm_after_pre = meta.current_commit_watermark(&proj_a).await.unwrap();
+
+    let mut alt_commit = chain_commits[30].clone();
+    alt_commit.description = "should-not-overwrite".to_string();
+    let mut main_batch: Vec<(&[u8], &Commit, u64)> = Vec::with_capacity(477);
+    main_batch.push((chain_ids[30].as_slice(), &alt_commit, 999));
+    for i in 25..500usize {
+        main_batch.push((chain_ids[i].as_slice(), &chain_commits[i], (i as u64) + 1));
+    }
+    // Duplicate of commit 499 with different description/generation inside the same batch.
+    let mut dup_tail = chain_commits[499].clone();
+    dup_tail.description = "dup-tail".to_string();
+    main_batch.push((chain_ids[499].as_slice(), &dup_tail, 9999));
+
+    meta.put_commits_batch(&proj_a, &main_batch).await.unwrap();
+    let wm_after_main = meta.current_commit_watermark(&proj_a).await.unwrap();
+    // Idempotent repeat.
+    meta.put_commits_batch(&proj_a, &main_batch).await.unwrap();
+
+    // Verify incremental commit sync watermarks paginate cleanly across batch boundaries.
+    let collect_since = |start: Vec<u8>| async {
+        let mut collected = Vec::new();
+        let mut cursor = start;
+        loop {
+            let (page, next, has_more) = meta
+                .list_commit_ids_since(&proj_a, &cursor, 73)
+                .await
+                .unwrap();
+            collected.extend(page);
+            cursor = next;
+            if !has_more {
+                break;
+            }
+        }
+        collected
+    };
+    let all_synced = collect_since(wm_before).await;
+    let expected_all: HashSet<Vec<u8>> = chain_ids.iter().cloned().collect();
+    assert_eq!(
+        all_synced.len(),
+        500,
+        "{}: list_commit_ids_since from initial watermark must yield 500 unique commits",
+        meta.backend_name()
+    );
+    assert_eq!(
+        all_synced.into_iter().collect::<HashSet<_>>(),
+        expected_all,
+        "{}: list_commit_ids_since from initial watermark missed commits",
+        meta.backend_name()
+    );
+    let delta_synced: HashSet<Vec<u8>> = collect_since(wm_after_pre).await.into_iter().collect();
+    for cid in &chain_ids[50..] {
+        assert!(
+            delta_synced.contains(cid),
+            "{}: list_commit_ids_since after pre_batch missed commit {}",
+            meta.backend_name(),
+            hex::encode(cid)
+        );
+    }
+    let after_repeat = collect_since(wm_after_main).await;
+    assert!(
+        after_repeat.iter().all(|cid| expected_all.contains(cid)),
+        "{}: unexpected commit IDs after idempotent repeat",
+        meta.backend_name()
+    );
+    if meta.backend_name() != "postgres" {
+        assert!(
+            after_repeat.is_empty(),
+            "{}: idempotent repeat must not re-emit commits past fresh watermark",
+            meta.backend_name()
+        );
+    }
+
+    let gens = meta
+        .get_commit_generations(&proj_a, &chain_ids)
+        .await
+        .unwrap();
+    assert_eq!(
+        gens.len(),
+        500,
+        "{}: all 500 commits must be stored",
+        meta.backend_name()
+    );
+    for (i, cid) in chain_ids.iter().enumerate() {
+        assert_eq!(
+            gens.get(cid.as_slice()).copied(),
+            Some((i as u64) + 1),
+            "{}: commit {i} generation mismatch",
+            meta.backend_name()
+        );
+    }
+    assert_eq!(
+        meta.get_commit(&proj_a, &chain_ids[30])
+            .await
+            .unwrap()
+            .unwrap()
+            .description,
+        "chain-30",
+        "{}: pre-existing commit must keep first write",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_commit(&proj_a, &chain_ids[499])
+            .await
+            .unwrap()
+            .unwrap()
+            .description,
+        "chain-499",
+        "{}: duplicate commit in batch must keep first write",
+        meta.backend_name()
+    );
+    assert!(
+        meta.get_commit(&proj_b, &chain_ids[0])
+            .await
+            .unwrap()
+            .is_none(),
+        "{}: batch-written commits must stay isolated to proj_a",
+        meta.backend_name()
+    );
+    let overflow_cid = vec![0x4f; jj_server_common::COMMIT_ID_LENGTH];
+    assert!(matches!(
+        meta.put_commits_batch(
+            &proj_a,
+            &[(
+                overflow_cid.as_slice(),
+                &chain_commits[0],
+                (i64::MAX as u64) + 1
+            )],
+        )
+        .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn merge_blob_records_by_id_merges_fields_and_optionally_sorts_by_id() {
+    let b_hi = vec![0x20; jj_server_common::FILE_ID_LENGTH];
+    let b_lo = vec![0x10; jj_server_common::FILE_ID_LENGTH];
+    let merged = super::super::merge_blob_records_by_id(
+        &[
+            BlobRecord {
+                blob_id: b_hi.clone(),
+                content_size: 5,
+                inline_content: None,
+                primary_location: None,
+                replicated_locations: vec!["gs://z".to_string(), "gs://a".to_string()],
+            },
+            BlobRecord {
+                blob_id: b_lo.clone(),
+                content_size: 3,
+                inline_content: Some(Bytes::from_static(b"abc")),
+                primary_location: Some("gs://p1".to_string()),
+                replicated_locations: vec!["gs://p1".to_string()],
+            },
+            BlobRecord {
+                blob_id: b_hi.clone(),
+                content_size: 99,
+                inline_content: Some(Bytes::from_static(b"hello")),
+                primary_location: Some("gs://p2".to_string()),
+                replicated_locations: vec!["gs://m".to_string(), "gs://a".to_string()],
+            },
+        ],
+        true,
+    );
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].blob_id, b_lo);
+    assert_eq!(merged[1].blob_id, b_hi);
+    assert_eq!(merged[1].content_size, 5);
+    assert_eq!(merged[1].inline_content, Some(Bytes::from_static(b"hello")));
+    assert_eq!(merged[1].primary_location.as_deref(), Some("gs://p2"));
+    assert_eq!(
+        merged[1].replicated_locations,
+        vec![
+            "gs://a".to_string(),
+            "gs://m".to_string(),
+            "gs://z".to_string()
+        ]
+    );
+}
+
 /// Parameterized contract suite exercising content-addressed blob writes, range reads,
 /// streaming reads, and temp-file uploads against any [`BlobStore`] implementation.
 pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
