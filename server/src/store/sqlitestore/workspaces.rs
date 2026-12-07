@@ -149,6 +149,126 @@ where
     Ok((out, has_more))
 }
 
+/// The body of `put_workspace_cas_inner`, in the caller's transaction: checks the repository's
+/// project binding, that `required_op_id` exists, and the compare-and-swap precondition, then
+/// writes the record unless it already equals `ws`.
+#[allow(deprecated)]
+pub(super) fn put_workspace_cas_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    expected_project_id: Option<&str>,
+    ws: &WorkspaceState,
+    expected_op: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+) -> StoreResult<()> {
+    let actual_project: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM repositories WHERE repo_id = ?1",
+            params![ws.repo_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            StoreError::Backend(format!("SQLite put_workspace_cas repo lookup failed: {e}"))
+        })?;
+    verify_optional_repo_project(
+        &ws.repo_id,
+        actual_project.as_deref(),
+        expected_project_id,
+        "updating workspace",
+    )?;
+    if let Some(op_id) = required_op_id {
+        let op_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM operations WHERE repo_id = ?1 AND op_id = ?2",
+                params![ws.repo_id, op_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                StoreError::Backend(format!("SQLite check workspace operation failed: {e}"))
+            })?;
+        if op_exists.is_none() {
+            return Err(StoreError::MissingDependency {
+                parent_kind: "workspace",
+                missing_kind: "operation",
+                id_hex: hex::encode(op_id),
+            });
+        }
+    }
+    if expected_op.is_some() {
+        let row = tx
+            .query_row(
+                "SELECT user, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json
+                 FROM workspaces
+                 WHERE repo_id = ?1 AND workspace_name = ?2",
+                params![ws.repo_id, ws.workspace_name],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                StoreError::Backend(format!("SQLite query workspace CAS failed: {e}"))
+            })?;
+        let existing = match row {
+            Some((
+                existing_user,
+                commit_id,
+                operation_id,
+                tree_id,
+                tree_ids_json,
+                conflict_labels_json,
+                sparse_json,
+            )) => Some(build_sqlite_workspace_state(
+                ws.repo_id.clone(),
+                existing_user,
+                ws.workspace_name.clone(),
+                commit_id,
+                operation_id,
+                tree_id,
+                &tree_ids_json,
+                &conflict_labels_json,
+                &sparse_json,
+            )?),
+            None => None,
+        };
+        if crate::store::check_workspace_cas_precondition(existing.as_ref(), ws, expected_op)? {
+            return Ok(());
+        }
+    }
+    let tree_ids_json = encode_hex_id_list_json(&ws.tree_ids, "tree_ids_json")?;
+    let conflict_labels_json = serde_json::to_string(&ws.conflict_labels)
+        .map_err(|e| StoreError::Corruption(format!("failed to serialize conflict_labels: {e}")))?;
+    let sparse_json = serde_json::to_string(&ws.sparse_patterns)
+        .map_err(|e| StoreError::Corruption(format!("failed to serialize sparse_patterns: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO workspaces
+         (repo_id, workspace_name, user, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            ws.repo_id,
+            ws.workspace_name,
+            ws.user,
+            ws.commit_id,
+            ws.operation_id,
+            ws.tree_id,
+            tree_ids_json,
+            conflict_labels_json,
+            sparse_json
+        ],
+    )
+    .map_err(|e| StoreError::Backend(format!("SQLite put_workspace failed: {e}")))?;
+    Ok(())
+}
+
 impl SqliteMetadataStore {
     #[allow(deprecated)]
     async fn put_workspace_cas_inner(
@@ -171,122 +291,16 @@ impl SqliteMetadataStore {
                 .map_err(|e| {
                     StoreError::Backend(format!("SQLite begin put_workspace_cas failed: {e}"))
                 })?;
-            let actual_project: Option<String> = tx
-                .query_row(
-                    "SELECT project_id FROM repositories WHERE repo_id = ?1",
-                    params![ws.repo_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    StoreError::Backend(format!("SQLite put_workspace_cas repo lookup failed: {e}"))
-                })?;
-            verify_optional_repo_project(
-                &ws.repo_id,
-                actual_project.as_deref(),
+            put_workspace_cas_in_tx(
+                &tx,
                 expected_project_id.as_deref(),
-                "updating workspace",
+                &ws,
+                expected_op.as_deref(),
+                required_op_id.as_deref(),
             )?;
-            if let Some(op_id) = &required_op_id {
-                let op_exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM operations WHERE repo_id = ?1 AND op_id = ?2",
-                        params![ws.repo_id, op_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        StoreError::Backend(format!(
-                            "SQLite check workspace operation failed: {e}"
-                        ))
-                    })?;
-                if op_exists.is_none() {
-                    return Err(StoreError::MissingDependency {
-                        parent_kind: "workspace",
-                        missing_kind: "operation",
-                        id_hex: hex::encode(op_id),
-                    });
-                }
-            }
-            if expected_op.is_some() {
-                let row = tx
-                    .query_row(
-                        "SELECT user, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json
-                         FROM workspaces
-                         WHERE repo_id = ?1 AND workspace_name = ?2",
-                        params![ws.repo_id, ws.workspace_name],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Vec<u8>>(1)?,
-                                r.get::<_, Vec<u8>>(2)?,
-                                r.get::<_, Vec<u8>>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, String>(5)?,
-                                r.get::<_, String>(6)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        StoreError::Backend(format!("SQLite query workspace CAS failed: {e}"))
-                    })?;
-                let existing = match row {
-                    Some((
-                        existing_user,
-                        commit_id,
-                        operation_id,
-                        tree_id,
-                        tree_ids_json,
-                        conflict_labels_json,
-                        sparse_json,
-                    )) => Some(build_sqlite_workspace_state(
-                        ws.repo_id.clone(),
-                        existing_user,
-                        ws.workspace_name.clone(),
-                        commit_id,
-                        operation_id,
-                        tree_id,
-                        &tree_ids_json,
-                        &conflict_labels_json,
-                        &sparse_json,
-                    )?),
-                    None => None,
-                };
-                if crate::store::check_workspace_cas_precondition(
-                    existing.as_ref(),
-                    &ws,
-                    expected_op.as_deref(),
-                )? {
-                    return Ok(());
-                }
-            }
-            let tree_ids_json = encode_hex_id_list_json(&ws.tree_ids, "tree_ids_json")?;
-            let conflict_labels_json = serde_json::to_string(&ws.conflict_labels).map_err(|e| {
-                StoreError::Corruption(format!("failed to serialize conflict_labels: {e}"))
-            })?;
-            let sparse_json = serde_json::to_string(&ws.sparse_patterns).map_err(|e| {
-                StoreError::Corruption(format!("failed to serialize sparse_patterns: {e}"))
-            })?;
-            tx.execute(
-                "INSERT OR REPLACE INTO workspaces
-                 (repo_id, workspace_name, user, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    ws.repo_id,
-                    ws.workspace_name,
-                    ws.user,
-                    ws.commit_id,
-                    ws.operation_id,
-                    ws.tree_id,
-                    tree_ids_json,
-                    conflict_labels_json,
-                    sparse_json
-                ],
-            )
-            .map_err(|e| StoreError::Backend(format!("SQLite put_workspace failed: {e}")))?;
-            tx.commit()
-                .map_err(|e| StoreError::Backend(format!("SQLite commit put_workspace failed: {e}")))
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!("SQLite commit put_workspace failed: {e}"))
+            })
         })
         .await
     }
