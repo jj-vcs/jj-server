@@ -641,6 +641,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
 
     for bad_name in ["", ".", "..", "a/b", "a\0b"] {
@@ -662,6 +663,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_file).is_err());
 
@@ -673,6 +675,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 10
             ])),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_tree).is_err());
 
@@ -683,6 +686,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 vec![0xab; 19],
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_symlink).is_err());
 
@@ -693,6 +697,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 jj_server_common::backend::tree_value::Value::GitSubmoduleId(vec![0xab; 19]),
             ),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_submodule).is_err());
 
@@ -703,6 +708,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 vec![0xab; 20],
             )),
         }),
+        ..Default::default()
     };
     let conflict_err =
         tree_entry_from_proto(conflict_entry).expect_err("ConflictId tree entry must be rejected");
@@ -723,6 +729,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(non_empty_copy_id).is_err());
 
@@ -1321,6 +1328,7 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let cap_svc = Arc::new(MockTreeAndStreamBackend {
         mode: ReadTreeMockMode::ExceedEntryCap {
@@ -1539,6 +1547,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(bad_file).is_err());
 
@@ -1554,6 +1563,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let err = tree_entry_from_proto(non_empty_copy)
         .unwrap_err()
@@ -1572,6 +1582,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let (name, val) = tree_entry_from_proto(valid_file).unwrap();
     assert_eq!(name.as_internal_str(), "ok.txt");
@@ -2172,6 +2183,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     dir_oid.to_vec(),
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "foo-bar".to_string(),
@@ -2185,6 +2197,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     },
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "run.sh".to_string(),
@@ -2198,6 +2211,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     },
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "sym".to_string(),
@@ -2206,6 +2220,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     link_oid.to_vec(),
                 )),
             }),
+            ..Default::default()
         },
     ];
 

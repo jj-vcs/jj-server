@@ -182,12 +182,14 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "link".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                         }),
+                        ..Default::default()
                     },
                 ],
             )
@@ -530,6 +532,7 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             )
             .await

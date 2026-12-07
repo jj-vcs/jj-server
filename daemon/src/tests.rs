@@ -1797,6 +1797,7 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
             entries: vec![TreeEntry {
                 name: "hello.txt".to_string(),
                 value: None,
+                ..Default::default()
             }],
             next_page_token: String::new(),
         },

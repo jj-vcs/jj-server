@@ -586,6 +586,7 @@ impl jj_server_common::backend::backend_service_server::BackendService
                     TreeEntry {
                         name: "e".to_string(),
                         value: None,
+                        ..Default::default()
                     };
                     *page_entries
                 ];

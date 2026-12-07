@@ -22,10 +22,11 @@
 //! operations use 16-byte truncated SHA-1 digests over length-prefixed, key-sorted bytes.
 //!
 //! # Concurrency and Merge Invariants
-//! Map fields and tree entries are sorted before hashing so concurrent writers with identical
-//! logical state converge on the same ID. Conflicted `Merge<TreeId>` commits encode all sides
-//! in `jj:trees` and `jj:conflict-labels`. Malformed IDs, names, or counts are rejected
-//! before hashing.
+//! Map fields and canonical tree entries are sorted before hashing so concurrent writers
+//! with identical logical state converge on the same ID; historical Git trees carrying
+//! validated `raw_git_mode` or `raw_git_order` hash verbatim. Conflicted `Merge<TreeId>`
+//! commits encode all sides in `jj:trees` and `jj:conflict-labels`. Malformed IDs, names,
+//! modes, orderings, or counts are rejected before hashing.
 //!
 //! # Cross-Process and RPC Boundaries
 //! `WriteCommit` callers may omit `commit.commit_id` or supply an explicit digest (plus
@@ -558,75 +559,18 @@ pub fn verify_git_blob_hash(blob_id: &[u8], content: &[u8]) -> bool {
         .is_ok_and(|hash| hash.as_bytes() == blob_id)
 }
 
-/// Computes a 20-byte Git tree SHA-1 digest in canonical Git entry sort order.
+/// Computes a 20-byte Git tree SHA-1 digest in canonical Git entry sort order (or the
+/// validated original `raw_git_order` and `raw_git_mode` for historical non-canonical trees).
 ///
 /// Rejects entries that the digest could not cover exactly: missing or `ConflictId` values,
-/// object IDs that are not 20 bytes, and names that are empty, `.`, `..`, duplicated, or
+/// object IDs that are not 20 bytes, invalid or canonical `raw_git_mode`, partial or
+/// already-canonical `raw_git_order`, and names that are empty, `.`, `..`, duplicated, or
 /// contain `/` or NUL.
 pub fn compute_git_tree_hash(
     entries: &[jj_server_common::backend::TreeEntry],
 ) -> Result<Vec<u8>, String> {
-    use gix::objs::WriteTo;
-
-    let mut names = std::collections::HashSet::with_capacity(entries.len());
-    let mut gix_entries = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let name = entry.name.as_str();
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-            return Err(format!("invalid tree entry name {name:?}"));
-        }
-        if !names.insert(name) {
-            return Err(format!("duplicate tree entry name {name:?}"));
-        }
-        let (kind, id_bytes) = match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
-            Some(jj_server_common::backend::tree_value::Value::File(f)) => {
-                if !f.copy_id.is_empty() {
-                    return Err(format!(
-                        "tree entry {name:?} has a non-empty copy_id, which the Git tree digest cannot bind"
-                    ));
-                }
-                let k = if f.executable {
-                    gix::objs::tree::EntryKind::BlobExecutable
-                } else {
-                    gix::objs::tree::EntryKind::Blob
-                };
-                (k, &f.id[..])
-            }
-            Some(jj_server_common::backend::tree_value::Value::TreeId(id)) => {
-                (gix::objs::tree::EntryKind::Tree, &id[..])
-            }
-            Some(jj_server_common::backend::tree_value::Value::SymlinkId(id)) => {
-                (gix::objs::tree::EntryKind::Link, &id[..])
-            }
-            Some(jj_server_common::backend::tree_value::Value::GitSubmoduleId(id)) => {
-                (gix::objs::tree::EntryKind::Commit, &id[..])
-            }
-            Some(jj_server_common::backend::tree_value::Value::ConflictId(_)) => {
-                return Err(format!(
-                    "tree entry {name:?} has an unsupported ConflictId value"
-                ));
-            }
-            None => return Err(format!("tree entry {name:?} has no value")),
-        };
-        let oid = sha1_object_id(id_bytes, "tree entry object ID")?;
-        gix_entries.push(gix::objs::tree::Entry {
-            mode: kind.into(),
-            filename: entry.name.as_bytes().into(),
-            oid,
-        });
-    }
-
-    gix_entries.sort_unstable();
-
-    let gix_tree = gix::objs::Tree {
-        entries: gix_entries,
-    };
-    let mut buf = Vec::new();
-    gix_tree
-        .write_to(&mut buf)
-        .map_err(|e| format!("tree cannot be serialized: {e}"))?;
-
-    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &buf)
+    let raw_bytes = jj_server_common::validate_and_serialize_git_tree_bytes(entries)?;
+    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &raw_bytes)
         .map_err(|e| format!("SHA-1 digest error: {e}"))?;
     Ok(hash.as_bytes().to_vec())
 }

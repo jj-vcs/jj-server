@@ -665,6 +665,7 @@ async fn import_tree_recursive_inner(
         proto_entries.push(TreeEntry {
             name,
             value: Some(TreeValue { value: Some(val) }),
+            ..Default::default()
         });
     }
 

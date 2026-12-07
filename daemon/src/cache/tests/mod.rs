@@ -28,6 +28,7 @@ fn tree_payload(id: &[u8], label: &str) -> Bytes {
         entries: vec![TreeEntry {
             name: label.to_string(),
             value: None,
+            ..Default::default()
         }],
         next_page_token: String::new(),
     };

@@ -678,6 +678,7 @@ async fn test_sqlite_reopen_preserves_disk_data() {
                 size_bytes: Some(5),
             })),
         }),
+        ..Default::default()
     };
     let view = test_view();
     let op = test_op(

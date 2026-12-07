@@ -132,6 +132,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "z_file.txt".to_string(),
@@ -143,6 +144,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         },
     ];
     store
@@ -156,6 +158,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(sym_id)),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "z_file.txt".to_string(),
@@ -167,6 +170,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
                     size_bytes: Some(b"spanner blob test".len() as u64),
                 })),
             }),
+            ..Default::default()
         },
     ];
     assert_eq!(read_entries, expected_entries);
@@ -839,6 +843,7 @@ async fn test_spanner_large_tree_over_4000_entries_stages_and_preserves_ready_st
                     size_bytes: Some(payload.len() as u64),
                 })),
             }),
+            ..Default::default()
         })
         .collect();
 
@@ -987,12 +992,14 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "b.link".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                     }),
+                    ..Default::default()
                 },
             ],
         )
@@ -1265,6 +1272,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         )
         .await

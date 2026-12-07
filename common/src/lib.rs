@@ -69,6 +69,13 @@ pub use external_ids::{
     MAX_EXTERNAL_IDS, MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
 };
 
+pub mod git_tree;
+pub use git_tree::{
+    canonical_git_mode, classify_raw_git_mode, cmp_git_tree_entry_names,
+    is_canonical_git_tree_order, parse_raw_git_tree_bytes, validate_and_serialize_git_tree_bytes,
+    validate_raw_git_mode, ParsedGitTreeMode, RawGitTreeEntry,
+};
+
 pub const COMMIT_ID_LENGTH: usize = 20;
 pub const TREE_ID_LENGTH: usize = 20;
 pub const FILE_ID_LENGTH: usize = 20;

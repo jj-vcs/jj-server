@@ -85,6 +85,7 @@ async fn test_write_tree_and_write_commit_reject_malformed_inputs_with_invalid_a
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
     let tree_id = svc
         .write_tree(Request::new(WriteTreeRequest {
@@ -110,6 +111,7 @@ async fn test_write_tree_and_write_commit_reject_malformed_inputs_with_invalid_a
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::GitSubmoduleId(vec![])),
                     }),
+                    ..Default::default()
                 },
             ],
         }))
@@ -386,6 +388,7 @@ async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         }))
         .await
@@ -1679,6 +1682,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "foo-bar".to_string(),
@@ -1690,6 +1694,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "foo".to_string(),
@@ -1698,6 +1703,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                             jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         )),
                     }),
+                    ..Default::default()
                 },
             ],
         }))
@@ -1722,6 +1728,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "foo".to_string(),
@@ -1730,12 +1737,14 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                             jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         )),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "sub".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::GitSubmoduleId(vec![0xaa; 20])),
                     }),
+                    ..Default::default()
                 },
             ],
         }))
@@ -2461,6 +2470,7 @@ async fn test_optional_path_validation_across_file_symlink_and_tree_rpcs() {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
     let tree_id = svc
         .write_tree(Request::new(WriteTreeRequest {
@@ -3653,4 +3663,335 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
         "unexpected lock-deadline audit log: {}",
         rejected_lines[2]
     );
+}
+
+#[tokio::test]
+async fn test_write_read_and_batch_write_legacy_git_trees_and_reject_malformed() {
+    let svc = make_service();
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-legacy".to_string(),
+        repo_id: Some("repo-legacy".to_string()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+
+    let file_resp = svc
+        .write_file(Request::new(WriteFileRequest {
+            project_id: "proj-legacy".to_string(),
+            path: "a.txt".to_string(),
+            content: b"legacy payload\n".to_vec(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let file_id = file_resp.file_id;
+
+    let legacy_entries = vec![
+        TreeEntry {
+            name: "foo".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+        TreeEntry {
+            name: "foo-bar".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+    ];
+
+    let mut raw_body = Vec::new();
+    raw_body.extend_from_slice(b"040000 foo\0");
+    raw_body.extend_from_slice(&jj_server_common::EMPTY_TREE_ID_BYTES);
+    raw_body.extend_from_slice(b"100664 foo-bar\0");
+    raw_body.extend_from_slice(&file_id);
+    let expected_legacy_id =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &raw_body)
+            .expect("SHA-1 hash computation should succeed")
+            .as_bytes()
+            .to_vec();
+
+    // WriteTree persists legacy fields and computes the exact raw Git SHA-1 digest.
+    let write_resp = svc
+        .write_tree(Request::new(WriteTreeRequest {
+            project_id: "proj-legacy".to_string(),
+            path: String::new(),
+            entries: legacy_entries.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(write_resp.tree_id, expected_legacy_id);
+
+    // ReadTree returns UTF-8 ordered entries with both legacy fields intact.
+    let read_resp = svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: "proj-legacy".to_string(),
+            path: String::new(),
+            tree_id: expected_legacy_id.clone(),
+            page_token: String::new(),
+            page_size: 100,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(read_resp.entries.len(), 2);
+    assert_eq!(read_resp.entries[0].name, "foo");
+    assert_eq!(read_resp.entries[0].raw_git_mode.as_deref(), Some("040000"));
+    assert_eq!(read_resp.entries[0].raw_git_order, Some(0));
+    assert_eq!(read_resp.entries[1].name, "foo-bar");
+    assert_eq!(read_resp.entries[1].raw_git_mode.as_deref(), Some("100664"));
+    assert_eq!(read_resp.entries[1].raw_git_order, Some(1));
+
+    // BatchWrite persists a fresh legacy tree (raw_git_mode only, canonical order), verifies
+    // expected_tree_id, and round-trips via ReadTree.
+    let batch_only_entries = vec![TreeEntry {
+        name: "legacy.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+        raw_git_mode: Some("100664".to_string()),
+        raw_git_order: None,
+    }];
+    let mut batch_raw_body = Vec::new();
+    batch_raw_body.extend_from_slice(b"100664 legacy.txt\0");
+    batch_raw_body.extend_from_slice(&file_id);
+    let expected_batch_id = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &batch_raw_body,
+    )
+    .expect("SHA-1 hash computation should succeed")
+    .as_bytes()
+    .to_vec();
+
+    // Mismatched expected_tree_id is rejected before persistence.
+    let mismatch_err = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-legacy".to_string(),
+            trees: vec![BatchTreeItem {
+                path: String::new(),
+                entries: batch_only_entries.clone(),
+                expected_tree_id: Some(vec![0xff; 20]),
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.code(), tonic::Code::InvalidArgument);
+
+    let batch_ok = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-legacy".to_string(),
+            trees: vec![BatchTreeItem {
+                path: String::new(),
+                entries: batch_only_entries,
+                expected_tree_id: Some(expected_batch_id.clone()),
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch_ok.tree_ids, vec![expected_batch_id.clone()]);
+
+    let batch_read = svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: "proj-legacy".to_string(),
+            path: String::new(),
+            tree_id: expected_batch_id,
+            page_token: String::new(),
+            page_size: 100,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch_read.entries.len(), 1);
+    assert_eq!(batch_read.entries[0].name, "legacy.txt");
+    assert_eq!(
+        batch_read.entries[0].raw_git_mode.as_deref(),
+        Some("100664")
+    );
+    assert_eq!(batch_read.entries[0].raw_git_order, None);
+
+    // Malformed raw_git_mode and raw_git_order must fail with INVALID_ARGUMENT on both
+    // WriteTree and BatchWrite.
+    let bad_trees: Vec<(&str, Vec<TreeEntry>)> = vec![
+        (
+            "canonical raw_git_mode",
+            vec![TreeEntry {
+                name: "a.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: file_id.clone(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: Some("100644".to_string()),
+                raw_git_order: None,
+            }],
+        ),
+        (
+            "oversized raw_git_mode",
+            vec![TreeEntry {
+                name: "a.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: file_id.clone(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: Some("0".repeat(4096)),
+                raw_git_order: None,
+            }],
+        ),
+        (
+            "executable bit mismatch",
+            vec![TreeEntry {
+                name: "a.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: file_id.clone(),
+                        executable: true,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: Some("100664".to_string()),
+                raw_git_order: None,
+            }],
+        ),
+        (
+            "non-zero submodule permissions",
+            vec![TreeEntry {
+                name: "sub".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::GitSubmoduleId(vec![0xaa; 20])),
+                }),
+                raw_git_mode: Some("160755".to_string()),
+                raw_git_order: None,
+            }],
+        ),
+        (
+            "partial raw_git_order",
+            vec![
+                TreeEntry {
+                    name: "foo".to_string(),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::TreeId(
+                            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                        )),
+                    }),
+                    raw_git_mode: None,
+                    raw_git_order: Some(0),
+                },
+                TreeEntry {
+                    name: "foo-bar".to_string(),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::File(File {
+                            id: file_id.clone(),
+                            executable: false,
+                            copy_id: Vec::new(),
+                            size_bytes: None,
+                        })),
+                    }),
+                    raw_git_mode: None,
+                    raw_git_order: None,
+                },
+            ],
+        ),
+        (
+            "canonical raw_git_order",
+            vec![
+                TreeEntry {
+                    name: "foo".to_string(),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::TreeId(
+                            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                        )),
+                    }),
+                    raw_git_mode: None,
+                    raw_git_order: Some(1),
+                },
+                TreeEntry {
+                    name: "foo-bar".to_string(),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::File(File {
+                            id: file_id.clone(),
+                            executable: false,
+                            copy_id: Vec::new(),
+                            size_bytes: None,
+                        })),
+                    }),
+                    raw_git_mode: None,
+                    raw_git_order: Some(0),
+                },
+            ],
+        ),
+    ];
+
+    for (label, entries) in bad_trees {
+        let write_err = svc
+            .write_tree(Request::new(WriteTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                entries: entries.clone(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            write_err.code(),
+            tonic::Code::InvalidArgument,
+            "WriteTree must reject {label}: {write_err}"
+        );
+        assert!(
+            write_err.message().len() < 512,
+            "WriteTree error message for {label} must stay bounded"
+        );
+
+        let batch_err = svc
+            .batch_write(Request::new(BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                trees: vec![BatchTreeItem {
+                    path: String::new(),
+                    entries,
+                    expected_tree_id: None,
+                }],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            batch_err.code(),
+            tonic::Code::InvalidArgument,
+            "BatchWrite must reject {label}: {batch_err}"
+        );
+        assert!(
+            batch_err.message().len() < 512,
+            "BatchWrite error message for {label} must stay bounded"
+        );
+    }
 }

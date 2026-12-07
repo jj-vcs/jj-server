@@ -80,6 +80,7 @@ fn file_entry(name: &str, id: Vec<u8>, executable: bool) -> TreeEntry {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }
 }
 
@@ -89,6 +90,7 @@ fn tree_entry(name: &str, id: Vec<u8>) -> TreeEntry {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(id)),
         }),
+        ..Default::default()
     }
 }
 
@@ -98,6 +100,7 @@ fn symlink_entry(name: &str, id: Vec<u8>) -> TreeEntry {
         value: Some(TreeValue {
             value: Some(tree_value::Value::SymlinkId(id)),
         }),
+        ..Default::default()
     }
 }
 

@@ -2099,6 +2099,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
     let tree_id = compute_git_tree_hash(&tree_entries).unwrap();
     writer

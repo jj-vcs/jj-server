@@ -87,6 +87,7 @@ pub fn tree_entry_to_proto(
     Ok(jj_server_common::backend::TreeEntry {
         name: entry.name().as_internal_str().to_string(),
         value: Some(value),
+        ..Default::default()
     })
 }
 

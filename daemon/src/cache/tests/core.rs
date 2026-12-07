@@ -687,6 +687,7 @@ async fn validation_rejects_nul_symlinks_partial_trees_and_mismatched_ids() {
             entries: vec![TreeEntry {
                 name: "orphan".to_string(),
                 value: None,
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }

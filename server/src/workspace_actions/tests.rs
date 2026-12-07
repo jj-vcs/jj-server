@@ -4277,6 +4277,7 @@ async fn read_tree_and_read_blob_stream_and_enforce_commit_token_scope() {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
     let tree_id = compute_git_tree_hash(&entries).unwrap();
     h.store
@@ -4407,6 +4408,7 @@ async fn read_tree_and_read_blob_close_cross_project_oracle_and_edge_cases() {
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(sym_id)),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "run.sh".into(),
@@ -4418,6 +4420,7 @@ async fn read_tree_and_read_blob_close_cross_project_oracle_and_edge_cases() {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "sub".into(),
@@ -4426,6 +4429,7 @@ async fn read_tree_and_read_blob_close_cross_project_oracle_and_edge_cases() {
                     jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                 )),
             }),
+            ..Default::default()
         },
     ];
     let tree_id = compute_git_tree_hash(&entries).unwrap();
@@ -4984,6 +4988,7 @@ async fn read_blob_commit_scope_enforces_nested_reachability_and_caps_blobs() {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
 
     // Subtree contains a duplicate reference to b1 plus distinct b2.
@@ -5005,6 +5010,7 @@ async fn read_blob_commit_scope_enforces_nested_reachability_and_caps_blobs() {
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(sub_tree_id)),
             }),
+            ..Default::default()
         },
     ];
     let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
@@ -5601,24 +5607,28 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
                 }),
+                ..Default::default()
             },
             TreeEntry {
                 name: "l2".into(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
                 }),
+                ..Default::default()
             },
             TreeEntry {
                 name: "l3".into(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
                 }),
+                ..Default::default()
             },
             TreeEntry {
                 name: "l4".into(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(sym_unique.clone())),
                 }),
+                ..Default::default()
             },
         ],
     )
@@ -5664,12 +5674,14 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
     let symlink_entry = TreeEntry {
         name: "b_link".into(),
         value: Some(TreeValue {
             value: Some(tree_value::Value::SymlinkId(sym_shared)),
         }),
+        ..Default::default()
     };
     for (tag, bad_entry, expected_code) in [
         (
@@ -5679,6 +5691,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::ConflictId(vec![0x12; 20])),
                 }),
+                ..Default::default()
             },
             Code::FailedPrecondition,
         ),
@@ -5689,6 +5702,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::GitSubmoduleId(vec![0x34; 20])),
                 }),
+                ..Default::default()
             },
             Code::FailedPrecondition,
         ),
@@ -5697,6 +5711,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             TreeEntry {
                 name: "z_missing".into(),
                 value: None,
+                ..Default::default()
             },
             Code::Internal,
         ),
@@ -6412,6 +6427,7 @@ async fn commit_scope_singleflight_coalesces_cold_walks_and_recovers_on_leader_c
                     size_bytes: Some(payload.len() as u64),
                 })),
             }),
+            ..Default::default()
         }];
         let sub_tree_id = compute_git_tree_hash(&sub_entries).unwrap();
         store
@@ -6423,6 +6439,7 @@ async fn commit_scope_singleflight_coalesces_cold_walks_and_recovers_on_leader_c
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
             }),
+            ..Default::default()
         }];
         let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
         store
@@ -6722,6 +6739,7 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                 }),
+                ..Default::default()
             }],
         )
         .await
@@ -6746,6 +6764,7 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
             }),
+            ..Default::default()
         })
         .collect();
     store
@@ -6800,6 +6819,7 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(distinct_sym_id)),
             }),
+            ..Default::default()
         });
     }
     let distinct_tree_id = vec![0x63; jj_server_common::TREE_ID_LENGTH];

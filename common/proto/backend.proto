@@ -58,6 +58,7 @@ import "op_store.proto";
 //   `project_id`.
 // - `INVALID_ARGUMENT`: Malformed identifier, canonical repository `path`, or
 //   digest length, hash mismatch, duplicate or invalid tree entry name,
+//   invalid `TreeEntry.raw_git_mode` or `TreeEntry.raw_git_order`,
 //   unsupported `File.copy_id`, invalid symlink target, missing payload,
 //   unscoped `ResolveChangePrefix` (neither `repo_id` nor `visible_head_ids`
 //   set), invalid `Commit.external_ids` key/value format, or invalid cursor.
@@ -180,8 +181,10 @@ service BackendService {
   rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
 
   // Persists directory entries, rejecting duplicate or invalid entry names and
-  // hashing in canonical Git tree sort order while storing entries sorted by
-  // UTF-8 `name` with `File.size_bytes` populated from stored file lengths.
+  // hashing in canonical Git tree sort order (or the validated original Git
+  // `raw_git_order` and `raw_git_mode` for historical non-canonical trees)
+  // while storing entries sorted by UTF-8 `name` with `File.size_bytes`
+  // populated from stored file lengths.
   rpc WriteTree(WriteTreeRequest) returns (WriteTreeResponse);
 
   // Streams file bytes in 64 KiB chunks. Supports optional `offset` and
@@ -484,6 +487,21 @@ message TreeValue {
 message TreeEntry {
   string name = 1;
   TreeValue value = 2;
+  // Optional raw Git octal file mode string (5 to 7 ASCII octal digits, e.g.
+  // "100664", "040000", or "0100644") preserved verbatim for historical Git
+  // trees whose mode differs from the canonical mode for `value`. Must be
+  // omitted on canonical entries (`"40000"`, `"100644"`, `"100755"`,
+  // `"120000"`, `"160000"`). Directories and submodules must have zero
+  // permission bits, files and symlinks must not set special bits (`> 0o777`),
+  // and file owner-execute bit (`0o100`) must match `File.executable`.
+  optional string raw_git_mode = 3;
+  // Optional 0-based position in the original raw Git tree object for
+  // historical `treeNotSorted` trees whose entry order differs from
+  // canonical Git trailing-`/` sort order. Must be omitted on canonical
+  // trees (and all 0- or 1-entry trees); when set on any entry, must be set
+  // on every entry as a dense `0..N-1` bijection whose order strictly
+  // differs from canonical Git sort order.
+  optional uint32 raw_git_order = 4;
 }
 
 message ReadTreeRequest {

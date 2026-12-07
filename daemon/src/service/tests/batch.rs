@@ -423,6 +423,7 @@ async fn daemon_write_files_and_batch_write_cache_safely_and_skip_commits() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     expected_tree_id: None,
                 }],
@@ -523,6 +524,7 @@ async fn daemon_write_files_and_batch_write_cache_safely_and_skip_commits() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     expected_tree_id: None,
                 }],
@@ -696,6 +698,7 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     expected_tree_id: None,
                 }],
@@ -750,12 +753,14 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
         value: Some(TreeValue {
             value: Some(tree_value::Value::SymlinkId(vec![0x22; 20])),
         }),
+        ..Default::default()
     };
     let big_entry = TreeEntry {
         name: "b".repeat(200),
         value: Some(TreeValue {
             value: Some(tree_value::Value::SymlinkId(vec![0x33; 20])),
         }),
+        ..Default::default()
     };
     let tree_cache = Arc::new(TwoTierCache::new_ram_only(8 * 1024 * 1024));
     // A single-entry `small_entry` tree encodes to ~55 bytes; cap at 90 bytes so tree 0 fits,

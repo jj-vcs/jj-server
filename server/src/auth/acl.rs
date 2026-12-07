@@ -480,6 +480,7 @@ mod tests {
                     size_bytes: Some(file_bytes.len() as u64),
                 })),
             }),
+            ..Default::default()
         }];
         let tree_id = compute_git_tree_hash(&tree_entries).unwrap();
         let sig = Some(Signature {

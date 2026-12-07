@@ -274,6 +274,7 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         )
         .await
@@ -801,6 +802,7 @@ async fn test_postgres_wide_trees_and_collate_c_utf8_byte_order() {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         })
         .collect();
     let tricky_tree_id = random_bytes(20);
@@ -842,6 +844,7 @@ async fn test_postgres_wide_trees_and_collate_c_utf8_byte_order() {
                     size_bytes: Some(payload.len() as u64),
                 })),
             }),
+            ..Default::default()
         })
         .collect();
     let wide_tree_id = random_bytes(20);
@@ -2738,6 +2741,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         )
         .await
@@ -2972,6 +2976,7 @@ async fn test_postgres_write_files_and_batch_write_multi_wave_above_concurrency(
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         });
     }
 
@@ -2989,6 +2994,7 @@ async fn test_postgres_write_files_and_batch_write_multi_wave_above_concurrency(
             value: Some(TreeValue {
                 value: Some(tree_value::Value::SymlinkId(sid)),
             }),
+            ..Default::default()
         });
     }
 
@@ -2998,6 +3004,7 @@ async fn test_postgres_write_files_and_batch_write_multi_wave_above_concurrency(
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
         }),
+        ..Default::default()
     }];
     let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
 
