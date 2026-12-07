@@ -12,23 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Git-to-JJ-Server import orchestration, commit-graph traversal, and
-//! concurrent blob, symlink, tree, and commit uploads.
+//! Git-to-JJ-Server import orchestration, commit-graph traversal, and batched
+//! blob and symlink uploads alongside tree and commit uploads.
 //!
 //! # Authority and Crash-Safety Ordering
 //! `GitImporter` preflights reachable refs and commits in post-order topological
-//! order (rejecting cycles), uploads blobs and symlinks first, writes directory
-//! trees bottom-up, writes commits parents-before-children, and delegates final
+//! order (rejecting cycles and invalid objects) before any write RPC. It uploads
+//! blobs and symlinks first, writes directory trees bottom-up (`WriteTree`),
+//! writes commits parents-before-children (`WriteCommit`), and delegates final
 //! `View` and `Operation` publication to `publish_imported_refs`.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Blob and symlink uploads pipeline up to `CONCURRENT_UPLOADS` streams over the
-//! shared gRPC channel, streaming file blobs in `FILE_STREAM_CHUNK_SIZE` frames
-//! with fallback to unary `WriteFile` when streaming is unimplemented.
+//! Small blobs (`<= 1 MiB`) batch via `WriteFiles` and larger blobs stream via
+//! `WriteFileStream`; symlinks batch via `BatchWrite` under conservative count,
+//! raw-byte, and encoded-byte caps, degrading to per-object RPCs when an older
+//! server returns `UNIMPLEMENTED` or when `JJ_SERVER_BATCH_WRITES=0` disables
+//! batching.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -36,10 +40,15 @@ use jj_lib::backend::CommitId;
 use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
 use jj_server_common::backend::{
-    Commit, File, RegisterRepositoryRequest, TreeEntry, TreeValue, WriteCommitRequest,
-    WriteFileChunk, WriteFileRequest, WriteSymlinkRequest, WriteTreeRequest, tree_value,
+    BatchSymlinkItem, BatchWriteRequest, Commit, File, RegisterRepositoryRequest, TreeEntry,
+    TreeValue, WriteCommitRequest, WriteFileChunk, WriteFileItem, WriteFileRequest,
+    WriteFilesRequest, WriteSymlinkRequest, WriteTreeRequest, tree_value,
 };
-use jj_server_common::{EMPTY_TREE_ID_BYTES, FILE_STREAM_CHUNK_SIZE, ROOT_COMMIT_ID_BYTES};
+use jj_server_common::{
+    EMPTY_TREE_ID_BYTES, FILE_STREAM_CHUNK_SIZE, MAX_BATCH_FILE_BYTES, MAX_BATCH_OBJECTS,
+    MAX_WRITE_FILES_COUNT, ROOT_COMMIT_ID_BYTES, SYMLINK_ID_LENGTH,
+};
+use prost::Message as _;
 
 use super::git_repo::{ReftableObjectsDir, resolve_dot_git_dir, verify_reftable_sha1};
 use super::objects::{
@@ -51,6 +60,42 @@ use super::refs::{DiscoveredRefs, discover_git_refs};
 use super::{CONCURRENT_UPLOADS, GitImportOptions, GitImportReport, validate_optional_id};
 use crate::util::{AuthBackendClient, connect_backend_client, connect_op_store_client};
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// `Unpin + Send` stream adapter over a bounded `tokio::sync::mpsc::Receiver` so producer
+/// backpressure pipelines cleanly into `StreamExt::buffer_unordered` without `Box::pin` or
+/// `futures::stream::unfold` HRTB `Send` pitfalls.
+struct ReceiverStream<T>(tokio::sync::mpsc::Receiver<T>);
+
+impl<T> futures::Stream for ReceiverStream<T> {
+    type Item = T;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// Maximum single-blob size sent inline via `WriteFiles` (1 MiB). Larger blobs route to
+/// `WriteFileStream` (with unary `WriteFile` fallback).
+pub(super) const INLINE_BATCH_FILE_MAX_BYTES: usize =
+    crate::write_batcher::INLINE_BATCH_FILE_MAX_BYTES;
+/// Conservative combined raw payload cap per `WriteFiles` request (8 MiB, below the server's
+/// 16 MiB `MAX_BATCH_FILE_BYTES` cap) so concurrent requests keep client RAM bounded.
+pub(super) const IMPORT_WRITE_FILES_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Conservative combined raw symlink target cap per `BatchWrite` request (8 MiB, below the
+/// server's 16 MiB `MAX_BATCH_FILE_BYTES` cap).
+pub(super) const IMPORT_BATCH_SYMLINK_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Hard ceiling on a single encoded `WriteFilesRequest` or `BatchWriteRequest` (56 MiB, leaving
+/// headroom under the 64 MiB gRPC message cap). Single objects above this use unary write RPCs.
+pub(super) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
+/// Bounded in-flight batched `WriteFiles` / `BatchWrite` RPCs so client RAM stays bounded.
+const CONCURRENT_BATCH_UPLOADS: usize = 4;
+/// Per-batch fallback concurrency so concurrent batch workers stay within `CONCURRENT_UPLOADS`.
+const FALLBACK_PER_BATCH_CONCURRENCY: usize = CONCURRENT_UPLOADS / CONCURRENT_BATCH_UPLOADS;
+
 pub struct GitImporter {
     opts: GitImportOptions,
 }
@@ -60,7 +105,15 @@ impl GitImporter {
         Self { opts }
     }
 
-    pub async fn run(&self) -> Result<GitImportReport, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn run(&self) -> Result<GitImportReport, BoxError> {
+        let batch_enabled = crate::write_batcher::is_batch_writes_enabled();
+        self.run_with_batch_enabled(batch_enabled).await
+    }
+
+    pub(super) async fn run_with_batch_enabled(
+        &self,
+        batch_enabled: bool,
+    ) -> Result<GitImportReport, BoxError> {
         let requested_repo_id = validate_optional_id(self.opts.repo_id.as_deref(), "--repo-id")?;
         let requested_project_id =
             validate_optional_id(self.opts.project_id.as_deref(), "--project-id")?;
@@ -168,17 +221,29 @@ impl GitImporter {
 
         // Upload blobs and symlinks before trees and commits so referenced objects exist before
         // publication.
+        let write_files_supported = Arc::new(AtomicBool::new(batch_enabled));
+        let batch_write_supported = Arc::new(AtomicBool::new(batch_enabled));
+        let prefer_unary_write_file = Arc::new(AtomicBool::new(false));
+
         let blobs_imported = collected.blob_oids.len();
-        upload_blobs_streaming(
+        upload_blobs(
             &thread_safe_repo,
             &backend_client,
             &project_id,
             collected.blob_oids,
+            &write_files_supported,
+            &prefer_unary_write_file,
         )
         .await?;
 
         let symlinks_imported = collected.symlinks.len();
-        upload_symlinks(&backend_client, &project_id, collected.symlinks).await?;
+        upload_symlinks_batched(
+            &backend_client,
+            &project_id,
+            collected.symlinks,
+            &batch_write_supported,
+        )
+        .await?;
 
         let mut tree_cache: HashSet<gix::hash::ObjectId> = HashSet::new();
         for commit_oid in &collected.topo_commits {
@@ -428,31 +493,426 @@ pub(super) async fn collect_git_graph(
     })
 }
 
-async fn upload_blobs_streaming(
+fn batch_write_base_encoded_len(project_id: &str) -> usize {
+    BatchWriteRequest {
+        project_id: project_id.to_string(),
+        ..Default::default()
+    }
+    .encoded_len()
+}
+
+fn symlink_item_field_encoded_len(target: &str) -> usize {
+    let target_field = if target.is_empty() {
+        0
+    } else {
+        1usize
+            .saturating_add(prost::length_delimiter_len(target.len()))
+            .saturating_add(target.len())
+    };
+    let id_field = 1usize
+        .saturating_add(prost::length_delimiter_len(SYMLINK_ID_LENGTH))
+        .saturating_add(SYMLINK_ID_LENGTH);
+    let inner = target_field.saturating_add(id_field);
+    1usize
+        .saturating_add(prost::length_delimiter_len(inner))
+        .saturating_add(inner)
+}
+
+pub(super) fn verify_oid_list(
+    rpc_name: &str,
+    field_name: &str,
+    returned: &[Vec<u8>],
+    expected: &[gix::hash::ObjectId],
+) -> Result<(), BoxError> {
+    if returned.len() != expected.len() {
+        return Err(format!(
+            "{rpc_name} returned {} {field_name} for {} items",
+            returned.len(),
+            expected.len()
+        )
+        .into());
+    }
+    for (idx, (got, exp)) in returned.iter().zip(expected.iter()).enumerate() {
+        if got.as_slice() != exp.as_bytes() {
+            return Err(format!(
+                "{rpc_name} {field_name}[{idx}] SHA-1 mismatch: expected {exp}, server returned {}",
+                hex::encode(got)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct BlobBatchPacker {
+    max_files: usize,
+    max_raw_bytes: usize,
+    cur: Vec<gix::hash::ObjectId>,
+    cur_bytes: usize,
+}
+
+impl BlobBatchPacker {
+    pub(super) fn new(max_files: usize, max_raw_bytes: usize) -> Self {
+        Self {
+            max_files: max_files.max(1),
+            max_raw_bytes,
+            cur: Vec::new(),
+            cur_bytes: 0,
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        oid: gix::hash::ObjectId,
+        size_bytes: usize,
+    ) -> [Option<Vec<gix::hash::ObjectId>>; 2] {
+        let prior = if !self.cur.is_empty()
+            && (self.cur.len() >= self.max_files
+                || self.cur_bytes.saturating_add(size_bytes) > self.max_raw_bytes)
+        {
+            self.finish()
+        } else {
+            None
+        };
+        self.cur_bytes = self.cur_bytes.saturating_add(size_bytes);
+        self.cur.push(oid);
+        let full = if self.cur.len() >= self.max_files || self.cur_bytes > self.max_raw_bytes {
+            self.finish()
+        } else {
+            None
+        };
+        [prior, full]
+    }
+
+    pub(super) fn finish(&mut self) -> Option<Vec<gix::hash::ObjectId>> {
+        if self.cur.is_empty() {
+            return None;
+        }
+        self.cur_bytes = 0;
+        Some(std::mem::take(&mut self.cur))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SymlinkBatch {
+    pub(super) entries: Vec<(gix::hash::ObjectId, String)>,
+    pub(super) raw_bytes: usize,
+    #[cfg(test)]
+    pub(super) encoded_bytes: usize,
+    pub(super) force_unary: bool,
+}
+
+pub(super) struct SymlinkBatchPacker {
+    base_encoded_bytes: usize,
+    max_symlinks: usize,
+    max_raw_bytes: usize,
+    server_max_raw_bytes: usize,
+    max_request_encoded_bytes: usize,
+    cur_entries: Vec<(gix::hash::ObjectId, String)>,
+    cur_raw_bytes: usize,
+    cur_encoded_bytes: usize,
+}
+
+impl SymlinkBatchPacker {
+    pub(super) fn new(
+        project_id: &str,
+        max_symlinks: usize,
+        max_raw_bytes: usize,
+        server_max_raw_bytes: usize,
+        max_request_encoded_bytes: usize,
+    ) -> Self {
+        let base_encoded_bytes = batch_write_base_encoded_len(project_id);
+        Self {
+            base_encoded_bytes,
+            max_symlinks: max_symlinks.max(1),
+            max_raw_bytes,
+            server_max_raw_bytes,
+            max_request_encoded_bytes,
+            cur_entries: Vec::new(),
+            cur_raw_bytes: 0,
+            cur_encoded_bytes: base_encoded_bytes,
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        oid: gix::hash::ObjectId,
+        target: String,
+    ) -> [Option<SymlinkBatch>; 2] {
+        let raw_len = target.len();
+        let item_bytes = symlink_item_field_encoded_len(&target);
+        let single_encoded_bytes = self.base_encoded_bytes.saturating_add(item_bytes);
+        let is_oversized_single =
+            raw_len > self.max_raw_bytes || single_encoded_bytes > self.max_request_encoded_bytes;
+
+        if is_oversized_single {
+            let prior = self.finish();
+            let single = SymlinkBatch {
+                entries: vec![(oid, target)],
+                raw_bytes: raw_len,
+                #[cfg(test)]
+                encoded_bytes: single_encoded_bytes,
+                force_unary: raw_len > self.server_max_raw_bytes
+                    || single_encoded_bytes > self.max_request_encoded_bytes,
+            };
+            return [prior, Some(single)];
+        }
+
+        let prior = if !self.cur_entries.is_empty()
+            && (self.cur_entries.len() >= self.max_symlinks
+                || self.cur_raw_bytes.saturating_add(raw_len) > self.max_raw_bytes
+                || self.cur_encoded_bytes.saturating_add(item_bytes)
+                    > self.max_request_encoded_bytes)
+        {
+            self.finish()
+        } else {
+            None
+        };
+
+        self.cur_entries.push((oid, target));
+        self.cur_raw_bytes = self.cur_raw_bytes.saturating_add(raw_len);
+        self.cur_encoded_bytes = self.cur_encoded_bytes.saturating_add(item_bytes);
+
+        let full = if self.cur_entries.len() >= self.max_symlinks {
+            self.finish()
+        } else {
+            None
+        };
+        [prior, full]
+    }
+
+    pub(super) fn finish(&mut self) -> Option<SymlinkBatch> {
+        if self.cur_entries.is_empty() {
+            return None;
+        }
+        let entries = std::mem::take(&mut self.cur_entries);
+        let raw_bytes = self.cur_raw_bytes;
+        let encoded_bytes = self.cur_encoded_bytes;
+        self.cur_raw_bytes = 0;
+        self.cur_encoded_bytes = self.base_encoded_bytes;
+        Some(SymlinkBatch {
+            entries,
+            raw_bytes,
+            #[cfg(test)]
+            encoded_bytes,
+            force_unary: raw_bytes > self.server_max_raw_bytes
+                || encoded_bytes > self.max_request_encoded_bytes,
+        })
+    }
+}
+
+async fn upload_blobs(
     thread_safe_repo: &gix::ThreadSafeRepository,
     backend_client: &AuthBackendClient,
     project_id: &str,
     blob_oids: Vec<gix::hash::ObjectId>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let prefer_unary = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut stream = futures::stream::iter(blob_oids.into_iter().map(|oid| {
-        let mut client = backend_client.clone();
-        let p_id = project_id.to_string();
-        let ts_repo = thread_safe_repo.clone();
-        let prefer_unary = std::sync::Arc::clone(&prefer_unary);
-        async move {
-            let data = tokio::task::spawn_blocking(
-                move || -> Result<Bytes, Box<dyn std::error::Error + Send + Sync>> {
-                    let repo = ts_repo.to_thread_local();
-                    let obj = repo.find_object(oid)?;
-                    if obj.kind != gix::object::Kind::Blob {
-                        return Err(
-                            format!("Expected Git blob for {oid}, found {:?}", obj.kind).into()
-                        );
+    write_files_supported: &Arc<AtomicBool>,
+    prefer_unary_write_file: &Arc<AtomicBool>,
+) -> Result<(), BoxError> {
+    if blob_oids.is_empty() {
+        return Ok(());
+    }
+    if !write_files_supported.load(AtomicOrdering::Relaxed) {
+        return upload_blobs_streaming(
+            thread_safe_repo.clone(),
+            backend_client.clone(),
+            project_id.to_string(),
+            blob_oids,
+            Arc::clone(prefer_unary_write_file),
+            CONCURRENT_UPLOADS,
+        )
+        .await;
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<gix::hash::ObjectId>>(CONCURRENT_BATCH_UPLOADS);
+    let ts_repo_producer = thread_safe_repo.clone();
+    let producer_handle =
+        tokio::task::spawn_blocking(move || -> Result<Vec<gix::hash::ObjectId>, BoxError> {
+            let repo = ts_repo_producer.to_thread_local();
+            let mut packer =
+                BlobBatchPacker::new(MAX_WRITE_FILES_COUNT, IMPORT_WRITE_FILES_MAX_BYTES);
+            let mut large_oids = Vec::new();
+            for oid in blob_oids {
+                if tx.is_closed() {
+                    return Ok(Vec::new());
+                }
+                let header = repo.find_header(oid)?;
+                if header.kind() != gix::object::Kind::Blob {
+                    return Err(
+                        format!("Expected Git blob for {oid}, found {:?}", header.kind()).into(),
+                    );
+                }
+                let size = header.size();
+                if size > INLINE_BATCH_FILE_MAX_BYTES as u64 {
+                    large_oids.push(oid);
+                    continue;
+                }
+                for batch in packer.push(oid, size as usize).into_iter().flatten() {
+                    if tx.blocking_send(batch).is_err() {
+                        return Ok(Vec::new());
                     }
-                    Ok(Bytes::from(obj.detach().data))
-                },
-            )
+                }
+            }
+            if let Some(batch) = packer.finish() {
+                let _ = tx.blocking_send(batch);
+            }
+            Ok(large_oids)
+        });
+
+    let stream_client = backend_client.clone();
+    let stream_project_id = project_id.to_string();
+    let stream_repo = thread_safe_repo.clone();
+    let stream_write_files_supported = Arc::clone(write_files_supported);
+    let stream_prefer_unary = Arc::clone(prefer_unary_write_file);
+    let mut stream = ReceiverStream(rx)
+        .map(move |batch_oids| {
+            let mut client = stream_client.clone();
+            let p_id = stream_project_id.clone();
+            let ts_repo = stream_repo.clone();
+            let write_files_supported = Arc::clone(&stream_write_files_supported);
+            let prefer_unary = Arc::clone(&stream_prefer_unary);
+            async move {
+                if !write_files_supported.load(AtomicOrdering::Relaxed) {
+                    return upload_blobs_streaming(
+                        ts_repo,
+                        client,
+                        p_id,
+                        batch_oids,
+                        prefer_unary,
+                        FALLBACK_PER_BATCH_CONCURRENCY,
+                    )
+                    .await;
+                }
+                let read_oids = batch_oids.clone();
+                let read_repo = ts_repo.clone();
+                let (items, total_bytes) = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<WriteFileItem>, usize), BoxError> {
+                        let repo = read_repo.to_thread_local();
+                        let mut items = Vec::with_capacity(read_oids.len());
+                        let mut total_bytes = 0usize;
+                        for oid in read_oids {
+                            let obj = repo.find_object(oid)?;
+                            if obj.kind != gix::object::Kind::Blob {
+                                return Err(format!(
+                                    "Expected Git blob for {oid}, found {:?}",
+                                    obj.kind
+                                )
+                                .into());
+                            }
+                            let data = obj.detach().data;
+                            total_bytes = total_bytes.saturating_add(data.len());
+                            items.push(WriteFileItem {
+                                content: data,
+                                path: String::new(),
+                                expected_file_id: Some(oid.as_bytes().to_vec()),
+                            });
+                        }
+                        Ok((items, total_bytes))
+                    },
+                )
+                .await
+                .map_err(|e| format!("Failed to join Git blob batch reader task: {e}"))??;
+
+                let req = WriteFilesRequest {
+                    project_id: p_id.clone(),
+                    files: items,
+                };
+                if total_bytes > MAX_BATCH_FILE_BYTES
+                    || req.encoded_len() > MAX_BATCH_REQUEST_ENCODED_BYTES
+                {
+                    drop(req);
+                    return upload_blobs_streaming(
+                        ts_repo,
+                        client,
+                        p_id,
+                        batch_oids,
+                        prefer_unary,
+                        FALLBACK_PER_BATCH_CONCURRENCY,
+                    )
+                    .await;
+                }
+                match client.write_files(req).await {
+                    Ok(resp) => {
+                        verify_oid_list(
+                            "WriteFiles",
+                            "file_ids",
+                            &resp.into_inner().file_ids,
+                            &batch_oids,
+                        )?;
+                        Ok(())
+                    }
+                    Err(status) if status.code() == tonic::Code::Unimplemented => {
+                        tracing::debug!(
+                            "server returned UNIMPLEMENTED for WriteFiles; falling back to per-blob streaming"
+                        );
+                        write_files_supported.store(false, AtomicOrdering::Relaxed);
+                        upload_blobs_streaming(
+                            ts_repo,
+                            client,
+                            p_id,
+                            batch_oids,
+                            prefer_unary,
+                            FALLBACK_PER_BATCH_CONCURRENCY,
+                        )
+                        .await
+                    }
+                    Err(status) => Err(status.into()),
+                }
+            }
+        })
+        .buffer_unordered(CONCURRENT_BATCH_UPLOADS);
+
+    let mut first_err: Option<BoxError> = None;
+    while let Some(res) = stream.next().await {
+        if let Err(err) = res {
+            first_err = Some(err);
+            break;
+        }
+    }
+    drop(stream);
+    let producer_res = producer_handle.await;
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let large_oids =
+        producer_res.map_err(|e| format!("Failed to join Git blob header scanner task: {e}"))??;
+
+    if !large_oids.is_empty() {
+        upload_blobs_streaming(
+            thread_safe_repo.clone(),
+            backend_client.clone(),
+            project_id.to_string(),
+            large_oids,
+            Arc::clone(prefer_unary_write_file),
+            CONCURRENT_UPLOADS,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn upload_blobs_streaming(
+    thread_safe_repo: gix::ThreadSafeRepository,
+    backend_client: AuthBackendClient,
+    project_id: String,
+    blob_oids: Vec<gix::hash::ObjectId>,
+    prefer_unary: Arc<AtomicBool>,
+    concurrency: usize,
+) -> Result<(), BoxError> {
+    let mut stream = futures::stream::iter(blob_oids.into_iter().map(move |oid| {
+        let mut client = backend_client.clone();
+        let p_id = project_id.clone();
+        let ts_repo = thread_safe_repo.clone();
+        let prefer_unary = Arc::clone(&prefer_unary);
+        async move {
+            let data = tokio::task::spawn_blocking(move || -> Result<Bytes, BoxError> {
+                let repo = ts_repo.to_thread_local();
+                let obj = repo.find_object(oid)?;
+                if obj.kind != gix::object::Kind::Blob {
+                    return Err(format!("Expected Git blob for {oid}, found {:?}", obj.kind).into());
+                }
+                Ok(Bytes::from(obj.detach().data))
+            })
             .await
             .map_err(|e| format!("Failed to join Git blob reader task for {oid}: {e}"))??;
             let res = if prefer_unary.load(AtomicOrdering::Relaxed) {
@@ -506,7 +966,7 @@ async fn upload_blobs_streaming(
                 }
             };
             if res.file_id.as_slice() != oid.as_bytes() {
-                return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                return Err::<(), BoxError>(
                     format!(
                         "Git blob SHA-1 mismatch: expected {oid}, server computed {}",
                         hex::encode(&res.file_id)
@@ -517,7 +977,121 @@ async fn upload_blobs_streaming(
             Ok(())
         }
     }))
-    .buffer_unordered(CONCURRENT_UPLOADS);
+    .buffer_unordered(concurrency.max(1));
+
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+    Ok(())
+}
+
+async fn upload_symlinks_batched(
+    backend_client: &AuthBackendClient,
+    project_id: &str,
+    symlinks: Vec<(gix::hash::ObjectId, String)>,
+    batch_write_supported: &Arc<AtomicBool>,
+) -> Result<(), BoxError> {
+    if symlinks.is_empty() {
+        return Ok(());
+    }
+    if !batch_write_supported.load(AtomicOrdering::Relaxed) {
+        return upload_symlinks(
+            backend_client.clone(),
+            project_id.to_string(),
+            symlinks,
+            CONCURRENT_UPLOADS,
+        )
+        .await;
+    }
+
+    let mut packer = SymlinkBatchPacker::new(
+        project_id,
+        MAX_BATCH_OBJECTS,
+        IMPORT_BATCH_SYMLINK_MAX_BYTES,
+        MAX_BATCH_FILE_BYTES,
+        MAX_BATCH_REQUEST_ENCODED_BYTES,
+    );
+    let mut batches = Vec::new();
+    for (oid, target) in symlinks {
+        batches.extend(packer.push(oid, target).into_iter().flatten());
+    }
+    if let Some(last) = packer.finish() {
+        batches.push(last);
+    }
+
+    let stream_client = backend_client.clone();
+    let stream_project_id = project_id.to_string();
+    let stream_batch_write_supported = Arc::clone(batch_write_supported);
+    let mut stream = futures::stream::iter(batches.into_iter().map(move |batch| {
+        let mut client = stream_client.clone();
+        let p_id = stream_project_id.clone();
+        let batch_write_supported = Arc::clone(&stream_batch_write_supported);
+        async move {
+            if batch.force_unary || !batch_write_supported.load(AtomicOrdering::Relaxed) {
+                return upload_symlinks(
+                    client,
+                    p_id,
+                    batch.entries,
+                    FALLBACK_PER_BATCH_CONCURRENCY,
+                )
+                .await;
+            }
+            let expected_oids: Vec<gix::hash::ObjectId> =
+                batch.entries.iter().map(|(oid, _)| *oid).collect();
+            let items: Vec<BatchSymlinkItem> = batch
+                .entries
+                .iter()
+                .map(|(oid, target)| BatchSymlinkItem {
+                    target: target.clone(),
+                    path: String::new(),
+                    expected_symlink_id: Some(oid.as_bytes().to_vec()),
+                })
+                .collect();
+            let req = BatchWriteRequest {
+                project_id: p_id.clone(),
+                symlinks: items,
+                ..Default::default()
+            };
+            if batch.raw_bytes > MAX_BATCH_FILE_BYTES
+                || req.encoded_len() > MAX_BATCH_REQUEST_ENCODED_BYTES
+            {
+                drop(req);
+                return upload_symlinks(
+                    client,
+                    p_id,
+                    batch.entries,
+                    FALLBACK_PER_BATCH_CONCURRENCY,
+                )
+                .await;
+            }
+            match client.batch_write(req).await {
+                Ok(resp) => {
+                    verify_oid_list(
+                        "BatchWrite",
+                        "symlink_ids",
+                        &resp.into_inner().symlink_ids,
+                        &expected_oids,
+                    )?;
+                    Ok(())
+                }
+                Err(status) if status.code() == tonic::Code::Unimplemented => {
+                    tracing::debug!(
+                        "server returned UNIMPLEMENTED for BatchWrite (symlinks); falling back to WriteSymlink"
+                    );
+                    batch_write_supported.store(false, AtomicOrdering::Relaxed);
+                    upload_symlinks(
+                        client,
+                        p_id,
+                        batch.entries,
+                        FALLBACK_PER_BATCH_CONCURRENCY,
+                    )
+                    .await
+                }
+                Err(status) => Err(status.into()),
+            }
+        }
+    }))
+    .buffer_unordered(CONCURRENT_BATCH_UPLOADS);
 
     while let Some(res) = stream.next().await {
         res?;
@@ -526,13 +1100,14 @@ async fn upload_blobs_streaming(
 }
 
 async fn upload_symlinks(
-    backend_client: &AuthBackendClient,
-    project_id: &str,
+    backend_client: AuthBackendClient,
+    project_id: String,
     symlinks: Vec<(gix::hash::ObjectId, String)>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut stream = futures::stream::iter(symlinks.into_iter().map(|(oid, target)| {
+    concurrency: usize,
+) -> Result<(), BoxError> {
+    let mut stream = futures::stream::iter(symlinks.into_iter().map(move |(oid, target)| {
         let mut client = backend_client.clone();
-        let p_id = project_id.to_string();
+        let p_id = project_id.clone();
         async move {
             let res = client
                 .write_symlink(WriteSymlinkRequest {
@@ -543,7 +1118,7 @@ async fn upload_symlinks(
                 .await?
                 .into_inner();
             if res.symlink_id.as_slice() != oid.as_bytes() {
-                return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                return Err::<(), BoxError>(
                     format!(
                         "Git symlink SHA-1 mismatch: expected {oid}, server computed {}",
                         hex::encode(&res.symlink_id)
@@ -554,7 +1129,7 @@ async fn upload_symlinks(
             Ok(())
         }
     }))
-    .buffer_unordered(CONCURRENT_UPLOADS);
+    .buffer_unordered(concurrency.max(1));
 
     while let Some(res) = stream.next().await {
         res?;

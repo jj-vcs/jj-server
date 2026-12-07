@@ -46,7 +46,11 @@ use super::git_repo::{
     ReftableObjectsDir, ensure_no_checked_out_branch_conflict, open_or_init_git_repo,
     resolve_dot_git_dir, resolve_git_common_dir,
 };
-use super::import::{collect_git_graph, import_tree_recursive};
+use super::import::{
+    BlobBatchPacker, IMPORT_BATCH_SYMLINK_MAX_BYTES, IMPORT_WRITE_FILES_MAX_BYTES,
+    INLINE_BATCH_FILE_MAX_BYTES, MAX_BATCH_REQUEST_ENCODED_BYTES, SymlinkBatchPacker,
+    collect_git_graph, import_tree_recursive, verify_oid_list,
+};
 use super::objects::{
     decode_change_id_header, export_single_commit, parse_jj_trees_header,
     serialize_proto_commit_to_git, validate_git_tree_entry_name,
