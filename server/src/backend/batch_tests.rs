@@ -595,6 +595,37 @@ async fn batch_write_enforces_write_before_publish_cycles_binding_and_quarantine
         .unwrap()
         .into_inner();
     assert_eq!(ok_resp.file_ids.len(), 1_001);
+
+    // 6. Symlink target containing NUL byte fails upfront with INVALID_ARGUMENT without
+    //    persisting valid sibling symlinks.
+    let valid_sym_id = try_compute_git_blob_hash(b"../valid-sibling").unwrap();
+    let err = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-a".to_string(),
+            files: Vec::new(),
+            symlinks: vec![
+                BatchSymlinkItem {
+                    target: "../valid-sibling".to_string(),
+                    path: "valid_link".to_string(),
+                    expected_symlink_id: None,
+                },
+                BatchSymlinkItem {
+                    target: "bad\0target".to_string(),
+                    path: "bad_link".to_string(),
+                    expected_symlink_id: None,
+                },
+            ],
+            trees: Vec::new(),
+            commits: Vec::new(),
+            publish: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        store.get_symlink("proj-a", &valid_sym_id).await.is_err(),
+        "NUL symlink rejection must happen before persisting sibling symlinks"
+    );
 }
 
 #[test]
@@ -805,14 +836,16 @@ async fn batch_write_enforces_shared_inline_symlink_and_max_blob_size_limits() {
 }
 
 #[tokio::test]
-async fn batch_write_records_commit_metrics_on_mid_wave_failure() {
+async fn batch_write_records_commit_metrics_only_after_commit_batch_persists() {
     let store = Arc::new(CompositeStore::in_memory());
     let metrics = ServerMetrics::new();
     let svc = JjServerBackendService::with_metrics(store.clone(), metrics.clone());
 
-    svc.register_project(Request::new(RegisterProjectRequest {
-        project_id: Some("proj-metrics".to_string()),
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-metrics".to_string(),
+        repo_id: Some("repo-metrics".to_string()),
         name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
     }))
     .await
     .unwrap();
@@ -831,6 +864,8 @@ async fn batch_write_records_commit_metrics_on_mid_wave_failure() {
         "missing tree sibling",
     );
 
+    // 1. Batch commit validation rejects before writing any commit in the batch, so neither
+    //    commit persists and total_commits remains 0.
     let err = svc
         .batch_write(Request::new(BatchWriteRequest {
             project_id: "proj-metrics".to_string(),
@@ -838,7 +873,9 @@ async fn batch_write_records_commit_metrics_on_mid_wave_failure() {
             symlinks: Vec::new(),
             trees: Vec::new(),
             commits: vec![
-                BatchCommitItem { commit: Some(c_ok) },
+                BatchCommitItem {
+                    commit: Some(c_ok.clone()),
+                },
                 BatchCommitItem {
                     commit: Some(c_bad),
                 },
@@ -849,14 +886,813 @@ async fn batch_write_records_commit_metrics_on_mid_wave_failure() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     assert!(
+        !store.has_commit("proj-metrics", &c_ok_id).await.unwrap(),
+        "upfront commit batch validation must fail before persisting sibling commits"
+    );
+    assert_eq!(
+        metrics.snapshot().total_commits,
+        0,
+        "unpersisted commit batch must not increment commit metrics"
+    );
+
+    // 2. When Stage 3 commit batch succeeds and Stage 4 publish fails (missing parent op),
+    //    the persisted commit is counted in metrics immediately after Stage 3.
+    let view = View {
+        head_ids: vec![c_ok_id.clone()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let op_missing_parent = Operation {
+        view_id: Vec::new(),
+        parents: vec![vec![0xdd; jj_server_common::OPERATION_ID_LENGTH]],
+        metadata: Some(OperationMetadata::default()),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let err = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-metrics".to_string(),
+            files: Vec::new(),
+            symlinks: Vec::new(),
+            trees: Vec::new(),
+            commits: vec![BatchCommitItem { commit: Some(c_ok) }],
+            publish: Some(BatchPublishOperation {
+                repo_id: "repo-metrics".to_string(),
+                view: Some(view),
+                operation: Some(op_missing_parent),
+                old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            }),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
         store.has_commit("proj-metrics", &c_ok_id).await.unwrap(),
-        "first sibling commit should have persisted before wave failed"
+        "Stage 3 commit should persist before Stage 4 publish fails"
     );
     assert_eq!(
         metrics.snapshot().total_commits,
         1,
-        "persisted commit must be counted in metrics even when a wave sibling fails"
+        "persisted Stage 3 commit must be counted in metrics even when Stage 4 fails"
     );
+}
+
+#[tokio::test]
+async fn batch_write_persists_500_commit_linear_chain_in_reverse_input_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sqlite_meta = Arc::new(
+        SqliteMetadataStore::open(&tmp.path().join("chain.db")).expect("open sqlite store"),
+    );
+    let store = Arc::new(CompositeStore::new(
+        sqlite_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let metrics = ServerMetrics::new();
+    let svc = JjServerBackendService::with_metrics(store.clone(), metrics.clone());
+
+    svc.register_project(Request::new(RegisterProjectRequest {
+        project_id: Some("proj-chain".to_string()),
+        name: None,
+    }))
+    .await
+    .unwrap();
+
+    let mut commits = Vec::with_capacity(500);
+    let mut expected_ids: Vec<Vec<u8>> = Vec::with_capacity(500);
+    for i in 0usize..500 {
+        let parent = if i == 0 {
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        } else {
+            expected_ids[i - 1].clone()
+        };
+        let commit = test_commit(
+            (i % 251) as u8,
+            vec![parent],
+            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            &format!("linear commit {i}"),
+        );
+        let cid = crate::hash_utils::compute_git_commit_hash(&commit).unwrap();
+        expected_ids.push(cid);
+        commits.push(commit);
+    }
+
+    // Supply commits in reverse (child-first) order to exercise topological flattening +
+    // multi-row batch generation assignment.
+    let items: Vec<BatchCommitItem> = commits
+        .iter()
+        .rev()
+        .cloned()
+        .map(|c| BatchCommitItem { commit: Some(c) })
+        .collect();
+    let resp = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-chain".to_string(),
+            files: Vec::new(),
+            symlinks: Vec::new(),
+            trees: Vec::new(),
+            commits: items.clone(),
+            publish: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let expected_rev: Vec<Vec<u8>> = expected_ids.iter().rev().cloned().collect();
+    assert_eq!(resp.commit_ids, expected_rev);
+    assert_eq!(metrics.snapshot().total_commits, 500);
+
+    let gens = crate::store::MetadataStore::get_commit_generations(
+        sqlite_meta.as_ref(),
+        "proj-chain",
+        &expected_ids,
+    )
+    .await
+    .unwrap();
+    for (i, cid) in expected_ids.iter().enumerate() {
+        assert_eq!(gens.get(cid.as_slice()).copied(), Some((i as u64) + 1));
+    }
+
+    // Repeat BatchWrite is idempotent.
+    let replay = svc
+        .batch_write(Request::new(BatchWriteRequest {
+            project_id: "proj-chain".to_string(),
+            files: Vec::new(),
+            symlinks: Vec::new(),
+            trees: Vec::new(),
+            commits: items,
+            publish: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.commit_ids, expected_rev);
+}
+
+#[tokio::test]
+async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_calls() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::auth::{AuthorizedStoreFactory, ProjectAccessPolicy};
+    use crate::store::{BlobRecord, CommitId, MetadataStore, OpId};
+
+    #[derive(Default)]
+    struct BatchCallCounts {
+        is_project_registered: AtomicUsize,
+        put_blob_record: AtomicUsize,
+        put_blob_records_batch: AtomicUsize,
+        put_symlink: AtomicUsize,
+        put_symlinks_batch: AtomicUsize,
+        put_tree: AtomicUsize,
+        put_trees_batch: AtomicUsize,
+        put_commit: AtomicUsize,
+        put_commits_batch: AtomicUsize,
+    }
+
+    struct CountingMeta {
+        inner: MemoryMetadataStore,
+        counts: Arc<BatchCallCounts>,
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataStore for CountingMeta {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
+            self.inner.register_project(project_id, name).await
+        }
+        async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+            self.counts
+                .is_project_registered
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.is_project_registered(project_id).await
+        }
+        async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>> {
+            self.inner.get_repo_project_id(repo_id).await
+        }
+        async fn get_repo_project_and_op_heads(
+            &self,
+            repo_id: &str,
+        ) -> StoreResult<(String, Vec<OpId>)> {
+            self.inner.get_repo_project_and_op_heads(repo_id).await
+        }
+        async fn register_repo_in_project(
+            &self,
+            repo_id: &str,
+            project_id: &str,
+            name: Option<&str>,
+        ) -> StoreResult<String> {
+            self.inner
+                .register_repo_in_project(repo_id, project_id, name)
+                .await
+        }
+        async fn delete_repository(
+            &self,
+            repo_id: &str,
+            expected_project_id: Option<&str>,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_repository(repo_id, expected_project_id)
+                .await
+        }
+        async fn get_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<Commit>> {
+            self.inner.get_commit(project_id, commit_id).await
+        }
+        async fn get_commit_generation(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<u64>> {
+            self.inner
+                .get_commit_generation(project_id, commit_id)
+                .await
+        }
+        async fn get_commit_generations(
+            &self,
+            project_id: &str,
+            commit_ids: &[Vec<u8>],
+        ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+            self.inner
+                .get_commit_generations(project_id, commit_ids)
+                .await
+        }
+        async fn put_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+            commit: &Commit,
+            generation: u64,
+        ) -> StoreResult<()> {
+            self.counts.put_commit.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .put_commit(project_id, commit_id, commit, generation)
+                .await
+        }
+        async fn put_commits_batch(
+            &self,
+            project_id: &str,
+            commits: &[(&[u8], &Commit, u64)],
+        ) -> StoreResult<()> {
+            self.counts
+                .put_commits_batch
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.put_commits_batch(project_id, commits).await
+        }
+        async fn list_commit_ids(
+            &self,
+            project_id: &str,
+            after_commit_id: Option<&[u8]>,
+            limit: usize,
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .list_commit_ids(project_id, after_commit_id, limit)
+                .await
+        }
+        async fn current_commit_watermark(&self, project_id: &str) -> StoreResult<Vec<u8>> {
+            self.inner.current_commit_watermark(project_id).await
+        }
+        async fn list_commit_ids_since(
+            &self,
+            project_id: &str,
+            since_token: &[u8],
+            limit: usize,
+        ) -> StoreResult<(Vec<CommitId>, Vec<u8>, bool)> {
+            self.inner
+                .list_commit_ids_since(project_id, since_token, limit)
+                .await
+        }
+        async fn resolve_commit_id_prefix(
+            &self,
+            project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .resolve_commit_id_prefix(project_id, min_id, max_id)
+                .await
+        }
+        async fn get_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+        ) -> StoreResult<Option<Vec<TreeEntry>>> {
+            self.inner.get_tree(project_id, tree_id).await
+        }
+        async fn put_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+            entries: &[TreeEntry],
+        ) -> StoreResult<()> {
+            self.counts.put_tree.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_tree(project_id, tree_id, entries).await
+        }
+        async fn put_trees_batch(
+            &self,
+            project_id: &str,
+            trees: &[(&[u8], &[TreeEntry])],
+        ) -> StoreResult<()> {
+            self.counts.put_trees_batch.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_trees_batch(project_id, trees).await
+        }
+        async fn find_existing_trees(
+            &self,
+            project_id: &str,
+            tree_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner.find_existing_trees(project_id, tree_ids).await
+        }
+        async fn get_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+        ) -> StoreResult<Option<String>> {
+            self.inner.get_symlink(project_id, symlink_id).await
+        }
+        async fn put_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+            target: &str,
+        ) -> StoreResult<()> {
+            self.counts.put_symlink.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_symlink(project_id, symlink_id, target).await
+        }
+        async fn put_symlinks_batch(
+            &self,
+            project_id: &str,
+            symlinks: &[(&[u8], &str)],
+        ) -> StoreResult<()> {
+            self.counts
+                .put_symlinks_batch
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.put_symlinks_batch(project_id, symlinks).await
+        }
+        async fn find_existing_symlinks(
+            &self,
+            project_id: &str,
+            symlink_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner
+                .find_existing_symlinks(project_id, symlink_ids)
+                .await
+        }
+        async fn get_blob_record(
+            &self,
+            project_id: &str,
+            blob_id: &[u8],
+        ) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_blob_record(project_id, blob_id).await
+        }
+        async fn get_blob_sizes_batch(
+            &self,
+            project_id: &str,
+            blob_ids: &[Vec<u8>],
+        ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+            self.inner.get_blob_sizes_batch(project_id, blob_ids).await
+        }
+        async fn get_global_blob_record(&self, blob_id: &[u8]) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_global_blob_record(blob_id).await
+        }
+        async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
+            self.counts.put_blob_record.fetch_add(1, Ordering::Relaxed);
+            self.inner.put_blob_record(project_id, record).await
+        }
+        async fn put_blob_records_batch(
+            &self,
+            project_id: &str,
+            records: &[BlobRecord],
+        ) -> StoreResult<()> {
+            self.counts
+                .put_blob_records_batch
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.put_blob_records_batch(project_id, records).await
+        }
+        async fn add_blob_replica_location(
+            &self,
+            blob_id: &[u8],
+            location: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .add_blob_replica_location(blob_id, location)
+                .await
+        }
+        async fn get_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner.get_operation(repo_id, op_id).await
+        }
+        async fn get_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner
+                .get_operation_for_project(repo_id, expected_project_id, op_id)
+                .await
+        }
+        async fn put_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+        ) -> StoreResult<()> {
+            self.inner.put_operation(repo_id, op_id, op).await
+        }
+        async fn put_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+            require_dependencies_exist: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    op_id,
+                    op,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn resolve_operation_id_prefix(
+            &self,
+            repo_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix(repo_id, min_id, max_id)
+                .await
+        }
+        async fn resolve_operation_id_prefix_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix_for_project(
+                    repo_id,
+                    expected_project_id,
+                    min_id,
+                    max_id,
+                )
+                .await
+        }
+        async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
+            self.inner.get_view(repo_id, view_id).await
+        }
+        async fn get_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<Option<View>> {
+            self.inner
+                .get_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn has_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<bool> {
+            self.inner
+                .has_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
+            self.inner.put_view(repo_id, view_id, view).await
+        }
+        async fn put_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_view_for_project(repo_id, expected_project_id, view_id, view)
+                .await
+        }
+        async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Option<Vec<OpId>>> {
+            self.inner.get_op_heads(repo_id).await
+        }
+        async fn update_op_heads(
+            &self,
+            repo_id: &str,
+            old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner.update_op_heads(repo_id, old_ids, new_id).await
+        }
+        async fn update_op_heads_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            old_head_ids: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .update_op_heads_for_project(
+                    repo_id,
+                    expected_project_id,
+                    old_head_ids,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn publish_operation_atomic(
+            &self,
+            repo_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_ids: &[Vec<u8>],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
+                .await
+        }
+        async fn publish_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_op_head_ids: &[Vec<u8>],
+            require_dependencies_exist: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    view_id,
+                    view,
+                    op_id,
+                    op,
+                    old_op_head_ids,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn compare_and_swap_op_heads(
+            &self,
+            repo_id: &str,
+            expected_old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<()> {
+            self.inner
+                .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+                .await
+        }
+        async fn update_op_heads_cas_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            expected_exact_heads: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .update_op_heads_cas_for_project(
+                    repo_id,
+                    expected_project_id,
+                    expected_exact_heads,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn get_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
+            self.inner.get_workspace(repo_id, workspace_name).await
+        }
+        async fn get_repo_project_and_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<(String, Option<jj_server_common::workspace::WorkspaceState>)>>
+        {
+            self.inner
+                .get_repo_project_and_workspace(repo_id, workspace_name)
+                .await
+        }
+        async fn put_workspace_cas(
+            &self,
+            workspace: &jj_server_common::workspace::WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas(workspace, expected_operation_id)
+                .await
+        }
+        async fn put_workspace_cas_for_project(
+            &self,
+            expected_project_id: &str,
+            workspace: &jj_server_common::workspace::WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+            require_operation_exists: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas_for_project(
+                    expected_project_id,
+                    workspace,
+                    expected_operation_id,
+                    require_operation_exists,
+                )
+                .await
+        }
+        async fn list_workspaces(
+            &self,
+            repo_id: &str,
+        ) -> StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
+            self.inner.list_workspaces(repo_id).await
+        }
+        async fn list_workspaces_page_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            after_workspace_name: Option<&str>,
+            limit: usize,
+            max_bytes: Option<usize>,
+        ) -> StoreResult<(Vec<jj_server_common::workspace::WorkspaceState>, bool)> {
+            self.inner
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    expected_project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await
+        }
+        async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
+            self.inner.delete_workspace(repo_id, workspace_name).await
+        }
+        async fn delete_workspace_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .await
+        }
+    }
+
+    let counts = Arc::new(BatchCallCounts::default());
+    let meta = Arc::new(CountingMeta {
+        inner: MemoryMetadataStore::new(),
+        counts: Arc::clone(&counts),
+    });
+    let store = Arc::new(CompositeStore::new(meta, Arc::new(MemoryBlobStore::new())));
+    let policy =
+        Arc::new(ProjectAccessPolicy::parse("proj-cnt=system:serviceaccount:ns:agent").unwrap());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+    let svc = JjServerBackendService::with_authorized_store(authorizer, ServerMetrics::new());
+
+    store.register_project("proj-cnt", None).await.unwrap();
+    let sa_caller = CallerIdentity {
+        kind: CallerKind::K8sServiceAccount,
+        subject: "system:serviceaccount:ns:agent".to_string(),
+        actor_uid: Some("sa-uid".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+    };
+
+    // WriteFiles with 10 files: 1 `is_project_registered` lookup, 1 `put_blob_records_batch`,
+    // 0 single-row `put_blob_record` calls.
+    let mut wf_req = Request::new(WriteFilesRequest {
+        project_id: "proj-cnt".to_string(),
+        files: (0..10usize)
+            .map(|i| WriteFileItem {
+                content: format!("file-content-{i}").into_bytes(),
+                path: format!("f{i}.txt"),
+                expected_file_id: None,
+            })
+            .collect(),
+    });
+    wf_req.extensions_mut().insert(sa_caller.clone());
+    svc.write_files(wf_req).await.unwrap();
+    assert_eq!(counts.is_project_registered.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.put_blob_records_batch.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.put_blob_record.load(Ordering::Relaxed), 0);
+
+    // BatchWrite with 5 files, 3 symlinks, 2 nested trees, 3 chained commits:
+    // +1 `is_project_registered` lookup total, +1 batch call per stage, 0 single-row calls.
+    let f_bytes: Vec<Vec<u8>> = (0..5)
+        .map(|i| format!("bw-file-{i}").into_bytes())
+        .collect();
+    let f_ids: Vec<Vec<u8>> = f_bytes
+        .iter()
+        .map(|b| try_compute_git_blob_hash(b).unwrap())
+        .collect();
+    let s_targets: Vec<String> = (0..3).map(|i| format!("../sym-{i}")).collect();
+    let s_ids: Vec<Vec<u8>> = s_targets
+        .iter()
+        .map(|t| try_compute_git_blob_hash(t.as_bytes()).unwrap())
+        .collect();
+    let sub_entries = vec![
+        file_entry("a.txt", f_ids[0].clone(), false),
+        symlink_entry("link", s_ids[0].clone()),
+    ];
+    let sub_id = compute_git_tree_hash(&sub_entries).unwrap();
+    let root_entries = vec![
+        file_entry("b.txt", f_ids[1].clone(), false),
+        tree_entry("sub", sub_id.clone()),
+    ];
+    let root_id = compute_git_tree_hash(&root_entries).unwrap();
+    let c1 = test_commit(
+        0x61,
+        vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_id.clone(),
+        "c1",
+    );
+    let c1_id = crate::hash_utils::compute_git_commit_hash(&c1).unwrap();
+    let c2 = test_commit(0x62, vec![c1_id.clone()], root_id.clone(), "c2");
+    let c2_id = crate::hash_utils::compute_git_commit_hash(&c2).unwrap();
+    let c3 = test_commit(0x63, vec![c2_id], root_id.clone(), "c3");
+
+    let mut bw_req = Request::new(BatchWriteRequest {
+        project_id: "proj-cnt".to_string(),
+        files: f_bytes
+            .into_iter()
+            .enumerate()
+            .map(|(i, content)| WriteFileItem {
+                content,
+                path: format!("bw{i}.txt"),
+                expected_file_id: None,
+            })
+            .collect(),
+        symlinks: s_targets
+            .into_iter()
+            .enumerate()
+            .map(|(i, target)| BatchSymlinkItem {
+                target,
+                path: format!("s{i}"),
+                expected_symlink_id: None,
+            })
+            .collect(),
+        trees: vec![
+            BatchTreeItem {
+                path: String::new(),
+                entries: root_entries,
+                expected_tree_id: None,
+            },
+            BatchTreeItem {
+                path: "sub".to_string(),
+                entries: sub_entries,
+                expected_tree_id: None,
+            },
+        ],
+        commits: vec![
+            BatchCommitItem { commit: Some(c3) },
+            BatchCommitItem { commit: Some(c1) },
+            BatchCommitItem { commit: Some(c2) },
+        ],
+        publish: None,
+    });
+    bw_req.extensions_mut().insert(sa_caller);
+    svc.batch_write(bw_req).await.unwrap();
+
+    assert_eq!(
+        counts.is_project_registered.load(Ordering::Relaxed),
+        2,
+        "WriteFiles (1) + BatchWrite (1) must each resolve project_id exactly once"
+    );
+    assert_eq!(counts.put_blob_records_batch.load(Ordering::Relaxed), 2);
+    assert_eq!(counts.put_symlinks_batch.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.put_trees_batch.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.put_commits_batch.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.put_blob_record.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.put_symlink.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.put_tree.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.put_commit.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -946,6 +1782,7 @@ async fn batch_write_rechecks_quarantine_before_stage4_publish() {
         commit_predecessors_set: true,
     };
 
+    let trigger_id = try_compute_git_blob_hash(b"trigger-quarantine").unwrap();
     let err = svc
         .batch_write(Request::new(BatchWriteRequest {
             project_id: "proj-q".to_string(),
@@ -967,6 +1804,18 @@ async fn batch_write_rechecks_quarantine_before_stage4_publish() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        err.message().to_ascii_lowercase().contains("quarantine"),
+        "expected quarantine rejection message, got: {}",
+        err.message()
+    );
+    assert!(
+        store
+            .get_file_range("proj-q", &trigger_id, 0, None)
+            .await
+            .is_ok(),
+        "Stage 1 file upload should have persisted before Stage 4 quarantine recheck"
+    );
     assert_eq!(
         store.get_op_heads("repo-q").await.unwrap(),
         vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],

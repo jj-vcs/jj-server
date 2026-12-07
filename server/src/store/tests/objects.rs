@@ -2302,7 +2302,6 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
         file_bytes
     );
 }
-
 #[tokio::test]
 async fn composite_and_default_get_commits_with_generations_batch_filter_root_dedup_and_propagate_errors()
  {
@@ -2469,4 +2468,702 @@ async fn composite_and_default_get_commits_with_generations_batch_filter_root_de
             .await,
         Err(StoreError::Unavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn composite_store_batch_writes_enforce_ordering_enrichment_and_validation() {
+    use std::sync::Mutex;
+
+    struct EventRecordingBlobStore {
+        inner: MemoryBlobStore,
+        meta: Arc<MemoryMetadataStore>,
+        events: Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for EventRecordingBlobStore {
+        fn location_id(&self) -> &str {
+            self.inner.location_id()
+        }
+
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            assert!(
+                self.meta
+                    .get_blob_record("proj-comp", blob_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "BlobStore::put_blob must run before MetadataStore publishes the BlobRecord"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("put_blob", blob_id.to_vec()));
+            self.inner.put_blob(blob_id, data).await
+        }
+
+        async fn notify_blob_published(&self, blob_id: &[u8], _data: Bytes) {
+            assert!(
+                self.meta
+                    .get_blob_record("proj-comp", blob_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "notify_blob_published must run only after MetadataStore publishes the BlobRecord"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("notify", blob_id.to_vec()));
+        }
+
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+
+        async fn has_blob(&self, blob_id: &[u8]) -> StoreResult<bool> {
+            self.inner.has_blob(blob_id).await
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(EventRecordingBlobStore {
+        inner: MemoryBlobStore::new(),
+        meta: Arc::clone(&meta),
+        events: Arc::clone(&events),
+    });
+    let store = CompositeStore::with_config(
+        meta.clone(),
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 4,
+            validate_dependencies: true,
+            registered_projects_cache_capacity: 0,
+        },
+    );
+    store.register_project("proj-comp", None).await.unwrap();
+
+    // 1. put_files_batch: empty + inline (<= 4) + out-of-line (> 4) + duplicate.
+    let empty_id = vec![0x01; 20];
+    let inline_id = vec![0x02; 20];
+    let ext_id = vec![0x03; 20];
+    store
+        .put_files_batch(
+            "proj-comp",
+            &[
+                (empty_id.as_slice(), Bytes::new()),
+                (inline_id.as_slice(), Bytes::from_static(b"tiny")),
+                (ext_id.as_slice(), Bytes::from_static(b"out-of-line-bytes")),
+                (ext_id.as_slice(), Bytes::from_static(b"out-of-line-bytes")),
+            ],
+        )
+        .await
+        .unwrap();
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![("put_blob", ext_id.clone()), ("notify", ext_id.clone())],
+        "only out-of-line deduplicated blobs should hit put_blob then notify_blob_published"
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &empty_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_some()
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &inline_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_some()
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &ext_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_none()
+    );
+
+    // 1b. put_symlinks_batch rejects NUL targets upfront without persisting valid siblings.
+    let valid_sym_id = vec![0x0a; 20];
+    let bad_sym_id = vec![0x0b; 20];
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_symlinks_batch(
+                    ns,
+                    &[
+                        (valid_sym_id.as_slice(), "../valid-target"),
+                        (bad_sym_id.as_slice(), "bad\0target"),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_symlinks_batch_in_project(
+                "proj-comp",
+                &[
+                    (valid_sym_id.as_slice(), "../valid-target"),
+                    (bad_sym_id.as_slice(), "bad\0target"),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        meta.get_symlink("proj-comp", &valid_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_symlink("proj-comp", &bad_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. put_trees_batch with validate_dependencies = true rejects missing file/symlink/subtree
+    //    dependencies, out-of-order subtrees, and non-empty EMPTY_TREE_ID without persisting any
+    //    valid sibling tree in the failed batch.
+    let leaf_id = vec![0x11; 20];
+    let parent_id = vec![0x12; 20];
+    let leaf_entries = vec![
+        TreeEntry {
+            name: "foo.rs".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: ext_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "foo".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+            ..Default::default()
+        },
+    ];
+    let parent_entries = vec![TreeEntry {
+        name: "sub".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(leaf_id.clone())),
+        }),
+        ..Default::default()
+    }];
+    let sibling_tree_id = vec![0x13; 20];
+    let bad_tree_id = vec![0x14; 20];
+    let missing_file_entries = vec![TreeEntry {
+        name: "missing.bin".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![0x91; 20],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+        ..Default::default()
+    }];
+    let missing_sym_entries = vec![TreeEntry {
+        name: "missing.link".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::SymlinkId(vec![0x92; 20])),
+        }),
+        ..Default::default()
+    }];
+    let missing_sub_entries = vec![TreeEntry {
+        name: "missing_dir".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(vec![0x93; 20])),
+        }),
+        ..Default::default()
+    }];
+
+    // Non-empty EMPTY_TREE_ID_BYTES rejected upfront (both registered and unregistered namespace).
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_trees_batch(
+                    ns,
+                    &[
+                        (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                        (
+                            jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(),
+                            leaf_entries.as_slice(),
+                        ),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_trees_batch_in_project(
+                "proj-comp",
+                &[
+                    (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                    (
+                        jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(),
+                        leaf_entries.as_slice(),
+                    ),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Missing file, missing symlink, missing external subtree, and out-of-order [parent, leaf]
+    // with validate_dependencies = true all fail with exact MissingDependency kinds without
+    // persisting any sibling tree in the batch.
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_file_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "file",
+                ..
+            }
+        ),
+        "expected missing file dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_sym_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "symlink",
+                ..
+            }
+        ),
+        "expected missing symlink dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_sub_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "subtree",
+                ..
+            }
+        ),
+        "expected missing subtree dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "subtree",
+                ..
+            }
+        ),
+        "expected out-of-order subtree dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_tree("proj-comp", &leaf_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_tree("proj-comp", &parent_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2b. put_trees_batch with validate_dependencies = false STILL enriches File.size_bytes,
+    //     sorts entries in UTF-8 order, and rejects out-of-order within-batch subtrees.
+    let relaxed = CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 4,
+            validate_dependencies: false,
+            registered_projects_cache_capacity: 0,
+        },
+    );
+    // Out-of-order [parent, leaf] rejected even when validate_dependencies = false.
+    let err = relaxed
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (parent_id.as_slice(), parent_entries.as_slice()),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidArgument(_)));
+
+    // Leaf-first succeeds, skips EMPTY_TREE_ID_BYTES, enriches File.size_bytes, sorts UTF-8.
+    relaxed
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(), &[]),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap();
+    let stored_leaf = relaxed.get_tree("proj-comp", &leaf_id).await.unwrap();
+    assert_eq!(stored_leaf[0].name, "foo");
+    assert_eq!(stored_leaf[1].name, "foo.rs");
+    match stored_leaf[1]
+        .value
+        .as_ref()
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap()
+    {
+        tree_value::Value::File(f) => assert_eq!(f.size_bytes, Some(17)),
+        other => panic!("expected File, got {other:?}"),
+    }
+
+    // 3. put_commits_batch: 500-commit chain computes monotonic generations 1..=500, and
+    //    out-of-order within-batch parent references fail closed.
+    let mut ids: Vec<Vec<u8>> = Vec::with_capacity(500);
+    let mut commits = Vec::with_capacity(500);
+    for i in 0u64..500 {
+        let mut cid = vec![0x55; 20];
+        cid[12..20].copy_from_slice(&i.to_be_bytes());
+        let parent = if i == 0 {
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        } else {
+            ids[(i - 1) as usize].clone()
+        };
+        let commit = Commit {
+            commit_id: cid.clone(),
+            change_id: vec![0x56; 16],
+            parent_commit_ids: vec![parent],
+            root_tree_id: vec![parent_id.clone()],
+            description: format!("c-{i}"),
+            ..Default::default()
+        };
+        ids.push(cid);
+        commits.push(commit);
+    }
+    // Out-of-order [c1, c0] fails with MissingDependency when validate_dependencies = true.
+    let err = store
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (ids[1].as_slice(), &commits[1]),
+                (ids[0].as_slice(), &commits[0]),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "commit",
+                missing_kind: "parent commit",
+                ..
+            }
+        ),
+        "expected missing parent commit dependency, got {err:?}"
+    );
+    // And with InvalidArgument when validate_dependencies = false.
+    let err = relaxed
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (ids[1].as_slice(), &commits[1]),
+                (ids[0].as_slice(), &commits[0]),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidArgument(_)));
+
+    let batch_refs: Vec<(&[u8], &Commit)> = ids
+        .iter()
+        .zip(commits.iter())
+        .map(|(cid, c)| (cid.as_slice(), c))
+        .collect();
+    store
+        .put_commits_batch("proj-comp", &batch_refs)
+        .await
+        .unwrap();
+    let gens = meta
+        .get_commit_generations("proj-comp", &ids)
+        .await
+        .unwrap();
+    for (i, cid) in ids.iter().enumerate() {
+        assert_eq!(gens.get(cid.as_slice()).copied(), Some((i as u64) + 1));
+    }
+
+    // Unknown/overflowing parent generations (`0`, `u64::MAX`, `i64::MAX`, or missing with
+    // `validate_dependencies = false`) normalize to `0` and propagate `0` to intra-batch
+    // descendants, matching `CompositeStore::put_commit` 1:1.
+    let max_parent = vec![0xfe; 20];
+    meta.put_commit(
+        "proj-comp",
+        &max_parent,
+        &Commit::default(),
+        i64::MAX as u64,
+    )
+    .await
+    .unwrap();
+    let legacy_zero_parent = vec![0xfc; 20];
+    meta.put_commit("proj-comp", &legacy_zero_parent, &Commit::default(), 0)
+        .await
+        .unwrap();
+    let legacy_u64_max_parent = vec![0xfb; 20];
+    meta.insert_commit_raw_generation_for_test(
+        "proj-comp",
+        &legacy_u64_max_parent,
+        &Commit::default(),
+        u64::MAX,
+    );
+
+    let make_gen_commit = |id_byte: u8, parents: Vec<Vec<u8>>| {
+        let id = vec![id_byte; 20];
+        let commit = Commit {
+            commit_id: id.clone(),
+            change_id: vec![id_byte; 16],
+            parent_commit_ids: parents,
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            ..Default::default()
+        };
+        (id, commit)
+    };
+    let (normal_sibling_id, normal_sibling) =
+        make_gen_commit(0xfd, vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()]);
+    let (overflow_child_id, overflow_child) = make_gen_commit(0xff, vec![max_parent]);
+    let (overflow_grandchild_id, overflow_grandchild) =
+        make_gen_commit(0xfa, vec![overflow_child_id.clone(), ids[0].clone()]);
+    let (zero_child_id, zero_child) =
+        make_gen_commit(0xf9, vec![legacy_zero_parent, ids[0].clone()]);
+    let (zero_grandchild_id, zero_grandchild) = make_gen_commit(0xf8, vec![zero_child_id.clone()]);
+    let (u64_max_child_id, u64_max_child) = make_gen_commit(0xf7, vec![legacy_u64_max_parent]);
+    store
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (normal_sibling_id.as_slice(), &normal_sibling),
+                (overflow_child_id.as_slice(), &overflow_child),
+                (overflow_grandchild_id.as_slice(), &overflow_grandchild),
+                (zero_child_id.as_slice(), &zero_child),
+                (zero_grandchild_id.as_slice(), &zero_grandchild),
+                (u64_max_child_id.as_slice(), &u64_max_child),
+            ],
+        )
+        .await
+        .unwrap();
+    let norm_gens = meta
+        .get_commit_generations(
+            "proj-comp",
+            &[
+                normal_sibling_id.clone(),
+                overflow_child_id.clone(),
+                overflow_grandchild_id.clone(),
+                zero_child_id.clone(),
+                zero_grandchild_id.clone(),
+                u64_max_child_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(norm_gens.get(&normal_sibling_id).copied(), Some(1));
+    assert_eq!(norm_gens.get(&overflow_child_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&overflow_grandchild_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&zero_child_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&zero_grandchild_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&u64_max_child_id).copied(), Some(0));
+
+    // Missing parent with validate_dependencies = false also normalizes to 0 and propagates
+    // within the batch.
+    let (missing_parent_child_id, missing_parent_child) =
+        make_gen_commit(0xf6, vec![vec![0xee; 20]]);
+    let (missing_parent_grandchild_id, missing_parent_grandchild) =
+        make_gen_commit(0xf5, vec![missing_parent_child_id.clone()]);
+    relaxed
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (missing_parent_child_id.as_slice(), &missing_parent_child),
+                (
+                    missing_parent_grandchild_id.as_slice(),
+                    &missing_parent_grandchild,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let relaxed_gens = meta
+        .get_commit_generations(
+            "proj-comp",
+            &[
+                missing_parent_child_id.clone(),
+                missing_parent_grandchild_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(relaxed_gens.get(&missing_parent_child_id).copied(), Some(0));
+    assert_eq!(
+        relaxed_gens.get(&missing_parent_grandchild_id).copied(),
+        Some(0)
+    );
+
+    // Synthetic ROOT_COMMIT_ID_BYTES is rejected in both single-row and batch writes before
+    // persisting any commit (and before namespace lookup).
+    let root_commit = Commit {
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        change_id: jj_server_common::ROOT_CHANGE_ID_BYTES.to_vec(),
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+    let sibling_id = vec![0x77; 20];
+    let sibling_commit = Commit {
+        commit_id: sibling_id.clone(),
+        change_id: vec![0x78; 16],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_commit(ns, &jj_server_common::ROOT_COMMIT_ID_BYTES, &root_commit)
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .put_commits_batch(
+                    ns,
+                    &[
+                        (sibling_id.as_slice(), &sibling_commit),
+                        (
+                            jj_server_common::ROOT_COMMIT_ID_BYTES.as_slice(),
+                            &root_commit
+                        ),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_commits_batch_in_project(
+                "proj-comp",
+                &[
+                    (sibling_id.as_slice(), &sibling_commit),
+                    (
+                        jj_server_common::ROOT_COMMIT_ID_BYTES.as_slice(),
+                        &root_commit,
+                    ),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        !meta
+            .has_commit("proj-comp", &jj_server_common::ROOT_COMMIT_ID_BYTES)
+            .await
+            .unwrap()
+    );
+    assert!(!meta.has_commit("proj-comp", &sibling_id).await.unwrap());
 }

@@ -15,9 +15,10 @@
 //! Object persistence methods on `CompositeStore` for files, symlinks, trees, and commits.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `put_file` and `put_file_from_temp_file` persist out-of-line payloads to `BlobStore`
-//! before writing `BlobRecord` rows into `MetadataStore`. `put_tree` and `put_commit`
-//! verify referenced blobs, symlinks, subtrees, and parent commits before publishing.
+//! `put_file`, `put_files_batch`, and `put_file_from_temp_file` persist out-of-line payloads to
+//! `BlobStore` before writing `BlobRecord` rows into `MetadataStore`. Single-row and batched
+//! tree/commit writes verify referenced blobs, symlinks, subtrees, and parent commits before
+//! publishing.
 //!
 //! # Concurrency and Merge Invariants
 //! Content-addressed objects are immutable and idempotent; tree entries are enriched with
@@ -28,6 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jj_server_common::backend::*;
 use tokio::sync::mpsc;
 
@@ -37,6 +39,8 @@ use crate::store::{
     expected_range_len, hex_prefix_byte_bounds, read_bounded_file, slice_blob_range,
     stream_inline_blob,
 };
+
+const BATCH_BLOB_UPLOAD_CONCURRENCY: usize = 16;
 
 impl CompositeStore {
     pub async fn put_file(
@@ -77,6 +81,97 @@ impl CompositeStore {
         };
         self.metadata.put_blob_record(&project_id, &record).await?;
         self.blobs.notify_blob_published(file_id, content).await;
+        Ok(())
+    }
+
+    /// Persists a batch of files: uploads all out-of-line payloads concurrently to `BlobStore`
+    /// before recording `BlobRecord` and `(project_id, blob_id)` ownership in `MetadataStore`,
+    /// then notifies `BlobStore` of published out-of-line blobs.
+    ///
+    /// If a multi-chunk `MetadataStore::put_blob_records_batch` call fails partway through,
+    /// `notify_blob_published` is skipped for already-committed chunks; callers retry the
+    /// idempotent batch and background replication/reconciliation handles unnotified blobs.
+    pub async fn put_files_batch(
+        &self,
+        namespace_id: &str,
+        files: &[(&[u8], Bytes)],
+    ) -> StoreResult<()> {
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "writing files")
+            .await?;
+        self.put_files_batch_in_project(&project_id, files).await
+    }
+
+    pub(crate) async fn put_files_batch_in_project(
+        &self,
+        project_id: &str,
+        files: &[(&[u8], Bytes)],
+    ) -> StoreResult<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let local_location = self.blobs.location_id().to_string();
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(files.len());
+        let mut records: Vec<BlobRecord> = Vec::with_capacity(files.len());
+        let mut out_of_line: Vec<(&[u8], Bytes)> = Vec::new();
+
+        for (file_id, content) in files {
+            if !seen.insert(*file_id) {
+                continue;
+            }
+            let content_size = content.len() as u64;
+            if content.is_empty() || content.len() <= self.config.inline_blob_threshold {
+                records.push(BlobRecord {
+                    blob_id: file_id.to_vec(),
+                    content_size,
+                    inline_content: Some(content.clone()),
+                    primary_location: None,
+                    replicated_locations: Vec::new(),
+                });
+            } else {
+                out_of_line.push((*file_id, content.clone()));
+                records.push(BlobRecord {
+                    blob_id: file_id.to_vec(),
+                    content_size,
+                    inline_content: None,
+                    primary_location: Some(local_location.clone()),
+                    replicated_locations: vec![local_location.clone()],
+                });
+            }
+        }
+
+        // Write-before-publish: persist all out-of-line payloads in BlobStore before recording
+        // metadata rows, never holding database locks across BlobStore I/O.
+        if !out_of_line.is_empty() {
+            let mut uploads = Vec::with_capacity(out_of_line.len());
+            for (file_id, content) in &out_of_line {
+                let blobs = &self.blobs;
+                let file_id = *file_id;
+                let content = content.clone();
+                uploads.push(async move { blobs.put_blob(file_id, content).await });
+            }
+            stream::iter(uploads)
+                .buffer_unordered(BATCH_BLOB_UPLOAD_CONCURRENCY)
+                .try_collect::<Vec<()>>()
+                .await?;
+        }
+
+        self.metadata
+            .put_blob_records_batch(project_id, &records)
+            .await?;
+
+        if !out_of_line.is_empty() {
+            let mut notifications = Vec::with_capacity(out_of_line.len());
+            for (file_id, content) in out_of_line {
+                let blobs = &self.blobs;
+                notifications
+                    .push(async move { blobs.notify_blob_published(file_id, content).await });
+            }
+            stream::iter(notifications)
+                .buffer_unordered(BATCH_BLOB_UPLOAD_CONCURRENCY)
+                .collect::<Vec<()>>()
+                .await;
+        }
         Ok(())
     }
 
@@ -370,6 +465,48 @@ impl CompositeStore {
             .await
     }
 
+    pub async fn put_symlinks_batch(
+        &self,
+        namespace_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        for &(_, target) in symlinks {
+            if target.as_bytes().contains(&0) {
+                return Err(StoreError::InvalidArgument(
+                    "symlink target must not contain NUL bytes".to_string(),
+                ));
+            }
+        }
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "writing symlinks")
+            .await?;
+        self.put_symlinks_batch_in_project(&project_id, symlinks)
+            .await
+    }
+
+    pub(crate) async fn put_symlinks_batch_in_project(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(symlinks.len());
+        let mut unique: Vec<(&[u8], &str)> = Vec::with_capacity(symlinks.len());
+        for &(symlink_id, target) in symlinks {
+            if target.as_bytes().contains(&0) {
+                return Err(StoreError::InvalidArgument(
+                    "symlink target must not contain NUL bytes".to_string(),
+                ));
+            }
+            if seen.insert(symlink_id) {
+                unique.push((symlink_id, target));
+            }
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        self.metadata.put_symlinks_batch(project_id, &unique).await
+    }
+
     pub async fn get_symlink(&self, namespace_id: &str, symlink_id: &[u8]) -> StoreResult<String> {
         let project_id = self
             .resolve_project_namespace(namespace_id, "reading symlinks")
@@ -512,6 +649,219 @@ impl CompositeStore {
             .await
     }
 
+    /// Persists a leaf-first batch of trees using one parallel dependency lookup pass
+    /// (`find_existing_trees`, `get_blob_sizes_batch`, `find_existing_symlinks`), always
+    /// enriching `File.size_bytes` and sorting entries in UTF-8 byte order before delegating
+    /// to `MetadataStore::put_trees_batch`.
+    pub async fn put_trees_batch(
+        &self,
+        namespace_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        for &(tree_id, entries) in trees {
+            if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES && !entries.is_empty() {
+                return Err(StoreError::InvalidArgument(
+                    "EMPTY_TREE_ID must not carry non-empty entries".to_string(),
+                ));
+            }
+        }
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "writing trees")
+            .await?;
+        self.put_trees_batch_in_project(&project_id, trees).await
+    }
+
+    pub(crate) async fn put_trees_batch_in_project(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        if trees.is_empty() {
+            return Ok(());
+        }
+        let mut unique_trees: Vec<(&[u8], &[TreeEntry])> = Vec::with_capacity(trees.len());
+        let mut batch_tree_pos: HashMap<&[u8], usize> = HashMap::with_capacity(trees.len());
+        for &(tree_id, entries) in trees {
+            if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES {
+                if !entries.is_empty() {
+                    return Err(StoreError::InvalidArgument(
+                        "EMPTY_TREE_ID must not carry non-empty entries".to_string(),
+                    ));
+                }
+                continue;
+            }
+            if !batch_tree_pos.contains_key(tree_id) {
+                batch_tree_pos.insert(tree_id, unique_trees.len());
+                unique_trees.push((tree_id, entries));
+            }
+        }
+        if unique_trees.is_empty() {
+            return Ok(());
+        }
+
+        let mut lookup_tree_ids: Vec<Vec<u8>> = Vec::with_capacity(unique_trees.len());
+        let mut seen_lookup_trees: HashSet<&[u8]> = HashSet::with_capacity(unique_trees.len());
+        let mut unique_file_ids: Vec<Vec<u8>> = Vec::new();
+        let mut seen_files: HashSet<&[u8]> = HashSet::new();
+        let mut unique_symlink_ids: Vec<Vec<u8>> = Vec::new();
+        let mut seen_symlinks: HashSet<&[u8]> = HashSet::new();
+
+        for &(tree_id, entries) in &unique_trees {
+            if seen_lookup_trees.insert(tree_id) {
+                lookup_tree_ids.push(tree_id.to_vec());
+            }
+            for entry in entries {
+                if let Some(val) = entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+                    match val {
+                        tree_value::Value::File(f) => {
+                            if seen_files.insert(f.id.as_slice()) {
+                                unique_file_ids.push(f.id.clone());
+                            }
+                        }
+                        tree_value::Value::SymlinkId(id) => {
+                            if self.config.validate_dependencies
+                                && seen_symlinks.insert(id.as_slice())
+                            {
+                                unique_symlink_ids.push(id.clone());
+                            }
+                        }
+                        tree_value::Value::TreeId(id) => {
+                            if self.config.validate_dependencies
+                                && id.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
+                                && seen_lookup_trees.insert(id.as_slice())
+                            {
+                                lookup_tree_ids.push(id.clone());
+                            }
+                        }
+                        tree_value::Value::ConflictId(_) | tree_value::Value::GitSubmoduleId(_) => {
+                        }
+                    }
+                }
+            }
+        }
+
+        let trees_fut = self
+            .metadata
+            .find_existing_trees(project_id, &lookup_tree_ids);
+        let blobs_fut = async {
+            if unique_file_ids.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                self.metadata
+                    .get_blob_sizes_batch(project_id, &unique_file_ids)
+                    .await
+            }
+        };
+        let symlinks_fut = async {
+            if self.config.validate_dependencies && !unique_symlink_ids.is_empty() {
+                self.metadata
+                    .find_existing_symlinks(project_id, &unique_symlink_ids)
+                    .await
+            } else {
+                Ok(HashSet::new())
+            }
+        };
+        let (existing_trees, blob_sizes, existing_symlinks) =
+            futures::future::try_join3(trees_fut, blobs_fut, symlinks_fut).await?;
+
+        let mut available_trees: HashSet<Vec<u8>> = existing_trees.clone();
+        let mut to_persist: Vec<(&[u8], Vec<TreeEntry>)> = Vec::with_capacity(unique_trees.len());
+
+        for (i, &(tree_id, entries)) in unique_trees.iter().enumerate() {
+            if existing_trees.contains(tree_id) {
+                continue;
+            }
+            for entry in entries {
+                if let Some(val) = entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+                    match val {
+                        tree_value::Value::File(f) => {
+                            if self.config.validate_dependencies
+                                && !blob_sizes.contains_key(f.id.as_slice())
+                            {
+                                return Err(StoreError::MissingDependency {
+                                    parent_kind: "tree",
+                                    missing_kind: "file",
+                                    id_hex: hex::encode(&f.id),
+                                });
+                            }
+                        }
+                        tree_value::Value::SymlinkId(sid) => {
+                            if self.config.validate_dependencies
+                                && !existing_symlinks.contains(sid.as_slice())
+                            {
+                                return Err(StoreError::MissingDependency {
+                                    parent_kind: "tree",
+                                    missing_kind: "symlink",
+                                    id_hex: hex::encode(sid),
+                                });
+                            }
+                        }
+                        tree_value::Value::TreeId(child_id) => {
+                            if child_id.as_slice() == jj_server_common::EMPTY_TREE_ID_BYTES {
+                                continue;
+                            }
+                            if let Some(&j) = batch_tree_pos.get(child_id.as_slice())
+                                && j >= i
+                                && !existing_trees.contains(child_id.as_slice())
+                            {
+                                if self.config.validate_dependencies {
+                                    return Err(StoreError::MissingDependency {
+                                        parent_kind: "tree",
+                                        missing_kind: "subtree",
+                                        id_hex: hex::encode(child_id),
+                                    });
+                                }
+                                return Err(StoreError::InvalidArgument(format!(
+                                    "tree {} references in-batch subtree {} out of leaf-first order",
+                                    hex::encode(tree_id),
+                                    hex::encode(child_id)
+                                )));
+                            }
+                            if self.config.validate_dependencies
+                                && !available_trees.contains(child_id.as_slice())
+                            {
+                                return Err(StoreError::MissingDependency {
+                                    parent_kind: "tree",
+                                    missing_kind: "subtree",
+                                    id_hex: hex::encode(child_id),
+                                });
+                            }
+                        }
+                        tree_value::Value::ConflictId(_) | tree_value::Value::GitSubmoduleId(_) => {
+                        }
+                    }
+                }
+            }
+
+            let mut normalized: Vec<TreeEntry> = entries
+                .iter()
+                .map(|e| {
+                    let mut cloned = e.clone();
+                    if let Some(tree_value::Value::File(f)) =
+                        cloned.value.as_mut().and_then(|v| v.value.as_mut())
+                        && let Some(&sz) = blob_sizes.get(f.id.as_slice())
+                    {
+                        f.size_bytes = Some(sz);
+                    }
+                    cloned
+                })
+                .collect();
+            normalized.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+
+            available_trees.insert(tree_id.to_vec());
+            to_persist.push((tree_id, normalized));
+        }
+
+        if to_persist.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<(&[u8], &[TreeEntry])> = to_persist
+            .iter()
+            .map(|(tid, entries)| (*tid, entries.as_slice()))
+            .collect();
+        self.metadata.put_trees_batch(project_id, &refs).await
+    }
+
     pub async fn find_existing_trees(
         &self,
         namespace_id: &str,
@@ -628,6 +978,11 @@ impl CompositeStore {
         commit_id: &[u8],
         commit: &Commit,
     ) -> StoreResult<()> {
+        if commit_id == jj_server_common::ROOT_COMMIT_ID_BYTES {
+            return Err(StoreError::InvalidArgument(
+                "commit_id must not be ROOT_COMMIT_ID".to_string(),
+            ));
+        }
         let project_id = self
             .resolve_project_namespace(namespace_id, "requesting commits")
             .await?;
@@ -706,6 +1061,187 @@ impl CompositeStore {
         };
         self.metadata
             .put_commit(&project_id, commit_id, commit, generation)
+            .await
+    }
+
+    /// Persists a parent-first batch of commits using one batched generation lookup and (when
+    /// dependency validation is enabled) one batched root-tree existence check before delegating
+    /// to `MetadataStore::put_commits_batch`.
+    ///
+    /// Rejects `ROOT_COMMIT_ID_BYTES` so callers cannot persist the synthetic root commit. If a
+    /// multi-chunk `MetadataStore::put_commits_batch` call fails partway through, already-written
+    /// chunks remain valid and callers retry the idempotent batch; callers/metrics reconciliation
+    /// record batch metrics only after the full batch succeeds.
+    pub async fn put_commits_batch(
+        &self,
+        namespace_id: &str,
+        commits: &[(&[u8], &Commit)],
+    ) -> StoreResult<()> {
+        for &(commit_id, _) in commits {
+            if commit_id == jj_server_common::ROOT_COMMIT_ID_BYTES {
+                return Err(StoreError::InvalidArgument(
+                    "commit_id must not be ROOT_COMMIT_ID".to_string(),
+                ));
+            }
+        }
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "writing commits")
+            .await?;
+        self.put_commits_batch_in_project(&project_id, commits)
+            .await
+    }
+
+    pub(crate) async fn put_commits_batch_in_project(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit)],
+    ) -> StoreResult<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let mut unique_commits: Vec<(&[u8], &Commit)> = Vec::with_capacity(commits.len());
+        let mut batch_commit_pos: HashMap<&[u8], usize> = HashMap::with_capacity(commits.len());
+        for &(commit_id, commit) in commits {
+            if commit_id == jj_server_common::ROOT_COMMIT_ID_BYTES {
+                return Err(StoreError::InvalidArgument(
+                    "commit_id must not be ROOT_COMMIT_ID".to_string(),
+                ));
+            }
+            if !batch_commit_pos.contains_key(commit_id) {
+                batch_commit_pos.insert(commit_id, unique_commits.len());
+                unique_commits.push((commit_id, commit));
+            }
+        }
+
+        let mut lookup_commit_ids: Vec<Vec<u8>> = Vec::with_capacity(unique_commits.len());
+        let mut seen_lookup_commits: HashSet<&[u8]> = HashSet::with_capacity(unique_commits.len());
+        let mut lookup_root_trees: Vec<Vec<u8>> = Vec::new();
+        let mut seen_root_trees: HashSet<&[u8]> = HashSet::new();
+
+        for &(commit_id, commit) in &unique_commits {
+            if seen_lookup_commits.insert(commit_id) {
+                lookup_commit_ids.push(commit_id.to_vec());
+            }
+            for parent_id in &commit.parent_commit_ids {
+                if parent_id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES
+                    && seen_lookup_commits.insert(parent_id.as_slice())
+                {
+                    lookup_commit_ids.push(parent_id.clone());
+                }
+            }
+            if self.config.validate_dependencies {
+                for tree_id in &commit.root_tree_id {
+                    if tree_id.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
+                        && seen_root_trees.insert(tree_id.as_slice())
+                    {
+                        lookup_root_trees.push(tree_id.clone());
+                    }
+                }
+            }
+        }
+
+        let gens_fut = async {
+            if lookup_commit_ids.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                self.metadata
+                    .get_commit_generations(project_id, &lookup_commit_ids)
+                    .await
+            }
+        };
+        let trees_fut = async {
+            if self.config.validate_dependencies && !lookup_root_trees.is_empty() {
+                self.metadata
+                    .find_existing_trees(project_id, &lookup_root_trees)
+                    .await
+            } else {
+                Ok(HashSet::new())
+            }
+        };
+        let (mut known_generations, existing_trees) =
+            futures::future::try_join(gens_fut, trees_fut).await?;
+        let already_persisted: HashSet<Vec<u8>> = known_generations.keys().cloned().collect();
+
+        let mut to_persist: Vec<(&[u8], &Commit, u64)> = Vec::with_capacity(unique_commits.len());
+        for (i, &(commit_id, commit)) in unique_commits.iter().enumerate() {
+            if already_persisted.contains(commit_id) {
+                continue;
+            }
+            if self.config.validate_dependencies {
+                for tree_id in &commit.root_tree_id {
+                    if tree_id.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
+                        && !existing_trees.contains(tree_id.as_slice())
+                    {
+                        return Err(StoreError::MissingDependency {
+                            parent_kind: "commit",
+                            missing_kind: "root tree",
+                            id_hex: hex::encode(tree_id),
+                        });
+                    }
+                }
+            }
+
+            let mut max_parent_gen = 0u64;
+            let mut has_unknown_parent_gen = false;
+            for parent_id in &commit.parent_commit_ids {
+                if parent_id.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES {
+                    continue;
+                }
+                if let Some(&j) = batch_commit_pos.get(parent_id.as_slice())
+                    && j >= i
+                    && !already_persisted.contains(parent_id.as_slice())
+                {
+                    if self.config.validate_dependencies {
+                        return Err(StoreError::MissingDependency {
+                            parent_kind: "commit",
+                            missing_kind: "parent commit",
+                            id_hex: hex::encode(parent_id),
+                        });
+                    }
+                    return Err(StoreError::InvalidArgument(format!(
+                        "commit {} references in-batch parent commit {} out of parent-first order",
+                        hex::encode(commit_id),
+                        hex::encode(parent_id)
+                    )));
+                }
+                match known_generations.get(parent_id.as_slice()) {
+                    Some(&0) | Some(&u64::MAX) => {
+                        // Legacy non-root commits persisted with `generation == 0` (or sentinel
+                        // `u64::MAX`), as well as intra-batch parents normalized to `0`, must
+                        // propagate `0` to descendants so generation-pruned walks never see a
+                        // finite generation sitting above an unknown ancestor.
+                        has_unknown_parent_gen = true;
+                    }
+                    Some(&gen_num) => {
+                        max_parent_gen = max_parent_gen.max(gen_num);
+                    }
+                    None if self.config.validate_dependencies => {
+                        return Err(StoreError::MissingDependency {
+                            parent_kind: "commit",
+                            missing_kind: "parent commit",
+                            id_hex: hex::encode(parent_id),
+                        });
+                    }
+                    None => {
+                        has_unknown_parent_gen = true;
+                    }
+                }
+            }
+
+            let generation = if has_unknown_parent_gen || max_parent_gen >= i64::MAX as u64 {
+                0
+            } else {
+                max_parent_gen + 1
+            };
+            known_generations.insert(commit_id.to_vec(), generation);
+            to_persist.push((commit_id, commit, generation));
+        }
+
+        if to_persist.is_empty() {
+            return Ok(());
+        }
+        self.metadata
+            .put_commits_batch(project_id, &to_persist)
             .await
     }
 
