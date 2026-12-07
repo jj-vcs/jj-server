@@ -442,6 +442,11 @@ impl PostgresMetadataStore {
                     ));
                 }
 
+                // Alias `commit_xid::TEXT` away from `commit_xid` and qualify `ORDER BY`
+                // with `commits.` so PostgreSQL sorts numerically by the `xid8` column
+                // (using `commits_by_xid`) rather than lexicographically by the `TEXT`
+                // output alias (where `"1000" < "999"` would skip commits across digit
+                // boundaries).
                 let (resume_xmin, rows) = match cursor {
                     CommitSyncCursor::Watermark(since_xid) => {
                         let resume_xmin = snapshot_xmin.max(since_xid);
@@ -449,9 +454,9 @@ impl PostgresMetadataStore {
                         let rows_res = run_pg_bounded(
                             "PostgreSQL read",
                             tx.query(
-                                "SELECT commit_xid::TEXT, commit_id FROM commits
+                                "SELECT commit_xid::TEXT AS commit_xid_text, commit_id FROM commits
                                  WHERE project_id = $1 AND commit_xid >= $2::TEXT::xid8
-                                 ORDER BY commit_xid ASC, commit_id ASC
+                                 ORDER BY commits.commit_xid ASC, commits.commit_id ASC
                                  LIMIT $3",
                                 &[&project_id, &since_xid_text, &fetch_limit],
                             ),
@@ -478,10 +483,10 @@ impl PostgresMetadataStore {
                         let rows_res = run_pg_bounded(
                             "PostgreSQL read",
                             tx.query(
-                                "SELECT commit_xid::TEXT, commit_id FROM commits
+                                "SELECT commit_xid::TEXT AS commit_xid_text, commit_id FROM commits
                                  WHERE project_id = $1
                                    AND (commit_xid, commit_id) > ($2::TEXT::xid8, $3)
-                                 ORDER BY commit_xid ASC, commit_id ASC
+                                 ORDER BY commits.commit_xid ASC, commits.commit_id ASC
                                  LIMIT $4",
                                 &[&project_id, &after_xid_text, &after_commit_id, &fetch_limit],
                             ),

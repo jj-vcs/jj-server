@@ -3328,3 +3328,202 @@ async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
         "run_tx_with_retry must evict the connection on SQLSTATE 26000 instead of returning it"
     );
 }
+
+#[tokio::test]
+async fn list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 4,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!(
+                "skipping list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: {err}"
+            );
+            return;
+        }
+    };
+
+    let proj_id = format!("pg-xid-order-{}", uuid::Uuid::new_v4().simple());
+    store.register_project(&proj_id, None).await.unwrap();
+
+    // Seed commits whose `commit_xid` values cross 1->2 and 2->3 decimal-digit boundaries
+    // (all well below PostgreSQL's initial post-initdb xmax, so every row is visible and every
+    // seeded xid passes snapshot validation). Insert rows out of order so an accidental heap scan
+    // cannot pass; lexicographical `TEXT` sorting puts `"10"` and `"100"` ahead of `"9"` and
+    // `"99"`, dropping `"9"` and `"99"` on the next page.
+    let expected: Vec<(u64, Vec<u8>)> = vec![
+        (9, vec![0x01; jj_server_common::COMMIT_ID_LENGTH]),
+        (9, vec![0x02; jj_server_common::COMMIT_ID_LENGTH]),
+        (10, vec![0x03; jj_server_common::COMMIT_ID_LENGTH]),
+        (99, vec![0x04; jj_server_common::COMMIT_ID_LENGTH]),
+        (100, vec![0x05; jj_server_common::COMMIT_ID_LENGTH]),
+    ];
+    let insert_order = [
+        &expected[4],
+        &expected[1],
+        &expected[3],
+        &expected[2],
+        &expected[0],
+    ];
+    let cluster_id: u64 = {
+        let client = store.pool.get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT system_identifier::TEXT, pg_snapshot_xmax(pg_current_snapshot())::TEXT
+                 FROM pg_control_system()",
+                &[],
+            )
+            .await
+            .unwrap();
+        let cluster_id = parse_pg_system_identifier(&row.get::<_, String>(0)).unwrap();
+        let xmax = parse_pg_xid8(&row.get::<_, String>(1), "pg_snapshot_xmax").unwrap();
+        assert!(
+            xmax > 100,
+            "expected live PostgreSQL snapshot xmax > 100, got {xmax}"
+        );
+
+        for (xid, cid) in insert_order {
+            let xid_text = xid.to_string();
+            let change_id = vec![0xaau8; jj_server_common::CHANGE_ID_LENGTH];
+            let proto_bytes: &[u8] = &[];
+            client
+                .execute(
+                    "INSERT INTO commits
+                       (project_id, commit_id, change_id, generation, proto_bytes, commit_xid)
+                     VALUES ($1, $2, $3, 1, $4, $5::TEXT::xid8)",
+                    &[&proj_id, cid, &change_id, &proto_bytes, &xid_text],
+                )
+                .await
+                .unwrap();
+        }
+        cluster_id
+    };
+
+    let expected_ids: Vec<Vec<u8>> = expected.iter().map(|(_, cid)| cid.clone()).collect();
+
+    // Paginate with `limit = 1` starting from watermark `8` so both the initial `Watermark` query
+    // and every subsequent `Page` continuation query must sort numerically by `xid8`.
+    let mut cursor = encode_commit_watermark(cluster_id, 8);
+    let mut seen_limit_1 = Vec::new();
+    let mut pages_limit_1 = 0usize;
+    loop {
+        let (ids, next_token, has_more) = store
+            .list_commit_ids_since(&proj_id, &cursor, 1)
+            .await
+            .unwrap();
+        pages_limit_1 += 1;
+        seen_limit_1.extend(ids);
+        cursor = next_token;
+        if has_more {
+            assert!(
+                matches!(
+                    decode_commit_sync_cursor(&cursor, cluster_id).unwrap(),
+                    CommitSyncCursor::Page { .. }
+                ),
+                "intermediate limit=1 cursor must be a Page token"
+            );
+            assert!(
+                pages_limit_1 < 10,
+                "pagination did not terminate within 10 pages"
+            );
+        } else {
+            break;
+        }
+    }
+    assert_eq!(pages_limit_1, 5, "limit=1 over 5 commits must take 5 pages");
+    assert_eq!(
+        seen_limit_1, expected_ids,
+        "limit=1 pagination must return every commit in ascending numeric xid8 order"
+    );
+    match decode_commit_sync_cursor(&cursor, cluster_id).unwrap() {
+        CommitSyncCursor::Watermark(final_xid) => {
+            assert!(
+                final_xid > 100,
+                "terminal watermark must advance past seeded xids, got {final_xid}"
+            );
+        }
+        other => panic!("expected terminal Watermark cursor after limit=1 sync, got {other:?}"),
+    }
+    let (tail_ids, _, tail_has_more) = store
+        .list_commit_ids_since(&proj_id, &cursor, 10)
+        .await
+        .unwrap();
+    assert!(tail_ids.is_empty() && !tail_has_more);
+
+    // Also verify full-sync pagination from watermark `0` with `limit = 2`.
+    let mut cursor = encode_commit_watermark(cluster_id, 0);
+    let mut seen_limit_2 = Vec::new();
+    let mut pages_limit_2 = 0usize;
+    loop {
+        let (ids, next_token, has_more) = store
+            .list_commit_ids_since(&proj_id, &cursor, 2)
+            .await
+            .unwrap();
+        pages_limit_2 += 1;
+        seen_limit_2.extend(ids);
+        cursor = next_token;
+        if has_more {
+            assert!(
+                matches!(
+                    decode_commit_sync_cursor(&cursor, cluster_id).unwrap(),
+                    CommitSyncCursor::Page { .. }
+                ),
+                "intermediate limit=2 cursor must be a Page token"
+            );
+            assert!(
+                pages_limit_2 < 10,
+                "pagination did not terminate within 10 pages"
+            );
+        } else {
+            break;
+        }
+    }
+    assert_eq!(pages_limit_2, 3, "limit=2 over 5 commits must take 3 pages");
+    assert_eq!(
+        seen_limit_2, expected_ids,
+        "limit=2 full sync must return every commit in ascending numeric xid8 order"
+    );
+    match decode_commit_sync_cursor(&cursor, cluster_id).unwrap() {
+        CommitSyncCursor::Watermark(final_xid) => {
+            assert!(
+                final_xid > 100,
+                "terminal watermark must advance past seeded xids, got {final_xid}"
+            );
+        }
+        other => panic!("expected terminal Watermark cursor after limit=2 sync, got {other:?}"),
+    }
+    let (tail_ids, _, tail_has_more) = store
+        .list_commit_ids_since(&proj_id, &cursor, 10)
+        .await
+        .unwrap();
+    assert!(tail_ids.is_empty() && !tail_has_more);
+}
