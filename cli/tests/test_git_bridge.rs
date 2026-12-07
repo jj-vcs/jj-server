@@ -70,6 +70,7 @@ fn jj_cmd(cwd: &Path, xdg: &Path) -> Command {
     }
     cmd.current_dir(cwd)
         .env("XDG_CONFIG_HOME", xdg)
+        .env_remove("JJ_SERVER_BATCH_WRITES")
         .env_remove("JJ_SERVER_DAEMON_SOCKET_DIR")
         .env("JJ_SERVER_DAEMON_CONFIG", xdg.join("daemon.toml"))
         .env("JJ_SERVER_USE_DAEMON", "0")
@@ -5138,6 +5139,300 @@ async fn test_import_read_and_export_legacy_git_modes_and_tree_not_sorted() {
 
     run_git_bare(
         &dst_bare,
+        &["-c", "fsck.treeNotSorted=warn", "fsck", "--full"],
+    );
+}
+
+#[tokio::test]
+async fn test_import_git_batched_dag_shared_subtrees_mixed_blobs_legacy_and_conflicts_roundtrip() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    let server = testutils::spawn_sqlite_server(&dir.path().join("batched_import.db")).await;
+
+    let src_bare = dir.path().join("src_batched.git");
+    fs::create_dir_all(&src_bare).unwrap();
+    run_git(
+        &src_bare,
+        &[
+            "-c",
+            "init.defaultRefFormat=files",
+            "init",
+            "--bare",
+            "-b",
+            "main",
+        ],
+    );
+
+    let write_raw_git_obj = |bare: &Path, kind: &str, data: &[u8]| -> String {
+        let mut child = StdCommand::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["hash-object", "-t", kind, "--literally", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("git hash-object should spawn");
+        child.stdin.as_mut().unwrap().write_all(data).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git hash-object -t {kind} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let raw_entry = |mode: &[u8], name: &[u8], hex_oid: &str| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(mode);
+        b.push(b' ');
+        b.extend_from_slice(name);
+        b.push(0);
+        b.extend_from_slice(&hex::decode(hex_oid).unwrap());
+        b
+    };
+
+    // Mixed small (0 B, small text, exact 1 MiB) and large (1 MiB + 4 KiB) blobs + symlinks.
+    let blob_empty = write_raw_git_obj(&src_bare, "blob", b"");
+    let blob_small = write_raw_git_obj(&src_bare, "blob", b"small batched payload\n");
+    let exact_1mib = vec![0x3cu8; 1024 * 1024];
+    let blob_1mib = write_raw_git_obj(&src_bare, "blob", &exact_1mib);
+    let large_payload: Vec<u8> = (0..(1024 * 1024 + 4096))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    let blob_large = write_raw_git_obj(&src_bare, "blob", &large_payload);
+    let sym_a = write_raw_git_obj(&src_bare, "blob", b"../a.txt");
+    let sym_b = write_raw_git_obj(&src_bare, "blob", b"boundary.bin");
+    let submod_hex = "abcdef0123456789abcdef0123456789abcdef01";
+
+    // Leaf `L` (height 0) with legacy `100664` + `treeNotSorted` order (`z.txt` before `a.txt`).
+    let leaf_raw = [
+        raw_entry(b"100664", b"z.txt", &blob_small),
+        raw_entry(b"100644", b"a.txt", &blob_empty),
+        raw_entry(b"120000", b"rel_link", &sym_a),
+    ]
+    .concat();
+    let leaf_hex = write_raw_git_obj(&src_bare, "tree", &leaf_raw);
+
+    // Shared subtree `S` (height 1).
+    let shared_s_hex =
+        write_raw_git_obj(&src_bare, "tree", &raw_entry(b"40000", b"leaf", &leaf_hex));
+
+    // Commit 1: `S` at depth 2 (`R1 -> p1 -> S -> L`) + exact 1 MiB blob + submodule.
+    let p1_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"40000", b"s_shallow", &shared_s_hex),
+    );
+    let r1_raw = [
+        raw_entry(b"100644", b"boundary.bin", &blob_1mib),
+        raw_entry(b"40000", b"p1", &p1_hex),
+        raw_entry(b"160000", b"vendor", submod_hex),
+    ]
+    .concat();
+    let r1_hex = write_raw_git_obj(&src_bare, "tree", &r1_raw);
+
+    // Commit 2: SAME `S` at depth 5 (`R2 -> a -> b -> c -> d -> S -> L`) + large >1 MiB blob.
+    let d_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"40000", b"s_deep", &shared_s_hex),
+    );
+    let c_hex = write_raw_git_obj(&src_bare, "tree", &raw_entry(b"40000", b"d", &d_hex));
+    let b_hex = write_raw_git_obj(&src_bare, "tree", &raw_entry(b"40000", b"c", &c_hex));
+    let a_hex = write_raw_git_obj(&src_bare, "tree", &raw_entry(b"40000", b"b", &b_hex));
+    let r2_raw = [
+        raw_entry(b"40000", b"a", &a_hex),
+        raw_entry(b"100644", b"large.bin", &blob_large),
+        raw_entry(b"120000", b"top_link", &sym_b),
+    ]
+    .concat();
+    let r2_hex = write_raw_git_obj(&src_bare, "tree", &r2_raw);
+
+    // Commit 3: `jj:trees` conflicted commit with synthetic `.jjconflict` tree.
+    let conf_t1_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"100644", b"c1.txt", &blob_small),
+    );
+    let conf_t2_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"100644", b"c2.txt", &blob_empty),
+    );
+    let conf_t3_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"100644", b"c3.txt", &blob_1mib),
+    );
+    let conf_synth_hex = write_raw_git_obj(
+        &src_bare,
+        "tree",
+        &raw_entry(b"40000", b"jjconflict_side", &conf_t1_hex),
+    );
+
+    let c1_hex = write_raw_git_obj(
+        &src_bare,
+        "commit",
+        format!(
+            "tree {r1_hex}\nauthor Test <t@example.com> 1730000000 +0000\ncommitter Test <t@example.com> 1730000000 +0000\n\nc1\n"
+        )
+        .as_bytes(),
+    );
+    let c2_hex = write_raw_git_obj(
+        &src_bare,
+        "commit",
+        format!(
+            "tree {r2_hex}\nparent {c1_hex}\nauthor Test <t@example.com> 1730000001 +0000\ncommitter Test <t@example.com> 1730000001 +0000\n\nc2\n"
+        )
+        .as_bytes(),
+    );
+    let c3_hex = write_raw_git_obj(
+        &src_bare,
+        "commit",
+        format!(
+            "tree {conf_synth_hex}\nparent {c1_hex}\nparent {c2_hex}\nauthor Test <t@example.com> 1730000002 +0000\ncommitter Test <t@example.com> 1730000002 +0000\njj:trees {conf_t1_hex} {conf_t2_hex} {conf_t3_hex}\n\nc3 conflicted\n"
+        )
+        .as_bytes(),
+    );
+
+    run_git_bare(&src_bare, &["update-ref", "refs/heads/main", &c3_hex]);
+    run_git_bare(&src_bare, &["update-ref", "refs/heads/deep", &c2_hex]);
+    run_git_bare(&src_bare, &["update-ref", "refs/heads/shallow", &c1_hex]);
+
+    let import_stdout = String::from_utf8(
+        jj_cmd(dir.path(), &xdg)
+            .args([
+                "server",
+                "import-git",
+                "--server",
+                server.url(),
+                "--repo-id",
+                "repo-batched-e2e",
+                "--create",
+                "--git-dir",
+                src_bare.to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(import_stdout.contains("Commits: 3"), "{import_stdout}");
+    assert!(import_stdout.contains("Trees: 13"), "{import_stdout}");
+    assert!(import_stdout.contains("Blobs: 4"), "{import_stdout}");
+    assert!(import_stdout.contains("Symlinks: 2"), "{import_stdout}");
+
+    // Export back to a fresh bare Git repo and verify exact SHA-1 parity + raw legacy bytes +
+    // `git fsck --full`.
+    let dst_bare = dir.path().join("dst_batched.git");
+    jj_cmd(dir.path(), &xdg)
+        .args([
+            "server",
+            "export-git",
+            "--server",
+            server.url(),
+            "--repo-id",
+            "repo-batched-e2e",
+            "--bare",
+            "--git-dir",
+            dst_bare.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(run_git_bare(&dst_bare, &["rev-parse", "main"]), c3_hex);
+    assert_eq!(run_git_bare(&dst_bare, &["rev-parse", "deep"]), c2_hex);
+    assert_eq!(run_git_bare(&dst_bare, &["rev-parse", "shallow"]), c1_hex);
+    assert_eq!(
+        run_git_bare(&dst_bare, &["rev-parse", "main^{tree}"]),
+        conf_synth_hex
+    );
+    assert_eq!(
+        run_git_bare(&dst_bare, &["rev-parse", "deep^{tree}"]),
+        r2_hex
+    );
+    assert_eq!(
+        run_git_bare(&dst_bare, &["rev-parse", "shallow^{tree}"]),
+        r1_hex
+    );
+
+    let read_raw = |bare: &Path, kind: &str, oid: &str| -> Vec<u8> {
+        let out = StdCommand::new("git")
+            .arg("--git-dir")
+            .arg(bare)
+            .args(["cat-file", kind, oid])
+            .output()
+            .expect("git cat-file should execute");
+        assert!(out.status.success());
+        out.stdout
+    };
+    assert_eq!(read_raw(&dst_bare, "tree", &leaf_hex), leaf_raw);
+    assert_eq!(read_raw(&dst_bare, "blob", &blob_1mib), exact_1mib);
+    assert_eq!(read_raw(&dst_bare, "blob", &blob_large), large_payload);
+    assert_eq!(read_raw(&dst_bare, "blob", &blob_empty), b"");
+
+    run_git_bare(
+        &dst_bare,
+        &["-c", "fsck.treeNotSorted=warn", "fsck", "--full"],
+    );
+
+    // Verify `JJ_SERVER_BATCH_WRITES=0` opt-out imports identically via per-object RPCs.
+    let opt_out_stdout = String::from_utf8(
+        jj_cmd(dir.path(), &xdg)
+            .env("JJ_SERVER_BATCH_WRITES", "0")
+            .args([
+                "server",
+                "import-git",
+                "--server",
+                server.url(),
+                "--repo-id",
+                "repo-batched-e2e-opt-out",
+                "--create",
+                "--git-dir",
+                src_bare.to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(opt_out_stdout.contains("Commits: 3"), "{opt_out_stdout}");
+    assert!(opt_out_stdout.contains("Trees: 13"), "{opt_out_stdout}");
+    assert!(opt_out_stdout.contains("Blobs: 4"), "{opt_out_stdout}");
+    assert!(opt_out_stdout.contains("Symlinks: 2"), "{opt_out_stdout}");
+
+    let dst_opt_out = dir.path().join("dst_opt_out.git");
+    jj_cmd(dir.path(), &xdg)
+        .args([
+            "server",
+            "export-git",
+            "--server",
+            server.url(),
+            "--repo-id",
+            "repo-batched-e2e-opt-out",
+            "--bare",
+            "--git-dir",
+            dst_opt_out.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(run_git_bare(&dst_opt_out, &["rev-parse", "main"]), c3_hex);
+    assert_eq!(run_git_bare(&dst_opt_out, &["rev-parse", "deep"]), c2_hex);
+    assert_eq!(
+        run_git_bare(&dst_opt_out, &["rev-parse", "shallow"]),
+        c1_hex
+    );
+    run_git_bare(
+        &dst_opt_out,
         &["-c", "fsck.treeNotSorted=warn", "fsck", "--full"],
     );
 }
