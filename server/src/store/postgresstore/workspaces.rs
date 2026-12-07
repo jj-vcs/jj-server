@@ -27,6 +27,226 @@ use super::codec::{current_unix_millis, decode_workspace_row, map_pg_err};
 use super::pool::run_pg_bounded;
 use crate::store::{StoreError, StoreResult};
 
+/// The body of `put_workspace_cas_inner`, in the caller's transaction: checks the repository's
+/// project binding, that `required_op_id` exists, and the compare-and-swap precondition, then
+/// writes the record (`ws`, normalized) unless it already equals it.
+#[allow(deprecated)]
+pub(super) async fn put_workspace_cas_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    expected_project_id: Option<&str>,
+    ws: &WorkspaceState,
+    expected_op: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+    updated_at: i64,
+) -> Result<StoreResult<()>, tokio_postgres::Error> {
+    if let Some(exp_proj) = expected_project_id {
+        let row = tx
+            .query_opt(
+                "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
+                &[&ws.repo_id],
+            )
+            .await?;
+        let actual: Option<String> = row.map(|r| r.get(0));
+        if let Err(e) = crate::store::verify_optional_repo_project(
+            &ws.repo_id,
+            actual.as_deref(),
+            Some(exp_proj),
+            "updating workspaces",
+        ) {
+            return Ok(Err(e));
+        }
+    }
+
+    if let Some(op_id) = required_op_id {
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM operations WHERE repo_id = $1 AND op_id = $2",
+                &[&ws.repo_id, &op_id],
+            )
+            .await?;
+        if exists.is_none() {
+            return Ok(Err(StoreError::MissingDependency {
+                parent_kind: "workspace",
+                missing_kind: "operation",
+                id_hex: hex::encode(op_id),
+            }));
+        }
+    }
+
+    let Some(exp) = expected_op else {
+        match tx
+            .execute(
+                "INSERT INTO workspaces
+                 (repo_id, workspace_name, \"user\", operation_id, commit_id,
+                  tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT (repo_id, workspace_name) DO UPDATE SET
+                   \"user\" = EXCLUDED.\"user\",
+                   operation_id = EXCLUDED.operation_id,
+                   commit_id = EXCLUDED.commit_id,
+                   tree_ids = EXCLUDED.tree_ids,
+                   conflict_labels = EXCLUDED.conflict_labels,
+                   sparse_patterns = EXCLUDED.sparse_patterns,
+                   sparse_patterns_set = EXCLUDED.sparse_patterns_set,
+                   updated_at = EXCLUDED.updated_at",
+                &[
+                    &ws.repo_id,
+                    &ws.workspace_name,
+                    &ws.user,
+                    &ws.operation_id,
+                    &ws.commit_id,
+                    &ws.tree_ids,
+                    &ws.conflict_labels,
+                    &ws.sparse_patterns,
+                    &ws.sparse_patterns_set,
+                    &updated_at,
+                ],
+            )
+            .await
+        {
+            Ok(_) => return Ok(Ok(())),
+            Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
+                return Ok(Err(StoreError::RepoNotFound {
+                    repo_id: ws.repo_id.clone(),
+                    action: "updating workspaces".to_string(),
+                }));
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let row = tx
+        .query_opt(
+            "SELECT \"user\", operation_id, commit_id, tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set
+             FROM workspaces
+             WHERE repo_id = $1 AND workspace_name = $2
+             FOR UPDATE",
+            &[&ws.repo_id, &ws.workspace_name],
+        )
+        .await?;
+
+    let existing = row.map(|r| {
+        decode_workspace_row(
+            ws.repo_id.clone(),
+            r.get(0),
+            ws.workspace_name.clone(),
+            &r,
+            1,
+        )
+    });
+
+    if existing.is_none() && expected_project_id.is_none() {
+        let repo_exists = tx
+            .query_opt(
+                "SELECT 1 FROM repositories WHERE repo_id = $1",
+                &[&ws.repo_id],
+            )
+            .await?;
+        if repo_exists.is_none() {
+            return Ok(Err(StoreError::RepoNotFound {
+                repo_id: ws.repo_id.clone(),
+                action: "updating workspaces".to_string(),
+            }));
+        }
+    }
+
+    match crate::store::check_workspace_cas_precondition(existing.as_ref(), ws, Some(exp)) {
+        Ok(true) => return Ok(Ok(())),
+        Ok(false) => {}
+        Err(err) => return Ok(Err(err)),
+    }
+
+    if existing.is_some() {
+        tx.execute(
+            "UPDATE workspaces
+             SET \"user\" = $3, operation_id = $4, commit_id = $5, tree_ids = $6,
+                 conflict_labels = $7, sparse_patterns = $8,
+                 sparse_patterns_set = $9, updated_at = $10
+             WHERE repo_id = $1 AND workspace_name = $2",
+            &[
+                &ws.repo_id,
+                &ws.workspace_name,
+                &ws.user,
+                &ws.operation_id,
+                &ws.commit_id,
+                &ws.tree_ids,
+                &ws.conflict_labels,
+                &ws.sparse_patterns,
+                &ws.sparse_patterns_set,
+                &updated_at,
+            ],
+        )
+        .await?;
+        return Ok(Ok(()));
+    }
+
+    // Create-only CAS: DO NOTHING lets us distinguish concurrent identical retry
+    // from a conflicting create without requiring SERIALIZABLE isolation.
+    let inserted = match tx
+        .execute(
+            "INSERT INTO workspaces
+             (repo_id, workspace_name, \"user\", operation_id, commit_id,
+              tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (repo_id, workspace_name) DO NOTHING",
+            &[
+                &ws.repo_id,
+                &ws.workspace_name,
+                &ws.user,
+                &ws.operation_id,
+                &ws.commit_id,
+                &ws.tree_ids,
+                &ws.conflict_labels,
+                &ws.sparse_patterns,
+                &ws.sparse_patterns_set,
+                &updated_at,
+            ],
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
+            return Ok(Err(StoreError::RepoNotFound {
+                repo_id: ws.repo_id.clone(),
+                action: "updating workspaces".to_string(),
+            }));
+        }
+        Err(err) => return Err(err),
+    };
+
+    if inserted == 0 {
+        let raced_row = tx
+            .query_opt(
+                "SELECT \"user\", operation_id, commit_id, tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set
+                 FROM workspaces
+                 WHERE repo_id = $1 AND workspace_name = $2
+                 FOR UPDATE",
+                &[&ws.repo_id, &ws.workspace_name],
+            )
+            .await?;
+        let raced = raced_row.map(|r| {
+            decode_workspace_row(
+                ws.repo_id.clone(),
+                r.get(0),
+                ws.workspace_name.clone(),
+                &r,
+                1,
+            )
+        });
+        match crate::store::check_workspace_cas_precondition(raced.as_ref(), ws, Some(exp)) {
+            Ok(true) => return Ok(Ok(())),
+            Ok(false) => {
+                return Ok(Err(StoreError::CasConflict(format!(
+                    "workspace '{}' creation raced in repo '{}'",
+                    ws.workspace_name, ws.repo_id
+                ))));
+            }
+            Err(err) => return Ok(Err(err)),
+        }
+    }
+    Ok(Ok(()))
+}
+
 impl PostgresMetadataStore {
     #[allow(deprecated)]
     pub(super) async fn put_workspace_cas_inner(
@@ -58,220 +278,15 @@ impl PostgresMetadataStore {
             let expected_op = expected_op.clone();
             let required_op_id = required_op_id.clone();
             Box::pin(async move {
-                if let Some(exp_proj) = expected_project_id.as_deref() {
-                    let row = tx
-                        .query_opt(
-                            "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
-                            &[&ws.repo_id],
-                        )
-                        .await?;
-                    let actual: Option<String> = row.map(|r| r.get(0));
-                    if let Err(e) = crate::store::verify_optional_repo_project(
-                        &ws.repo_id,
-                        actual.as_deref(),
-                        Some(exp_proj),
-                        "updating workspaces",
-                    ) {
-                        return Ok(Err(e));
-                    }
-                }
-
-                if let Some(op_id) = &required_op_id {
-                    let exists = tx
-                        .query_opt(
-                            "SELECT 1 FROM operations WHERE repo_id = $1 AND op_id = $2",
-                            &[&ws.repo_id, op_id],
-                        )
-                        .await?;
-                    if exists.is_none() {
-                        return Ok(Err(StoreError::MissingDependency {
-                            parent_kind: "workspace",
-                            missing_kind: "operation",
-                            id_hex: hex::encode(op_id),
-                        }));
-                    }
-                }
-
-                let Some(exp) = &expected_op else {
-                    match tx
-                        .execute(
-                            "INSERT INTO workspaces
-                             (repo_id, workspace_name, \"user\", operation_id, commit_id,
-                              tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set, updated_at)
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                             ON CONFLICT (repo_id, workspace_name) DO UPDATE SET
-                               \"user\" = EXCLUDED.\"user\",
-                               operation_id = EXCLUDED.operation_id,
-                               commit_id = EXCLUDED.commit_id,
-                               tree_ids = EXCLUDED.tree_ids,
-                               conflict_labels = EXCLUDED.conflict_labels,
-                               sparse_patterns = EXCLUDED.sparse_patterns,
-                               sparse_patterns_set = EXCLUDED.sparse_patterns_set,
-                               updated_at = EXCLUDED.updated_at",
-                            &[
-                                &ws.repo_id,
-                                &ws.workspace_name,
-                                &ws.user,
-                                &ws.operation_id,
-                                &ws.commit_id,
-                                &ws.tree_ids,
-                                &ws.conflict_labels,
-                                &ws.sparse_patterns,
-                                &ws.sparse_patterns_set,
-                                &updated_at,
-                            ],
-                        )
-                        .await
-                    {
-                        Ok(_) => return Ok(Ok(())),
-                        Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
-                            return Ok(Err(StoreError::RepoNotFound {
-                                repo_id: ws.repo_id,
-                                action: "updating workspaces".to_string(),
-                            }));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                };
-
-                let row = tx
-                    .query_opt(
-                        "SELECT \"user\", operation_id, commit_id, tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set
-                         FROM workspaces
-                         WHERE repo_id = $1 AND workspace_name = $2
-                         FOR UPDATE",
-                        &[&ws.repo_id, &ws.workspace_name],
-                    )
-                    .await?;
-
-                let existing = row.map(|r| {
-                    decode_workspace_row(
-                        ws.repo_id.clone(),
-                        r.get(0),
-                        ws.workspace_name.clone(),
-                        &r,
-                        1,
-                    )
-                });
-
-                if existing.is_none() && expected_project_id.is_none() {
-                    let repo_exists = tx
-                        .query_opt(
-                            "SELECT 1 FROM repositories WHERE repo_id = $1",
-                            &[&ws.repo_id],
-                        )
-                        .await?;
-                    if repo_exists.is_none() {
-                        return Ok(Err(StoreError::RepoNotFound {
-                            repo_id: ws.repo_id,
-                            action: "updating workspaces".to_string(),
-                        }));
-                    }
-                }
-
-                match crate::store::check_workspace_cas_precondition(
-                    existing.as_ref(),
+                put_workspace_cas_in_tx(
+                    tx,
+                    expected_project_id.as_deref(),
                     &ws,
-                    Some(exp.as_slice()),
-                ) {
-                    Ok(true) => return Ok(Ok(())),
-                    Ok(false) => {}
-                    Err(err) => return Ok(Err(err)),
-                }
-
-                if existing.is_some() {
-                    tx.execute(
-                        "UPDATE workspaces
-                         SET \"user\" = $3, operation_id = $4, commit_id = $5, tree_ids = $6,
-                             conflict_labels = $7, sparse_patterns = $8,
-                             sparse_patterns_set = $9, updated_at = $10
-                         WHERE repo_id = $1 AND workspace_name = $2",
-                        &[
-                            &ws.repo_id,
-                            &ws.workspace_name,
-                            &ws.user,
-                            &ws.operation_id,
-                            &ws.commit_id,
-                            &ws.tree_ids,
-                            &ws.conflict_labels,
-                            &ws.sparse_patterns,
-                            &ws.sparse_patterns_set,
-                            &updated_at,
-                        ],
-                    )
-                    .await?;
-                    return Ok(Ok(()));
-                }
-
-                // Create-only CAS: DO NOTHING lets us distinguish concurrent identical retry
-                // from a conflicting create without requiring SERIALIZABLE isolation.
-                let inserted = match tx
-                    .execute(
-                        "INSERT INTO workspaces
-                         (repo_id, workspace_name, \"user\", operation_id, commit_id,
-                          tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                         ON CONFLICT (repo_id, workspace_name) DO NOTHING",
-                        &[
-                            &ws.repo_id,
-                            &ws.workspace_name,
-                            &ws.user,
-                            &ws.operation_id,
-                            &ws.commit_id,
-                            &ws.tree_ids,
-                            &ws.conflict_labels,
-                            &ws.sparse_patterns,
-                            &ws.sparse_patterns_set,
-                            &updated_at,
-                        ],
-                    )
-                    .await
-                {
-                    Ok(n) => n,
-                    Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
-                        return Ok(Err(StoreError::RepoNotFound {
-                            repo_id: ws.repo_id,
-                            action: "updating workspaces".to_string(),
-                        }));
-                    }
-                    Err(err) => return Err(err),
-                };
-
-                if inserted == 0 {
-                    let raced_row = tx
-                        .query_opt(
-                            "SELECT \"user\", operation_id, commit_id, tree_ids, conflict_labels, sparse_patterns, sparse_patterns_set
-                             FROM workspaces
-                             WHERE repo_id = $1 AND workspace_name = $2
-                             FOR UPDATE",
-                            &[&ws.repo_id, &ws.workspace_name],
-                        )
-                        .await?;
-                    let raced = raced_row.map(|r| {
-                        decode_workspace_row(
-                            ws.repo_id.clone(),
-                            r.get(0),
-                            ws.workspace_name.clone(),
-                            &r,
-                            1,
-                        )
-                    });
-                    match crate::store::check_workspace_cas_precondition(
-                        raced.as_ref(),
-                        &ws,
-                        Some(exp.as_slice()),
-                    ) {
-                        Ok(true) => return Ok(Ok(())),
-                        Ok(false) => {
-                            return Ok(Err(StoreError::CasConflict(format!(
-                                "workspace '{}' creation raced in repo '{}'",
-                                ws.workspace_name, ws.repo_id
-                            ))));
-                        }
-                        Err(err) => return Ok(Err(err)),
-                    }
-                }
-                Ok(Ok(()))
+                    expected_op.as_deref(),
+                    required_op_id.as_deref(),
+                    updated_at,
+                )
+                .await
             })
         })
         .await

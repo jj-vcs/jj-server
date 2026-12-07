@@ -32,6 +32,113 @@ use super::pool::run_pg_bounded;
 use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
 use crate::store::{OpId, StoreError, StoreResult, apply_op_heads_mutation, op_heads_sets_equal};
 
+/// The body of `publish_operation_atomic_inner`, in the caller's transaction: locks the
+/// repository row, checks its project binding and the operation's dependencies, persists the
+/// view and operation, and moves the operation heads. An already published operation changes
+/// nothing. Also returns whether the operation was published before.
+#[allow(clippy::too_many_arguments)]
+async fn publish_operation_in_tx(
+    tx: &Transaction<'_>,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+    view_id: &[u8],
+    view_bytes: &[u8],
+    op_id: &[u8],
+    op_bytes: &[u8],
+    old_ids: &[Vec<u8>],
+    external_view_id: Option<&[u8]>,
+    required_parents: &[Vec<u8>],
+) -> Result<StoreResult<(Vec<OpId>, bool)>, tokio_postgres::Error> {
+    let locked = tx
+        .query_opt(
+            "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
+            &[&repo_id],
+        )
+        .await?;
+    let actual: Option<String> = locked.map(|r| r.get(0));
+    if let Err(e) = crate::store::verify_optional_repo_project(
+        repo_id,
+        actual.as_deref(),
+        expected_project_id,
+        "publishing operation",
+    ) {
+        return Ok(Err(e));
+    }
+
+    let mut current_heads = load_op_heads_in_tx(tx, repo_id).await?;
+    let published_row = tx
+        .query_opt(
+            "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
+            &[&repo_id, &op_id],
+        )
+        .await?;
+    if published_row.is_some_and(|r| r.get::<_, bool>(0)) {
+        return Ok(Ok((current_heads, true)));
+    }
+
+    if let Some(ext_view_id) = external_view_id {
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM views WHERE repo_id = $1 AND view_id = $2",
+                &[&repo_id, &ext_view_id],
+            )
+            .await?;
+        if exists.is_none() {
+            return Ok(Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "view",
+                id_hex: hex::encode(ext_view_id),
+            }));
+        }
+    }
+
+    if !required_parents.is_empty() {
+        let mut existing_parents: HashSet<Vec<u8>> = HashSet::with_capacity(required_parents.len());
+        for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
+            let rows = tx
+                .query(
+                    "SELECT op_id FROM operations
+                     WHERE repo_id = $1 AND op_id = ANY($2)",
+                    &[&repo_id, &chunk],
+                )
+                .await?;
+            for row in rows {
+                existing_parents.insert(row.get::<_, Vec<u8>>(0));
+            }
+        }
+        for parent_id in required_parents {
+            if !existing_parents.contains(parent_id) {
+                return Ok(Err(StoreError::MissingDependency {
+                    parent_kind: "operation",
+                    missing_kind: "parent operation",
+                    id_hex: hex::encode(parent_id),
+                }));
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO views (repo_id, view_id, proto_bytes)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (repo_id, view_id) DO NOTHING",
+        &[&repo_id, &view_id, &view_bytes],
+    )
+    .await?;
+
+    tx.execute(
+        "INSERT INTO operations (repo_id, op_id, published, proto_bytes)
+         VALUES ($1, $2, TRUE, $3)
+         ON CONFLICT (repo_id, op_id) DO UPDATE SET published = TRUE",
+        &[&repo_id, &op_id, &op_bytes],
+    )
+    .await?;
+
+    apply_op_heads_mutation(&mut current_heads, old_ids, op_id);
+    apply_op_heads_tables_in_tx(tx, repo_id, old_ids, op_id).await?;
+
+    Ok(Ok((current_heads, false)))
+}
+
 async fn load_op_heads_in_tx(
     tx: &Transaction<'_>,
     repo_id: &str,
@@ -457,95 +564,20 @@ impl PostgresMetadataStore {
             let external_view_id = external_view_id.clone();
             let required_parents = required_parents.clone();
             Box::pin(async move {
-                let locked = tx
-                    .query_opt(
-                        "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
-                        &[&repo_id],
-                    )
-                    .await?;
-                let actual: Option<String> = locked.map(|r| r.get(0));
-                if let Err(e) = crate::store::verify_optional_repo_project(
+                publish_operation_in_tx(
+                    tx,
                     &repo_id,
-                    actual.as_deref(),
                     expected_project_id.as_deref(),
-                    "publishing operation",
-                ) {
-                    return Ok(Err(e));
-                }
-
-                let mut current_heads = load_op_heads_in_tx(tx, &repo_id).await?;
-                let published_row = tx
-                    .query_opt(
-                        "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
-                        &[&repo_id, &op_id],
-                    )
-                    .await?;
-                if published_row.is_some_and(|r| r.get::<_, bool>(0)) {
-                    return Ok(Ok(current_heads));
-                }
-
-                if let Some(ext_view_id) = &external_view_id {
-                    let exists = tx
-                        .query_opt(
-                            "SELECT 1 FROM views WHERE repo_id = $1 AND view_id = $2",
-                            &[&repo_id, ext_view_id],
-                        )
-                        .await?;
-                    if exists.is_none() {
-                        return Ok(Err(StoreError::MissingDependency {
-                            parent_kind: "operation",
-                            missing_kind: "view",
-                            id_hex: hex::encode(ext_view_id),
-                        }));
-                    }
-                }
-
-                if !required_parents.is_empty() {
-                    let mut existing_parents: HashSet<Vec<u8>> =
-                        HashSet::with_capacity(required_parents.len());
-                    for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
-                        let rows = tx
-                            .query(
-                                "SELECT op_id FROM operations
-                                 WHERE repo_id = $1 AND op_id = ANY($2)",
-                                &[&repo_id, &chunk],
-                            )
-                            .await?;
-                        for row in rows {
-                            existing_parents.insert(row.get::<_, Vec<u8>>(0));
-                        }
-                    }
-                    for parent_id in &required_parents {
-                        if !existing_parents.contains(parent_id) {
-                            return Ok(Err(StoreError::MissingDependency {
-                                parent_kind: "operation",
-                                missing_kind: "parent operation",
-                                id_hex: hex::encode(parent_id),
-                            }));
-                        }
-                    }
-                }
-
-                tx.execute(
-                    "INSERT INTO views (repo_id, view_id, proto_bytes)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (repo_id, view_id) DO NOTHING",
-                    &[&repo_id, &view_id, &view_bytes],
+                    &view_id,
+                    &view_bytes,
+                    &op_id,
+                    &op_bytes,
+                    &old_ids,
+                    external_view_id.as_deref(),
+                    &required_parents,
                 )
-                .await?;
-
-                tx.execute(
-                    "INSERT INTO operations (repo_id, op_id, published, proto_bytes)
-                     VALUES ($1, $2, TRUE, $3)
-                     ON CONFLICT (repo_id, op_id) DO UPDATE SET published = TRUE",
-                    &[&repo_id, &op_id, &op_bytes],
-                )
-                .await?;
-
-                apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
-                apply_op_heads_tables_in_tx(tx, &repo_id, &old_ids, &op_id).await?;
-
-                Ok(Ok(current_heads))
+                .await
+                .map(|res| res.map(|(heads, _)| heads))
             })
         })
         .await

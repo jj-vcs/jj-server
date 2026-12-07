@@ -31,6 +31,149 @@ use super::codec::{
 use super::{SpannerMetadataStore, TxAction};
 use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
 
+/// The mutation that writes `ws`: an insert (which fails if a concurrent writer created the
+/// row) or an insert-or-update.
+#[allow(deprecated)]
+fn workspace_mutation(ws: &WorkspaceState, is_insert: bool) -> Mutation {
+    let tree_ids = if ws.tree_ids.is_empty() && !ws.tree_id.is_empty() {
+        vec![ws.tree_id.clone()]
+    } else {
+        ws.tree_ids.clone()
+    };
+    let builder = if is_insert {
+        Mutation::new_insert_builder("Workspaces")
+    } else {
+        Mutation::new_insert_or_update_builder("Workspaces")
+    };
+    builder
+        .set("RepoId")
+        .to(&ws.repo_id)
+        .set("WorkspaceName")
+        .to(&ws.workspace_name)
+        .set("User")
+        .to(&ws.user)
+        .set("CommitId")
+        .to(&ws.commit_id)
+        .set("OperationId")
+        .to(&ws.operation_id)
+        .set("TreeId")
+        .to(&ws.tree_id)
+        .set("TreeIds")
+        .to(&tree_ids)
+        .set("ConflictLabels")
+        .to(&ws.conflict_labels)
+        .set("SparsePatterns")
+        .to(&ws.sparse_patterns)
+        .build()
+}
+
+/// Reads what writing `ws` depends on in `tx` (the repository row and its project binding,
+/// `required_op_id`, the stored record) and checks the compare-and-swap precondition. Returns
+/// the mutation to buffer, or None if the record already equals `ws`.
+#[allow(deprecated)]
+pub(super) async fn plan_workspace_in_tx(
+    tx: &google_cloud_spanner::transaction::ReadWriteTransaction,
+    ws: &WorkspaceState,
+    expected_proj: Option<&str>,
+    exp: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+) -> google_cloud_spanner::Result<StoreResult<Option<Mutation>>> {
+    let required_op_id = required_op_id.map(<[u8]>::to_vec);
+    let repo_stmt =
+        Statement::builder("SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id")
+            .add_param("repo_id", &ws.repo_id)
+            .build();
+    let repo_rs = tx.execute_query(repo_stmt).await?;
+    let actual_project_id: Option<String> = if let Some(row) = drain_first_row(repo_rs).await? {
+        let op_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
+        if op_heads.is_empty() {
+            None
+        } else {
+            Some(row.get("ProjectId")?)
+        }
+    } else {
+        None
+    };
+    if let Err(err) = verify_optional_repo_project(
+        &ws.repo_id,
+        actual_project_id.as_deref(),
+        expected_proj,
+        "updating workspace",
+    ) {
+        return Ok(Err(err));
+    }
+
+    if let Some(op_id) = &required_op_id {
+        let op_stmt = Statement::builder(
+            "SELECT 1 FROM Operations
+             WHERE RepoId = @repo_id AND OperationId = @op_id",
+        )
+        .add_param("repo_id", &ws.repo_id)
+        .add_param("op_id", op_id)
+        .build();
+        let op_rs = tx.execute_query(op_stmt).await?;
+        if drain_first_row(op_rs).await?.is_none() {
+            return Ok(Err(StoreError::MissingDependency {
+                parent_kind: "workspace",
+                missing_kind: "operation",
+                id_hex: hex::encode(op_id),
+            }));
+        }
+    }
+
+    let Some(exp_slice) = exp else {
+        return Ok(Ok(Some(workspace_mutation(ws, false))));
+    };
+
+    let stmt = Statement::builder(
+        "SELECT User, CommitId, OperationId, TreeId, TreeIds, ConflictLabels, SparsePatterns
+         FROM Workspaces
+         WHERE RepoId = @repo_id AND WorkspaceName = @ws_name",
+    )
+    .add_param("repo_id", &ws.repo_id)
+    .add_param("ws_name", &ws.workspace_name)
+    .build();
+    let rs = tx.execute_query(stmt).await?;
+    let existing = match drain_first_row(rs).await? {
+        Some(row) => {
+            let existing_user: String = row.get("User")?;
+            let commit_id: Vec<u8> = row.get("CommitId")?;
+            let operation_id: Vec<u8> = row.get("OperationId")?;
+            let tree_id: Vec<u8> = row.get("TreeId")?;
+            let mut row_tree_ids: Vec<Vec<u8>> = row.get("TreeIds")?;
+            if row_tree_ids.is_empty() && !tree_id.is_empty() {
+                row_tree_ids.push(tree_id.clone());
+            }
+            if let Err(err) =
+                validate_workspace_tree_ids(&ws.repo_id, &ws.workspace_name, &row_tree_ids)
+            {
+                return Ok(Err(err));
+            }
+            let conflict_labels: Vec<String> = row.get("ConflictLabels")?;
+            let sparse_patterns: Vec<String> = row.get("SparsePatterns")?;
+            Some(WorkspaceState {
+                repo_id: ws.repo_id.clone(),
+                user: existing_user,
+                workspace_name: ws.workspace_name.clone(),
+                commit_id,
+                operation_id,
+                tree_id,
+                sparse_patterns,
+                tree_ids: row_tree_ids,
+                conflict_labels,
+                sparse_patterns_set: true,
+            })
+        }
+        None => None,
+    };
+    match crate::store::check_workspace_cas_precondition(existing.as_ref(), ws, Some(exp_slice)) {
+        Ok(true) => return Ok(Ok(None)),
+        Ok(false) => {}
+        Err(err) => return Ok(Err(err)),
+    }
+    Ok(Ok(Some(workspace_mutation(ws, existing.is_none()))))
+}
+
 impl SpannerMetadataStore {
     #[allow(deprecated)]
     pub(super) async fn put_workspace_cas_inner(
@@ -40,41 +183,6 @@ impl SpannerMetadataStore {
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
     ) -> StoreResult<()> {
-        let tree_ids = if workspace.tree_ids.is_empty() && !workspace.tree_id.is_empty() {
-            vec![workspace.tree_id.clone()]
-        } else {
-            workspace.tree_ids.clone()
-        };
-        let build_workspace_mutation = |is_insert: bool| {
-            let builder = if is_insert {
-                Mutation::new_insert_builder("Workspaces")
-            } else {
-                Mutation::new_insert_or_update_builder("Workspaces")
-            };
-            builder
-                .set("RepoId")
-                .to(&workspace.repo_id)
-                .set("WorkspaceName")
-                .to(&workspace.workspace_name)
-                .set("User")
-                .to(&workspace.user)
-                .set("CommitId")
-                .to(&workspace.commit_id)
-                .set("OperationId")
-                .to(&workspace.operation_id)
-                .set("TreeId")
-                .to(&workspace.tree_id)
-                .set("TreeIds")
-                .to(&tree_ids)
-                .set("ConflictLabels")
-                .to(&workspace.conflict_labels)
-                .set("SparsePatterns")
-                .to(&workspace.sparse_patterns)
-                .build()
-        };
-
-        let insert_mutation = build_workspace_mutation(true);
-        let upsert_mutation = build_workspace_mutation(false);
         let ws = workspace.clone();
         let expected_proj = expected_project_id.map(ToOwned::to_owned);
         let exp_owned = expected_operation_id.map(|b| b.to_vec());
@@ -85,112 +193,22 @@ impl SpannerMetadataStore {
             .then(|| ws.operation_id.clone());
 
         self.run_rw_tx(async move |tx| {
-            let repo_stmt = Statement::builder(
-                "SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id",
-            )
-            .add_param("repo_id", &ws.repo_id)
-            .build();
-            let repo_rs = tx.execute_query(repo_stmt).await?;
-            let actual_project_id: Option<String> =
-                if let Some(row) = drain_first_row(repo_rs).await? {
-                    let op_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
-                    if op_heads.is_empty() {
-                        None
-                    } else {
-                        Some(row.get("ProjectId")?)
-                    }
-                } else {
-                    None
-                };
-            if let Err(err) = verify_optional_repo_project(
-                &ws.repo_id,
-                actual_project_id.as_deref(),
-                expected_proj.as_deref(),
-                "updating workspace",
-            ) {
-                return Ok(TxAction::Rollback(Err(err)));
-            }
-
-            if let Some(op_id) = &required_op_id {
-                let op_stmt = Statement::builder(
-                    "SELECT 1 FROM Operations
-                     WHERE RepoId = @repo_id AND OperationId = @op_id",
-                )
-                .add_param("repo_id", &ws.repo_id)
-                .add_param("op_id", op_id)
-                .build();
-                let op_rs = tx.execute_query(op_stmt).await?;
-                if drain_first_row(op_rs).await?.is_none() {
-                    return Ok(TxAction::Rollback(Err(StoreError::MissingDependency {
-                        parent_kind: "workspace",
-                        missing_kind: "operation",
-                        id_hex: hex::encode(op_id),
-                    })));
-                }
-            }
-
-            let Some(exp_slice) = exp_owned.as_deref() else {
-                tx.buffer([upsert_mutation.clone()])?;
-                return Ok(TxAction::Commit(()));
-            };
-
-            let stmt = Statement::builder(
-                "SELECT User, CommitId, OperationId, TreeId, TreeIds, ConflictLabels, SparsePatterns
-                 FROM Workspaces
-                 WHERE RepoId = @repo_id AND WorkspaceName = @ws_name",
-            )
-            .add_param("repo_id", &ws.repo_id)
-            .add_param("ws_name", &ws.workspace_name)
-            .build();
-            let rs = tx.execute_query(stmt).await?;
-            let existing = match drain_first_row(rs).await? {
-                Some(row) => {
-                    let existing_user: String = row.get("User")?;
-                    let commit_id: Vec<u8> = row.get("CommitId")?;
-                    let operation_id: Vec<u8> = row.get("OperationId")?;
-                    let tree_id: Vec<u8> = row.get("TreeId")?;
-                    let mut row_tree_ids: Vec<Vec<u8>> = row.get("TreeIds")?;
-                    if row_tree_ids.is_empty() && !tree_id.is_empty() {
-                        row_tree_ids.push(tree_id.clone());
-                    }
-                    if let Err(err) =
-                        validate_workspace_tree_ids(&ws.repo_id, &ws.workspace_name, &row_tree_ids)
-                    {
-                        return Ok(TxAction::Rollback(Err(err)));
-                    }
-                    let conflict_labels: Vec<String> = row.get("ConflictLabels")?;
-                    let sparse_patterns: Vec<String> = row.get("SparsePatterns")?;
-                    Some(WorkspaceState {
-                        repo_id: ws.repo_id.clone(),
-                        user: existing_user,
-                        workspace_name: ws.workspace_name.clone(),
-                        commit_id,
-                        operation_id,
-                        tree_id,
-                        sparse_patterns,
-                        tree_ids: row_tree_ids,
-                        conflict_labels,
-                        sparse_patterns_set: true,
-                    })
-                }
-                None => None,
-            };
-            match crate::store::check_workspace_cas_precondition(
-                existing.as_ref(),
+            match plan_workspace_in_tx(
+                &tx,
                 &ws,
-                Some(exp_slice),
-            ) {
-                Ok(true) => return Ok(TxAction::Rollback(Ok(()))),
-                Ok(false) => {}
-                Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                expected_proj.as_deref(),
+                exp_owned.as_deref(),
+                required_op_id.as_deref(),
+            )
+            .await?
+            {
+                Err(err) => Ok(TxAction::Rollback(Err(err))),
+                Ok(None) => Ok(TxAction::Rollback(Ok(()))),
+                Ok(Some(mutation)) => {
+                    tx.buffer([mutation])?;
+                    Ok(TxAction::Commit(()))
+                }
             }
-            let mutation = if existing.is_none() {
-                insert_mutation.clone()
-            } else {
-                upsert_mutation.clone()
-            };
-            tx.buffer([mutation])?;
-            Ok(TxAction::Commit(()))
         })
         .await
         .map_err(|err| {

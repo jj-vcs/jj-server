@@ -258,6 +258,35 @@ impl MemoryMetadataStore {
         )?;
         let mut views = self.views.lock().unwrap();
         let mut ops = self.ops.lock().unwrap();
+        Self::publish_locked(
+            &mut repos,
+            &mut views,
+            &mut ops,
+            repo_id,
+            view_id,
+            view,
+            op_id,
+            op,
+            old_ids,
+            require_dependencies_exist,
+        )
+    }
+
+    /// The body of [`Self::publish_operation_inner`], under the caller's `repos`, `views` and
+    /// `ops` locks, after the repository's project binding was verified.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_locked(
+        repos: &mut HashMap<RepoId, RepoMeta>,
+        views: &mut HashMap<RepoId, HashMap<ViewId, View>>,
+        ops: &mut HashMap<RepoId, BTreeMap<OpId, StoredOperation>>,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+    ) -> StoreResult<Vec<OpId>> {
         let current_heads = &mut repos
             .get_mut(repo_id)
             .expect("verified repo exists")

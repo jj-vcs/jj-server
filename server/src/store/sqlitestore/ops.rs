@@ -53,6 +53,123 @@ pub(super) fn decode_hex_id_list_json(raw: &str, field: &str) -> StoreResult<Vec
         .collect()
 }
 
+/// The body of `publish_operation_inner`, in the caller's transaction: checks the repository's
+/// project binding and the operation's dependencies, persists the view and operation, and
+/// moves the operation heads. An already published operation changes nothing. Also returns
+/// whether the operation was published before.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_operation_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+    view_id: &[u8],
+    view_bytes: &[u8],
+    op_id: &[u8],
+    op_bytes: &[u8],
+    old_ids: &[Vec<u8>],
+    external_view_id: Option<&[u8]>,
+    required_parents: &[Vec<u8>],
+) -> StoreResult<(Vec<OpId>, bool)> {
+    let repo_row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT project_id, op_heads_json FROM repositories WHERE repo_id = ?1",
+            params![repo_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| StoreError::Backend(format!("SQLite select op_heads failed: {e}")))?;
+    let Some((actual_project, raw)) = repo_row else {
+        return Err(StoreError::RepoNotFound {
+            repo_id: repo_id.to_string(),
+            action: "publishing operation".to_string(),
+        });
+    };
+    verify_optional_repo_project(
+        repo_id,
+        Some(actual_project.as_str()),
+        expected_project_id,
+        "publishing operation",
+    )?;
+    let mut current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
+
+    let published: Option<i64> = tx
+        .query_row(
+            "SELECT published FROM operations WHERE repo_id = ?1 AND op_id = ?2",
+            params![repo_id, op_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            StoreError::Backend(format!("SQLite select operation published failed: {e}"))
+        })?;
+    if published.is_some_and(|p| p != 0) {
+        return Ok((current_heads, true));
+    }
+
+    if let Some(ext_view_id) = external_view_id {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM views WHERE repo_id = ?1 AND view_id = ?2",
+                params![repo_id, ext_view_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Backend(format!("SQLite check external view failed: {e}")))?;
+        if exists.is_none() {
+            return Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "view",
+                id_hex: hex::encode(ext_view_id),
+            });
+        }
+    }
+
+    for parent_id in required_parents {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM operations WHERE repo_id = ?1 AND op_id = ?2",
+                params![repo_id, parent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                StoreError::Backend(format!("SQLite check parent operation failed: {e}"))
+            })?;
+        if exists.is_none() {
+            return Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "parent operation",
+                id_hex: hex::encode(parent_id),
+            });
+        }
+    }
+
+    tx.execute(
+        "INSERT OR IGNORE INTO views (repo_id, view_id, proto_bytes) VALUES (?1, ?2, ?3)",
+        params![repo_id, view_id, view_bytes],
+    )
+    .map_err(|e| StoreError::Backend(format!("SQLite publish view failed: {e}")))?;
+
+    tx.execute(
+        "INSERT INTO operations (repo_id, op_id, proto_bytes, published)
+         VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(repo_id, op_id) DO UPDATE SET published = 1",
+        params![repo_id, op_id, op_bytes],
+    )
+    .map_err(|e| StoreError::Backend(format!("SQLite publish operation failed: {e}")))?;
+
+    apply_op_heads_mutation(&mut current_heads, old_ids, op_id);
+    let encoded = encode_hex_id_list_json(&current_heads, "op_heads")?;
+
+    tx.execute(
+        "UPDATE repositories SET op_heads_json = ?1 WHERE repo_id = ?2",
+        params![encoded, repo_id],
+    )
+    .map_err(|e| StoreError::Backend(format!("SQLite update op_heads failed: {e}")))?;
+
+    Ok((current_heads, false))
+}
+
 impl SqliteMetadataStore {
     async fn put_operation_inner(
         &self,
@@ -336,105 +453,18 @@ impl SqliteMetadataStore {
                     StoreError::Backend(format!("SQLite begin publish_operation tx failed: {e}"))
                 })?;
 
-            let repo_row: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT project_id, op_heads_json FROM repositories WHERE repo_id = ?1",
-                    params![repo_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| StoreError::Backend(format!("SQLite select op_heads failed: {e}")))?;
-            let Some((actual_project, raw)) = repo_row else {
-                return Err(StoreError::RepoNotFound {
-                    repo_id,
-                    action: "publishing operation".to_string(),
-                });
-            };
-            verify_optional_repo_project(
+            let (current_heads, _) = publish_operation_in_tx(
+                &tx,
                 &repo_id,
-                Some(actual_project.as_str()),
                 expected_project_id.as_deref(),
-                "publishing operation",
+                &view_id,
+                &view_bytes,
+                &op_id,
+                &op_bytes,
+                &old_ids,
+                external_view_id.as_deref(),
+                &required_parents,
             )?;
-            let mut current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
-
-            let published: Option<i64> = tx
-                .query_row(
-                    "SELECT published FROM operations WHERE repo_id = ?1 AND op_id = ?2",
-                    params![repo_id, op_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    StoreError::Backend(format!("SQLite select operation published failed: {e}"))
-                })?;
-            if published.is_some_and(|p| p != 0) {
-                return Ok(current_heads);
-            }
-
-            if let Some(ext_view_id) = &external_view_id {
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM views WHERE repo_id = ?1 AND view_id = ?2",
-                        params![repo_id, ext_view_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        StoreError::Backend(format!("SQLite check external view failed: {e}"))
-                    })?;
-                if exists.is_none() {
-                    return Err(StoreError::MissingDependency {
-                        parent_kind: "operation",
-                        missing_kind: "view",
-                        id_hex: hex::encode(ext_view_id),
-                    });
-                }
-            }
-
-            for parent_id in &required_parents {
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM operations WHERE repo_id = ?1 AND op_id = ?2",
-                        params![repo_id, parent_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        StoreError::Backend(format!("SQLite check parent operation failed: {e}"))
-                    })?;
-                if exists.is_none() {
-                    return Err(StoreError::MissingDependency {
-                        parent_kind: "operation",
-                        missing_kind: "parent operation",
-                        id_hex: hex::encode(parent_id),
-                    });
-                }
-            }
-
-            tx.execute(
-                "INSERT OR IGNORE INTO views (repo_id, view_id, proto_bytes) VALUES (?1, ?2, ?3)",
-                params![repo_id, view_id, view_bytes],
-            )
-            .map_err(|e| StoreError::Backend(format!("SQLite publish view failed: {e}")))?;
-
-            tx.execute(
-                "INSERT INTO operations (repo_id, op_id, proto_bytes, published)
-                 VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(repo_id, op_id) DO UPDATE SET published = 1",
-                params![repo_id, op_id, op_bytes],
-            )
-            .map_err(|e| StoreError::Backend(format!("SQLite publish operation failed: {e}")))?;
-
-            apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
-            let encoded = encode_hex_id_list_json(&current_heads, "op_heads")?;
-
-            tx.execute(
-                "UPDATE repositories SET op_heads_json = ?1 WHERE repo_id = ?2",
-                params![encoded, repo_id],
-            )
-            .map_err(|e| StoreError::Backend(format!("SQLite update op_heads failed: {e}")))?;
-
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!("SQLite commit publish_operation failed: {e}"))
             })?;
