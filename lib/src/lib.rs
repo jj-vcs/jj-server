@@ -50,6 +50,7 @@ pub mod op_store;
 pub mod repo;
 pub mod util;
 pub mod working_copy;
+pub mod workspace_publish;
 pub mod write_batcher;
 
 pub use repo::StoreFactoriesExt;
