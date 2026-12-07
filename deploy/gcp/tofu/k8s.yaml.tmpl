@@ -12,22 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The Kubernetes objects of the server on GKE (platform "gke"). up.sh fills in the placeholders (the
-# capitalized names between double underscores) from the OpenTofu outputs and applies this with kubectl. It follows deploy/k8s/gcp/gke.yaml, except
-# that the token comes from Secret Manager through GKE's Secret Manager add-on instead of a
-# Kubernetes Secret, so it is never stored in the cluster.
+# The Kubernetes objects of the server on GKE (platform "gke"). up.sh fills in the placeholders
+# (the capitalized names between double underscores) from the OpenTofu outputs and applies this
+# with kubectl in three steps, by the label jj-server/step: setup, then the schema migration Job,
+# whose success it waits for, then the server. It follows deploy/k8s/gcp/gke.yaml, except that the
+# token comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes
+# Secret, so it is never stored in the cluster.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: __NAMESPACE__
   labels:
     app: jj-server
+    jj-server/step: setup
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: __K8S_SERVICE_ACCOUNT__
   namespace: __NAMESPACE__
+  labels:
+    jj-server/step: setup
   annotations:
     iam.gke.io/gcp-service-account: "__GCP_SERVICE_ACCOUNT__"
 ---
@@ -36,12 +41,65 @@ kind: SecretProviderClass
 metadata:
   name: jj-server-auth
   namespace: __NAMESPACE__
+  labels:
+    jj-server/step: setup
 spec:
   provider: gke
   parameters:
     secrets: |
       - resourceName: "projects/__PROJECT__/secrets/__TOKEN_SECRET__/versions/latest"
         path: "tokens"
+---
+# Applies the schema built into the image (server/sql/spanner_schema.sql) and exits. Its name
+# comes from the image, so each image migrates once, before any server pod runs it. The server
+# pods start without --spanner-auto-migrate.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __MIGRATION_JOB__
+  namespace: __NAMESPACE__
+  labels:
+    app: jj-server-migrate
+    jj-server/step: migrate
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app: jj-server-migrate
+    spec:
+      serviceAccountName: __K8S_SERVICE_ACCOUNT__
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: migrate
+          image: "__IMAGE__"
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: MIGRATE_ONLY
+              value: "true"
+            - name: STORE_TYPE
+              value: "spanner"
+            - name: SPANNER_DATABASE
+              value: "__SPANNER_DATABASE__"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -50,6 +108,7 @@ metadata:
   namespace: __NAMESPACE__
   labels:
     app: jj-server
+    jj-server/step: serve
 spec:
   replicas: __REPLICAS__
   selector:
@@ -140,6 +199,8 @@ kind: Service
 metadata:
   name: jj-server
   namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
 spec:
   type: ClusterIP
   selector:

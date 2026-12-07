@@ -29,7 +29,7 @@ main() {
   choose_zone            # as given, as deployed, or the region's first zone
   check_image_option     # --image must be in the setup's own repository
   apply_setup            # everything except a new VM
-  apply_schema           # server/sql/spanner_schema.sql
+  apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
   create_token_once      # openssl -> Secret Manager
   connect_kubectl        # GKE only: kubectl for the cluster, and the image it runs
   deploy_image           # given, deployed, newest built, or built now
@@ -188,6 +188,7 @@ apply_setup() {
 
 # Creates the tables. Every statement is CREATE ... IF NOT EXISTS, so this is safe to repeat.
 apply_schema() {
+  [ "$PLATFORM" = vm ] || return 0
   local instance database
   instance="$(tofu_run output -raw spanner_instance)"
   database="$(tofu_run output -raw spanner_database)"
@@ -248,20 +249,57 @@ deploy_image() {
   fi
 }
 
-# Applies the Kubernetes objects (k8s.yaml.tmpl) and waits for the server pods to be ready.
-# kubectl apply changes only what differs, so this is safe to repeat.
+# Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
+# migration Job for the image, then the server, and waits for the server pods to be ready. A
+# failed migration stops here, before the server changes. kubectl apply changes only what
+# differs, and a Job that already succeeded for this image stays done, so this is safe to repeat.
 deploy_to_gke() {
-  local namespace replicas=2
+  local namespace manifest replicas=2
   namespace="$(tofu_run output -raw k8s_namespace)"
   [ "$running" = true ] || replicas=0
-  step "Applying the Kubernetes objects: $replicas server pods with $image"
-  gke_manifest "$replicas" | kubectl apply -f -
+  manifest="$(gke_manifest "$replicas")"
+  step "Applying the namespace and its accounts"
+  kubectl apply -f - --selector=jj-server/step=setup <<<"$manifest"
+  if [ "$replicas" -gt 0 ]; then
+    migrate_schema "$namespace" "$manifest"
+  fi
+  step "Applying the server: $replicas pods with $image"
+  kubectl apply -f - --selector=jj-server/step=serve <<<"$manifest"
   [ "$replicas" -gt 0 ] || return 0
   step "Waiting for the server pods (up to 10 minutes; a new Autopilot cluster adds nodes first)"
   if ! kubectl --namespace="$namespace" rollout status deployment/jj-server --timeout=10m; then
     kubectl --namespace="$namespace" get pods -o wide >&2 || true
     die "the server pods are not ready; see: kubectl --namespace=$namespace describe pods"
   fi
+}
+
+# Runs the migration Job for the image (a new one, or again after one that failed) and waits for
+# it, then deletes the Jobs of earlier images. A Job that already succeeded for the image is left
+# as it is: its pod template cannot change, so applying a changed k8s.yaml.tmpl to it would fail.
+migrate_schema() {
+  local namespace="$1" manifest="$2" job state
+  job="$(migration_job)"
+  state="$(job_state "$namespace" "$job")"
+  if [ "$state" = Failed ]; then
+    kubectl --namespace="$namespace" delete job "$job" --wait=true
+  fi
+  if [ "$state" != Complete ]; then
+    step "Migrating the schema with the Job $job (up to 15 minutes)"
+    kubectl apply -f - --selector=jj-server/step=migrate <<<"$manifest"
+  fi
+  # A minute past the Job's activeDeadlineSeconds, so the Job has failed by then if it is late.
+  local deadline=$((SECONDS + 960))
+  while state="$(job_state "$namespace" "$job")"; [ -z "$state" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 5
+  done
+  if [ "$state" != Complete ]; then
+    kubectl --namespace="$namespace" logs "job/$job" --all-containers --tail=50 >&2 || true
+    die "the schema migration did not succeed (${state:-still running}); the server was not" \
+      "changed. See: kubectl --namespace=$namespace describe job $job"
+  fi
+  kubectl --namespace="$namespace" delete job --selector=jj-server/step=migrate \
+    --field-selector="metadata.name!=$job" --ignore-not-found
 }
 
 # If this run created, replaced, started or restarted the VM (any change to its id or last start
@@ -392,6 +430,19 @@ wait_for_new_report() {
   die "jj-server did not start within 10 minutes; see the VM log: $vm_log"
 }
 
+# The migration Job's name: one per image reference. The images up.sh builds or finds are pinned
+# by digest; an --image given by tag migrates again only under a new tag.
+migration_job() {
+  echo "jj-server-migrate-$(printf '%s' "$image" | openssl dgst -sha256 -r | cut -c1-12)"
+}
+
+# Complete or Failed once the Job is done, and empty while it runs or does not exist.
+job_state() {
+  kubectl --namespace="$1" get job "$2" --ignore-not-found \
+    -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}' \
+    | grep -m1 -x -E 'Complete|Failed' || true
+}
+
 # The Kubernetes objects for GKE, with $1 server pods: k8s.yaml.tmpl with its placeholders filled
 # in from the OpenTofu outputs. Plain string replacement, so no value is read as a pattern.
 gke_manifest() {
@@ -407,6 +458,7 @@ gke_manifest() {
   text="${text//__GCS_BUCKET__/$(tofu_run output -raw blob_bucket)}"
   text="${text//__REPLICAS__/$1}"
   text="${text//__IMAGE__/$image}"
+  text="${text//__MIGRATION_JOB__/$(migration_job)}"
   if [[ "$text" =~ __[A-Z0-9_]+__ ]]; then
     die "k8s.yaml.tmpl has a name up.sh does not fill in: ${BASH_REMATCH[0]}"
   fi
