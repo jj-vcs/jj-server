@@ -401,6 +401,7 @@ impl OpStoreService for MockOpStoreService {
         let req = request.into_inner();
         *self.published_view.lock().unwrap() = req.view;
         Ok(Response::new(PublishOperationResponse {
+            workspace: None,
             view_id: vec![3; jj_server_common::VIEW_ID_LENGTH],
             operation_id: vec![4; jj_server_common::OPERATION_ID_LENGTH],
             current_op_head_ids: vec![vec![4; jj_server_common::OPERATION_ID_LENGTH]],
