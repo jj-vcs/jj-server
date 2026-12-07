@@ -1505,6 +1505,7 @@ impl WriteBatcher {
         if self.publish_op_supported.load(Ordering::Relaxed) {
             match op_client
                 .publish_operation(PublishOperationRequest {
+                    workspace: None,
                     repo_id: self.repo_id.clone(),
                     view: Some(view.clone()),
                     operation: Some(operation.clone()),
@@ -2231,6 +2232,7 @@ mod tests {
                     op.view_id = view_id.clone();
                     let op_id = crate::op_store::hash_operation(&op).unwrap();
                     Some(PublishOperationResponse {
+                        workspace: None,
                         view_id,
                         operation_id: op_id.clone(),
                         current_op_head_ids: vec![op_id],
@@ -2359,6 +2361,7 @@ mod tests {
             op.view_id = view_id.clone();
             let op_id = crate::op_store::hash_operation(&op).unwrap();
             Ok(Response::new(PublishOperationResponse {
+                workspace: None,
                 view_id,
                 operation_id: op_id.clone(),
                 current_op_head_ids: vec![op_id],

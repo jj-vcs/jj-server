@@ -57,6 +57,7 @@ async fn publish_operation_caches_view_and_operation_for_subsequent_reads() {
         &proxy,
         req_with_upstream(
             PublishOperationRequest {
+                workspace: None,
                 repo_id: "repo-1".to_string(),
                 view: Some(view.clone()),
                 operation: Some(op),

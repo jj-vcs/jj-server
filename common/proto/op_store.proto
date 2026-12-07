@@ -16,6 +16,8 @@ syntax = "proto3";
 
 package jj_server.op_store;
 
+import "workspace.proto";
+
 // Operation log, repository view, and operation-head coordination service
 // backing `jj_lib::op_store::OpStore` and
 // `jj_lib::op_heads_store::OpHeadsStore`.
@@ -42,6 +44,10 @@ package jj_server.op_store;
 //   enforcement is enabled).
 // - `NOT_FOUND`: `repo_id` is unregistered, or requested `view_id` /
 //   `operation_id` is absent.
+// - `ALREADY_EXISTS`: a `PublishOperation` with `workspace` found the
+//   operation already published (by an earlier attempt whose answer was lost)
+//   and the workspace record at another operation: the call changed nothing,
+//   but the operation is in the log.
 // - `FAILED_PRECONDITION`: `WriteView`, `WriteOperation`, or `PublishOperation`
 //   references an unpersisted non-root `commit_id`, `WriteOperation` or
 //   `PublishOperation` references an unpersisted `view_id` or parent
@@ -60,8 +66,12 @@ package jj_server.op_store;
 //   `commit_predecessors`; mismatched `operation.view_id`; `ROOT_OPERATION_ID`
 //   supplied as `UpdateOpHeads.new_op_head_id`; or missing message payload.
 // - `ABORTED`: `ReconcileOpHeads` exhausted internal compare-and-swap retries
-//   against concurrent operation-head updates (`UpdateOpHeads` and
-//   `PublishOperation` are additive and lock-free and do not return `ABORTED`).
+//   against concurrent operation-head updates, or a `PublishOperation` with
+//   `workspace` found the workspace record not at
+//   `workspace.expected_operation_id` and the operation not yet published
+//   (nothing was persisted). Without
+//   `workspace`, `UpdateOpHeads` and `PublishOperation` are additive and
+//   lock-free and do not return `ABORTED`.
 // - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
 //   server's default RPC deadline. On mutating or CAS RPCs (`WriteView`,
 //   `WriteOperation`, `UpdateOpHeads`, `PublishOperation`,
@@ -147,6 +157,23 @@ service OpStoreService {
   // `FAILED_PRECONDITION` before mutating storage (bypass mode continues to
   // allow `PublishOperation` so CLI reads and off-server recovery stay
   // available).
+  //
+  // With `workspace` set, the same transaction also moves that workspace's
+  // record (`jj_server.workspace.WorkspaceService`): it checks the record
+  // against `workspace.expected_operation_id` with `UpdateWorkspace`'s
+  // compare-and-swap rules, then writes `workspace.workspace`, whose
+  // `operation_id` must be `operation`'s id. Either the operation is
+  // published and the record moved, or neither happens: a failed check
+  // returns `ABORTED` without publishing. The workspace is validated and
+  // normalized as by `UpdateWorkspace`; an empty `commit_id` is taken from
+  // `view.wc_commit_ids[workspace_name]`. A retry after an unknown outcome is
+  // safe and never publishes twice: an already published operation and a
+  // record already equal to the target return `OK`. If the record moved on
+  // since (another client built on the operation), the retry returns
+  // `ALREADY_EXISTS` rather than `ABORTED`, as the operation is published. This closes the window between publishing an
+  // operation and recording it as a workspace's `@` (a crash there leaves the
+  // record pointing at an unpublished operation, or the operation published
+  // without its record).
   rpc PublishOperation(PublishOperationRequest)
       returns (PublishOperationResponse);
 }
@@ -249,12 +276,30 @@ message PublishOperationRequest {
   View view = 2;
   Operation operation = 3;
   repeated bytes old_op_head_ids = 4;
+  // Optional: the workspace record to move in the same transaction.
+  WorkspaceUpdate workspace = 5;
+}
+
+// A workspace record to move together with a published operation.
+message WorkspaceUpdate {
+  // The record to write. `repo_id` must equal the request's, and
+  // `operation_id` the published operation's id.
+  jj_server.workspace.WorkspaceState workspace = 1;
+  // The operation the record must be at: `b""` (0 bytes) if it must not
+  // exist yet, else a 16-byte `OperationId` (including `ROOT_OPERATION_ID`),
+  // as `UpdateWorkspaceRequest.expected_operation_id`.
+  bytes expected_operation_id = 2;
 }
 
 message PublishOperationResponse {
   bytes view_id = 1;
   bytes operation_id = 2;
   repeated bytes current_op_head_ids = 3;
+  // With `PublishOperationRequest.workspace`: the normalized record now
+  // persisted. A client that sent `workspace` and gets no `workspace` back
+  // is talking to a server that ignored it, and must treat the record as
+  // not moved.
+  jj_server.workspace.WorkspaceState workspace = 4;
 }
 
 // Operation metadata. `attributes` map keys are sorted server-side before

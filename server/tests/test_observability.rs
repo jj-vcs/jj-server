@@ -331,6 +331,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     for (head_cid, desc) in [(&commit_ids[0], "branch-a"), (&commit_ids[1], "branch-b")] {
         op_store
             .publish_operation(Request::new(PublishOperationRequest {
+                workspace: None,
                 repo_id: "obs-repo".to_string(),
                 view: Some(View {
                     head_ids: vec![head_cid.clone()],
@@ -821,6 +822,7 @@ async fn test_multi_replica_delete_and_reregister_immediately_isolates_projects_
     // Replica B must reject publishing a view referencing proj-a's commit into repo-1 (proj-b).
     let pub_err = op_store_b
         .publish_operation(Request::new(PublishOperationRequest {
+            workspace: None,
             repo_id: "repo-1".to_string(),
             view: Some(View {
                 head_ids: vec![commit_a],

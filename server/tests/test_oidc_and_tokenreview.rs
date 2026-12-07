@@ -2110,6 +2110,7 @@ async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
     let denied_publish = op_store
         .publish_operation(with_bearer(
             PublishOperationRequest {
+                workspace: None,
                 repo_id: "1234abcd_oss-demo_coder-2".to_string(),
                 view: None,
                 operation: None,
