@@ -28,7 +28,10 @@ pub(crate) use objects::{
     run_batch_write_metadata_contract_tests, run_blob_store_contract_tests,
     run_first_writer_wins_contract_tests, run_object_metadata_contract_tests,
 };
-pub(crate) use ops::run_op_and_workspace_metadata_contract_tests;
+pub(crate) use ops::{
+    run_op_and_workspace_metadata_contract_tests, run_publish_with_workspace_contract_tests,
+    run_publish_with_workspace_edge_contract_tests,
+};
 pub(crate) use repos::run_repo_metadata_contract_tests;
 
 /// Runs the full parameterized `MetadataStore` contract suite (projects/repos, objects,
@@ -42,6 +45,8 @@ pub(crate) async fn run_metadata_store_contract_tests(meta: Arc<dyn MetadataStor
     run_object_metadata_contract_tests(meta.as_ref()).await;
     run_batch_write_metadata_contract_tests(meta.as_ref()).await;
     run_op_and_workspace_metadata_contract_tests(meta.as_ref()).await;
+    run_publish_with_workspace_contract_tests(meta.as_ref()).await;
+    run_publish_with_workspace_edge_contract_tests(meta.as_ref()).await;
     run_first_writer_wins_contract_tests(meta.as_ref()).await;
 }
 

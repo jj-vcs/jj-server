@@ -66,7 +66,8 @@ pub(crate) mod tests;
 use composite::BoundedNamespaceCache;
 pub use composite::*;
 pub(crate) use composite::{
-    check_workspace_cas_precondition, collect_non_root_op_parents, verify_optional_repo_project,
+    check_workspace_cas_precondition, collect_non_root_op_parents, publish_with_workspace_conflict,
+    verify_optional_repo_project,
 };
 pub use error::{StoreError, StoreResult};
 pub use gcsblob::{GcsBlobStore, GcsConnectConfig, IMMUTABLE_CACHE_CONTROL};
@@ -570,6 +571,51 @@ pub trait MetadataStore: Send + Sync {
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
     ) -> StoreResult<Vec<OpId>>;
+    /// Does what [`Self::publish_operation_for_project`] does and, in the same lock or
+    /// transaction, moves the record of `workspace.workspace_name`: it checks the stored record
+    /// against `expected_operation_id` with [`check_workspace_cas_precondition`] (empty: the
+    /// record must not exist), then writes `workspace`. Either the operation is published and
+    /// the record written, or neither: a failed check returns [`StoreError::CasConflict`] and
+    /// persists nothing, unless the operation was published before the call (by an earlier
+    /// attempt): then the failed check returns [`StoreError::PublishedWorkspaceMoved`]. A record
+    /// already equal to `workspace` is left as is, and an operation already published is not
+    /// published again, so a retry never publishes twice. `workspace` is
+    /// normalized by the caller, belongs to `repo_id`, and its `operation_id` is `op_id`; the
+    /// operation's existence is not checked separately, as it is published here.
+    ///
+    /// The default refuses: only stores that implement it support `PublishOperation` with a
+    /// workspace.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_operation_with_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let _ = (
+            repo_id,
+            expected_project_id,
+            view_id,
+            view,
+            op_id,
+            op,
+            old_op_head_ids,
+            require_dependencies_exist,
+            workspace,
+            expected_operation_id,
+        );
+        Err(StoreError::FailedPrecondition(format!(
+            "the {} metadata store can't publish an operation together with a workspace",
+            self.backend_name()
+        )))
+    }
     async fn compare_and_swap_op_heads(
         &self,
         repo_id: &str,

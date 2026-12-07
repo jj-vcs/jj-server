@@ -1719,3 +1719,366 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         );
     }
 }
+
+/// Contract for [`MetadataStore::publish_operation_with_workspace_for_project`]: the operation
+/// is published and the workspace record moved together, or neither happens.
+pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn MetadataStore) {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("ct-pubws-proj-{}", &tag[..8]);
+    let repo_id = format!("ct-pubws-repo-{}", &tag[..8]);
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view_id = vec![0xab; jj_server_common::VIEW_ID_LENGTH];
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let make_op = |parent: &[u8], desc: &str| Operation {
+        view_id: view_id.clone(),
+        parents: vec![parent.to_vec()],
+        metadata: Some(OperationMetadata {
+            description: desc.to_string(),
+            ..Default::default()
+        }),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let make_ws = |op_id: &[u8]| {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.clone(),
+            user: "alice".to_string(),
+            workspace_name: "ws".to_string(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: op_id.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    };
+    let op_a = vec![0x41; jj_server_common::OPERATION_ID_LENGTH];
+    let op_b = vec![0x42; jj_server_common::OPERATION_ID_LENGTH];
+    let op_c = vec![0x43; jj_server_common::OPERATION_ID_LENGTH];
+    let op_a_msg = make_op(&root_op, "op_a");
+    let op_b_msg = make_op(&op_a, "op_b");
+    let op_c_msg = make_op(&op_a, "op_c");
+    let publish = |op_id: &[u8], op: &Operation, old: &[u8], ws_op: &[u8], expected: &[u8]| {
+        let (op_id, op, old, ws, expected) = (
+            op_id.to_vec(),
+            op.clone(),
+            old.to_vec(),
+            make_ws(ws_op),
+            expected.to_vec(),
+        );
+        let (repo_id, proj_id, view_id, view) = (
+            repo_id.clone(),
+            proj_id.clone(),
+            view_id.clone(),
+            view.clone(),
+        );
+        async move {
+            meta.publish_operation_with_workspace_for_project(
+                &repo_id,
+                &proj_id,
+                &view_id,
+                &view,
+                &op_id,
+                &op,
+                &[old],
+                true,
+                &ws,
+                &expected,
+            )
+            .await
+        }
+    };
+
+    // Create-only: no record yet.
+    let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
+        .await
+        .unwrap();
+    assert_eq!(heads, vec![op_a.clone()]);
+    assert_eq!(
+        meta.get_workspace(&repo_id, "ws").await.unwrap(),
+        Some(make_ws(&op_a))
+    );
+    // A retry after an unknown outcome is idempotent.
+    let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
+        .await
+        .unwrap();
+    assert_eq!(heads, vec![op_a.clone()]);
+
+    // A failed check publishes nothing and leaves the record.
+    assert!(matches!(
+        publish(&op_b, &op_b_msg, &op_a, &op_b, &root_op).await,
+        Err(StoreError::CasConflict(_))
+    ));
+    assert_eq!(
+        meta.get_op_heads(&repo_id).await.unwrap(),
+        Some(vec![op_a.clone()])
+    );
+    assert_eq!(meta.get_operation(&repo_id, &op_b).await.unwrap(), None);
+    assert_eq!(
+        meta.get_workspace(&repo_id, "ws").await.unwrap(),
+        Some(make_ws(&op_a))
+    );
+
+    // A matching check publishes and moves the record together.
+    let heads = publish(&op_b, &op_b_msg, &op_a, &op_b, &op_a)
+        .await
+        .unwrap();
+    assert_eq!(heads, vec![op_b.clone()]);
+    assert_eq!(
+        meta.get_workspace(&repo_id, "ws").await.unwrap(),
+        Some(make_ws(&op_b))
+    );
+
+    // A sibling built on the record's old operation is refused, as another machine's would be.
+    assert!(matches!(
+        publish(&op_c, &op_c_msg, &op_a, &op_c, &op_a).await,
+        Err(StoreError::CasConflict(_))
+    ));
+    assert_eq!(
+        meta.get_op_heads(&repo_id).await.unwrap(),
+        Some(vec![op_b.clone()])
+    );
+    assert_eq!(meta.get_operation(&repo_id, &op_c).await.unwrap(), None);
+    assert_eq!(
+        meta.get_workspace(&repo_id, "ws").await.unwrap(),
+        Some(make_ws(&op_b))
+    );
+
+    // Another project: refused before anything is written.
+    assert!(
+        meta.publish_operation_with_workspace_for_project(
+            &repo_id,
+            "another-project",
+            &view_id,
+            &view,
+            &op_c,
+            &op_c_msg,
+            std::slice::from_ref(&op_b),
+            true,
+            &make_ws(&op_c),
+            &op_b,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(meta.get_operation(&repo_id, &op_c).await.unwrap(), None);
+}
+
+/// Edge cases of [`MetadataStore::publish_operation_with_workspace_for_project`]: an operation
+/// written before the call, an operation already published, a superseded operation, and
+/// concurrent publishes (except on the Spanner emulator, which can't run concurrent
+/// read-write transactions).
+pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn MetadataStore) {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("ct-pubwse-proj-{}", &tag[..8]);
+    let repo_id = format!("ct-pubwse-repo-{}", &tag[..8]);
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let view_id = |n: u8| vec![n; jj_server_common::VIEW_ID_LENGTH];
+    let op_id = |n: u8| vec![n; jj_server_common::OPERATION_ID_LENGTH];
+    let make_op = |view: u8, parent: &[u8], desc: &str| Operation {
+        view_id: view_id(view),
+        parents: vec![parent.to_vec()],
+        metadata: Some(OperationMetadata {
+            description: desc.to_string(),
+            ..Default::default()
+        }),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let make_ws = |name: &str, op: &[u8]| {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.clone(),
+            user: "alice".to_string(),
+            workspace_name: name.to_string(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: op.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    };
+    // Publishes the operation `n` (view `n`, parent `parent`, replacing the heads `old`) and
+    // moves `name`'s record to it from `expected`.
+    let publish = |n: u8, parent: &[u8], old: &[u8], name: &str, expected: &[u8]| {
+        let (op, ws, old, expected) = (
+            make_op(n, parent, &format!("op {n}")),
+            make_ws(name, &op_id(n)),
+            old.to_vec(),
+            expected.to_vec(),
+        );
+        let (repo_id, proj_id, view) = (repo_id.clone(), proj_id.clone(), view.clone());
+        async move {
+            meta.publish_operation_with_workspace_for_project(
+                &repo_id,
+                &proj_id,
+                &view_id(n),
+                &view,
+                &op_id(n),
+                &op,
+                &[old],
+                true,
+                &ws,
+                &expected,
+            )
+            .await
+        }
+    };
+    let heads = || async { meta.get_op_heads(&repo_id).await.unwrap().unwrap() };
+    let record_op = |name: &str| {
+        let (name, repo_id) = (name.to_string(), repo_id.clone());
+        async move {
+            meta.get_workspace(&repo_id, &name)
+                .await
+                .unwrap()
+                .map(|ws| ws.operation_id)
+        }
+    };
+
+    // op 0x11 published, "ws" at it.
+    publish(0x11, &root_op, &root_op, "ws", &[]).await.unwrap();
+
+    // A failed check persists nothing: not an operation written before the call (as the client
+    // writes it), not a new view.
+    meta.put_view(&repo_id, &view_id(0x12), &view)
+        .await
+        .unwrap();
+    meta.put_operation(
+        &repo_id,
+        &op_id(0x12),
+        &make_op(0x12, &op_id(0x11), "op 18"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        publish(0x12, &op_id(0x11), &op_id(0x11), "ws", &root_op).await,
+        Err(StoreError::CasConflict(_))
+    ));
+    assert!(matches!(
+        publish(0x13, &op_id(0x11), &op_id(0x11), "ws", &root_op).await,
+        Err(StoreError::CasConflict(_))
+    ));
+    assert_eq!(meta.get_view(&repo_id, &view_id(0x13)).await.unwrap(), None);
+    assert_eq!(
+        meta.get_operation(&repo_id, &op_id(0x13)).await.unwrap(),
+        None
+    );
+    assert_eq!(heads().await, vec![op_id(0x11)]);
+    assert_eq!(record_op("ws").await, Some(op_id(0x11)));
+    // 0x12 is still unpublished: a plain publish makes it a head.
+    assert_eq!(
+        meta.publish_operation_for_project(
+            &repo_id,
+            &proj_id,
+            &view_id(0x12),
+            &view,
+            &op_id(0x12),
+            &make_op(0x12, &op_id(0x11), "op 18"),
+            &[op_id(0x11)],
+            true,
+        )
+        .await
+        .unwrap(),
+        vec![op_id(0x12)]
+    );
+
+    // Already published, record behind it: only the record moves.
+    assert_eq!(
+        publish(0x12, &op_id(0x11), &op_id(0x11), "ws", &op_id(0x11))
+            .await
+            .unwrap(),
+        vec![op_id(0x12)]
+    );
+    assert_eq!(record_op("ws").await, Some(op_id(0x12)));
+
+    // A retry of 0x11's first publish, after the record moved on: the operation is published, so
+    // this is not "nothing was published".
+    assert!(matches!(
+        publish(0x11, &root_op, &root_op, "ws", &[]).await,
+        Err(StoreError::PublishedWorkspaceMoved(_))
+    ));
+    assert_eq!(heads().await, vec![op_id(0x12)]);
+    assert_eq!(record_op("ws").await, Some(op_id(0x12)));
+
+    // A superseded operation with a matching check moves the record, but doesn't come back as a
+    // head.
+    assert_eq!(
+        publish(0x11, &root_op, &root_op, "ws", &op_id(0x12))
+            .await
+            .unwrap(),
+        vec![op_id(0x12)]
+    );
+    assert_eq!(record_op("ws").await, Some(op_id(0x11)));
+
+    if meta.backend_name() == "spanner" {
+        return;
+    }
+
+    // Concurrent publishes from the same record: exactly one wins, and the others leave no
+    // operation and no view.
+    publish(0x20, &op_id(0x12), &op_id(0x12), "cw", &[])
+        .await
+        .unwrap();
+    let results = futures::future::join_all(
+        (0x21..0x29).map(|n| publish(n, &op_id(0x20), &op_id(0x20), "cw", &op_id(0x20))),
+    )
+    .await;
+    let winners: Vec<u8> = (0x21..0x29u8)
+        .zip(&results)
+        .filter(|(_, res)| res.is_ok())
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(winners.len(), 1, "{results:?}");
+    for (n, res) in (0x21..0x29u8).zip(&results) {
+        if res.is_err() {
+            assert!(matches!(res, Err(StoreError::CasConflict(_))), "{res:?}");
+            assert_eq!(meta.get_operation(&repo_id, &op_id(n)).await.unwrap(), None);
+            assert_eq!(meta.get_view(&repo_id, &view_id(n)).await.unwrap(), None);
+        }
+    }
+    assert_eq!(heads().await, vec![op_id(winners[0])]);
+    assert_eq!(record_op("cw").await, Some(op_id(winners[0])));
+
+    // Concurrent creations of one record: exactly one wins.
+    let parent = op_id(winners[0]);
+    let results =
+        futures::future::join_all((0x31..0x39).map(|n| publish(n, &parent, &parent, "cc", &[])))
+            .await;
+    assert_eq!(
+        results.iter().filter(|res| res.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+
+    // Concurrent publishes for different workspaces: all win, as sibling heads.
+    let base = heads().await;
+    let results = futures::future::join_all(
+        (0x41..0x49u8).map(|n| publish(n, &base[0], &base[0], &format!("d{n}"), &[])),
+    )
+    .await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let mut all_heads = heads().await;
+    all_heads.sort();
+    assert_eq!(all_heads, (0x41..0x49u8).map(op_id).collect::<Vec<_>>());
+}

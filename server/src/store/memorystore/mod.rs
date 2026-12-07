@@ -337,6 +337,61 @@ impl MemoryMetadataStore {
         Ok(current_heads.clone())
     }
 
+    /// Publishes an operation and moves a workspace record in one critical section: the record
+    /// is checked first, so a failed check mutates nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_operation_with_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let mut repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            expected_project_id,
+            "publishing operation",
+        )?;
+        // Lock order `repos -> views -> ops -> workspaces`.
+        let mut views = self.views.lock().unwrap();
+        let mut ops = self.ops.lock().unwrap();
+        let already_published = ops
+            .get(repo_id)
+            .and_then(|m| m.get(op_id))
+            .is_some_and(|stored| stored.published);
+        let mut workspaces = self.workspaces.lock().unwrap();
+        let repo_map = workspaces.entry(workspace.repo_id.clone()).or_default();
+        let unchanged = crate::store::check_workspace_cas_precondition(
+            repo_map.get(&workspace.workspace_name),
+            workspace,
+            Some(expected_operation_id),
+        )
+        .map_err(|err| crate::store::publish_with_workspace_conflict(err, already_published))?;
+        let heads = Self::publish_locked(
+            &mut repos,
+            &mut views,
+            &mut ops,
+            repo_id,
+            view_id,
+            view,
+            op_id,
+            op,
+            old_ids,
+            require_dependencies_exist,
+        )?;
+        if !unchanged {
+            repo_map.insert(workspace.workspace_name.clone(), workspace.clone());
+        }
+        Ok(heads)
+    }
     fn compare_and_swap_op_heads_inner(
         &self,
         repo_id: &str,

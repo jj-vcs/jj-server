@@ -40,7 +40,7 @@ mod workspace;
 
 pub use ops::{apply_op_heads_mutation, op_heads_sets_equal};
 pub(crate) use ops::{collect_non_root_op_parents, verify_optional_repo_project};
-pub(crate) use workspace::check_workspace_cas_precondition;
+pub(crate) use workspace::{check_workspace_cas_precondition, publish_with_workspace_conflict};
 
 #[derive(Clone, Debug)]
 pub struct CompositeStoreConfig {
