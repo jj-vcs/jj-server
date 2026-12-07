@@ -71,35 +71,98 @@ pub(super) fn validate_tree_entry_name(
     Ok(name)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GitTreeEntryKind {
-    Tree,
-    Blob { executable: bool },
-    Link,
-    Submodule,
+pub(super) struct ParsedGitTreeEntry<'a> {
+    pub(super) name: &'a str,
+    pub(super) oid: gix::hash::ObjectId,
+    pub(super) kind: jj_server_common::ParsedGitTreeMode,
+    pub(super) raw_git_mode: Option<&'a str>,
 }
 
-/// Validates that a Git tree entry mode is one of the five canonical Git modes (`100644`,
-/// `100755`, `120000`, `040000`, `160000`). Legacy/non-canonical modes such as `100664` are
-/// intentionally rejected because canonical SHA-1 tree hashing only encodes those five modes and
-/// cannot preserve 1:1 SHA-1 digests for non-standard file modes.
-pub(super) fn validate_git_tree_mode(
+pub(super) struct OwnedGitTreeEntry {
+    pub(super) name: String,
+    pub(super) oid: gix::hash::ObjectId,
+    pub(super) kind: jj_server_common::ParsedGitTreeMode,
+    pub(super) raw_git_mode: Option<String>,
+}
+
+pub(super) struct ParsedGitTree {
+    pub(super) entries: Vec<OwnedGitTreeEntry>,
+    pub(super) needs_raw_order: bool,
+}
+
+/// Parses and validates a raw Git SHA-1 tree object body verbatim via
+/// [`jj_server_common::parse_raw_git_tree_bytes`], preserving historical non-canonical octal
+/// file modes (such as `100664`, `040000`, `0100644`, `120777`) while rejecting unsupported
+/// modes and invalid or duplicate filenames.
+///
+/// Borrows entry names and raw mode strings directly from `raw_tree_bytes` so graph preflight
+/// avoids per-entry `String` allocations and canonical-order checks. Callers verify SHA-1 digest
+/// parity against `tree_oid` after cycle detection so cyclic crafted trees still report cycle
+/// errors cleanly.
+pub(super) fn parse_and_validate_git_tree_entries<'a>(
     tree_oid: gix::hash::ObjectId,
-    name: &str,
-    mode: gix::objs::tree::EntryMode,
-) -> Result<GitTreeEntryKind, Box<dyn std::error::Error + Send + Sync>> {
-    match mode.value() {
-        0o040000 => Ok(GitTreeEntryKind::Tree),
-        0o100644 => Ok(GitTreeEntryKind::Blob { executable: false }),
-        0o100755 => Ok(GitTreeEntryKind::Blob { executable: true }),
-        0o120000 => Ok(GitTreeEntryKind::Link),
-        0o160000 => Ok(GitTreeEntryKind::Submodule),
-        raw => Err(format!(
-            "Unsupported Git tree entry mode {raw:06o} for {name:?} in Git tree {tree_oid}: \
-             canonical SHA-1 tree hashing only supports standard Git modes (100644, 100755, 120000, 040000, 160000)"
-        )
-        .into()),
+    raw_tree_bytes: &'a [u8],
+) -> Result<Vec<ParsedGitTreeEntry<'a>>, Box<dyn std::error::Error + Send + Sync>> {
+    let raw_entries = jj_server_common::parse_raw_git_tree_bytes(raw_tree_bytes)
+        .map_err(|e| format!("Failed to parse Git tree {tree_oid}: {e}"))?;
+    let mut seen_names: std::collections::HashSet<&'a str> =
+        std::collections::HashSet::with_capacity(raw_entries.len());
+    let mut entries = Vec::with_capacity(raw_entries.len());
+
+    for raw in raw_entries {
+        let (kind, raw_git_mode) =
+            jj_server_common::classify_raw_git_mode(raw.mode).map_err(|e| {
+                format!(
+                    "Unsupported Git tree entry mode {:?} for {:?} in Git tree {tree_oid}: {e}",
+                    raw.mode,
+                    gix::bstr::BStr::new(raw.filename)
+                )
+            })?;
+        let is_symlink = matches!(kind, jj_server_common::ParsedGitTreeMode::Symlink);
+        let name = validate_tree_entry_name(tree_oid, raw.filename, is_symlink)?;
+        if !seen_names.insert(name) {
+            return Err(format!("Duplicate filename {name:?} in Git tree {tree_oid}").into());
+        }
+        let oid = gix::hash::ObjectId::try_from(raw.oid.as_slice())?;
+        entries.push(ParsedGitTreeEntry {
+            name,
+            oid,
+            kind,
+            raw_git_mode,
+        });
     }
+
+    Ok(entries)
+}
+
+/// Parses and validates a raw Git SHA-1 tree into owned entries plus `needs_raw_order` so tree
+/// uploads can preserve `treeNotSorted` entry ordering across `.await` boundaries.
+pub(super) fn parse_and_validate_git_tree(
+    tree_oid: gix::hash::ObjectId,
+    raw_tree_bytes: &[u8],
+) -> Result<ParsedGitTree, Box<dyn std::error::Error + Send + Sync>> {
+    let borrowed = parse_and_validate_git_tree_entries(tree_oid, raw_tree_bytes)?;
+    let needs_raw_order =
+        !jj_server_common::is_canonical_git_tree_order(borrowed.iter().map(|e| {
+            (
+                e.name.as_bytes(),
+                matches!(e.kind, jj_server_common::ParsedGitTreeMode::Tree),
+            )
+        }));
+    let entries = borrowed
+        .into_iter()
+        .map(|e| OwnedGitTreeEntry {
+            name: e.name.to_owned(),
+            oid: e.oid,
+            kind: e.kind,
+            raw_git_mode: e.raw_git_mode.map(ToOwned::to_owned),
+        })
+        .collect();
+
+    Ok(ParsedGitTree {
+        entries,
+        needs_raw_order,
+    })
 }
 
 /// Parses the first `jj:trees` commit header into an odd-length list (`>= 3`) of SHA-1 tree IDs.

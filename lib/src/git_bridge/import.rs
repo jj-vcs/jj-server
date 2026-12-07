@@ -43,8 +43,8 @@ use jj_server_common::{EMPTY_TREE_ID_BYTES, FILE_STREAM_CHUNK_SIZE, ROOT_COMMIT_
 
 use super::git_repo::{ReftableObjectsDir, resolve_dot_git_dir, verify_reftable_sha1};
 use super::objects::{
-    GitTreeEntryKind, ParsedGitCommit, parse_git_commit, validate_git_tree_mode,
-    validate_tree_entry_name,
+    ParsedGitCommit, ParsedGitTree, parse_and_validate_git_tree,
+    parse_and_validate_git_tree_entries, parse_git_commit,
 };
 use super::publish::{publish_imported_refs, resolve_single_op_head};
 use super::refs::{DiscoveredRefs, discover_git_refs};
@@ -326,10 +326,17 @@ pub(super) async fn collect_git_graph(
 
     for commit_oid in &topo_commits {
         let parsed = parse_git_commit(&repo, *commit_oid)?;
-        let mut tree_stack = vec![(parsed.tree_oid, false)];
-        tree_stack.extend(parsed.extra_tree_ids.into_iter().map(|oid| (oid, false)));
-        while let Some((tree_oid, expanded)) = tree_stack.pop() {
-            if expanded {
+        let mut tree_stack: Vec<(gix::hash::ObjectId, Option<gix::hash::ObjectId>)> =
+            vec![(parsed.tree_oid, None)];
+        tree_stack.extend(parsed.extra_tree_ids.into_iter().map(|oid| (oid, None)));
+        while let Some((tree_oid, post_order_digest)) = tree_stack.pop() {
+            if let Some(computed_oid) = post_order_digest {
+                if computed_oid != tree_oid {
+                    return Err(format!(
+                        "Git tree SHA-1 mismatch for {tree_oid}: raw tree bytes hashed to {computed_oid}"
+                    )
+                    .into());
+                }
                 tree_state.insert(tree_oid, 2);
                 continue;
             }
@@ -346,7 +353,6 @@ pub(super) async fn collect_git_graph(
                 _ => {}
             }
             tree_state.insert(tree_oid, 1);
-            tree_stack.push((tree_oid, true));
             let tree_obj = repo.find_object(tree_oid)?;
             if tree_obj.kind != gix::object::Kind::Tree {
                 return Err(format!(
@@ -355,26 +361,21 @@ pub(super) async fn collect_git_graph(
                 )
                 .into());
             }
-            let tree_ref = gix::objs::TreeRef::from_bytes(&tree_obj.data, gix::hash::Kind::Sha1)
-                .map_err(|e| format!("Failed to parse Git tree {tree_oid}: {e}"))?;
-            let mut seen_names: HashSet<&str> = HashSet::with_capacity(tree_ref.entries.len());
-            for entry in tree_ref.entries {
-                let name = validate_tree_entry_name(
-                    tree_oid,
-                    entry.filename.as_ref(),
-                    entry.mode.value() == 0o120000,
-                )?;
-                if !seen_names.insert(name) {
-                    return Err(
-                        format!("Duplicate filename {name:?} in Git tree {tree_oid}").into(),
-                    );
-                }
-                let entry_oid = entry.oid.to_owned();
-                match validate_git_tree_mode(tree_oid, name, entry.mode)? {
-                    GitTreeEntryKind::Tree => {
-                        tree_stack.push((entry_oid, false));
+            let computed_oid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Tree,
+                &tree_obj.data,
+            )
+            .map_err(|e| format!("Failed to hash Git tree {tree_oid}: {e}"))?;
+            tree_stack.push((tree_oid, Some(computed_oid)));
+            let parsed_entries = parse_and_validate_git_tree_entries(tree_oid, &tree_obj.data)?;
+            for entry in parsed_entries {
+                let entry_oid = entry.oid;
+                match entry.kind {
+                    jj_server_common::ParsedGitTreeMode::Tree => {
+                        tree_stack.push((entry_oid, None));
                     }
-                    GitTreeEntryKind::Link => {
+                    jj_server_common::ParsedGitTreeMode::Symlink => {
                         if seen_symlinks.insert(entry_oid) {
                             let link_obj = repo.find_object(entry_oid)?;
                             if link_obj.kind != gix::object::Kind::Blob {
@@ -395,7 +396,7 @@ pub(super) async fn collect_git_graph(
                             symlinks.push((entry_oid, target.to_string()));
                         }
                     }
-                    GitTreeEntryKind::Blob { .. } => {
+                    jj_server_common::ParsedGitTreeMode::File { .. } => {
                         if seen_blobs.insert(entry_oid) {
                             let header = repo.find_header(entry_oid)?;
                             if header.kind() != gix::object::Kind::Blob {
@@ -408,7 +409,7 @@ pub(super) async fn collect_git_graph(
                             blob_oids.push(entry_oid);
                         }
                     }
-                    GitTreeEntryKind::Submodule => {}
+                    jj_server_common::ParsedGitTreeMode::GitSubmodule => {}
                 }
             }
         }
@@ -599,7 +600,10 @@ async fn import_tree_recursive_inner(
     tree_cache: &mut HashSet<gix::hash::ObjectId>,
     in_progress: &mut HashSet<gix::hash::ObjectId>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let raw_entries = {
+    let ParsedGitTree {
+        entries: raw_entries,
+        needs_raw_order,
+    } = {
         let repo = thread_safe_repo.to_thread_local();
         let tree_obj = repo.find_object(tree_oid)?;
         if tree_obj.kind != gix::object::Kind::Tree {
@@ -609,40 +613,16 @@ async fn import_tree_recursive_inner(
             )
             .into());
         }
-        let tree_ref = gix::objs::TreeRef::from_bytes(&tree_obj.data, gix::hash::Kind::Sha1)
-            .map_err(|e| format!("Failed to parse Git tree {tree_oid}: {e}"))?;
-        let mut seen_names: HashSet<&str> = HashSet::with_capacity(tree_ref.entries.len());
-        tree_ref
-            .entries
-            .into_iter()
-            .map(|e| {
-                let name = validate_tree_entry_name(
-                    tree_oid,
-                    e.filename.as_ref(),
-                    e.mode.value() == 0o120000,
-                )?;
-                if !seen_names.insert(name) {
-                    return Err(
-                        format!("Duplicate filename {name:?} in Git tree {tree_oid}").into(),
-                    );
-                }
-                let kind = validate_git_tree_mode(tree_oid, name, e.mode)?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                    name.to_string(),
-                    e.oid.to_owned(),
-                    kind,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        parse_and_validate_git_tree(tree_oid, &tree_obj.data)?
     };
 
     let mut proto_entries = Vec::with_capacity(raw_entries.len());
-    for (name, child_oid, kind) in raw_entries {
-        let val = match kind {
-            GitTreeEntryKind::Tree => {
+    for (idx, entry) in raw_entries.into_iter().enumerate() {
+        let val = match entry.kind {
+            jj_server_common::ParsedGitTreeMode::Tree => {
                 let child_bytes = Box::pin(import_tree_recursive(
                     thread_safe_repo,
-                    child_oid,
+                    entry.oid,
                     backend_client,
                     project_id,
                     tree_cache,
@@ -651,22 +631,47 @@ async fn import_tree_recursive_inner(
                 .await?;
                 tree_value::Value::TreeId(child_bytes)
             }
-            GitTreeEntryKind::Link => tree_value::Value::SymlinkId(child_oid.as_bytes().to_vec()),
-            GitTreeEntryKind::Submodule => {
-                tree_value::Value::GitSubmoduleId(child_oid.as_bytes().to_vec())
+            jj_server_common::ParsedGitTreeMode::Symlink => {
+                tree_value::Value::SymlinkId(entry.oid.as_bytes().to_vec())
             }
-            GitTreeEntryKind::Blob { executable } => tree_value::Value::File(File {
-                id: child_oid.as_bytes().to_vec(),
-                executable,
-                copy_id: Vec::new(),
-                size_bytes: None,
-            }),
+            jj_server_common::ParsedGitTreeMode::GitSubmodule => {
+                tree_value::Value::GitSubmoduleId(entry.oid.as_bytes().to_vec())
+            }
+            jj_server_common::ParsedGitTreeMode::File { executable } => {
+                tree_value::Value::File(File {
+                    id: entry.oid.as_bytes().to_vec(),
+                    executable,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })
+            }
         };
+        let raw_git_order =
+            if needs_raw_order {
+                Some(u32::try_from(idx).map_err(|_| {
+                    format!("Git tree {tree_oid} entry index {idx} exceeds u32::MAX")
+                })?)
+            } else {
+                None
+            };
         proto_entries.push(TreeEntry {
-            name,
+            name: entry.name,
             value: Some(TreeValue { value: Some(val) }),
-            ..Default::default()
+            raw_git_mode: entry.raw_git_mode,
+            raw_git_order,
         });
+    }
+
+    let serialized = jj_server_common::validate_and_serialize_git_tree_bytes(&proto_entries)
+        .map_err(|e| format!("Failed to serialize Git tree {tree_oid}: {e}"))?;
+    let local_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &serialized)
+            .map_err(|e| format!("Failed to hash Git tree {tree_oid}: {e}"))?;
+    if local_oid != tree_oid {
+        return Err(format!(
+            "Git tree SHA-1 mismatch before upload: expected {tree_oid}, computed {local_oid}"
+        )
+        .into());
     }
 
     let res = backend_client

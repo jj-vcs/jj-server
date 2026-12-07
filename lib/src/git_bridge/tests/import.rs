@@ -1591,23 +1591,104 @@ async fn collect_git_graph_preflight_validates_commit_metadata_object_kinds_syml
         "unexpected error: {err}"
     );
 
-    // Non-canonical / unsupported Git tree entry mode (`100664`) fails preflight.
-    let (p_mode, ts_mode) = run_raw_tree_case(
-        "bad_mode.git",
-        &make_raw_entry(b"100664", b"legacy.txt", ok_blob_oid),
+    // Historical non-canonical Git tree entry modes (`100664`, `100775`, `100645`, `040000`,
+    // `0100644`, `120777`) and `treeNotSorted` entry order pass preflight cleanly.
+    let ok_link_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"target.txt")
+            .unwrap();
+    let legacy_sub_body = make_raw_entry(b"100664", b"inner.txt", ok_blob_oid);
+    let legacy_sub_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &legacy_sub_body,
+    )
+    .unwrap();
+    let legacy_root_body = [
+        make_raw_entry(b"040000", b"foo", legacy_sub_oid),
+        make_raw_entry(b"100664", b"foo-bar", ok_blob_oid),
+        make_raw_entry(b"100775", b"exec.sh", ok_blob_oid),
+        make_raw_entry(b"100645", b"other.txt", ok_blob_oid),
+        make_raw_entry(b"0100644", b"padded.txt", ok_blob_oid),
+        make_raw_entry(b"120777", b"sym", ok_link_oid),
+    ]
+    .concat();
+    let (p_legacy, ts_legacy) = run_raw_tree_case(
+        "legacy_modes_and_unsorted.git",
+        &legacy_root_body,
         Some(&|r: &gix::Repository| {
             r.objects.write_buf(gix::objs::Kind::Blob, b"ok").unwrap();
+            r.objects
+                .write_buf(gix::objs::Kind::Blob, b"target.txt")
+                .unwrap();
+            r.objects
+                .write_buf(gix::objs::Kind::Tree, &legacy_sub_body)
+                .unwrap();
         }),
     );
-    let err = match collect_git_graph(&ts_mode, &p_mode, &p_mode, false).await {
-        Ok(_) => panic!("unsupported tree mode 100664 must fail preflight"),
+    let collected_legacy = collect_git_graph(&ts_legacy, &p_legacy, &p_legacy, false)
+        .await
+        .expect("historical Git modes and treeNotSorted trees must pass preflight");
+    assert_eq!(collected_legacy.blob_oids, vec![ok_blob_oid]);
+    assert_eq!(
+        collected_legacy.symlinks,
+        vec![(ok_link_oid, "target.txt".to_string())]
+    );
+
+    // Unsupported special file modes (FIFO, socket, setuid, dir/submodule-with-perms, non-octal)
+    // still fail preflight, and a legacy `120777` symlink named `.gitmodules` still trips symlink
+    // filename validation.
+    for (idx, bad_mode, expected_substr) in [
+        (0, b"010644".as_slice(), "Unsupported Git tree entry mode"),
+        (1, b"140755", "Unsupported Git tree entry mode"),
+        (2, b"104755", "Unsupported Git tree entry mode"),
+        (3, b"040755", "Unsupported Git tree entry mode"),
+        (4, b"100844", "Failed to parse Git tree"),
+        (5, b"160755", "Unsupported Git tree entry mode"),
+    ] {
+        let (p_mode, ts_mode) = run_raw_tree_case(
+            &format!("bad_mode_{idx}.git"),
+            &make_raw_entry(bad_mode, b"bad.txt", ok_blob_oid),
+            Some(&|r: &gix::Repository| {
+                r.objects.write_buf(gix::objs::Kind::Blob, b"ok").unwrap();
+            }),
+        );
+        let err = match collect_git_graph(&ts_mode, &p_mode, &p_mode, false).await {
+            Ok(_) => panic!(
+                "unsupported tree mode {:?} must fail preflight",
+                String::from_utf8_lossy(bad_mode)
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains(expected_substr),
+            "mode {:?}: unexpected error: {err}",
+            String::from_utf8_lossy(bad_mode)
+        );
+    }
+
+    let (p_legacy_gitmodules, ts_legacy_gitmodules) = run_raw_tree_case(
+        "legacy_symlink_gitmodules.git",
+        &make_raw_entry(b"120777", b".gitmodules", ok_link_oid),
+        Some(&|r: &gix::Repository| {
+            r.objects
+                .write_buf(gix::objs::Kind::Blob, b"target.txt")
+                .unwrap();
+        }),
+    );
+    let err = match collect_git_graph(
+        &ts_legacy_gitmodules,
+        &p_legacy_gitmodules,
+        &p_legacy_gitmodules,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("120777 symlink named .gitmodules must fail preflight"),
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains("Unsupported Git tree entry mode")
-            && err.to_string().contains("canonical SHA-1")
-            && err.to_string().contains("100644"),
-        "unexpected error: {err}"
+        err.to_string().contains("Invalid filename"),
+        "unexpected error for 120777 .gitmodules symlink: {err}"
     );
 
     // Empty `gpgsig` header fails in `collect_git_graph` preflight with commit OID before
@@ -2967,5 +3048,159 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
     assert_eq!(
         view.local_bookmarks["main"].adds[0].commit_id,
         commit_oid.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn collect_git_graph_verifies_tree_sha1_in_post_order_after_cycle_detection() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(mode);
+        out.push(b' ');
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend_from_slice(oid.as_bytes());
+        out
+    };
+    let write_commit_for_tree = |repo: &gix::Repository, tree_oid: gix::hash::ObjectId| {
+        let commit_bytes = format!(
+            "tree {tree_oid}\nauthor T <t@e> 1730000000 +0000\ncommitter T <t@e> 1730000000 +0000\n\nmsg\n"
+        );
+        let commit_oid = repo
+            .objects
+            .write_buf(gix::objs::Kind::Commit, commit_bytes.as_bytes())
+            .unwrap();
+        write_test_git_refs(
+            repo,
+            vec![(
+                "refs/heads/main".try_into().unwrap(),
+                gix::refs::Target::Object(commit_oid),
+            )],
+        )
+        .unwrap();
+    };
+
+    // 1) Acyclic root tree whose raw bytes do not hash to `tree_oid` fails post-order SHA-1 check.
+    let root_mismatch_dir = dir.path().join("root_tree_sha1_mismatch.git");
+    let root_mismatch_repo = gix::init_bare(&root_mismatch_dir).unwrap();
+    let blob_oid = root_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"hello\n")
+        .unwrap();
+    let raw_tree_body = make_raw_entry(b"100644", b"hello.txt", blob_oid);
+    let actual_root_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &raw_tree_body)
+            .unwrap();
+    let fake_root_oid =
+        gix::hash::ObjectId::from_hex(b"dddddddddddddddddddddddddddddddddddddddd").unwrap();
+    assert_ne!(actual_root_oid, fake_root_oid);
+    write_crafted_loose_object(&root_mismatch_dir, fake_root_oid, "tree", &raw_tree_body);
+    write_commit_for_tree(&root_mismatch_repo, fake_root_oid);
+    let ts_root_mismatch = root_mismatch_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_root_mismatch,
+        &root_mismatch_dir,
+        &root_mismatch_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt root tree with mismatched SHA-1 must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Git tree SHA-1 mismatch")
+            && err_msg.contains(&fake_root_oid.to_string())
+            && err_msg.contains(&actual_root_oid.to_string()),
+        "unexpected error for corrupt root tree: {err_msg}"
+    );
+
+    // 2) Valid root tree referencing a nested corrupt subtree fails with the subtree's SHA-1 mismatch.
+    let sub_mismatch_dir = dir.path().join("sub_tree_sha1_mismatch.git");
+    let sub_mismatch_repo = gix::init_bare(&sub_mismatch_dir).unwrap();
+    let sub_blob_oid = sub_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"nested\n")
+        .unwrap();
+    let sub_body = make_raw_entry(b"100664", b"nested.txt", sub_blob_oid);
+    let actual_sub_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &sub_body).unwrap();
+    let fake_sub_oid =
+        gix::hash::ObjectId::from_hex(b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+    assert_ne!(actual_sub_oid, fake_sub_oid);
+    write_crafted_loose_object(&sub_mismatch_dir, fake_sub_oid, "tree", &sub_body);
+    let valid_root_body = make_raw_entry(b"40000", b"sub", fake_sub_oid);
+    let valid_root_oid = sub_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Tree, &valid_root_body)
+        .unwrap();
+    write_commit_for_tree(&sub_mismatch_repo, valid_root_oid);
+    let ts_sub_mismatch = sub_mismatch_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_sub_mismatch,
+        &sub_mismatch_dir,
+        &sub_mismatch_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt subtree with mismatched SHA-1 must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Git tree SHA-1 mismatch")
+            && err_msg.contains(&fake_sub_oid.to_string())
+            && err_msg.contains(&actual_sub_oid.to_string()),
+        "unexpected error for corrupt subtree: {err_msg}"
+    );
+
+    // 3) Cycle errors take precedence over post-order SHA-1 mismatches, even when an ancestor
+    // tree also has a mismatched SHA-1.
+    let self_cycle_dir = dir.path().join("self_cycle_precedence.git");
+    let self_cycle_repo = gix::init_bare(&self_cycle_dir).unwrap();
+    let self_oid =
+        gix::hash::ObjectId::from_hex(b"cccccccccccccccccccccccccccccccccccccccc").unwrap();
+    write_crafted_loose_tree(&self_cycle_dir, self_oid, "loop", self_oid);
+    write_commit_for_tree(&self_cycle_repo, self_oid);
+    let ts_self_cycle = self_cycle_repo.into_sync();
+    let err = match collect_git_graph(&ts_self_cycle, &self_cycle_dir, &self_cycle_dir, false).await
+    {
+        Ok(_) => panic!("self-cyclic tree must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("Cycle detected in Git tree graph"),
+        "expected cycle error before SHA-1 mismatch for self-cycle, got: {err}"
+    );
+
+    let nested_cycle_dir = dir.path().join("corrupt_parent_nested_cycle.git");
+    let nested_cycle_repo = gix::init_bare(&nested_cycle_dir).unwrap();
+    let bad_parent_oid =
+        gix::hash::ObjectId::from_hex(b"9999999999999999999999999999999999999999").unwrap();
+    let a_oid = gix::hash::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let b_oid = gix::hash::ObjectId::from_hex(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    write_crafted_loose_tree(&nested_cycle_dir, bad_parent_oid, "child", a_oid);
+    write_crafted_loose_tree(&nested_cycle_dir, a_oid, "b", b_oid);
+    write_crafted_loose_tree(&nested_cycle_dir, b_oid, "a", a_oid);
+    write_commit_for_tree(&nested_cycle_repo, bad_parent_oid);
+    let ts_nested_cycle = nested_cycle_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_nested_cycle,
+        &nested_cycle_dir,
+        &nested_cycle_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt parent pointing to cyclic subtree must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("Cycle detected in Git tree graph"),
+        "expected cycle error before parent SHA-1 mismatch, got: {err}"
     );
 }
