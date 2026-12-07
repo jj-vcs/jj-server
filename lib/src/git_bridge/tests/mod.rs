@@ -47,9 +47,11 @@ use super::git_repo::{
     resolve_dot_git_dir, resolve_git_common_dir,
 };
 use super::import::{
-    BlobBatchPacker, IMPORT_BATCH_SYMLINK_MAX_BYTES, IMPORT_WRITE_FILES_MAX_BYTES,
+    BlobBatchPacker, CommitBatchPacker, IMPORT_BATCH_ENCODED_MAX_BYTES, IMPORT_BATCH_MAX_COMMITS,
+    IMPORT_BATCH_SYMLINK_MAX_BYTES, IMPORT_BATCH_TREE_MAX_ENTRIES, IMPORT_WRITE_FILES_MAX_BYTES,
     INLINE_BATCH_FILE_MAX_BYTES, MAX_BATCH_REQUEST_ENCODED_BYTES, SymlinkBatchPacker,
-    collect_git_graph, import_tree_recursive, verify_oid_list,
+    TreeBatchPacker, build_git_tree_entries, collect_git_graph, verify_batch_write_response,
+    verify_oid_list,
 };
 use super::objects::{
     decode_change_id_header, export_single_commit, parse_jj_trees_header,
