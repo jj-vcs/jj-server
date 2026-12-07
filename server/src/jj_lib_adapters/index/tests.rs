@@ -155,12 +155,18 @@ fn make_fake_commit(
     )
 }
 
+type BatchGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 struct CountingMetadataStore {
     inner: MemoryMetadataStore,
     commit_reads: AtomicUsize,
     max_batch_size: AtomicUsize,
     fail_batch_with_deadline: AtomicBool,
     generation_overrides: Mutex<HashMap<Vec<u8>, u64>>,
+    batch_gate: Mutex<Option<BatchGate>>,
 }
 
 impl CountingMetadataStore {
@@ -171,6 +177,7 @@ impl CountingMetadataStore {
             max_batch_size: AtomicUsize::new(0),
             fail_batch_with_deadline: AtomicBool::new(false),
             generation_overrides: Mutex::new(HashMap::new()),
+            batch_gate: Mutex::new(None),
         }
     }
 
@@ -179,6 +186,10 @@ impl CountingMetadataStore {
             .lock()
             .unwrap()
             .insert(commit_id, generation);
+    }
+
+    fn set_batch_gate(&self, gate: BatchGate) {
+        *self.batch_gate.lock().unwrap() = Some(gate);
     }
 
     fn reset_commit_reads(&self) {
@@ -297,6 +308,11 @@ impl MetadataStore for CountingMetadataStore {
             return Err(StoreError::DeadlineExceeded(
                 "injected deadline exceeded in batch read".to_string(),
             ));
+        }
+        let gate = self.batch_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
         }
         let mut rows = self
             .inner
@@ -772,6 +788,7 @@ async fn test_with_index_walk_budget_scopes_per_rpc_without_exhausting_shared_in
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 5,
             max_total_walk_visits: 5,
+            ..IndexWalkLimits::default()
         }),
     ));
 
@@ -781,6 +798,7 @@ async fn test_with_index_walk_budget_scopes_per_rpc_without_exhausting_shared_in
         let rpc_budget = IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 25,
             max_total_walk_visits: 25,
+            ..IndexWalkLimits::default()
         });
         let idx = Arc::clone(&shared_index);
         let head = head.clone();
@@ -802,6 +820,7 @@ async fn test_with_index_walk_budget_scopes_per_rpc_without_exhausting_shared_in
     let tight_rpc = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 20,
         max_total_walk_visits: 10,
+        ..IndexWalkLimits::default()
     });
     let mid = ids[6].clone(); // gen 7 -> 7 visits down to gen 1
     let err = with_index_walk_budget(tight_rpc, async {
@@ -2118,6 +2137,7 @@ async fn test_heads_and_change_id_enforce_walk_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 20,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -2165,6 +2185,7 @@ async fn test_heads_and_change_id_enforce_walk_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 1000,
+            ..IndexWalkLimits::default()
         }),
     );
     assert_eq!(
@@ -2218,6 +2239,7 @@ async fn test_heads_and_change_id_enforce_walk_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 50,
             max_total_walk_visits: 50,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -2252,6 +2274,7 @@ async fn test_heads_and_change_id_enforce_walk_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 50,
             max_total_walk_visits: 50,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -2350,6 +2373,7 @@ async fn test_change_id_index_truncates_cleanly_on_branched_4101_commit_dag() {
     let untrunc_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 5_000,
         max_total_walk_visits: 5_000,
+        ..IndexWalkLimits::default()
     });
     let untrunc_base = ServerIndex::with_budget_and_project(
         store.clone(),
@@ -2509,6 +2533,7 @@ async fn test_pruning_skips_parent_reads_at_min_gen_and_desc_le_target() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: max_walk,
             max_total_walk_visits: 1_000,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -2734,6 +2759,7 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 200,
             max_total_walk_visits: 100,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -2851,6 +2877,7 @@ async fn test_heads_unpruned_early_termination_on_deep_legacy_chain() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 10,
             max_total_walk_visits: 200,
+            ..IndexWalkLimits::default()
         }),
     );
 
@@ -3235,12 +3262,27 @@ async fn test_change_id_index_divergent_ordering_prefixes_and_budget_prefetch_ce
         many_heads.push(CommitId::from_bytes(&cid));
     }
 
+    let expected_cid = main_gen_20_cid.unwrap();
+    let expected_ch = main_gen_20_ch.unwrap();
+
+    // First populate `change_id_cache` under default `max_walk_commits` (4,096), where queued
+    // stale heads truncate the walk before reaching gen 20. Raising `max_walk_commits` afterward
+    // on the same cached `ServerIndex` must bypass that truncated entry and index gen 20.
+    let default_cid_idx = base_idx.change_id_index(&mut many_heads.iter()).unwrap();
+    assert_eq!(
+        default_cid_idx
+            .resolve_prefix(&HexPrefix::from_id(&expected_ch))
+            .await
+            .unwrap(),
+        PrefixResolution::NoMatch,
+        "default 4,096 prefetch ceiling truncates gen 20 behind 4,050 stale heads"
+    );
+
     let raised_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 5_000,
         max_total_walk_visits: 10_000,
+        ..IndexWalkLimits::default()
     });
-    let expected_cid = main_gen_20_cid.unwrap();
-    let expected_ch = main_gen_20_ch.unwrap();
     with_index_walk_budget(raised_budget, async {
         let big_cid_idx = base_idx.change_id_index(&mut many_heads.iter()).unwrap();
         match big_cid_idx
@@ -4421,6 +4463,7 @@ async fn test_scale_2000_commit_chain_lazy_streaming_and_pruning() {
     let strict_limits = IndexWalkLimits {
         max_walk_commits: 200,
         max_total_walk_visits: 200,
+        ..IndexWalkLimits::default()
     };
     let idx = ServerIndex::with_budget_and_project(
         store,
@@ -5369,6 +5412,7 @@ async fn test_containing_fn_sticky_error_and_change_id_head_fetch_budget() {
     let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 5,
         max_total_walk_visits: 5,
+        ..IndexWalkLimits::default()
     });
     let idx = ServerIndex::with_budget_and_project(
         store.clone(),
@@ -5441,6 +5485,7 @@ async fn test_containing_fn_sticky_error_and_change_id_head_fetch_budget() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 50,
             max_total_walk_visits: 50,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -5876,6 +5921,7 @@ async fn test_commits_and_change_id_parents_enforce_budget_before_store_reads() 
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 20,
+            ..IndexWalkLimits::default()
         }),
     );
 
@@ -5912,6 +5958,7 @@ async fn test_commits_and_change_id_parents_enforce_budget_before_store_reads() 
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 50,
             max_total_walk_visits: 50,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -5987,6 +6034,7 @@ async fn test_external_graph_cycle_single_charge_and_containing_sticky_deadline(
     let single_charge_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 11,
         max_total_walk_visits: 15,
+        ..IndexWalkLimits::default()
     });
     let idx = ServerIndex::with_budget_and_project(
         store.clone(),
@@ -6044,6 +6092,7 @@ async fn test_external_graph_cycle_single_charge_and_containing_sticky_deadline(
     let cycle_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 100,
         max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
     });
     let cycle_idx = ServerIndex::with_budget_and_project(
         store.clone(),
@@ -6186,6 +6235,7 @@ async fn test_stream_graph_octopus_parents_enforce_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 30,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -6222,6 +6272,7 @@ async fn test_stream_graph_octopus_parents_enforce_budget_before_store_reads() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 30,
+            ..IndexWalkLimits::default()
         }),
     );
     counting_meta.reset_commit_reads();
@@ -6682,11 +6733,11 @@ fn test_containing_error_preserves_typed_errors_through_backend_index_other() {
 
     for wrapped in [
         RevsetEvaluationError::Backend(jj_lib::backend::BackendError::Other(
-            jj_lib::index::IndexError::Other(Box::new(IndexWalkBudgetExceeded { limit: 77 }))
+            jj_lib::index::IndexError::Other(Box::new(IndexWalkBudgetExceeded::commit_visits(77)))
                 .into(),
         )),
         RevsetEvaluationError::Other(Box::new(jj_lib::index::IndexError::Other(Box::new(
-            IndexWalkBudgetExceeded { limit: 77 },
+            IndexWalkBudgetExceeded::commit_visits(77),
         )))),
     ] {
         let replayed = revset::ContainingError::from_revset_err(&wrapped).to_revset_err();
@@ -7206,6 +7257,7 @@ async fn test_server_mutable_index_and_task_local_budget_revset_evaluation() {
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 1,
             max_total_walk_visits: 1,
+            ..IndexWalkLimits::default()
         }),
     );
 
@@ -7213,6 +7265,7 @@ async fn test_server_mutable_index_and_task_local_budget_revset_evaluation() {
         let rpc_budget = IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 10,
             max_total_walk_visits: 20,
+            ..IndexWalkLimits::default()
         });
         let taken: Vec<CommitId> = with_index_walk_budget(rpc_budget, async {
             let rs = shared_index
@@ -7549,6 +7602,7 @@ async fn test_ancestors_depth1_on_deep_legacy_zero_chain_avoids_closure_walk() {
     let budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 5,
         max_total_walk_visits: 5,
+        ..IndexWalkLimits::default()
     });
     let idx = ServerIndex::with_budget_and_project(
         store,
@@ -8847,6 +8901,7 @@ async fn test_revset_fetch_budget_multi_chunk_aggregate_exhaustion_zero_store_re
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 200,
             max_total_walk_visits: 80,
+            ..IndexWalkLimits::default()
         }),
     );
 
@@ -8941,6 +8996,7 @@ async fn test_containing_handle_budget_legacy_zero_concurrent_and_reachable_unor
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
             max_total_walk_visits: 7,
+            ..IndexWalkLimits::default()
         }),
         0,
     );
@@ -9799,6 +9855,7 @@ async fn test_server_index_spawn_isolation_slots_cancellation_timeouts_and_panic
     let task_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 16,
         max_total_walk_visits: 32,
+        ..IndexWalkLimits::default()
     });
     let idx = ServerIndex::with_project_id_and_cache_capacity(
         store.clone(),
@@ -12940,4 +12997,271 @@ fn test_revset_await_with_rpc_deadline_non_tokio_executor_safety() {
         "expected post-poll DeadlineExceeded on non-Tokio executor, got {mid_err:?}"
     );
     assert_eq!(sym_calls_slow.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_change_id_index_once_cell_waiter_respects_own_rpc_deadline() {
+    use std::time::{Duration, Instant};
+
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_project("cid-waiter-proj", None)
+        .await
+        .unwrap();
+    store
+        .register_repo_in_project("cid-waiter-repo", Some("cid-waiter-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let c1_b = make_commit_id_u32(701);
+    let ch1_b = make_change_id_u32(701);
+    counting_meta
+        .put_commit(
+            "cid-waiter-proj",
+            &c1_b,
+            &synthetic_proto_commit(&c1_b, &ch1_b, vec![root_b]),
+            1,
+        )
+        .await
+        .unwrap();
+    let c1 = CommitId::from_bytes(&c1_b);
+    let ch1 = ChangeId::from_bytes(&ch1_b);
+    let prefix = HexPrefix::from_id(&ch1);
+
+    let idx = ServerIndex::with_project_id(
+        store,
+        "cid-waiter-repo".to_string(),
+        "cid-waiter-proj".to_string(),
+    );
+    let shared_cid_idx = Arc::new(ServerChangeIdIndex::from_head_slice(
+        idx,
+        std::slice::from_ref(&c1),
+    ));
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+
+    // Task A starts building the shared ServerChangeIdIndex and pauses mid-build on `batch_gate`.
+    let cid_idx_a = Arc::clone(&shared_cid_idx);
+    let prefix_a = prefix.clone();
+    let task_a = tokio::spawn(async move { cid_idx_a.resolve_prefix(&prefix_a).await });
+
+    entered_rx
+        .await
+        .expect("Task A should enter build_index batch read");
+
+    // Task B waits on the same OnceCell with a short RPC deadline and must abort promptly without
+    // poisoning the OnceCell for Task A.
+    let started_b = Instant::now();
+    let err_b = crate::resilience::with_rpc_deadline(
+        Some(Instant::now() + Duration::from_millis(40)),
+        shared_cid_idx.resolve_prefix(&prefix),
+    )
+    .await
+    .expect_err("short-deadline waiter blocked on OnceCell must time out at its own deadline");
+    assert!(
+        started_b.elapsed() < Duration::from_secs(1),
+        "short-deadline waiter took too long: {:?}",
+        started_b.elapsed()
+    );
+    match err_b {
+        jj_lib::index::IndexError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded, got {source:?}"
+            );
+        }
+        other => panic!("expected IndexError::Other(DeadlineExceeded), got {other:?}"),
+    }
+    assert!(
+        !task_a.is_finished(),
+        "Task A must still be waiting on batch_gate when Task B times out"
+    );
+
+    // Unblock Task A; it must finish cleanly and populate the OnceCell.
+    release_tx.send(()).unwrap();
+    let res_a = task_a
+        .await
+        .unwrap()
+        .expect("Task A must succeed after Task B timed out");
+    match res_a {
+        PrefixResolution::SingleMatch(targets) => {
+            assert_eq!(targets.visible_with_offsets().count(), 1);
+            assert_eq!(
+                targets.visible_with_offsets().next().unwrap().1,
+                &c1,
+                "Task A must resolve c1 cleanly"
+            );
+        }
+        other => panic!("expected SingleMatch from Task A, got {other:?}"),
+    }
+
+    // Subsequent lookups hit the populated OnceCell directly with zero additional DB reads.
+    counting_meta.reset_commit_reads();
+    let res_after = shared_cid_idx.resolve_prefix(&prefix).await.unwrap();
+    assert!(matches!(res_after, PrefixResolution::SingleMatch(_)));
+    assert_eq!(counting_meta.commit_reads(), 0);
+}
+
+#[tokio::test]
+async fn test_flush_persisted_overlay_into_cache_promotes_multilayer_overlay() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_project("flush-overlay-proj", None)
+        .await
+        .unwrap();
+    store
+        .register_repo_in_project("flush-overlay-repo", Some("flush-overlay-proj"), None)
+        .await
+        .unwrap();
+
+    let jj_store = make_jj_store(&store, "flush-overlay-repo", "flush-overlay-proj");
+
+    let root_id = root_commit_id();
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let c1_b = make_commit_id_u32(801);
+    let c2_b = make_commit_id_u32(802);
+    let c3_b = make_commit_id_u32(803);
+    let ch1_b = make_change_id_u32(801);
+    let ch2_b = make_change_id_u32(802);
+    let ch3_b = make_change_id_u32(803);
+
+    let c1 = CommitId::from_bytes(&c1_b);
+    let c2 = CommitId::from_bytes(&c2_b);
+    let c3 = CommitId::from_bytes(&c3_b);
+    let ch1 = ChangeId::from_bytes(&ch1_b);
+    let ch2 = ChangeId::from_bytes(&ch2_b);
+    let ch3 = ChangeId::from_bytes(&ch3_b);
+
+    let fake1 = make_fake_commit(
+        &jj_store,
+        c1.clone(),
+        ch1.clone(),
+        vec![root_id],
+        "c1\n".into(),
+    );
+    let fake2 = make_fake_commit(
+        &jj_store,
+        c2.clone(),
+        ch2.clone(),
+        vec![c1.clone()],
+        "c2\n".into(),
+    );
+    let fake3 = make_fake_commit(
+        &jj_store,
+        c3.clone(),
+        ch3.clone(),
+        vec![c2.clone()],
+        "c3\n".into(),
+    );
+
+    let custom_slots = Arc::new(tokio::sync::Semaphore::new(7));
+    let custom_timeout = std::time::Duration::from_secs(42);
+    let base_idx = ServerIndex::with_project_id(
+        store.clone(),
+        "flush-overlay-repo".to_string(),
+        "flush-overlay-proj".to_string(),
+    )
+    .with_index_read_slots(Arc::clone(&custom_slots))
+    .with_detached_read_timeout(custom_timeout)
+    .with_max_overlay_commits(123);
+
+    // Layer 1: 2 unpersisted commits (not in store yet, so `add_commit` stages them in overlay).
+    let mut mut1 = ServerMutableIndex::from_readonly(&base_idx);
+    mut1.add_commit(&fake1).await.unwrap();
+    mut1.add_commit(&fake2).await.unwrap();
+    let idx1 = mut1.into_readonly().unwrap();
+    assert_eq!(idx1.overlay_layer_count(), 1);
+    assert_eq!(idx1.overlay_len(), 2);
+
+    // Layer 2: 1 unpersisted commit (top.len()=2 >= 2*1, so geometric compaction keeps 2 layers).
+    let mut mut2 = ServerMutableIndex::from_readonly(&idx1);
+    mut2.add_commit(&fake3).await.unwrap();
+    let idx2 = mut2.into_readonly().unwrap();
+    assert!(idx2.has_overlay());
+    assert_eq!(idx2.overlay_layer_count(), 2);
+    assert_eq!(idx2.overlay_len(), 3);
+    assert!(idx2.overlay_version() > 0);
+
+    // Warm `idx2`'s `change_id_cache` so we can verify flushing resets it.
+    let cid_idx = idx2.change_id_index(&mut [c3.clone()].iter()).unwrap();
+    assert!(matches!(
+        cid_idx
+            .resolve_prefix(&HexPrefix::from_id(&ch3))
+            .await
+            .unwrap(),
+        PrefixResolution::SingleMatch(_)
+    ));
+    assert_eq!(idx2.change_id_cache().lock().unwrap().len(), 1);
+
+    // Simulate durable persistence to `CompositeStore`, then flush overlay into `commit_graph_cache`.
+    for (cid, ch, parents, g) in [
+        (&c1_b, &ch1_b, vec![root_b], 1u64),
+        (&c2_b, &ch2_b, vec![c1_b.clone()], 2),
+        (&c3_b, &ch3_b, vec![c2_b.clone()], 3),
+    ] {
+        counting_meta
+            .put_commit(
+                "flush-overlay-proj",
+                cid,
+                &synthetic_proto_commit(cid, ch, parents),
+                g,
+            )
+            .await
+            .unwrap();
+    }
+
+    let flushed = idx2.flush_persisted_overlay_into_cache();
+    assert!(!flushed.has_overlay());
+    assert_eq!(flushed.overlay_len(), 0);
+    assert_eq!(flushed.overlay_layer_count(), 0);
+    assert_eq!(flushed.overlay_version(), 0);
+    assert_eq!(flushed.max_overlay_commits, 123);
+    assert!(Arc::ptr_eq(&flushed.index_read_slots, &custom_slots));
+    assert_eq!(flushed.detached_read_timeout, custom_timeout);
+    assert_eq!(flushed.change_id_cache().lock().unwrap().len(), 0);
+
+    // Every commit from all overlay layers must now resolve from `commit_graph_cache` with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    for (cid, expected_ch, expected_gen) in [(&c1, &ch1, 1u64), (&c2, &ch2, 2), (&c3, &ch3, 3)] {
+        assert!(flushed.has_id(cid).await.unwrap());
+        let node = flushed.try_commit_node(cid).await.unwrap().unwrap();
+        assert_eq!(&node.change_id, expected_ch);
+        assert_eq!(node.generation, expected_gen);
+        assert_eq!(
+            flushed
+                .resolve_commit_id_prefix(&HexPrefix::from_id(cid))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(cid.clone())
+        );
+    }
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "all flushed multi-layer overlay commits must resolve from commit_graph_cache with 0 DB reads"
+    );
 }

@@ -33,9 +33,9 @@ use crate::jj_lib_adapters::{IndexWalkBudgetExceeded, OpWalkCapExceeded};
 use crate::store::StoreError;
 
 #[derive(Debug)]
-pub(super) struct ReconcileError {
-    pub(super) status: tonic::Status,
-    pub(super) transient: bool,
+pub(crate) struct ReconcileError {
+    pub(crate) status: tonic::Status,
+    pub(crate) transient: bool,
 }
 
 impl ReconcileError {

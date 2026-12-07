@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Revset parsing, cross-repository commit indexing, path matchers, and collision-free commit
+//! Revset parsing, commit-ID reference budgeting, path matchers, and collision-free commit
 //! writing for the thin-client services.
 
 use std::collections::{HashMap, HashSet};
@@ -138,20 +138,16 @@ impl ForeignCommitScanBudget {
     }
 }
 
-/// Indexes full-length hex commit IDs mentioned in `exprs` that already exist in the project's
-/// shared storage (for example, commits authored in a sibling repository) so revsets and merges
-/// can reference them. Enforces `budget`'s per-RPC cap on distinct candidates and total scanned
-/// tokens, returning `INVALID_ARGUMENT` when exceeded. Returns `Ok(true)` when at least one
-/// foreign commit was newly indexed.
-pub(crate) async fn ensure_foreign_commits_indexed_with_budget<S: AsRef<str>>(
-    mut_repo: &mut MutableRepo,
+/// Enforces `budget`'s per-RPC cap on distinct full-length hex commit IDs and total scanned
+/// hex tokens mentioned in `exprs`, returning `INVALID_ARGUMENT` when exceeded without issuing
+/// storage reads. `ServerIndex` resolves any commit in the project's `Commits` table directly
+/// in O(1), so foreign commits from sibling repositories require no local index build.
+pub(crate) fn check_commit_id_refs_with_budget<S: AsRef<str>>(
     exprs: &[S],
     budget: &mut ForeignCommitScanBudget,
-) -> Result<bool, tonic::Status> {
-    let id_len = mut_repo.store().commit_id_length();
-    let expected_hex_len = id_len * 2;
-    let mut to_index = Vec::new();
-    let mut decode_buf = vec![0u8; id_len];
+) -> Result<(), tonic::Status> {
+    let expected_hex_len = jj_server_common::COMMIT_ID_LENGTH * 2;
+    let mut decode_buf = [0u8; jj_server_common::COMMIT_ID_LENGTH];
     for expr in exprs {
         for token in expr
             .as_ref()
@@ -178,40 +174,17 @@ pub(crate) async fn ensure_foreign_commits_indexed_with_budget<S: AsRef<str>>(
                     budget.max_candidates
                 )));
             }
-            budget.seen.insert(commit_id.clone());
-            if mut_repo.index().has_id(&commit_id).await.unwrap_or(false) {
-                continue;
-            }
-            match mut_repo.store().get_commit_async(&commit_id).await {
-                Ok(commit) => to_index.push(commit),
-                Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => {}
-                Err(err) => {
-                    return Err(super::engine::backend_status(
-                        "load project commit for indexing",
-                        err,
-                    ));
-                }
-            }
+            budget.seen.insert(commit_id);
         }
     }
-    if !to_index.is_empty() {
-        mut_repo
-            .index_commits(&to_index)
-            .await
-            .map_err(|e| super::engine::backend_status("index project commits", e))?;
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(())
 }
 
-/// Convenience wrapper around [`ensure_foreign_commits_indexed_with_budget`] using a fresh
-/// per-RPC [`ForeignCommitScanBudget`].
-pub(crate) async fn ensure_foreign_commits_indexed<S: AsRef<str>>(
-    mut_repo: &mut MutableRepo,
-    exprs: &[S],
-) -> Result<bool, tonic::Status> {
+/// Convenience wrapper around [`check_commit_id_refs_with_budget`] using a fresh per-RPC
+/// [`ForeignCommitScanBudget`].
+pub(crate) fn check_commit_id_refs_budget<S: AsRef<str>>(exprs: &[S]) -> Result<(), tonic::Status> {
     let mut budget = ForeignCommitScanBudget::default();
-    ensure_foreign_commits_indexed_with_budget(mut_repo, exprs, &mut budget).await
+    check_commit_id_refs_with_budget(exprs, &mut budget)
 }
 
 fn parse_revset_expr(
@@ -320,14 +293,17 @@ async fn evaluate_expression_bounded(
     let revset = resolved
         .evaluate()
         .map_err(|e| revset_evaluation_status(label, e))?;
-    let stream = revset.stream().commits(repo.store());
     match max_items {
-        Some(cap) => stream
+        Some(cap) => revset
+            .stream()
             .take(cap)
+            .commits(repo.store())
             .try_collect()
             .await
             .map_err(|e| revset_evaluation_status(label, e)),
-        None => stream
+        None => revset
+            .stream()
+            .commits(repo.store())
             .try_collect()
             .await
             .map_err(|e| revset_evaluation_status(label, e)),
@@ -507,7 +483,7 @@ pub(crate) async fn write_commit_dedup(
             .index()
             .has_id(&candidate_id)
             .await
-            .unwrap_or(false)
+            .map_err(|e| super::engine::backend_status("check commit id collision", e))?
         {
             break;
         }

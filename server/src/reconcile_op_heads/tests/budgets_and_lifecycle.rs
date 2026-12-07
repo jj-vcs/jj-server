@@ -1248,6 +1248,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 3,
                 max_total_walk_visits: 100,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1273,6 +1274,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 16,
                 max_total_walk_visits: 100,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1423,6 +1425,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 32,
                 max_total_walk_visits: 6,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1443,6 +1446,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 32,
                 max_total_walk_visits: 200,
+                ..IndexWalkLimits::default()
             },
         )
         .await

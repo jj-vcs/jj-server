@@ -41,25 +41,15 @@ use crate::store::{
 struct Harness {
     svc: JjServerWorkspacesService,
     store: Arc<CompositeStore>,
-    _index_dir: tempfile::TempDir,
 }
 
 fn harness(store: Arc<CompositeStore>) -> Harness {
-    let index_dir = tempfile::tempdir().unwrap();
-    let config = WorkspacesConfig {
-        index_dir: Some(index_dir.path().to_path_buf()),
-        ..WorkspacesConfig::default()
-    };
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
-        config,
+        WorkspacesConfig::default(),
     );
-    Harness {
-        svc,
-        store,
-        _index_dir: index_dir,
-    }
+    Harness { svc, store }
 }
 
 fn unique(prefix: &str) -> String {
@@ -797,7 +787,6 @@ async fn cas_backoff_respects_rpc_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconcile_kill_switch_blocks_quarantined_repo() {
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let ks = crate::reconcile_op_heads::ReconcileKillSwitch::try_from_repo_lists(
         Vec::<&str>::new(),
@@ -808,7 +797,6 @@ async fn reconcile_kill_switch_blocks_quarantined_repo() {
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             kill_switch: ks,
             ..WorkspacesConfig::default()
         },
@@ -828,15 +816,11 @@ async fn reconcile_kill_switch_blocks_quarantined_repo() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_and_close_workspace_sync_metadata_table() {
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
-        WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
-            ..WorkspacesConfig::default()
-        },
+        WorkspacesConfig::default(),
     );
     store.register_project("proj-ws-sync", None).await.unwrap();
     let opened = svc
@@ -877,15 +861,11 @@ async fn open_and_close_workspace_sync_metadata_table() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_indexes_foreign_commit_from_sibling_repo() {
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
-        WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
-            ..WorkspacesConfig::default()
-        },
+        WorkspacesConfig::default(),
     );
     store.register_project("proj-foreign", None).await.unwrap();
 
@@ -1384,7 +1364,6 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -1527,7 +1506,6 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -1696,14 +1674,10 @@ async fn admin_delete_repository_does_not_leak_foreign_project_id_and_enforces_a
     let authorizer = AuthorizedStoreFactory::new(store.clone())
         .with_project_access_policy(Some(Arc::new(policy)))
         .with_actor_repo_suffix_enforcement(true);
-    let dir = tempfile::tempdir().unwrap();
     let svc = JjServerWorkspacesService::new(
         authorizer,
         ServerMetrics::new(),
-        WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
-            ..WorkspacesConfig::default()
-        },
+        WorkspacesConfig::default(),
     );
     let admin = svc.admin_service();
 
@@ -1762,7 +1736,6 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
     use super::engine::RepoContext;
     use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode};
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let ks = ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), ["app_ns_bob"]).unwrap();
     let metrics = ServerMetrics::new();
@@ -1772,7 +1745,6 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         authorizer,
         metrics.clone(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             kill_switch: ks.clone(),
             ..WorkspacesConfig::default()
         },
@@ -1873,7 +1845,6 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         project_id: "proj-q".into(),
         repo_id: "app_ns_bob".into(),
         identity: None,
-        index_root: dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: ks.clone(),
         metrics: metrics.clone(),
@@ -1939,18 +1910,6 @@ async fn validation_rejects_control_chars_bad_merge_bookmark_and_invalid_checkou
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
-
-    // On Unix, the index root and per-repo index directory must have mode 0o700.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root_mode = std::fs::metadata(h._index_dir.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(root_mode, 0o700);
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2229,7 +2188,6 @@ async fn conflicted_root_tree_returns_empty_tree_id_in_open_and_checkout() {
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -2328,12 +2286,10 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
     use super::snapshot::diff_trees_to_changes;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let dir = tempfile::tempdir().unwrap();
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             max_message_bytes: 256,
             ..WorkspacesConfig::default()
         },
@@ -2354,7 +2310,6 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -2453,7 +2408,6 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -2691,12 +2645,10 @@ async fn open_workspace_checks_repo_ownership_before_quarantine_and_hides_bound_
         .with_project_access_policy(Some(Arc::new(policy)));
     let ks = ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), ["repo-secret"]).unwrap();
     let metrics = ServerMetrics::new();
-    let dir = tempfile::tempdir().unwrap();
     let svc = JjServerWorkspacesService::new(
         authorizer,
         metrics.clone(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             kill_switch: ks,
             ..WorkspacesConfig::default()
         },
@@ -2750,51 +2702,11 @@ async fn small_hardening_fixes_regressions() {
     use jj_lib::repo_path::RepoPath;
     use jj_server_common::v1::SquashAction;
 
-    use super::engine::{RepoContext, author_for_identity, ensure_private_dir, run_jj_blocking};
+    use super::engine::{RepoContext, author_for_identity, run_jj_blocking};
 
-    // 1. Randomized 0o700 default index_dir per service instance + symlink rejection.
     let store = Arc::new(CompositeStore::in_memory());
-    let svc1 = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
-        ServerMetrics::new(),
-        WorkspacesConfig::default(),
-    );
-    let svc2 = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
-        ServerMetrics::new(),
-        WorkspacesConfig::default(),
-    );
-    assert_ne!(svc1.inner.index_dir, svc2.inner.index_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&svc1.inner.index_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(
-            ensure_private_dir(&link, "test symlink")
-                .unwrap_err()
-                .code(),
-            Code::Internal
-        );
-        let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            target_mode, 0o755,
-            "symlink target permissions must not be changed"
-        );
-    }
-
-    // 2. author_for_identity sanitizes <, >, \r, \n.
+    // 1. author_for_identity sanitizes <, >, \r, \n.
     let dirty = CallerIdentity {
         subject: "alice<evil>\r\n".into(),
         actor_uid: None,
@@ -2893,7 +2805,6 @@ async fn small_hardening_fixes_regressions() {
         project_id: project,
         repo_id: repo,
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
@@ -3011,17 +2922,50 @@ impl BlobStore for CountingBlobStore {
 struct CountingCommitLookupMeta {
     inner: crate::store::MemoryMetadataStore,
     commit_lookups: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    prefix_lookups: Arc<std::sync::atomic::AtomicUsize>,
+    fail_repo_project_lookup: Arc<std::sync::atomic::AtomicBool>,
+    cas_conflicts_remaining: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CountingCommitLookupMeta {
     fn new() -> (Self, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        let (meta, commit_lookups, _) = Self::new_with_prefix_counter();
+        (meta, commit_lookups)
+    }
+
+    fn new_with_prefix_counter() -> (
+        Self,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (meta, commit_lookups, prefix_lookups, _, _) = Self::new_with_controls();
+        (meta, commit_lookups, prefix_lookups)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn new_with_controls() -> (
+        Self,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let commit_lookups = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prefix_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_repo_project_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cas_conflicts_remaining = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         (
             Self {
                 inner: crate::store::MemoryMetadataStore::new(),
                 commit_lookups: commit_lookups.clone(),
+                prefix_lookups: prefix_lookups.clone(),
+                fail_repo_project_lookup: fail_repo_project_lookup.clone(),
+                cas_conflicts_remaining: cas_conflicts_remaining.clone(),
             },
             commit_lookups,
+            prefix_lookups,
+            fail_repo_project_lookup,
+            cas_conflicts_remaining,
         )
     }
 }
@@ -3041,6 +2985,14 @@ impl MetadataStore for CountingCommitLookupMeta {
         self.inner.is_project_registered(p).await
     }
     async fn get_repo_project_id(&self, r: &str) -> crate::store::StoreResult<Option<String>> {
+        if self
+            .fail_repo_project_lookup
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::store::StoreError::Unavailable(
+                "simulated repo project lookup failure".to_string(),
+            ));
+        }
         self.inner.get_repo_project_id(r).await
     }
     async fn get_repo_project_and_op_heads(
@@ -3113,6 +3065,8 @@ impl MetadataStore for CountingCommitLookupMeta {
         min_id: &[u8],
         max_id: &[u8],
     ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.prefix_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.resolve_commit_id_prefix(p, min_id, max_id).await
     }
     async fn get_tree(
@@ -3352,6 +3306,24 @@ impl MetadataStore for CountingCommitLookupMeta {
         new_id: &[u8],
         req_op: bool,
     ) -> crate::store::StoreResult<()> {
+        let mut remaining = self
+            .cas_conflicts_remaining
+            .load(std::sync::atomic::Ordering::SeqCst);
+        while let Some(next) = remaining.checked_sub(1) {
+            match self.cas_conflicts_remaining.compare_exchange_weak(
+                remaining,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Err(crate::store::StoreError::CasConflict(
+                        "simulated divergent merge CAS conflict".to_string(),
+                    ));
+                }
+                Err(actual) => remaining = actual,
+            }
+        }
         self.inner
             .update_op_heads_cas_for_project(r, ep, expected, new_id, req_op)
             .await
@@ -3453,7 +3425,6 @@ async fn snapshot_diff_rejects_oversized_file_and_conflict_without_reading_blobs
         project_id: project,
         repo_id: repo,
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -3597,7 +3568,6 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
         project_id: project,
         repo_id: repo,
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -3900,7 +3870,6 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
 #[test]
 fn backend_status_and_revset_errors_unwrap_all_transparent_jj_lib_wrappers() {
     use jj_lib::backend::{BackendError, FileId};
-    use jj_lib::default_index::DefaultIndexStoreError;
     use jj_lib::diff_presentation::unified::UnifiedDiffError;
     use jj_lib::evolution::WalkPredecessorsError;
     use jj_lib::index::IndexError;
@@ -3914,23 +3883,6 @@ fn backend_status_and_revset_errors_unwrap_all_transparent_jj_lib_wrappers() {
     use super::revset_eval::{revset_evaluation_status, revset_resolution_status};
     use crate::jj_lib_adapters::OpWalkCapExceeded;
     use crate::store::StoreError;
-
-    // DefaultIndexStoreError::OpStore
-    let dise_deadline = DefaultIndexStoreError::OpStore(OpStoreError::Other(Box::new(
-        StoreError::DeadlineExceeded("op read timeout".into()),
-    )));
-    assert_eq!(
-        backend_status("index", dise_deadline).code(),
-        Code::DeadlineExceeded
-    );
-    let dise_cap =
-        DefaultIndexStoreError::OpStore(OpStoreError::Other(Box::new(OpWalkCapExceeded {
-            limit: 10,
-        })));
-    assert_eq!(
-        backend_status("index", dise_cap).code(),
-        Code::ResourceExhausted
-    );
 
     // UnifiedDiffError::Backend
     let ude_unavail = UnifiedDiffError::Backend(BackendError::Other(Box::new(
@@ -4089,12 +4041,10 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
     use super::engine::{RepoContext, run_jj_blocking};
 
     let store = Arc::new(CompositeStore::in_memory());
-    let dir = tempfile::tempdir().unwrap();
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             max_message_bytes: 256,
             ..WorkspacesConfig::default()
         },
@@ -4117,7 +4067,6 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
         project_id: project,
         repo_id: repo.clone(),
         identity: None,
-        index_root: dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -7081,12 +7030,10 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
     use crate::hash_utils::try_compute_git_blob_hash;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let index_dir = tempfile::tempdir().unwrap();
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(index_dir.path().to_path_buf()),
             max_message_bytes: 2048,
             ..WorkspacesConfig::default()
         },
@@ -7160,12 +7107,10 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
         meta.clone(),
         Arc::new(MemoryBlobStore::new()),
     ));
-    let counted_index_dir = tempfile::tempdir().unwrap();
     let counted_svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(counted_store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(counted_index_dir.path().to_path_buf()),
             max_message_bytes: 10_000,
             ..WorkspacesConfig::default()
         },
@@ -7277,13 +7222,11 @@ async fn commit_scoped_caller_without_scope_rejected_on_read_rpcs() {
 async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled() {
     assert_eq!(WorkspacesConfig::default().repo_cache_entries, 0);
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
@@ -7342,14 +7285,12 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let authorizer = AuthorizedStoreFactory::new(store.clone());
     let svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
@@ -7564,20 +7505,24 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     assert_eq!(reopened.workspace_id, ws);
 }
 
-#[tokio::test]
+// Note: When `expected_project` is `None` and `live_project` is `Ok(None)`,
+// `cleanup_deleted_repo_locked` calls `RepoCache::invalidate_repo` unconditionally (evicting all
+// cached projects for `repo_id`), whereas `candidate_projects` disambiguates same-project vs
+// cross-project re-registration when `live_project` is `Ok(Some(live))`. This test verifies that
+// both delete services re-resolve the rebound project under the repo lock, delete the rebound
+// repo, and leave `RepoCache` clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_repository_reresolves_rebound_project_under_lock() {
     use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let authorizer = AuthorizedStoreFactory::new(store.clone());
     let svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
-            repo_cache_entries: 0,
+            repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
     );
@@ -7594,7 +7539,8 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
     store.register_project(&proj_a, None).await.unwrap();
     store.register_project(&proj_b, None).await.unwrap();
 
-    // 1) BackendService::delete_repository re-resolves project after acquiring delete lock.
+    // 1) BackendService::delete_repository re-resolves project after acquiring delete lock
+    // and evicts the rebound project's RepoCache entry.
     let repo_backend = unique("repo-rebind-be");
     store
         .register_repo_in_project(&repo_backend, Some(&proj_a), None)
@@ -7616,7 +7562,7 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
     tokio::task::yield_now().await;
     assert!(!del_task.is_finished());
 
-    // Rebind the repo to proj_b and populate proj_b's replica-local index directory.
+    // Rebind the repo to proj_b and populate proj_b's RepoCache entry via read-only load.
     assert!(
         store
             .delete_repository(&repo_backend, Some(&proj_a))
@@ -7627,19 +7573,34 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
         .register_repo_in_project(&repo_backend, Some(&proj_b), None)
         .await
         .unwrap();
-    let proj_b_index = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_backend);
-    std::fs::create_dir_all(&proj_b_index).unwrap();
-    std::fs::write(proj_b_index.join("marker"), b"stale").unwrap();
+    let ctx_be_b = svc
+        .read_context(None, &repo_backend, "seed rebound cache")
+        .await
+        .unwrap();
+    super::engine::run_jj_blocking(move || async move {
+        ctx_be_b.load_single_head_readonly().await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_backend)
+    );
     drop(guard);
 
     let resp = del_task.await.unwrap().unwrap().into_inner();
     assert!(resp.existed);
     assert!(
-        !proj_b_index.exists(),
-        "BackendService::delete_repository must clean up the rebound project's index dir"
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_backend),
+        "BackendService::delete_repository must evict the rebound project's RepoCache entry"
     );
 
-    // 2) JjServerAdminService::delete_repository re-resolves project after acquiring write lock.
+    // 2) JjServerAdminService::delete_repository re-resolves project after acquiring write lock
+    // and evicts the rebound project's RepoCache entry.
     let repo_admin = unique("repo-rebind-adm");
     store
         .register_repo_in_project(&repo_admin, Some(&proj_a), None)
@@ -7675,16 +7636,30 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
         .register_repo_in_project(&repo_admin, Some(&proj_b), None)
         .await
         .unwrap();
-    let admin_proj_b_index = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_admin);
-    std::fs::create_dir_all(&admin_proj_b_index).unwrap();
-    std::fs::write(admin_proj_b_index.join("marker"), b"stale").unwrap();
+    let ctx_adm_b = svc
+        .read_context(None, &repo_admin, "seed rebound cache")
+        .await
+        .unwrap();
+    super::engine::run_jj_blocking(move || async move {
+        ctx_adm_b.load_single_head_readonly().await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_admin)
+    );
     drop(guard);
 
     let admin_resp = admin_del_task.await.unwrap().unwrap().into_inner();
     assert!(admin_resp.deleted);
     assert!(
-        !admin_proj_b_index.exists(),
-        "Admin::delete_repository must clean up the rebound project's index dir"
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_admin),
+        "Admin::delete_repository must evict the rebound project's RepoCache entry"
     );
 }
 
@@ -7726,55 +7701,19 @@ fn args_may_contain_commit_hex_matches_only_full_length_hex_runs() {
     )]));
 }
 
-#[test]
-fn is_index_store_not_found_matches_only_not_found_index_store_errors() {
-    use jj_lib::index_store::IndexStoreError;
-    use jj_lib::repo::RepoLoaderError;
-    use jj_lib::transaction::TransactionCommitError;
-
-    let read_not_found = IndexStoreError::Read(Box::new(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "reaped op_links",
-    )));
-    assert!(super::engine::is_index_store_not_found(&read_not_found));
-    assert!(super::engine::is_index_store_not_found(
-        &RepoLoaderError::IndexStore(read_not_found)
-    ));
-
-    let write_not_found = IndexStoreError::Write(Box::new(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "reaped index_dir",
-    )));
-    assert!(super::engine::is_index_store_not_found(&write_not_found));
-    assert!(super::engine::is_index_store_not_found(
-        &TransactionCommitError::IndexStore(write_not_found)
-    ));
-
-    let write_perm_denied = IndexStoreError::Write(Box::new(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "read-only fs",
-    )));
-    assert!(!super::engine::is_index_store_not_found(&write_perm_denied));
-
-    let plain_not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "unrelated");
-    assert!(!super::engine::is_index_store_not_found(&plain_not_found));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repo_cache_self_heals_after_reaped_index_dir_and_respects_epoch_in_cache_repo() {
-    let dir = tempfile::tempdir().unwrap();
+async fn repo_cache_respects_epoch_in_cache_repo() {
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
     );
-    let project = unique("proj-reap");
-    let repo = unique("repo-reap");
+    let project = unique("proj-epoch");
+    let repo = unique("repo-epoch");
     store.register_project(&project, None).await.unwrap();
 
     let ws = svc
@@ -7808,32 +7747,8 @@ async fn repo_cache_self_heals_after_reaped_index_dir_and_respects_epoch_in_cach
         }
     };
 
-    // Populate RepoCache and on-disk index_dir.
-    run_commit("before reap").await.unwrap();
-    assert_eq!(svc.inner.repo_cache.len(), 1);
-    let idx_dir = super::engine::repo_index_dir(dir.path(), &project, &repo);
-    assert!(idx_dir.is_dir());
-
-    // Simulate an external temp-dir reaper deleting index_dir while the repo stays cached.
-    std::fs::remove_dir_all(&idx_dir).unwrap();
-    assert!(!idx_dir.exists());
-
-    // The cached handle fails with IndexStoreError::Write(NotFound) and self-evicts.
-    let err = run_commit("hit reaped cache")
-        .await
-        .expect_err("cached repo with reaped index_dir must fail on write_index");
-    assert_eq!(err.code(), Code::Internal);
-    assert_eq!(
-        svc.inner.repo_cache.len(),
-        0,
-        "IndexStoreError(NotFound) must evict the broken cached repo"
-    );
-
-    // Next attempt misses RepoCache, recreates index_dir, rebuilds the index, and succeeds.
-    run_commit("after self-heal")
-        .await
-        .expect("next attempt after eviction must rebuild index_dir cleanly");
-    assert!(idx_dir.is_dir());
+    // Populate RepoCache and verify steady-state hit.
+    run_commit("first commit").await.unwrap();
     assert_eq!(svc.inner.repo_cache.len(), 1);
     let hits_before = svc.inner.repo_cache.hits();
     run_commit("steady state hit").await.unwrap();
@@ -7867,7 +7782,6 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
     use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let authorizer = AuthorizedStoreFactory::new(store.clone());
     let metrics = ServerMetrics::new();
@@ -7875,7 +7789,6 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         authorizer.clone(),
         metrics.clone(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
@@ -7929,7 +7842,7 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         "Backend existed=false must not invoke record_repository_deleted"
     );
 
-    // 2) Project mismatch on Admin & Backend delete must preserve live proj_b index and cache.
+    // 2) Project mismatch on Admin & Backend delete must preserve live proj_b cache.
     let repo_mismatch = unique("repo-mismatch");
     let ws_b = svc
         .open_workspace(Request::new(OpenWorkspaceRequest {
@@ -7953,10 +7866,13 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
     }))
     .await
     .unwrap();
-    let proj_b_idx = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_mismatch);
-    assert!(proj_b_idx.is_dir());
     let cache_len_before = svc.inner.repo_cache.len();
     assert!(cache_len_before >= 1);
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_mismatch)
+    );
 
     let err_admin = admin
         .delete_repository(Request::new(DeleteRepositoryRequest {
@@ -7967,8 +7883,10 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         .expect_err("Admin delete with mismatched project_id must fail");
     assert_eq!(err_admin.code(), Code::FailedPrecondition);
     assert!(
-        proj_b_idx.is_dir(),
-        "mismatched Admin delete must not remove proj_b live index dir"
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_mismatch),
+        "mismatched Admin delete must not evict proj_b live cache entry"
     );
     assert_eq!(svc.inner.repo_cache.len(), cache_len_before);
 
@@ -7981,27 +7899,82 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         .expect_err("Backend delete with mismatched project_id must fail");
     assert_eq!(err_backend.code(), Code::FailedPrecondition);
     assert!(
-        proj_b_idx.is_dir(),
-        "mismatched Backend delete must not remove proj_b live index dir"
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_mismatch),
+        "mismatched Backend delete must not evict proj_b live cache entry"
     );
     assert_eq!(svc.inner.repo_cache.len(), cache_len_before);
 
-    // 3) Cleanup must not delete a live index directory if repo was concurrently re-registered
-    // under another project, even when the other project is cached or passed as a candidate.
+    // 3) Cleanup must evict stale proj_a RepoCache entries without evicting a live proj_b
+    // RepoCache entry when the repo was concurrently re-registered under proj_b.
     let repo_rereg = unique("repo-rereg");
-    svc.open_workspace(Request::new(OpenWorkspaceRequest {
-        project_id: proj_b.clone(),
-        repo_id: repo_rereg.clone(),
-        name: "default".into(),
-        base_commit_id: String::new(),
+    let ws_rereg_a = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_rereg.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_rereg_a,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
     }))
     .await
     .unwrap();
-    let rereg_b_idx = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_rereg);
-    let rereg_a_idx = super::engine::repo_index_dir(dir.path(), &proj_a, &repo_rereg);
-    std::fs::create_dir_all(&rereg_a_idx).unwrap();
-    std::fs::write(rereg_a_idx.join("stale"), b"a").unwrap();
-    assert!(rereg_b_idx.is_dir());
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_rereg)
+    );
+    // Simulate remote deletion in proj_a + re-registration in proj_b (bypassing local cleanup).
+    assert!(
+        store
+            .delete_repository(&repo_rereg, Some(&proj_a))
+            .await
+            .unwrap()
+    );
+    let ws_rereg_b = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_b.clone(),
+            repo_id: repo_rereg.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_rereg_b,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_rereg)
+    );
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_rereg)
+    );
 
     let guard = cleanup.lock_repo_for_delete(&repo_rereg).await.unwrap();
     cleanup
@@ -8015,16 +7988,46 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         .await;
     drop(guard);
     assert!(
-        !rereg_a_idx.exists(),
-        "stale proj_a index dir must be cleaned"
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_rereg),
+        "stale proj_a cache entry must be evicted"
     );
     assert!(
-        rereg_b_idx.is_dir(),
-        "live proj_b index dir must NOT be deleted during proj_a cleanup"
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_rereg),
+        "live proj_b cache entry must NOT be evicted during proj_a cleanup"
     );
 
     // Same protection when expected_project is None and repo is currently live in proj_b.
-    std::fs::create_dir_all(&rereg_a_idx).unwrap();
+    let stale_ctx_a = super::engine::RepoContext {
+        store: store.clone(),
+        project_id: proj_a.clone(),
+        repo_id: repo_rereg.clone(),
+        identity: None,
+        repo_cache: Arc::clone(&svc.inner.repo_cache),
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let live_ctx_b = svc
+        .read_context(None, &repo_rereg, "grab handle for stale seed")
+        .await
+        .unwrap();
+    let epoch_now = live_ctx_b.cache_epoch();
+    super::engine::run_jj_blocking(move || async move {
+        let live_repo = live_ctx_b.load_single_head_readonly().await?;
+        stale_ctx_a.cache_repo(&live_repo, epoch_now);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_rereg)
+    );
+
     let guard = cleanup.lock_repo_for_delete(&repo_rereg).await.unwrap();
     cleanup
         .cleanup_deleted_repo_locked(
@@ -8032,34 +8035,74 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
             &repo_rereg,
             true,
             None,
-            &[proj_a.clone(), proj_b.clone()],
+            std::slice::from_ref(&proj_a),
         )
         .await;
     drop(guard);
-    assert!(!rereg_a_idx.exists());
     assert!(
-        rereg_b_idx.is_dir(),
-        "live proj_b index dir must NOT be deleted when repo is currently live in proj_b"
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_rereg),
+        "stale proj_a cache entry must be evicted when expected_project is None"
+    );
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_rereg),
+        "live proj_b cache entry must NOT be evicted when repo is currently live in proj_b"
     );
 
-    // 4) Idempotent Backend delete with explicit expected_project_id still cleans stale index dir
-    // when repo was already deleted on another replica (pre_lock=None, post_lock=None).
+    // 4) Idempotent Backend delete with explicit expected_project_id still evicts stale RepoCache
+    // entry when repo was already deleted on another replica (pre_lock=None, post_lock=None).
     let repo_idem = unique("repo-idem");
-    let idem_a_idx = super::engine::repo_index_dir(dir.path(), &proj_a, &repo_idem);
-    std::fs::create_dir_all(&idem_a_idx).unwrap();
-    std::fs::write(idem_a_idx.join("stale"), b"idem").unwrap();
+    let ws_idem = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_idem.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_idem,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_idem)
+    );
+    // Delete directly in store (simulating another replica deleting it).
+    assert!(
+        store
+            .delete_repository(&repo_idem, Some(&proj_a))
+            .await
+            .unwrap()
+    );
     let idem_resp = backend
         .delete_repository(Request::new(BackendDeleteRequest {
-            repo_id: repo_idem,
-            project_id: Some(proj_a),
+            repo_id: repo_idem.clone(),
+            project_id: Some(proj_a.clone()),
         }))
         .await
         .unwrap()
         .into_inner();
     assert!(!idem_resp.existed);
     assert!(
-        !idem_a_idx.exists(),
-        "idempotent Backend delete with expected_project_id must clean stale index dir"
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_idem),
+        "idempotent Backend delete with expected_project_id must evict stale RepoCache entry"
     );
 }
 
@@ -8069,13 +8112,11 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
     use jj_lib::object_id::ObjectId as _;
     use jj_lib::repo::Repo as _;
 
-    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
@@ -8745,7 +8786,6 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().join("idx")),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
@@ -8993,7 +9033,6 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(dir.path().join("idx-uncached")),
             repo_cache_entries: 0,
             ..WorkspacesConfig::default()
         },
@@ -9487,14 +9526,10 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
 
     // Mismatched-suffix OidcActor cannot mutate via inline_changes on Query when
     // actor repo-suffix enforcement is enabled, while read-only Query still succeeds.
-    let suffix_dir = tempfile::tempdir().unwrap();
     let suffix_svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()).with_actor_repo_suffix_enforcement(true),
         ServerMetrics::new(),
-        WorkspacesConfig {
-            index_dir: Some(suffix_dir.path().to_path_buf()),
-            ..WorkspacesConfig::default()
-        },
+        WorkspacesConfig::default(),
     );
     let mismatched_actor = CallerIdentity {
         subject: "oidc-actor/ns/alice".into(),
@@ -9566,7 +9601,6 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
 
     // Quarantined repo allows read-only Query (empty inline_changes) but rejects mutating
     // inline Query with FAILED_PRECONDITION.
-    let quar_dir = tempfile::tempdir().unwrap();
     let ks = crate::reconcile_op_heads::ReconcileKillSwitch::try_from_repo_lists(
         Vec::<&str>::new(),
         [repo.as_str()],
@@ -9576,7 +9610,6 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         AuthorizedStoreFactory::new(store.clone()),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(quar_dir.path().to_path_buf()),
             kill_switch: ks,
             ..WorkspacesConfig::default()
         },
@@ -10630,7 +10663,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
     let ws_b_id = ws_b.clone();
     *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
         Box::pin(async move {
-            let idx_dir = tempfile::tempdir().unwrap();
             let store_b = Arc::new(CompositeStore::new(
                 Arc::new(SqliteMetadataStore::open(&db_b).unwrap()),
                 blobs_b,
@@ -10640,7 +10672,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 project_id: project_b,
                 repo_id: repo_b,
                 identity: None,
-                index_root: idx_dir.path().to_path_buf(),
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
@@ -10763,7 +10794,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
     let wc_a1_race = wc_a1.clone();
     *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
         Box::pin(async move {
-            let idx_dir = tempfile::tempdir().unwrap();
             let store_b = Arc::new(CompositeStore::new(
                 Arc::new(SqliteMetadataStore::open(&db_race).unwrap()),
                 blobs_race,
@@ -10773,7 +10803,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 project_id: project_race,
                 repo_id: repo_race,
                 identity: None,
-                index_root: idx_dir.path().to_path_buf(),
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
@@ -10885,7 +10914,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
     let wc_qrace = winning_wc.clone();
     *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
         Box::pin(async move {
-            let idx_dir = tempfile::tempdir().unwrap();
             let store_b = Arc::new(CompositeStore::new(
                 Arc::new(SqliteMetadataStore::open(&db_qrace).unwrap()),
                 blobs_qrace,
@@ -10895,7 +10923,6 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 project_id: project_qrace,
                 repo_id: repo_qrace,
                 identity: None,
-                index_root: idx_dir.path().to_path_buf(),
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
@@ -11847,7 +11874,6 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
             project_id: project.clone(),
             repo_id: repo.clone(),
             identity: None,
-            index_root: h._index_dir.path().to_path_buf(),
             kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
             metrics: ServerMetrics::new(),
             repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -12008,7 +12034,6 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
         project_id: proj1.clone(),
         repo_id: repo1.clone(),
         identity: None,
-        index_root: h1._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -12214,7 +12239,6 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
         project_id: project.clone(),
         repo_id: repo.clone(),
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -12521,7 +12545,6 @@ async fn diff_trees_to_changes_chunks_conflict_file_sizes_and_fails_fast_before_
         project_id: project,
         repo_id: repo,
         identity: None,
-        index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
@@ -13009,4 +13032,1765 @@ async fn expected_wc_commit_id_precondition_guards_run_actions_and_query() {
 
     let show_wc = h.query(&ws, 0, "show", &["@"]).await;
     assert!(!show_wc.contains("stale describe"), "{show_wc}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deep_chain_cold_workspace_avoids_full_history_scan() {
+    use jj_server_common::v1::SquashAction;
+
+    let (meta, lookups) = CountingCommitLookupMeta::new();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-deep-1000");
+    let repo = unique("repo-deep-1000");
+    store.register_project(&project, None).await.unwrap();
+
+    // Seed a 1,000-commit linear chain directly in the project's Commits table.
+    let empty_tree_id = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let mut parent_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut chain_ids: Vec<Vec<u8>> = Vec::with_capacity(1_000);
+    for i in 1..=1_000u64 {
+        let sig = jj_server_common::backend::Signature {
+            name: "Chain Bot".into(),
+            email: "chain@example.com".into(),
+            timestamp: Some(jj_server_common::backend::Timestamp {
+                millis_since_epoch: 1_700_000_000_000 + (i as i64) * 1_000,
+                tz_offset: 0,
+            }),
+        };
+        let mut proto = jj_server_common::backend::Commit {
+            parent_commit_ids: vec![parent_id],
+            root_tree_id: vec![empty_tree_id.clone()],
+            change_id: (i as u128).to_be_bytes().to_vec(),
+            description: format!("chain commit {i:04}"),
+            author: Some(sig.clone()),
+            committer: Some(sig),
+            ..Default::default()
+        };
+        let cid = verify_or_compute_git_commit_hash(&mut proto).unwrap();
+        store.put_commit(&project, &cid, &proto).await.unwrap();
+        parent_id = cid.clone();
+        chain_ids.push(cid);
+    }
+    let tip_hex = hex::encode(chain_ids.last().unwrap());
+    let c998_hex = hex::encode(&chain_ids[997]);
+
+    // 1) Cold OpenWorkspace on top of the 1,000-commit chain must NOT walk all 1,000 commits.
+    lookups.lock().unwrap().clear();
+    let opened = h.open(&project, &repo, &tip_hex).await;
+    let open_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        open_unique.len() < 32,
+        "cold OpenWorkspace on 1,000-commit chain read {} distinct commits (expected < 32)",
+        open_unique.len()
+    );
+    let ws = opened.workspace_id;
+
+    // 2) Cold Query(log -n 10) must stream only the top 10 commits, never reading all 1,000.
+    lookups.lock().unwrap().clear();
+    let log_out = h.query(&ws, 0, "log", &["-n", "10"]).await;
+    let log_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        log_out.contains("chain commit 1000"),
+        "expected tip commit in log output:\n{log_out}"
+    );
+    assert!(
+        log_out.contains("chain commit 0992"),
+        "expected 9th parent commit in log -n 10 output:\n{log_out}"
+    );
+    assert!(
+        !log_out.contains("chain commit 0001"),
+        "log -n 10 must not return root-adjacent commits:\n{log_out}"
+    );
+    assert!(
+        log_unique.len() < 32,
+        "cold Query(log -n 10) read {} distinct commits out of 1,000 (expected < 32)",
+        log_unique.len()
+    );
+
+    // 3) Cold Query(status) must touch only the working-copy commit and its immediate parent.
+    lookups.lock().unwrap().clear();
+    let status_out = h.query(&ws, 0, "status", &[]).await;
+    let status_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        status_out.contains("The working copy has no changes."),
+        "unexpected status: {status_out}"
+    );
+    assert!(
+        status_unique.len() < 16,
+        "cold Query(status) read {} distinct commits (expected < 16)",
+        status_unique.len()
+    );
+
+    // 4) RunActions(commit, describe, rebase, squash) on the 1,000-commit chain stay bounded.
+    lookups.lock().unwrap().clear();
+    let committed1 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "work 1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("a.txt", "alpha\n", 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await;
+    assert!(!committed1.created_commit_id.is_empty());
+    let commit_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        commit_unique.len() < 64,
+        "RunActions(commit) read {} distinct commits (expected < 64)",
+        commit_unique.len()
+    );
+
+    lookups.lock().unwrap().clear();
+    h.run_req(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Describe(DescribeAction {
+            revision: "@-".into(),
+            message: "work 1 described".into(),
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await;
+    let describe_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        describe_unique.len() < 64,
+        "RunActions(describe) read {} distinct commits (expected < 64)",
+        describe_unique.len()
+    );
+
+    // Add a second commit and rebase it onto commit 0998, then squash a follow-up edit into it.
+    h.run_req(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Commit(CommitAction {
+            message: "work 2".into(),
+            paths: vec![],
+        }))],
+        inline_changes: vec![file("b.txt", "beta-1\n", 0)],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await;
+
+    lookups.lock().unwrap().clear();
+    h.run_req(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Rebase(RebaseAction {
+            revisions: vec!["@-".into()],
+            destinations: vec![c998_hex],
+            ..Default::default()
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await;
+    let rebase_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        rebase_unique.len() < 128,
+        "RunActions(rebase) read {} distinct commits (expected < 128)",
+        rebase_unique.len()
+    );
+
+    lookups.lock().unwrap().clear();
+    h.run_req(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Squash(SquashAction {
+            sources: vec!["@".into()],
+            destination: "@-".into(),
+            message: "work 2 squashed".into(),
+            ..Default::default()
+        }))],
+        inline_changes: vec![file("b.txt", "beta-2\n", 0)],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await;
+    let squash_unique: std::collections::HashSet<Vec<u8>> =
+        lookups.lock().unwrap().iter().cloned().collect();
+    assert!(
+        squash_unique.len() < 128,
+        "RunActions(squash) read {} distinct commits (expected < 128)",
+        squash_unique.len()
+    );
+    let final_log = h.query(&ws, 0, "log", &["-n", "5"]).await;
+    assert!(
+        final_log.contains("work 2 squashed"),
+        "expected squashed commit in log:\n{final_log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_repeat_calls_reset_index_walk_budget_per_rpc() {
+    use jj_lib::ref_name::WorkspaceName;
+
+    use super::revset_eval::evaluate_commits;
+    use crate::jj_lib_adapters::{
+        IndexWalkBudget, IndexWalkLimits, ServerIndex, with_index_walk_budget,
+    };
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let project = unique("proj-rc-budget");
+    let repo = unique("repo-rc-budget");
+    store.register_project(&project, None).await.unwrap();
+
+    // Seed a 40-commit chain in the project.
+    let empty_tree_id = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let mut parent_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1..=40u64 {
+        let sig = jj_server_common::backend::Signature {
+            name: "Cache Bot".into(),
+            email: "cache@example.com".into(),
+            timestamp: Some(jj_server_common::backend::Timestamp {
+                millis_since_epoch: 1_700_000_000_000 + (i as i64) * 1_000,
+                tz_offset: 0,
+            }),
+        };
+        let mut proto = jj_server_common::backend::Commit {
+            parent_commit_ids: vec![parent_id],
+            root_tree_id: vec![empty_tree_id.clone()],
+            change_id: (10_000 + i as u128).to_be_bytes().to_vec(),
+            description: format!("cached chain {i:02}"),
+            author: Some(sig.clone()),
+            committer: Some(sig),
+            ..Default::default()
+        };
+        let cid = verify_or_compute_git_commit_hash(&mut proto).unwrap();
+        store.put_commit(&project, &cid, &proto).await.unwrap();
+        parent_id = cid;
+    }
+
+    let ws = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "default".into(),
+            base_commit_id: hex::encode(&parent_id),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    // Repeated Query and RunActions RPCs hit RepoCache and verify bounded cache capacity.
+    for round in 0..10 {
+        let q = svc
+            .query(Request::new(QueryRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                command: "log".into(),
+                args: vec!["-n".into(), "25".into()],
+                max_bytes: 0,
+                inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(q.exit_code, 0, "round {round} log failed: {}", q.output);
+    }
+    assert!(
+        svc.inner.repo_cache.hits() >= 9,
+        "expected >= 9 RepoCache hits across 10 read queries, got {}",
+        svc.inner.repo_cache.hits()
+    );
+
+    for step in 0..5 {
+        svc.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: format!("cached step {step}"),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file(&format!("f{step}.txt"), "data\n", 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    }
+    svc.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::New(NewAction {
+            message: "cached follow-up new".into(),
+            ..Default::default()
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    // Verify directly on the cached ReadonlyRepo handle that:
+    // 1) ServerIndex uses the bounded cached capacity (16,384) and flushes persisted overlay
+    //    commits out of `overlay` so repeated mutations never accumulate overlays.
+    // 2) Repeated per-RPC task-local budgets reset cleanly on the SAME cached ReadonlyRepo, so
+    //    cumulative visits far exceeding a single budget never exhaust subsequent calls.
+    let ctx = svc
+        .read_context(None, &repo, "inspect cached server index")
+        .await
+        .unwrap();
+    super::engine::run_jj_blocking(move || async move {
+        let cached_repo = ctx.load_single_head_readonly().await?;
+        let server_idx = cached_repo
+            .readonly_index()
+            .downcast_ref::<ServerIndex>()
+            .expect("workspace_actions must use ServerIndex");
+        assert_eq!(server_idx.commit_graph_cache_capacity(), 16_384);
+        assert_eq!(
+            server_idx.overlay_len(),
+            0,
+            "cached ReadonlyRepo must flush persisted overlay commits into commit_graph_cache"
+        );
+
+        let tight_limits = IndexWalkLimits {
+            max_walk_commits: 64,
+            max_total_walk_visits: 64,
+            ..IndexWalkLimits::default()
+        };
+        // Each call evaluates `ancestors(@, 12)` (~12 visits). Running 10 sequential calls on
+        // the SAME cached ReadonlyRepo totals ~120 visits (> 64), which would fail if visits
+        // accumulated on the cached ServerIndex instead of resetting per RPC.
+        for call in 0..10 {
+            let commits = with_index_walk_budget(
+                IndexWalkBudget::new(tight_limits),
+                evaluate_commits(
+                    cached_repo.as_ref(),
+                    WorkspaceName::DEFAULT,
+                    "ancestors(@, 12)",
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("per-RPC call {call} unexpectedly failed: {e}"));
+            assert_eq!(commits.len(), 12);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn divergent_op_heads_with_concurrent_rewrite_and_descendant_fail_closed() {
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-div-rewrite");
+    let repo = unique("repo-div-rewrite");
+    let opened = h.open(&project, &repo, "").await;
+    let ws = opened.workspace_id;
+
+    // Create base commit C1 on the workspace.
+    let c1_resp = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "base commit C1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("base.txt", "v1\n", 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await;
+    let c1_id_bytes = hex::decode(&c1_resp.created_commit_id).unwrap();
+
+    // Fork two divergent op heads off the single head after C1:
+    // - Branch A rewrites C1 -> C1' (with updated description)
+    // - Branch B adds a new descendant C2 on top of original C1
+    let ctx = h
+        .svc
+        .write_context(None, &repo, "setup divergent rewrite race")
+        .await
+        .unwrap();
+    let (op_a, op_b) = super::engine::run_jj_blocking(move || async move {
+        let base = ctx.load_single_head_readonly().await?;
+        let c1_id = jj_lib::backend::CommitId::from_bytes(&c1_id_bytes);
+        let c1 = base.store().get_commit_async(&c1_id).await.unwrap();
+        let empty_tree =
+            MergedTree::resolved(base.store().clone(), base.store().empty_tree_id().clone());
+
+        // Branch A: rewrite C1 -> C1' and commit to advance the sole head to op_a.
+        let mut tx_a = base.start_transaction();
+        tx_a.repo_mut()
+            .rewrite_commit(&c1)
+            .set_description("rewritten C1 on branch A")
+            .write()
+            .await
+            .unwrap();
+        tx_a.repo_mut().rebase_descendants().await.unwrap();
+        let repo_a = tx_a.commit("branch A rewrite C1").await.unwrap();
+
+        // Branch B: add descendant C2 of original C1 and append op_b as a second head.
+        let mut tx_b = base.start_transaction();
+        tx_b.repo_mut()
+            .new_commit(vec![c1_id], empty_tree)
+            .set_description("descendant C2 on branch B")
+            .write()
+            .await
+            .unwrap();
+        let repo_b = tx_b
+            .write("branch B descendant C2")
+            .await
+            .unwrap()
+            .leave_unpublished();
+        ctx.store
+            .update_op_heads_for_project(
+                &ctx.repo_id,
+                &ctx.project_id,
+                &[],
+                repo_b.op_id().as_bytes(),
+            )
+            .await
+            .unwrap();
+        Ok((
+            repo_a.op_id().as_bytes().to_vec(),
+            repo_b.op_id().as_bytes().to_vec(),
+        ))
+    })
+    .await
+    .unwrap();
+
+    let heads_before: std::collections::HashSet<Vec<u8>> = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        heads_before,
+        std::collections::HashSet::from([op_a.clone(), op_b.clone()]),
+        "precondition: repo must have both divergent op heads"
+    );
+
+    // RunActions must fail closed with FAILED_PRECONDITION instead of dropping rewrites.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                message: "should not merge unsafe rewrite race".into(),
+                ..Default::default()
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .expect_err("divergent op heads with rewrite + descendant must fail closed");
+    assert_eq!(
+        err.code(),
+        Code::FailedPrecondition,
+        "expected FailedPrecondition for rewrite race, got: {err}"
+    );
+    let heads_after: std::collections::HashSet<Vec<u8>> = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        heads_after, heads_before,
+        "failed-closed rewrite guard must leave divergent op heads untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_walk_budget_exceeded_maps_to_resource_exhausted() {
+    use jj_lib::backend::BackendError;
+    use jj_lib::index::IndexError;
+    use jj_lib::ref_name::WorkspaceName;
+    use jj_lib::repo::RepoLoaderError;
+    use jj_lib::revset::{RevsetEvaluationError, RevsetResolutionError};
+    use jj_lib::transaction::TransactionCommitError;
+
+    use super::engine::{backend_status, is_storage_or_index_error};
+    use super::revset_eval::{
+        evaluate_commits, revset_evaluation_status, revset_resolution_status,
+    };
+    use crate::jj_lib_adapters::{
+        IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, with_index_walk_budget,
+    };
+
+    // 1) Unit error-mapping across every transparent jj_lib error wrapper.
+    let raw = IndexWalkBudgetExceeded::commit_visits(128);
+    assert!(is_storage_or_index_error(&raw));
+    let prefix_raw = IndexWalkBudgetExceeded::prefix_lookups(16);
+    assert!(is_storage_or_index_error(&prefix_raw));
+    let prefix_status = backend_status("prefix", IndexError::Other(Box::new(prefix_raw)));
+    assert_eq!(prefix_status.code(), Code::ResourceExhausted);
+    assert!(
+        prefix_status
+            .message()
+            .contains("commit prefix lookup exceeded budget of 16 lookups"),
+        "unexpected prefix budget message: {}",
+        prefix_status.message()
+    );
+    assert_eq!(
+        backend_status("index", IndexError::Other(Box::new(raw.clone()))).code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(
+        backend_status(
+            "repo loader",
+            RepoLoaderError::Index(IndexError::Other(Box::new(raw.clone())))
+        )
+        .code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(
+        backend_status(
+            "tx commit",
+            TransactionCommitError::Index(IndexError::Other(Box::new(raw.clone())))
+        )
+        .code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(
+        backend_status("backend", BackendError::Other(Box::new(raw.clone()))).code(),
+        Code::ResourceExhausted
+    );
+    let rev_eval_status =
+        revset_evaluation_status("log", RevsetEvaluationError::Other(Box::new(raw.clone())));
+    assert_eq!(rev_eval_status.code(), Code::ResourceExhausted);
+    assert_ne!(rev_eval_status.code(), Code::Internal);
+    assert_ne!(rev_eval_status.code(), Code::DeadlineExceeded);
+    let rev_res_status = revset_resolution_status(
+        "log",
+        RevsetResolutionError::Other(Box::new(IndexError::Other(Box::new(raw)))),
+    );
+    assert_eq!(rev_res_status.code(), Code::ResourceExhausted);
+    assert!(is_storage_or_index_error(&RevsetEvaluationError::Other(
+        Box::new(IndexWalkBudgetExceeded::commit_visits(64)),
+    )));
+
+    // 2) End-to-end revset evaluation exceeding task-local IndexWalkBudget returns
+    // RESOURCE_EXHAUSTED (never INTERNAL or DEADLINE_EXCEEDED).
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-budget-err");
+    let repo = unique("repo-budget-err");
+    store.register_project(&project, None).await.unwrap();
+
+    let empty_tree_id = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let mut parent_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1..=30u64 {
+        let sig = jj_server_common::backend::Signature {
+            name: "Budget Bot".into(),
+            email: "budget@example.com".into(),
+            timestamp: Some(jj_server_common::backend::Timestamp {
+                millis_since_epoch: 1_700_000_000_000 + (i as i64) * 1_000,
+                tz_offset: 0,
+            }),
+        };
+        let mut proto = jj_server_common::backend::Commit {
+            parent_commit_ids: vec![parent_id],
+            root_tree_id: vec![empty_tree_id.clone()],
+            change_id: (20_000 + i as u128).to_be_bytes().to_vec(),
+            description: format!("budget chain {i:02}"),
+            author: Some(sig.clone()),
+            committer: Some(sig),
+            ..Default::default()
+        };
+        let cid = verify_or_compute_git_commit_hash(&mut proto).unwrap();
+        store.put_commit(&project, &cid, &proto).await.unwrap();
+        parent_id = cid;
+    }
+
+    h.open(&project, &repo, &hex::encode(&parent_id)).await;
+    let ctx = h
+        .svc
+        .read_context(None, &repo, "budget exhaustion check")
+        .await
+        .unwrap();
+    let status = super::engine::run_jj_blocking(move || async move {
+        let loaded = ctx.load_single_head_readonly().await?;
+        let tiny_budget = IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 5,
+            max_total_walk_visits: 5,
+            ..IndexWalkLimits::default()
+        });
+        let _ = with_index_walk_budget(
+            tiny_budget,
+            evaluate_commits(loaded.as_ref(), WorkspaceName::new("main"), "::@"),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err("walking 30-commit chain with budget=5 must fail with ResourceExhausted");
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    assert_ne!(status.code(), Code::Internal);
+    assert_ne!(status.code(), Code::DeadlineExceeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_short_hex_prefix_fanout_fails_closed_with_resource_exhausted() {
+    use std::sync::atomic::Ordering;
+
+    use crate::jj_lib_adapters::MAX_COMMIT_PREFIX_LOOKUPS;
+
+    fn balanced_union(terms: &[String]) -> String {
+        if terms.len() == 1 {
+            return terms[0].clone();
+        }
+        let mid = terms.len() / 2;
+        format!(
+            "({}|{})",
+            balanced_union(&terms[..mid]),
+            balanced_union(&terms[mid..])
+        )
+    }
+
+    let (meta, _commit_lookups, prefix_lookups) =
+        CountingCommitLookupMeta::new_with_prefix_counter();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(crate::store::MemoryBlobStore::new()),
+    ));
+    let h = harness(store);
+    let project = unique("proj-prefix-budget");
+    let repo = unique("repo-prefix-budget");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let term_count = MAX_COMMIT_PREFIX_LOOKUPS + 44;
+    let terms: Vec<String> = (1..=term_count)
+        .map(|i| format!("present({i:04x})"))
+        .collect();
+    let revset = balanced_union(&terms);
+
+    prefix_lookups.store(0, Ordering::SeqCst);
+    let err = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            command: "log".into(),
+            args: vec!["-r".into(), revset],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .expect_err("revset with > MAX_COMMIT_PREFIX_LOOKUPS short hex prefixes must fail closed");
+    assert_eq!(
+        err.code(),
+        Code::ResourceExhausted,
+        "expected ResourceExhausted for prefix lookup fanout, got: {err}"
+    );
+    let db_prefix_calls = prefix_lookups.load(Ordering::SeqCst);
+    assert!(
+        db_prefix_calls <= MAX_COMMIT_PREFIX_LOOKUPS,
+        "DB prefix scans ({db_prefix_calls}) must be capped at MAX_COMMIT_PREFIX_LOOKUPS ({MAX_COMMIT_PREFIX_LOOKUPS})"
+    );
+    assert_eq!(
+        db_prefix_calls, MAX_COMMIT_PREFIX_LOOKUPS,
+        "expected exactly MAX_COMMIT_PREFIX_LOOKUPS DB prefix scans before tripping budget"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_full_commit_id_prefix_hits_commit_graph_cache_without_db_prefix_scan() {
+    use std::sync::atomic::Ordering;
+
+    use jj_lib::backend::CommitId;
+    use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
+
+    use crate::jj_lib_adapters::{
+        IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, with_index_walk_budget,
+    };
+
+    let (meta, commit_lookups, prefix_lookups) =
+        CountingCommitLookupMeta::new_with_prefix_counter();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(crate::store::MemoryBlobStore::new()),
+    ));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let project = unique("proj-exact-prefix");
+    let repo = unique("repo-exact-prefix");
+    store.register_project(&project, None).await.unwrap();
+
+    let ws = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project,
+            repo_id: repo.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    let created = svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "cached exact prefix target".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("exact.txt", "hello\n", 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let target_hex = created.created_commit_id;
+    let target_id = CommitId::from_bytes(&hex::decode(&target_hex).unwrap());
+
+    // 1) Directly on the cached ReadonlyRepo, resolving the full 40-char hex hits
+    //    `commit_graph_cache` (populated by `ServerMutableIndex::add_commit` for persisted
+    //    commits and `cache_repo` flushing any remaining overlay entries) with zero DB prefix
+    //    scans and zero DB commit reads.
+    commit_lookups.lock().unwrap().clear();
+    prefix_lookups.store(0, Ordering::SeqCst);
+    let ctx = svc
+        .read_context(None, &repo, "inspect exact commit prefix cache")
+        .await
+        .unwrap();
+    let target_id_for_check = target_id.clone();
+    super::engine::run_jj_blocking(move || async move {
+        let cached_repo = ctx.load_single_head_readonly().await?;
+        let resolved = cached_repo
+            .readonly_index()
+            .as_index()
+            .resolve_commit_id_prefix(&HexPrefix::from_id(&target_id_for_check))
+            .await
+            .map_err(|e| super::engine::backend_status("resolve cached exact commit id", e))?;
+        assert_eq!(resolved, PrefixResolution::SingleMatch(target_id_for_check));
+
+        // Cache-missed 40-char hex still charges the prefix lookup budget (using a point read,
+        // never a prefix range scan) and fails closed once exhausted, while over-length hex
+        // prefixes (41-char odd and 42-char even) short-circuit to `NoMatch` without touching
+        // storage or consuming prefix-lookup budget.
+        let one_lookup_budget = IndexWalkBudget::new(IndexWalkLimits {
+            max_prefix_lookups: 1,
+            ..IndexWalkLimits::default()
+        });
+        with_index_walk_budget(one_lookup_budget.clone(), async {
+            let over_len_odd = HexPrefix::try_from_hex("a".repeat(41)).unwrap();
+            let over_len_even = HexPrefix::try_from_hex("a".repeat(42)).unwrap();
+            assert_eq!(
+                cached_repo
+                    .readonly_index()
+                    .as_index()
+                    .resolve_commit_id_prefix(&over_len_odd)
+                    .await
+                    .unwrap(),
+                PrefixResolution::NoMatch,
+                "41-char odd hex prefix must return NoMatch via length guard"
+            );
+            assert_eq!(
+                cached_repo
+                    .readonly_index()
+                    .as_index()
+                    .resolve_commit_id_prefix(&over_len_even)
+                    .await
+                    .unwrap(),
+                PrefixResolution::NoMatch,
+                "42-char even hex prefix must return NoMatch via length guard"
+            );
+            assert_eq!(
+                one_lookup_budget.prefix_lookups(),
+                0,
+                "over-length hex prefixes must not consume prefix lookup budget"
+            );
+
+            let miss_a =
+                HexPrefix::try_from_hex("1111111111111111111111111111111111111111").unwrap();
+            let miss_b =
+                HexPrefix::try_from_hex("2222222222222222222222222222222222222222").unwrap();
+            let first = cached_repo
+                .readonly_index()
+                .as_index()
+                .resolve_commit_id_prefix(&miss_a)
+                .await
+                .unwrap();
+            assert_eq!(first, PrefixResolution::NoMatch);
+
+            let err = cached_repo
+                .readonly_index()
+                .as_index()
+                .resolve_commit_id_prefix(&miss_b)
+                .await
+                .expect_err("second uncached 40-char lookup must exceed max_prefix_lookups=1");
+            let exceeded = super::engine::find_typed_error::<IndexWalkBudgetExceeded>(&err)
+                .expect("expected IndexWalkBudgetExceeded");
+            assert_eq!(exceeded.limit, 1);
+            assert_eq!(
+                exceeded.kind,
+                crate::jj_lib_adapters::IndexWalkBudgetKind::PrefixLookups
+            );
+            assert_eq!(
+                exceeded.to_string(),
+                "commit prefix lookup exceeded budget of 1 lookups"
+            );
+        })
+        .await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        prefix_lookups.load(Ordering::SeqCst),
+        0,
+        "40-char exact commit ID lookups must never trigger DB prefix range scans"
+    );
+    {
+        let recorded_lookups = commit_lookups.lock().unwrap();
+        assert!(
+            !recorded_lookups.contains(&target_id.as_bytes().to_vec()),
+            "cached 40-char commit ID must hit commit_graph_cache without a DB point read"
+        );
+        assert!(
+            !recorded_lookups
+                .contains(&hex::decode("2222222222222222222222222222222222222222").unwrap()),
+            "over-budget miss_b must fail closed before issuing a DB point read"
+        );
+    }
+
+    // 2) End-to-end `Query(log -r <40-char-hex>)` resolves from cache with 0 DB prefix scans.
+    prefix_lookups.store(0, Ordering::SeqCst);
+    let q = svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            command: "log".into(),
+            args: vec!["-r".into(), target_hex],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(q.exit_code, 0, "log -r <40-char> failed: {}", q.output);
+    assert!(
+        q.output.contains("cached exact prefix target"),
+        "expected commit message in output:\n{}",
+        q.output
+    );
+    assert_eq!(
+        prefix_lookups.load(Ordering::SeqCst),
+        0,
+        "end-to-end Query(log -r <40-char>) must not trigger DB prefix range scans"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_deleted_repo_evicts_same_project_reregistration_and_transient_lookup_errors() {
+    use std::sync::atomic::Ordering;
+
+    let (meta, _commit_lookups, _prefix_lookups, fail_repo_project_lookup, _cas_conflicts) =
+        CountingCommitLookupMeta::new_with_controls();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let cleanup = svc.repo_cleanup();
+    let proj_a = unique("proj-cleanup-edge");
+    store.register_project(&proj_a, None).await.unwrap();
+
+    // (a) Confirmed deletion (deleted == true) with immediate re-registration under the SAME
+    // project `proj_a` must still evict the pre-delete cached ReadonlyRepo and advance epoch.
+    let repo_same = unique("repo-same-proj-rereg");
+    let ws_same = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_same.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_same,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_same)
+    );
+    let epoch_before_same = svc.inner.repo_cache.epoch();
+
+    // Simulate delete followed immediately by same-project re-registration before cleanup runs.
+    assert!(
+        store
+            .delete_repository(&repo_same, Some(&proj_a))
+            .await
+            .unwrap()
+    );
+    store
+        .register_repo_in_project(&repo_same, Some(&proj_a), None)
+        .await
+        .unwrap();
+
+    let guard = cleanup.lock_repo_for_delete(&repo_same).await.unwrap();
+    cleanup
+        .cleanup_deleted_repo_locked(&guard, &repo_same, true, Some(&proj_a), &[])
+        .await;
+    drop(guard);
+    assert!(
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_same),
+        "confirmed delete with same-project re-registration must evict pre-delete RepoCache entry"
+    );
+    assert!(
+        svc.inner.repo_cache.epoch() > epoch_before_same,
+        "confirmed delete with same-project re-registration must advance RepoCache::epoch"
+    );
+
+    // (b) `deleted == false` when `get_repo_project_id_uncached` returns `Err(_)` must fail safe
+    // by evicting `exp` and advancing `RepoCache::epoch`.
+    let repo_err = unique("repo-lookup-err");
+    let ws_err = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_err.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_err,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_err)
+    );
+    let epoch_before_err = svc.inner.repo_cache.epoch();
+
+    fail_repo_project_lookup.store(true, Ordering::SeqCst);
+    let guard = cleanup.lock_repo_for_delete(&repo_err).await.unwrap();
+    cleanup
+        .cleanup_deleted_repo_locked(&guard, &repo_err, false, Some(&proj_a), &[])
+        .await;
+    drop(guard);
+    fail_repo_project_lookup.store(false, Ordering::SeqCst);
+    assert!(
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_err),
+        "transient get_repo_project_id_uncached error must fail safe by evicting expected project"
+    );
+    assert!(
+        svc.inner.repo_cache.epoch() > epoch_before_err,
+        "transient get_repo_project_id_uncached error must advance RepoCache::epoch"
+    );
+
+    // (c) `expected_project == None` with `deleted == true` and immediate same-project
+    // re-registration (`live` in `candidate_projects`) must evict the pre-delete cached
+    // ReadonlyRepo and advance `RepoCache::epoch` symmetrically with `expected_project = Some`.
+    let repo_none_same = unique("repo-none-same-rereg");
+    let ws_none_same = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_none_same.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_none_same,
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_none_same)
+    );
+    let epoch_before_none_same = svc.inner.repo_cache.epoch();
+
+    assert!(
+        store
+            .delete_repository(&repo_none_same, None)
+            .await
+            .unwrap()
+    );
+    store
+        .register_repo_in_project(&repo_none_same, Some(&proj_a), None)
+        .await
+        .unwrap();
+
+    let guard = cleanup.lock_repo_for_delete(&repo_none_same).await.unwrap();
+    cleanup
+        .cleanup_deleted_repo_locked(
+            &guard,
+            &repo_none_same,
+            true,
+            None,
+            std::slice::from_ref(&proj_a),
+        )
+        .await;
+    drop(guard);
+    assert!(
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_none_same),
+        "expected_project=None confirmed delete with same-project re-registration must evict pre-delete RepoCache entry"
+    );
+    assert!(
+        svc.inner.repo_cache.epoch() > epoch_before_none_same,
+        "expected_project=None confirmed delete with same-project re-registration must advance RepoCache::epoch"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn divergent_rewrite_precheck_charges_and_clamps_outer_budgets_across_retries() {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+
+    use crate::jj_lib_adapters::{
+        IndexWalkBudget, IndexWalkLimits, OpWalkBudget, with_index_walk_budget, with_op_walk_budget,
+    };
+
+    let (meta, _commit_lookups, _prefix_lookups, _fail_lookup, cas_conflicts_remaining) =
+        CountingCommitLookupMeta::new_with_controls();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let h = harness(store.clone());
+
+    async fn setup_safe_divergent_repo(
+        h: &Harness,
+        store: &Arc<CompositeStore>,
+        tag: &str,
+    ) -> (String, String, HashSet<Vec<u8>>) {
+        let project = unique(&format!("proj-div-budget-{tag}"));
+        let repo = unique(&format!("repo-div-budget-{tag}"));
+        let ws = h.open(&project, &repo, "").await.workspace_id;
+        let c1_resp = h
+            .run_req(Request::new(RunActionsRequest {
+                workspace_id: ws,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: "base commit C1".into(),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file("base.txt", "v1\n", 0)],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await;
+        // Parent C2 and C3 on the working-copy head commit `wc_id` (not its parent C1) so both
+        // branches advance the repository head past `wc_id`, making `bv.heads() \ branch.heads()`
+        // non-empty and exercising `collect_exclusive_commits` index visits inside the precheck.
+        let wc_id_bytes = hex::decode(&c1_resp.wc_commit_id).unwrap();
+
+        let ctx = h
+            .svc
+            .write_context(None, &repo, "setup safe divergent heads")
+            .await
+            .unwrap();
+        let (op_a, op_b) = super::engine::run_jj_blocking(move || async move {
+            let base = ctx.load_single_head_readonly().await?;
+            let wc_id = jj_lib::backend::CommitId::from_bytes(&wc_id_bytes);
+            assert!(
+                base.view().heads().contains(&wc_id),
+                "precondition: base view head must contain wc_id"
+            );
+            let empty_tree =
+                MergedTree::resolved(base.store().clone(), base.store().empty_tree_id().clone());
+
+            let mut tx_a = base.start_transaction();
+            tx_a.repo_mut()
+                .new_commit(vec![wc_id.clone()], empty_tree.clone())
+                .set_description("branch A commit C2")
+                .write()
+                .await
+                .unwrap();
+            let repo_a = tx_a.commit("branch A add C2").await.unwrap();
+            assert!(!repo_a.view().heads().contains(&wc_id));
+
+            let mut tx_b = base.start_transaction();
+            tx_b.repo_mut()
+                .new_commit(vec![wc_id.clone()], empty_tree)
+                .set_description("branch B commit C3")
+                .write()
+                .await
+                .unwrap();
+            let repo_b = tx_b
+                .write("branch B add C3")
+                .await
+                .unwrap()
+                .leave_unpublished();
+            assert!(!repo_b.view().heads().contains(&wc_id));
+            ctx.store
+                .update_op_heads_for_project(
+                    &ctx.repo_id,
+                    &ctx.project_id,
+                    &[],
+                    repo_b.op_id().as_bytes(),
+                )
+                .await
+                .unwrap();
+            Ok((
+                repo_a.op_id().as_bytes().to_vec(),
+                repo_b.op_id().as_bytes().to_vec(),
+            ))
+        })
+        .await
+        .unwrap();
+        let heads = HashSet::from([op_a, op_b]);
+        let stored: HashSet<Vec<u8>> = store
+            .get_op_heads_for_project(&repo, &project)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(stored, heads);
+        (project, repo, heads)
+    }
+
+    async fn setup_rewrite_conflicting_divergent_repo(
+        h: &Harness,
+        store: &Arc<CompositeStore>,
+        tag: &str,
+    ) -> (String, String, HashSet<Vec<u8>>) {
+        let project = unique(&format!("proj-div-conflict-{tag}"));
+        let repo = unique(&format!("repo-div-conflict-{tag}"));
+        let ws = h.open(&project, &repo, "").await.workspace_id;
+        let c1_resp = h
+            .run_req(Request::new(RunActionsRequest {
+                workspace_id: ws,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: "base commit C1".into(),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file("base.txt", "v1\n", 0)],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await;
+        let c1_id_bytes = hex::decode(&c1_resp.created_commit_id).unwrap();
+
+        let ctx = h
+            .svc
+            .write_context(None, &repo, "setup rewrite-conflicting divergent heads")
+            .await
+            .unwrap();
+        let (op_a, op_b) = super::engine::run_jj_blocking(move || async move {
+            let base = ctx.load_single_head_readonly().await?;
+            let c1_id = jj_lib::backend::CommitId::from_bytes(&c1_id_bytes);
+            let c1 = base.store().get_commit_async(&c1_id).await.unwrap();
+            let empty_tree =
+                MergedTree::resolved(base.store().clone(), base.store().empty_tree_id().clone());
+
+            let mut tx_a = base.start_transaction();
+            tx_a.repo_mut()
+                .rewrite_commit(&c1)
+                .set_description("rewritten C1 on branch A")
+                .write()
+                .await
+                .unwrap();
+            tx_a.repo_mut().rebase_descendants().await.unwrap();
+            let repo_a = tx_a.commit("branch A rewrite C1").await.unwrap();
+
+            let mut tx_b = base.start_transaction();
+            tx_b.repo_mut()
+                .new_commit(vec![c1_id], empty_tree)
+                .set_description("descendant C2 on branch B")
+                .write()
+                .await
+                .unwrap();
+            let repo_b = tx_b
+                .write("branch B descendant C2")
+                .await
+                .unwrap()
+                .leave_unpublished();
+            ctx.store
+                .update_op_heads_for_project(
+                    &ctx.repo_id,
+                    &ctx.project_id,
+                    &[],
+                    repo_b.op_id().as_bytes(),
+                )
+                .await
+                .unwrap();
+            Ok((
+                repo_a.op_id().as_bytes().to_vec(),
+                repo_b.op_id().as_bytes().to_vec(),
+            ))
+        })
+        .await
+        .unwrap();
+        let heads = HashSet::from([op_a, op_b]);
+        let stored: HashSet<Vec<u8>> = store
+            .get_op_heads_for_project(&repo, &project)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(stored, heads);
+        (project, repo, heads)
+    }
+
+    // 1) Baseline single-attempt divergent merge charges both outer OpWalkBudget and
+    //    IndexWalkBudget for the rewrite precheck plus merge work.
+    let (_p1, r1, _) = setup_safe_divergent_repo(&h, &store, "single").await;
+    let ctx1 = h
+        .svc
+        .write_context(None, &r1, "merge single")
+        .await
+        .unwrap();
+    let (single_op_reads, single_idx_visits) = super::engine::run_jj_blocking(move || async move {
+        let outer_op = OpWalkBudget::new(10_000);
+        let outer_idx = IndexWalkBudget::new(super::engine::WORKSPACE_INDEX_WALK_LIMITS);
+        with_op_walk_budget(
+            outer_op.clone(),
+            with_index_walk_budget(outer_idx.clone(), ctx1.load_at_single_head()),
+        )
+        .await?;
+        Ok((outer_op.reads(), outer_idx.total_visits()))
+    })
+    .await
+    .unwrap();
+    assert!(
+        single_op_reads > 0,
+        "divergent precheck + merge must charge outer OpWalkBudget"
+    );
+    assert!(
+        single_idx_visits > 0,
+        "divergent precheck + merge must charge outer IndexWalkBudget"
+    );
+
+    // 2) Forced CAS retry inside `load_at_single_head` runs the precheck twice and charges BOTH
+    //    attempts cumulatively against the outer budgets.
+    let (_p2, r2, _) = setup_safe_divergent_repo(&h, &store, "retry-ok").await;
+    let ctx2 = h.svc.write_context(None, &r2, "merge retry").await.unwrap();
+    cas_conflicts_remaining.store(1, Ordering::SeqCst);
+    let (retry_op_reads, retry_idx_visits) = super::engine::run_jj_blocking(move || async move {
+        let outer_op = OpWalkBudget::new(10_000);
+        let outer_idx = IndexWalkBudget::new(super::engine::WORKSPACE_INDEX_WALK_LIMITS);
+        with_op_walk_budget(
+            outer_op.clone(),
+            with_index_walk_budget(outer_idx.clone(), ctx2.load_at_single_head()),
+        )
+        .await?;
+        Ok((outer_op.reads(), outer_idx.total_visits()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(cas_conflicts_remaining.load(Ordering::SeqCst), 0);
+    assert!(
+        retry_op_reads > single_op_reads,
+        "CAS retry ({retry_op_reads}) must charge more outer op reads than single attempt ({single_op_reads})"
+    );
+    assert!(
+        retry_idx_visits > single_idx_visits,
+        "CAS retry ({retry_idx_visits}) must charge more outer index visits than single attempt ({single_idx_visits})"
+    );
+
+    // 3) When outer OpWalkBudget headroom is enough for attempt 0 but NOT attempt 1 after CAS
+    //    retry, attempt 1's precheck is clamped to the remaining outer headroom and fails closed
+    //    with RESOURCE_EXHAUSTED inside the precheck instead of resetting to MAX_OP_WALK_VISITED.
+    let (p3, r3, heads3) = setup_safe_divergent_repo(&h, &store, "retry-op-cap").await;
+    let ctx3 = h
+        .svc
+        .write_context(None, &r3, "merge retry op cap")
+        .await
+        .unwrap();
+    cas_conflicts_remaining.store(1, Ordering::SeqCst);
+    let op_budget_cap = single_op_reads;
+    let op_err_budget = OpWalkBudget::new(op_budget_cap);
+    let op_err_budget_check = op_err_budget.clone();
+    let op_status = super::engine::run_jj_blocking(move || async move {
+        let outer_idx = IndexWalkBudget::new(super::engine::WORKSPACE_INDEX_WALK_LIMITS);
+        with_op_walk_budget(
+            op_err_budget,
+            with_index_walk_budget(outer_idx, ctx3.load_at_single_head()),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err("retry exceeding clamped outer OpWalkBudget headroom must fail closed");
+    assert_eq!(
+        op_status.code(),
+        Code::ResourceExhausted,
+        "expected ResourceExhausted when retry exhausts outer OpWalkBudget, got: {op_status}"
+    );
+    assert!(
+        op_status
+            .message()
+            .contains("check divergent operation heads"),
+        "expected exhaustion during rewrite precheck, got: {}",
+        op_status.message()
+    );
+    assert!(
+        op_err_budget_check.reads() > op_budget_cap,
+        "outer OpWalkBudget must record reads past its cap ({} > {op_budget_cap})",
+        op_err_budget_check.reads()
+    );
+    let heads3_after: HashSet<Vec<u8>> = store
+        .get_op_heads_for_project(&r3, &p3)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        heads3_after, heads3,
+        "clamped op-budget exhaustion must leave divergent op heads untouched"
+    );
+
+    // 4) When outer IndexWalkBudget headroom is tighter than IndexWalkLimits::default(), the
+    //    precheck clamps its index budget to remaining outer headroom and fails closed with
+    //    RESOURCE_EXHAUSTED inside the precheck (charging consumed visits back to outer).
+    let (p4, r4, heads4) = setup_safe_divergent_repo(&h, &store, "idx-cap").await;
+    let ctx4 = h
+        .svc
+        .write_context(None, &r4, "merge idx cap")
+        .await
+        .unwrap();
+    let tight_idx_outer = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 64,
+        max_total_walk_visits: 1,
+        ..IndexWalkLimits::default()
+    });
+    let tight_idx_check = tight_idx_outer.clone();
+    let idx_status = super::engine::run_jj_blocking(move || async move {
+        let outer_op = OpWalkBudget::new(10_000);
+        with_op_walk_budget(
+            outer_op,
+            with_index_walk_budget(tight_idx_outer, ctx4.load_at_single_head()),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err("precheck exceeding clamped outer IndexWalkBudget headroom must fail closed");
+    assert_eq!(
+        idx_status.code(),
+        Code::ResourceExhausted,
+        "expected ResourceExhausted when precheck exhausts outer IndexWalkBudget, got: {idx_status}"
+    );
+    assert!(
+        idx_status
+            .message()
+            .contains("check divergent operation heads"),
+        "expected index budget exhaustion during rewrite precheck (not load_at_head), got: {}",
+        idx_status.message()
+    );
+    assert!(
+        tight_idx_check.total_visits() > 1,
+        "outer IndexWalkBudget must record visits charged back from precheck (got {})",
+        tight_idx_check.total_visits()
+    );
+    let heads4_after: HashSet<Vec<u8>> = store
+        .get_op_heads_for_project(&r4, &p4)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        heads4_after, heads4,
+        "clamped index-budget exhaustion must leave divergent op heads untouched"
+    );
+
+    // 5) Rewrite-conflicting divergent repo where `loader.load_at_head` is NEVER reached:
+    //    (a) ample outer budgets return FAILED_PRECONDITION while charging both outer budgets;
+    //    (b) tight outer OpWalkBudget or IndexWalkBudget returns RESOURCE_EXHAUSTED from
+    //        `check divergent operation heads` instead of FAILED_PRECONDITION.
+    let (p5, r5, heads5) = setup_rewrite_conflicting_divergent_repo(&h, &store, "conflict").await;
+    let ctx5a = h
+        .svc
+        .write_context(None, &r5, "conflict ample budgets")
+        .await
+        .unwrap();
+    let ample_op = OpWalkBudget::new(10_000);
+    let ample_idx = IndexWalkBudget::new(super::engine::WORKSPACE_INDEX_WALK_LIMITS);
+    let ample_op_check = ample_op.clone();
+    let ample_idx_check = ample_idx.clone();
+    let conflict_status = super::engine::run_jj_blocking(move || async move {
+        with_op_walk_budget(
+            ample_op,
+            with_index_walk_budget(ample_idx, ctx5a.load_at_single_head()),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err("rewrite-conflicting divergent heads must fail closed with FailedPrecondition");
+    assert_eq!(conflict_status.code(), Code::FailedPrecondition);
+    assert!(
+        ample_op_check.reads() > 0,
+        "precheck must charge outer OpWalkBudget even when load_at_head is never reached"
+    );
+    assert!(
+        ample_idx_check.total_visits() > 0,
+        "precheck must charge outer IndexWalkBudget even when load_at_head is never reached"
+    );
+
+    let ctx5b = h
+        .svc
+        .write_context(None, &r5, "conflict tight op budget")
+        .await
+        .unwrap();
+    let tight_op_conflict = super::engine::run_jj_blocking(move || async move {
+        with_op_walk_budget(
+            OpWalkBudget::new(1),
+            with_index_walk_budget(
+                IndexWalkBudget::new(super::engine::WORKSPACE_INDEX_WALK_LIMITS),
+                ctx5b.load_at_single_head(),
+            ),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err("tight outer OpWalkBudget must override FailedPrecondition with ResourceExhausted");
+    assert_eq!(tight_op_conflict.code(), Code::ResourceExhausted);
+    assert!(
+        tight_op_conflict
+            .message()
+            .contains("check divergent operation heads"),
+        "expected precheck op-budget exhaustion message, got: {}",
+        tight_op_conflict.message()
+    );
+
+    let ctx5c = h
+        .svc
+        .write_context(None, &r5, "conflict tight index budget")
+        .await
+        .unwrap();
+    let tight_idx_conflict = super::engine::run_jj_blocking(move || async move {
+        with_op_walk_budget(
+            OpWalkBudget::new(10_000),
+            with_index_walk_budget(
+                IndexWalkBudget::new(IndexWalkLimits {
+                    max_walk_commits: 64,
+                    max_total_walk_visits: 1,
+                    ..IndexWalkLimits::default()
+                }),
+                ctx5c.load_at_single_head(),
+            ),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect_err(
+        "tight outer IndexWalkBudget must override FailedPrecondition with ResourceExhausted",
+    );
+    assert_eq!(tight_idx_conflict.code(), Code::ResourceExhausted);
+    assert!(
+        tight_idx_conflict
+            .message()
+            .contains("check divergent operation heads"),
+        "expected precheck index-budget exhaustion message, got: {}",
+        tight_idx_conflict.message()
+    );
+    let heads5_after: HashSet<Vec<u8>> = store
+        .get_op_heads_for_project(&r5, &p5)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(heads5_after, heads5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_over_budget_commit_id_refs_with_inline_changes_fails_fast_without_snapshot() {
+    use super::revset_eval::MAX_FOREIGN_COMMIT_CANDIDATES;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-query-fastfail");
+    let repo = unique("repo-query-fastfail");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let heads_before = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+    let inline_content = "must never be persisted or snapshotted\n";
+    let inline_blob_id =
+        crate::hash_utils::try_compute_git_blob_hash(inline_content.as_bytes()).unwrap();
+
+    let over_budget_revset = (0..=MAX_FOREIGN_COMMIT_CANDIDATES)
+        .map(|i| format!("{i:040x}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let err = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "log".into(),
+            args: vec!["-r".into(), over_budget_revset],
+            max_bytes: 0,
+            inline_changes: vec![file("must_not_snapshot.txt", inline_content, 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .expect_err("over-budget commit-ID revset must fail fast with INVALID_ARGUMENT");
+    assert_eq!(
+        err.code(),
+        Code::InvalidArgument,
+        "expected InvalidArgument for over-budget commit-ID revset, got: {err}"
+    );
+
+    let heads_after = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+    assert_eq!(
+        heads_after, heads_before,
+        "over-budget Query with inline_changes must not publish any snapshot or op head"
+    );
+    assert!(
+        matches!(
+            store
+                .get_file_range(&project, &inline_blob_id, 0, None)
+                .await,
+            Err(crate::store::StoreError::ObjectNotFound { .. })
+        ),
+        "over-budget Query must fail fast before persisting inline_changes blobs"
+    );
+    let status = h.query(&ws, 0, "status", &[]).await;
+    assert!(
+        status.contains("The working copy has no changes."),
+        "working copy must remain untouched after fast-failed Query, got:\n{status}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_actions_short_hex_prefix_fanout_fails_closed_with_resource_exhausted() {
+    use std::sync::atomic::Ordering;
+
+    use crate::jj_lib_adapters::MAX_COMMIT_PREFIX_LOOKUPS;
+
+    fn balanced_union(terms: &[String]) -> String {
+        if terms.len() == 1 {
+            return terms[0].clone();
+        }
+        let mid = terms.len() / 2;
+        format!(
+            "({}|{})",
+            balanced_union(&terms[..mid]),
+            balanced_union(&terms[mid..])
+        )
+    }
+
+    let (meta, _commit_lookups, prefix_lookups) =
+        CountingCommitLookupMeta::new_with_prefix_counter();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(crate::store::MemoryBlobStore::new()),
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-ra-prefix-budget");
+    let repo = unique("repo-ra-prefix-budget");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+    let heads_before = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+
+    let term_count = MAX_COMMIT_PREFIX_LOOKUPS + 44;
+    let terms: Vec<String> = (1..=term_count)
+        .map(|i| format!("present({i:04x})"))
+        .collect();
+    let revset = balanced_union(&terms);
+
+    prefix_lookups.store(0, Ordering::SeqCst);
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![act(action::Action::Describe(DescribeAction {
+                revision: revset,
+                message: "should fail closed on prefix cap".into(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .expect_err(
+            "RunActions revset with > MAX_COMMIT_PREFIX_LOOKUPS short hex prefixes must fail closed",
+        );
+    assert_eq!(
+        err.code(),
+        Code::ResourceExhausted,
+        "expected ResourceExhausted for mutable-index prefix lookup fanout, got: {err}"
+    );
+    let db_prefix_calls = prefix_lookups.load(Ordering::SeqCst);
+    assert!(
+        db_prefix_calls <= MAX_COMMIT_PREFIX_LOOKUPS,
+        "DB prefix scans ({db_prefix_calls}) must be capped at MAX_COMMIT_PREFIX_LOOKUPS ({MAX_COMMIT_PREFIX_LOOKUPS})"
+    );
+    assert_eq!(
+        db_prefix_calls, MAX_COMMIT_PREFIX_LOOKUPS,
+        "expected exactly MAX_COMMIT_PREFIX_LOOKUPS DB prefix scans before tripping budget"
+    );
+    let heads_after = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+    assert_eq!(
+        heads_after, heads_before,
+        "failed RunActions must not publish any operation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_actions_over_budget_commit_id_refs_with_inline_changes_fails_fast_without_snapshot() {
+    use super::revset_eval::MAX_FOREIGN_COMMIT_CANDIDATES;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-ra-fastfail");
+    let repo = unique("repo-ra-fastfail");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let heads_before = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+    let inline_content = "must never be persisted or snapshotted by RunActions\n";
+    let inline_blob_id =
+        crate::hash_utils::try_compute_git_blob_hash(inline_content.as_bytes()).unwrap();
+
+    // Split > MAX_FOREIGN_COMMIT_CANDIDATES distinct 40-char hex commit IDs across two actions
+    // so the test proves both the pre-persistence fast-fail and the shared per-RPC budget.
+    let half = MAX_FOREIGN_COMMIT_CANDIDATES / 2;
+    let first_revset = (0..half)
+        .map(|i| format!("{i:040x}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let second_revset = (half..=MAX_FOREIGN_COMMIT_CANDIDATES)
+        .map(|i| format!("{i:040x}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![
+                act(action::Action::New(NewAction {
+                    parent_revisions: vec![first_revset],
+                    message: "should fail fast".into(),
+                    ..Default::default()
+                })),
+                act(action::Action::Describe(DescribeAction {
+                    revision: second_revset,
+                    message: "should also be rejected upfront".into(),
+                })),
+            ],
+            inline_changes: vec![file("must_not_snapshot_ra.txt", inline_content, 0)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .expect_err("over-budget RunActions commit-ID refs must fail fast with INVALID_ARGUMENT");
+    assert_eq!(
+        err.code(),
+        Code::InvalidArgument,
+        "expected InvalidArgument for over-budget RunActions commit-ID refs, got: {err}"
+    );
+
+    let heads_after = store
+        .get_op_heads_for_project(&repo, &project)
+        .await
+        .unwrap();
+    assert_eq!(
+        heads_after, heads_before,
+        "over-budget RunActions with inline_changes must not publish any snapshot or op head"
+    );
+    assert!(
+        matches!(
+            store
+                .get_file_range(&project, &inline_blob_id, 0, None)
+                .await,
+            Err(crate::store::StoreError::ObjectNotFound { .. })
+        ),
+        "over-budget RunActions must fail fast before persisting inline_changes blobs"
+    );
+    let status = h.query(&ws, 0, "status", &[]).await;
+    assert!(
+        status.contains("The working copy has no changes."),
+        "working copy must remain untouched after fast-failed RunActions, got:\n{status}"
+    );
 }

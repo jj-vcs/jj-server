@@ -1247,6 +1247,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
         IndexWalkLimits {
             max_walk_commits: 2,
             max_total_walk_visits: 100,
+            ..IndexWalkLimits::default()
         },
     );
     assert_budget_err(tight.is_ancestor(&jj_c_side, &jj_c3).await.unwrap_err(), 2);
@@ -1283,6 +1284,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
         IndexWalkLimits {
             max_walk_commits: 16,
             max_total_walk_visits: 100,
+            ..IndexWalkLimits::default()
         },
     );
     assert!(!ample.is_ancestor(&jj_c_side, &jj_c3).await.unwrap());
@@ -1311,6 +1313,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
     let shared_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 16,
         max_total_walk_visits: 3,
+        ..IndexWalkLimits::default()
     });
     let idx_a = ServerIndex::with_budget(
         store.clone(),
@@ -5103,4 +5106,90 @@ async fn test_server_backend_read_file_and_read_symlink_spawn_isolation() {
     .unwrap();
     assert_eq!(got_sym, "dir/target.txt");
     assert!(got_empty.is_empty());
+}
+
+#[test]
+fn test_walk_budget_clamp_and_charge_saturation() {
+    let op = OpWalkBudget::new(10);
+    assert_eq!(op.remaining(), 10);
+    assert!(op.charge_reads(0).is_ok());
+    assert!(op.charge_reads(4).is_ok());
+    assert_eq!(op.remaining(), 6);
+    assert!(op.charge_reads(6).is_ok());
+    assert_eq!(op.remaining(), 0);
+    assert!(op.charge_reads(0).is_ok());
+    assert_eq!(
+        op.charge_reads(1).unwrap_err(),
+        OpWalkCapExceeded { limit: 10 }
+    );
+    assert_eq!(op.remaining(), 0);
+    assert_eq!(
+        op.charge_reads(usize::MAX).unwrap_err(),
+        OpWalkCapExceeded { limit: 10 }
+    );
+    assert_eq!(op.reads(), usize::MAX);
+
+    let outer = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 50,
+        max_total_walk_visits: 20,
+        max_prefix_lookups: 5,
+    });
+    assert!(outer.charge_total_visits(12).is_ok());
+    assert!(outer.charge_prefix_lookups(3).is_ok());
+    assert_eq!(outer.remaining_total_visits(), 8);
+    assert_eq!(outer.remaining_prefix_lookups(), 2);
+
+    let clamped = outer.clamp_child_limits(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        max_prefix_lookups: 100,
+    });
+    assert_eq!(
+        clamped,
+        IndexWalkLimits {
+            max_walk_commits: 50,
+            max_total_walk_visits: 8,
+            max_prefix_lookups: 2,
+        }
+    );
+
+    // When ceiling is tighter than outer remaining headroom, ceiling wins on every field.
+    let ceiling_tighter = outer.clamp_child_limits(IndexWalkLimits {
+        max_walk_commits: 10,
+        max_total_walk_visits: 4,
+        max_prefix_lookups: 1,
+    });
+    assert_eq!(
+        ceiling_tighter,
+        IndexWalkLimits {
+            max_walk_commits: 10,
+            max_total_walk_visits: 4,
+            max_prefix_lookups: 1,
+        }
+    );
+
+    // Charging a child that overflows visits still charges its prefix lookups without short-circuiting.
+    let child = IndexWalkBudget::new(clamped);
+    for _ in 0..8 {
+        child.record_aggregate_visit().unwrap();
+    }
+    assert!(child.record_aggregate_visit().is_err());
+    child.record_prefix_lookup().unwrap();
+    let visit_err = outer.charge_from(&child).unwrap_err();
+    assert_eq!(visit_err, IndexWalkBudgetExceeded::commit_visits(20));
+    assert_eq!(
+        visit_err.to_string(),
+        "commit ancestry walk exceeded budget of 20 commits"
+    );
+    assert_eq!(outer.total_visits(), 21);
+    assert_eq!(outer.prefix_lookups(), 4);
+    assert_eq!(outer.remaining_total_visits(), 0);
+    assert_eq!(outer.remaining_prefix_lookups(), 1);
+    let prefix_err = outer.charge_prefix_lookups(usize::MAX).unwrap_err();
+    assert_eq!(prefix_err, IndexWalkBudgetExceeded::prefix_lookups(5));
+    assert_eq!(
+        prefix_err.to_string(),
+        "commit prefix lookup exceeded budget of 5 lookups"
+    );
+    assert_eq!(outer.prefix_lookups(), usize::MAX);
 }

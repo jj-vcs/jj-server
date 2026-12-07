@@ -3557,12 +3557,10 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
     let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
     let authorizer =
         AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
-    let index_dir = tempfile::tempdir().unwrap();
     let ws_svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
         WorkspacesConfig {
-            index_dir: Some(index_dir.path().to_path_buf()),
             repo_cache_entries: 16,
             ..WorkspacesConfig::default()
         },
