@@ -259,6 +259,37 @@ impl SpannerMetadataStore {
         .await
     }
 
+    pub(super) async fn get_commits_with_generations_batch_impl(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        if commit_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let mut out = HashMap::with_capacity(commit_ids.len());
+            for chunk in commit_ids.chunks(UNNEST_BATCH_SIZE) {
+                let ids_vec = chunk.to_vec();
+                let stmt = Statement::builder(
+                    "SELECT CommitId, ProtoBytes, Generation FROM Commits
+                     WHERE ProjectId = @project_id AND CommitId IN UNNEST(@commit_ids)",
+                )
+                .add_param("project_id", project_id)
+                .add_param("commit_ids", ids_vec);
+                let mut rs = self.single_use_query(stmt).await?;
+                while let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? {
+                    let cid: Vec<u8> = row.get("CommitId").map_err(map_spanner_err)?;
+                    let commit = decode_commit_proto(&row)?;
+                    let gen_u64 = decode_commit_generation(&row)?;
+                    out.insert(cid, (commit, gen_u64));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub(super) async fn put_commit_impl(
         &self,
         project_id: &str,

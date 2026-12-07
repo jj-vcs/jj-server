@@ -949,18 +949,22 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
     }
 }
 
-struct NamespaceLookupCountingMeta {
+pub(super) struct NamespaceLookupCountingMeta {
     inner: MemoryMetadataStore,
     project_checks: AtomicUsize,
     repo_checks: AtomicUsize,
+    pub(super) commit_with_gen_reads: std::sync::Mutex<Vec<Vec<u8>>>,
+    pub(super) fail_commit_with_gen_id: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl NamespaceLookupCountingMeta {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inner: MemoryMetadataStore::new(),
             project_checks: AtomicUsize::new(0),
             repo_checks: AtomicUsize::new(0),
+            commit_with_gen_reads: std::sync::Mutex::new(Vec::new()),
+            fail_commit_with_gen_id: std::sync::Mutex::new(None),
         }
     }
 }
@@ -1016,6 +1020,24 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     ) -> StoreResult<Option<u64>> {
         self.inner
             .get_commit_generation(project_id, commit_id)
+            .await
+    }
+    async fn get_commit_with_generation(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> StoreResult<Option<(Commit, u64)>> {
+        self.commit_with_gen_reads
+            .lock()
+            .unwrap()
+            .push(commit_id.to_vec());
+        if self.fail_commit_with_gen_id.lock().unwrap().as_deref() == Some(commit_id) {
+            return Err(StoreError::Unavailable(
+                "injected commit_with_generation error".to_string(),
+            ));
+        }
+        self.inner
+            .get_commit_with_generation(project_id, commit_id)
             .await
     }
     async fn put_commit(

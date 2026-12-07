@@ -190,6 +190,62 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn get_commits_with_generations_batch_impl(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        if commit_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let project_id = project_id.to_string();
+        let ids = commit_ids.to_vec();
+        self.with_read_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin get_commits_with_generations_batch read tx failed: {e}"
+                    ))
+                })?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT proto_bytes, generation FROM commits
+                     WHERE project_id = ?1 AND commit_id = ?2",
+                )
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite prepare get_commits_with_generations_batch failed: {e}"
+                    ))
+                })?;
+            let mut out = HashMap::with_capacity(ids.len());
+            for id in ids {
+                if out.contains_key(&id) {
+                    continue;
+                }
+                let row: Option<(Vec<u8>, i64)> = stmt
+                    .query_row(params![project_id, id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(|e| {
+                        StoreError::Backend(format!(
+                            "SQLite get_commits_with_generations_batch failed: {e}"
+                        ))
+                    })?;
+                if let Some((bytes, g)) = row {
+                    let commit = Commit::decode(bytes.as_slice()).map_err(|e| {
+                        StoreError::Corruption(format!("failed to decode Commit protobuf: {e}"))
+                    })?;
+                    let gen_u64 = u64::try_from(g).map_err(|_| {
+                        StoreError::Corruption(format!("negative SQLite commit generation {g}"))
+                    })?;
+                    out.insert(id, (commit, gen_u64));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub(super) async fn put_commit_impl(
         &self,
         project_id: &str,

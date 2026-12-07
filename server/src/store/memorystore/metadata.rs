@@ -236,6 +236,28 @@ impl MetadataStore for MemoryMetadataStore {
             .collect())
     }
 
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        if commit_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let commits = self.commits.lock().unwrap();
+        let Some(proj_commits) = commits.get(project_id) else {
+            return Ok(HashMap::new());
+        };
+        Ok(commit_ids
+            .iter()
+            .filter_map(|id| {
+                proj_commits
+                    .get(id)
+                    .map(|sc| (id.clone(), (sc.commit.clone(), sc.generation)))
+            })
+            .collect())
+    }
+
     async fn put_commit(
         &self,
         project_id: &str,

@@ -543,6 +543,15 @@ impl MetadataStore for SpannerMetadataStore {
             .await
     }
 
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        self.get_commits_with_generations_batch_impl(project_id, commit_ids)
+            .await
+    }
+
     async fn put_commit(
         &self,
         project_id: &str,

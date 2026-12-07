@@ -361,6 +361,11 @@ async fn test_sqlite_negative_integers_surface_corruption() {
         Err(StoreError::Corruption(_))
     ));
     assert!(matches!(
+        meta.get_commits_with_generations_batch("proj-neg", &[vec![0x01; 20]])
+            .await,
+        Err(StoreError::Corruption(_))
+    ));
+    assert!(matches!(
         meta.get_blob_record("proj-neg", &[0x03; 20]).await,
         Err(StoreError::Corruption(_))
     ));
