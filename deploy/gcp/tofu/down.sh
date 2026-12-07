@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Removes everything up.sh created, including the Spanner database and the blob bucket WITH
-# their data, also after an up.sh run that failed partway. Keeps the enabled APIs and the
-# OpenTofu state bucket. main() lists the steps; each step is a function below it.
+# Removes everything up.sh created, including the Spanner database, its backups and the blob
+# bucket WITH their data, also after an up.sh run that failed partway. Keeps the enabled APIs
+# and the OpenTofu state bucket. main() lists the steps; each step is a function below it.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -24,7 +24,7 @@ main() {
   check_tools
   read_current_setup          # the setup's region, VM image and zone, from its state
   confirm                     # type the prefix, unless --yes
-  remove_deletion_protection  # on the database and the blob bucket
+  remove_deletion_protection  # on the database, its backups and the blob bucket
   destroy_setup
   print_what_is_left
 }
@@ -68,23 +68,26 @@ read_current_setup() {
 confirm() {
   [ "$ASSUME_YES" = true ] && return 0
   [ -t 0 ] || die "no terminal to confirm in; run with --yes to delete without asking"
-  echo "This deletes the '$PREFIX' setup in $PROJECT, including every repository stored in it."
+  echo "This deletes the '$PREFIX' setup in $PROJECT, including every repository stored in it"
+  echo "and the Spanner backups of its database."
   local answer
   read -r -p "Type the prefix ($PREFIX) to confirm: " answer
   [ "$answer" = "$PREFIX" ] || die "not confirmed; nothing was deleted"
 }
 
-# The database and the blob bucket refuse deletion while protect_data is true, so switch it off
-# on those two first: only on the ones that exist, since -target would create a missing one.
+# The database, the Spanner instance (which keeps the database's backups) and the blob bucket
+# refuse deletion while protect_data is true, so switch it off on those first: only on the ones
+# that exist, since -target would create a missing one.
 remove_deletion_protection() {
   local targets=() address
-  for address in google_spanner_database.cc google_storage_bucket.blobs; do
+  for address in google_spanner_database.cc google_spanner_instance.cc \
+    google_storage_bucket.blobs; do
     if in_state "$address"; then
       targets+=(-target="$address")
     fi
   done
   [ ${#targets[@]} -gt 0 ] || return 0
-  step "Removing deletion protection from the database and the blob bucket"
+  step "Removing deletion protection from the database, its backups and the blob bucket"
   tofu_run apply -input=false -auto-approve "${TOFU_VARS[@]}" "${targets[@]}"
 }
 

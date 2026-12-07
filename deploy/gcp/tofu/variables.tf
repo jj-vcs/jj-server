@@ -65,7 +65,7 @@ variable "server_running" {
 }
 
 variable "protect_data" {
-  description = "Protects the Spanner database and the blob bucket from deletion. down.sh sets false before it deletes."
+  description = "Protects the Spanner database, its backups and the blob bucket from deletion. down.sh sets false before it deletes."
   type        = bool
   default     = true
 }

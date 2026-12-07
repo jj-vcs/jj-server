@@ -22,6 +22,10 @@ resource "google_spanner_instance" "cc" {
   processing_units = 100
   labels           = local.labels
   depends_on       = [google_project_service.this]
+
+  # Spanner backs up new databases daily on its own, and refuses to delete an instance that has
+  # backups. They hold the same data as the database, so they go when protect_data is off.
+  force_destroy = !var.protect_data
 }
 
 # The tables come from server/sql/spanner_schema.sql, which up.sh applies after every apply
