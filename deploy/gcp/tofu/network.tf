@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The VM has no public IP. Clients reach it through an IAP TCP tunnel. The VM reaches Google
-# APIs (Spanner, Cloud Storage, Artifact Registry, Secret Manager, gcr.io) through Private
-# Google Access; it has no other internet access.
+# The VM or the GKE nodes have no public IP. They reach Google APIs (Spanner, Cloud Storage,
+# Artifact Registry, Secret Manager, gcr.io) through Private Google Access and have no other
+# internet access. Clients reach the VM through an IAP TCP tunnel, and the GKE service through
+# kubectl port-forward.
 
 resource "google_compute_network" "cc" {
   name                    = "${local.p}-vpc"
@@ -28,6 +29,18 @@ resource "google_compute_subnetwork" "cc" {
   region                   = var.region
   ip_cidr_range            = "10.20.0.0/24"
   private_ip_google_access = true
+
+  # GKE (VPC-native): addresses for pods (a /24 per node at most) and for services.
+  dynamic "secondary_ip_range" {
+    for_each = local.gke ? {
+      "${local.p}-pods"     = "10.24.0.0/16"
+      "${local.p}-services" = "10.25.0.0/20"
+    } : {}
+    content {
+      range_name    = secondary_ip_range.key
+      ip_cidr_range = secondary_ip_range.value
+    }
+  }
 }
 
 # Only Google's IAP range may connect, and only to the server VM: SSH and the gRPC port.

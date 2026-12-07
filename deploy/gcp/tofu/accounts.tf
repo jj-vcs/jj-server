@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Two service accounts, no keys (the VM and Cloud Build get tokens from Google). Every grant is
-# scoped to this setup's own resources, except writing logs.
+# Two service accounts, no keys (the VM, the GKE pods through Workload Identity, and Cloud Build
+# get tokens from Google). Every grant is scoped to this setup's own resources, except writing
+# logs. On GKE, gke.tf adds the nodes' account and the grants for the pods.
 #
 #   server: read and write its database and blob bucket, read its token, pull images
 #   build:  push images, read and write the build bucket
