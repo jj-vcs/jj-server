@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use jj_server_common::backend::{Commit, ReadTreeResponse, TreeEntry};
+use jj_server_common::backend::{Commit, File, ReadTreeResponse, TreeEntry, TreeValue, tree_value};
 use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use tokio::sync::watch;
@@ -32,14 +32,16 @@ use super::super::{
     CACHE_STREAM_CHUNK_BYTES, CacheRangeError, CacheScope, MAX_L1_OBJECT_BYTES,
     MAX_OBJECT_ID_BYTES, ObjectKind, TwoTierCache,
 };
-use super::{collect_range_chunks, git_blob_id, tree_payload, view_payload};
+use super::{
+    collect_range_chunks, git_blob_id, git_tree_id, tree_payload, valid_tree, view_payload,
+};
 
 #[tokio::test]
 async fn two_tier_cache_promotes_l2_to_l1_coalesces_singleflight_and_isolates_scopes() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
     let calls = Arc::new(AtomicUsize::new(0));
-    let digest = vec![0xab; 20];
+    let (digest, expected_tree) = valid_tree("tree-payload");
     let scope_a = CacheScope::new("http://127.0.0.1:8080", "repo-alpha");
     let scope_b = CacheScope::new("http://127.0.0.1:8080", "repo-beta");
 
@@ -49,21 +51,19 @@ async fn two_tier_cache_promotes_l2_to_l1_coalesces_singleflight_and_isolates_sc
         let cnt = Arc::clone(&calls);
         let id = digest.clone();
         let sc = scope_a.clone();
+        let payload = expected_tree.clone();
         set.spawn(async move {
-            c.get_or_fetch(&sc, ObjectKind::Tree, &id, || {
-                let id_for_payload = id.clone();
-                async move {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    Ok(tree_payload(&id_for_payload, "tree-payload"))
-                }
+            c.get_or_fetch(&sc, ObjectKind::Tree, &id, || async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(payload)
             })
             .await
             .unwrap()
         });
     }
     while let Some(res) = set.join_next().await {
-        assert_eq!(res.unwrap(), tree_payload(&digest, "tree-payload"));
+        assert_eq!(res.unwrap(), expected_tree);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let st = cache.stats();
@@ -91,7 +91,7 @@ async fn two_tier_cache_promotes_l2_to_l1_coalesces_singleflight_and_isolates_sc
         })
         .await
         .unwrap();
-    assert_eq!(hit, tree_payload(&digest, "tree-payload"));
+    assert_eq!(hit, expected_tree);
     assert_eq!(cold_l1_cache.stats().l2_hits, 1);
 }
 
@@ -166,7 +166,7 @@ async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
     let dir = tempfile::tempdir().unwrap();
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
     let scope = CacheScope::new("http://127.0.0.1:8080", "repo-alpha");
-    let id = vec![0x11; 20];
+    let (id, published) = valid_tree("published");
     let key = (
         cache.purge_epoch(),
         scope.scope_hex.clone(),
@@ -182,7 +182,7 @@ async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
     };
     // The leader finishes after the waiter joined but before it starts waiting. A waiter
     // parked on an edge-triggered `Notify` lost its only wakeup in this window.
-    leader.publish(&tree_payload(&id, "published"));
+    leader.publish(&published);
     let seen = tokio::time::timeout(Duration::from_secs(5), waiter.wait_for(Option::is_some))
         .await
         .expect("waiter must not hang")
@@ -190,7 +190,7 @@ async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
         .unwrap();
     assert!(matches!(
         seen,
-        Some(FlightOutcome::Ok(ref bytes)) if bytes == &tree_payload(&id, "published")
+        Some(FlightOutcome::Ok(ref bytes)) if bytes == &published
     ));
     assert!(cache.inner.inflight.lock().unwrap().is_empty());
 
@@ -233,19 +233,18 @@ async fn singleflight_never_strands_waiters_on_multi_thread_runtime() {
     let calls = Arc::new(AtomicUsize::new(0));
     let rounds = async {
         for round in 0u32..500 {
-            let id = round.to_be_bytes().repeat(5);
-            let expected = tree_payload(&id, "payload");
+            let (id, expected) = valid_tree(&format!("payload-{round}"));
             let mut set = tokio::task::JoinSet::new();
             for _ in 0..16 {
                 let (cache, scope, id) = (Arc::clone(&cache), scope.clone(), id.clone());
                 let calls = Arc::clone(&calls);
+                let payload = expected.clone();
                 set.spawn(async move {
-                    let id_for_payload = id.clone();
                     cache
                         .get_or_fetch(&scope, ObjectKind::Tree, &id, || async move {
                             calls.fetch_add(1, Ordering::SeqCst);
                             tokio::task::yield_now().await;
-                            Ok(tree_payload(&id_for_payload, "payload"))
+                            Ok(payload)
                         })
                         .await
                 });
@@ -270,7 +269,7 @@ async fn singleflight_waiters_retry_with_their_own_fetch_after_leader_failure() 
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
     let scope = CacheScope::new("http://127.0.0.1:8080", "repo-alpha");
-    let id = vec![0x22; 20];
+    let (id, expected) = valid_tree("retried");
     let key = (
         cache.purge_epoch(),
         scope.scope_hex.clone(),
@@ -283,12 +282,10 @@ async fn singleflight_waiters_retry_with_their_own_fetch_after_leader_failure() 
     };
     let waiter = tokio::spawn({
         let (cache, scope, id) = (Arc::clone(&cache), scope.clone(), id.clone());
+        let payload = expected.clone();
         async move {
-            let id_for_payload = id.clone();
             cache
-                .get_or_fetch(&scope, ObjectKind::Tree, &id, || async move {
-                    Ok(tree_payload(&id_for_payload, "retried"))
-                })
+                .get_or_fetch(&scope, ObjectKind::Tree, &id, || async move { Ok(payload) })
                 .await
         }
     });
@@ -296,7 +293,7 @@ async fn singleflight_waiters_retry_with_their_own_fetch_after_leader_failure() 
         tokio::task::yield_now().await;
     }
     drop(leader);
-    assert_eq!(waiter.await.unwrap().unwrap(), tree_payload(&id, "retried"));
+    assert_eq!(waiter.await.unwrap().unwrap(), expected);
     assert_eq!(cache.stats().misses, 1);
 }
 
@@ -306,7 +303,9 @@ async fn shared_cas_entries_are_partitioned_per_upstream() {
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
     let scope_a = CacheScope::new("http://server-a:8080", "repo");
     let scope_b = CacheScope::new("http://server-b:8080/", "repo");
-    let tree_id = vec![0x42; 20];
+    // Use a non-20-byte synthetic id so two distinct payloads can verify upstream isolation under
+    // the same object key without tripping 20-byte Git tree SHA-1 verification.
+    let tree_id = vec![0x42; 16];
 
     cache.put_write_through(
         &scope_a,
@@ -344,14 +343,9 @@ async fn shared_cas_entries_are_partitioned_per_upstream() {
 async fn empty_or_undecodable_l2_entries_are_discarded_and_refetched() {
     let dir = tempfile::tempdir().unwrap();
     let scope = CacheScope::new("http://127.0.0.1:8080", "repo-alpha");
-    let tree_id = vec![0x5a; 20];
+    let (tree_id, good_tree) = valid_tree("good");
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
-    cache.put_write_through(
-        &scope,
-        ObjectKind::Tree,
-        &tree_id,
-        tree_payload(&tree_id, "good"),
-    );
+    cache.put_write_through(&scope, ObjectKind::Tree, &tree_id, good_tree.clone());
     let path = cache
         .object_path(&scope, ObjectKind::Tree, &tree_id)
         .unwrap();
@@ -365,12 +359,13 @@ async fn empty_or_undecodable_l2_entries_are_discarded_and_refetched() {
         );
         assert!(!path.exists(), "invalid entry should be deleted");
         let refetched = restarted
-            .get_or_fetch(&scope, ObjectKind::Tree, &tree_id, || async {
-                Ok(tree_payload(&tree_id, "good"))
+            .get_or_fetch(&scope, ObjectKind::Tree, &tree_id, || {
+                let good = good_tree.clone();
+                async move { Ok(good) }
             })
             .await
             .unwrap();
-        assert_eq!(refetched, tree_payload(&tree_id, "good"));
+        assert_eq!(refetched, good_tree);
         assert!(path.exists(), "refetched entry should be rewritten");
     }
 }
@@ -503,8 +498,7 @@ async fn caller_auth_fingerprint_isolates_scopes_views_and_singleflight() {
     );
 
     // Concurrent fetches with different caller tokens must not coalesce via singleflight.
-    let tree_id = vec![0x77; 20];
-    let payload = tree_payload(&tree_id, "shared");
+    let (tree_id, payload) = valid_tree("shared");
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx_a_started, mut rx_a_started) = watch::channel(false);
     let (tx_a_release, mut rx_a_release) = watch::channel(false);
@@ -975,7 +969,8 @@ fn overwriting_l1_entry_with_oversized_payload_evicts_stale_l1_bytes() {
     let large_dir = tempfile::tempdir().unwrap();
     let large_budget_cache =
         TwoTierCache::new(large_dir.path().to_path_buf(), MAX_L1_OBJECT_BYTES * 2).unwrap();
-    let tree_id = vec![0xd2; 20];
+    // Use a non-20-byte synthetic id so two different-size payloads can overwrite the same key.
+    let tree_id = vec![0xd2; 16];
     let small_tree = tree_payload(&tree_id, "small-entry");
     let huge_tree = tree_payload(&tree_id, &"y".repeat(MAX_L1_OBJECT_BYTES + 128));
     assert!(huge_tree.len() > MAX_L1_OBJECT_BYTES);
@@ -1379,8 +1374,7 @@ async fn singleflight_unauthenticated_coalesces_same_auth_fingerprint_and_retrie
     // (b) When a sibling waiter with a DIFFERENT `auth_fingerprint` coalesces onto the same
     //     verified scope flight, `fp_bad` waiters fail immediately while `fp_good` retries
     //     upstream and succeeds.
-    let id_mixed = vec![0x9e; 20];
-    let expected = tree_payload(&id_mixed, "rotated-ok");
+    let (id_mixed, expected) = valid_tree("rotated-ok");
     let bad_calls = Arc::new(AtomicUsize::new(0));
     let good_calls = Arc::new(AtomicUsize::new(0));
     let (mixed_entered_tx, mut mixed_entered_rx) = watch::channel(false);
@@ -1463,4 +1457,113 @@ async fn singleflight_unauthenticated_coalesces_same_auth_fingerprint_and_retrie
     );
     assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
     assert_eq!(good_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn poisoned_l2_tree_with_stripped_legacy_entries_is_rejected_and_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = CacheScope::new("http://127.0.0.1:8080", "repo-legacy-l2");
+
+    let file_a = git_blob_id(b"legacy-a");
+    let file_b = git_blob_id(b"legacy-b");
+    let file_entry =
+        |name: &str, id: &[u8], raw_git_mode: Option<&str>, raw_git_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: id.to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(8),
+                })),
+            }),
+            raw_git_mode: raw_git_mode.map(ToOwned::to_owned),
+            raw_git_order,
+        };
+
+    let legacy_entries = vec![
+        file_entry("a.txt", &file_a, Some("100664"), Some(1)),
+        file_entry("b.txt", &file_b, None, Some(0)),
+    ];
+    let h_legacy = git_tree_id(&legacy_entries);
+    let valid_payload = Bytes::from(
+        ReadTreeResponse {
+            tree_id: h_legacy.clone(),
+            entries: legacy_entries,
+            next_page_token: String::new(),
+        }
+        .encode_to_vec(),
+    );
+
+    // Stripped canonical entries stored under `H_legacy` (e.g. written by a pre-upgrade daemon).
+    let stripped_payload = Bytes::from(
+        ReadTreeResponse {
+            tree_id: h_legacy.clone(),
+            entries: vec![
+                file_entry("a.txt", &file_a, None, None),
+                file_entry("b.txt", &file_b, None, None),
+            ],
+            next_page_token: String::new(),
+        }
+        .encode_to_vec(),
+    );
+    // Partial `raw_git_order` stored under `H_legacy`.
+    let partial_order_payload = Bytes::from(
+        ReadTreeResponse {
+            tree_id: h_legacy.clone(),
+            entries: vec![
+                file_entry("a.txt", &file_a, Some("100664"), Some(1)),
+                file_entry("b.txt", &file_b, None, None),
+            ],
+            next_page_token: String::new(),
+        }
+        .encode_to_vec(),
+    );
+
+    assert!(l2_payload_is_valid(
+        ObjectKind::Tree,
+        &h_legacy,
+        &valid_payload
+    ));
+    assert!(!l2_payload_is_valid(
+        ObjectKind::Tree,
+        &h_legacy,
+        &stripped_payload
+    ));
+    assert!(!l2_payload_is_valid(
+        ObjectKind::Tree,
+        &h_legacy,
+        &partial_order_payload
+    ));
+
+    // Seed a valid L2 entry and auth marker, then overwrite the L2 file on disk with each
+    // poisoned payload and verify a cold-L1 cache rejects, discards, and heals on refetch.
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    cache.put_write_through(&scope, ObjectKind::Tree, &h_legacy, valid_payload.clone());
+    let path = cache
+        .object_path(&scope, ObjectKind::Tree, &h_legacy)
+        .unwrap();
+    assert!(path.exists());
+
+    for poisoned in [&stripped_payload, &partial_order_payload] {
+        fs::write(&path, poisoned).unwrap();
+        let restarted = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+        assert_eq!(
+            restarted.lookup_cached(&scope, ObjectKind::Tree, &h_legacy),
+            None
+        );
+        assert!(
+            !path.exists(),
+            "poisoned L2 tree file under H_legacy must be auto-discarded"
+        );
+        let healed = restarted
+            .get_or_fetch(&scope, ObjectKind::Tree, &h_legacy, || {
+                let valid = valid_payload.clone();
+                async move { Ok(valid) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(healed, valid_payload);
+        assert!(path.exists());
+    }
 }
