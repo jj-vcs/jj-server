@@ -1154,6 +1154,7 @@ fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
                 size_bytes: Some(123),
             })),
         }),
+        ..Default::default()
     };
 
     // Exact 1,024-byte name is accepted; 1,025 bytes is rejected with InvalidArgument.
@@ -1288,6 +1289,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
                         size_bytes: Some(size),
                     })),
                 }),
+                ..Default::default()
             })
             .collect()
     };
@@ -1325,6 +1327,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
                 size_bytes: Some(1234),
             })),
         }),
+        ..Default::default()
     }];
     store
         .put_tree(project_id, &wide_tree_id, &alt_small)

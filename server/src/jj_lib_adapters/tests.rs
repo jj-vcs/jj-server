@@ -1088,6 +1088,7 @@ async fn test_server_backend_read_tree_rejects_duplicate_entry_names() {
                 },
             )),
         }),
+        ..Default::default()
     };
 
     let dup_tree_id = vec![0xab; jj_server_common::TREE_ID_LENGTH];

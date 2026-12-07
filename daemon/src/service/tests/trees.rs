@@ -73,18 +73,21 @@ async fn write_tree_sorts_utf8_and_enriches_cached_file_sizes() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "foo".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "bar".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::SymlinkId(vec![0xaa; 20])),
                         }),
+                        ..Default::default()
                     },
                 ],
             },
@@ -155,6 +158,7 @@ async fn write_tree_sorts_utf8_and_enriches_cached_file_sizes() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             },
             &url,
@@ -201,6 +205,7 @@ async fn read_tree_multipages_validates_entries_and_clamps_page_size() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
     let file_entry = |name: &str, id: &[u8]| TreeEntry {
         name: name.to_string(),
@@ -212,6 +217,7 @@ async fn read_tree_multipages_validates_entries_and_clamps_page_size() {
                 size_bytes: Some(1),
             })),
         }),
+        ..Default::default()
     };
 
     let multi_id = vec![0x31; 20];
@@ -431,6 +437,7 @@ async fn read_tree_accepts_non_lexicographic_cursors_and_rejects_duplicate_curso
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     // 3-page tree whose opaque/numeric cursors go `"9"` -> `"10"` -> `""` (where `"10" < "9"`
@@ -551,6 +558,7 @@ async fn read_tree_paginated_giant_tree_falls_back_to_direct_upstream_passthroug
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     let giant_entries_tree = vec![0x71; 20];
@@ -723,6 +731,7 @@ async fn read_tree_falls_back_to_unpaginated_when_upstream_rejects_page_size() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     let single_page_tree = vec![0x81; 20];
@@ -1097,6 +1106,7 @@ async fn read_tree_giant_tree_coalesced_waiters_fail_fast_without_redundant_full
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
             }),
+            ..Default::default()
         })
         .collect();
     let first_full_entered = Arc::new(Notify::new());
@@ -1236,6 +1246,7 @@ async fn write_tree_skips_write_through_when_exceeding_tree_cache_limits() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     // Tree exceeding `max_cached_tree_entries` succeeds on upstream without write-through.
@@ -1465,6 +1476,7 @@ async fn read_tree_unpaginated_waiter_coalesced_on_paginated_leader_retries_afte
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
                     }),
+                    ..Default::default()
                 }],
                 first_paginated_entered: Arc::clone(&first_paginated_entered),
                 release_first_paginated: Arc::clone(&release_first_paginated),
@@ -1561,6 +1573,7 @@ async fn write_tree_skips_write_through_for_invalid_or_duplicate_entry_names() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     for bad_entries in [

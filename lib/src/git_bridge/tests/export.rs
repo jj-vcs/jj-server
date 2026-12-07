@@ -77,6 +77,7 @@ async fn export_tree_recursive_rejects_cyclic_trees_and_allows_diamonds() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(id.to_vec())),
         }),
+        ..Default::default()
     };
 
     let mut trees = HashMap::new();
@@ -98,6 +99,7 @@ async fn export_tree_recursive_rejects_cyclic_trees_and_allows_diamonds() {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         }],
     );
     trees.insert(
@@ -198,6 +200,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
 
     let tid_mismatch = vec![0x01; TREE_ID_LENGTH];
@@ -244,6 +247,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 TreeEntry {
                     name: "no_val.txt".to_string(),
                     value: None,
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -258,6 +262,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 TreeEntry {
                     name: "empty_val.txt".to_string(),
                     value: Some(TreeValue { value: None }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -302,6 +307,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -323,6 +329,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -357,6 +364,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::TreeId(child_subtree_id.clone())),
                         }),
+                        ..Default::default()
                     },
                     file_entry(bad_name),
                 ],
@@ -386,6 +394,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                         nul_symlink_oid.as_bytes().to_vec(),
                     )),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1121,6 +1130,7 @@ async fn export_tree_recursive_rejects_oversized_read_file_stream() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         };
@@ -1745,12 +1755,14 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             },
             TreeEntry {
                 name: "b_link".to_string(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(oid.as_bytes().to_vec())),
                 }),
+                ..Default::default()
             },
         ]
     };
@@ -1787,12 +1799,14 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "b_link".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::SymlinkId(shared_oid.as_bytes().to_vec())),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -1948,6 +1962,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1963,6 +1978,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                         expected_sym_oid.as_bytes().to_vec(),
                     )),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1976,6 +1992,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -2393,6 +2410,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
 
     // Valid opaque / non-monotonic tokens: `"" -> "zzz" -> "aaa" -> ""`.
@@ -2623,6 +2641,7 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
             entries: vec![TreeEntry {
                 name: name.to_string(),
                 value: Some(TreeValue { value: Some(val) }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         };
@@ -3997,6 +4016,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         };
         (blob_oid, content.to_vec(), tree_oid, tree_buf, vec![entry])
     };
@@ -4712,6 +4732,7 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         )]),
         files: HashMap::from([(b2_oid.as_bytes().to_vec(), b2)]),
@@ -4816,6 +4837,7 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
             .map(|(name, _, _, val)| TreeEntry {
                 name: name.to_string(),
                 value: Some(TreeValue { value: Some(val) }),
+                ..Default::default()
             })
             .collect();
         let behavior = MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
@@ -5279,6 +5301,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
 
     let b1 = b"child blob\n".to_vec();
@@ -5305,6 +5328,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
 
     let mut c0 = Commit {
@@ -5753,6 +5777,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -5771,6 +5796,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -6006,6 +6032,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -6024,6 +6051,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),

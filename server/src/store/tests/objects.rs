@@ -58,6 +58,7 @@ async fn test_composite_store_enforces_dependency_validation_size_enrichment_and
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
     let err = store
         .put_tree("repo-a", &[0x22; 20], &tree_entries)
@@ -85,12 +86,14 @@ async fn test_composite_store_enforces_dependency_validation_size_enrichment_and
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "foo".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
             }),
+            ..Default::default()
         },
     ];
     store
@@ -190,6 +193,7 @@ async fn test_put_tree_is_insert_only_per_project() {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
     store
         .put_tree("repo-p1", &tree_id, std::slice::from_ref(&original_entry))
@@ -203,6 +207,7 @@ async fn test_put_tree_is_insert_only_per_project() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::GitSubmoduleId(vec![0x99; 20])),
         }),
+        ..Default::default()
     };
     store
         .put_tree(
@@ -422,6 +427,7 @@ async fn test_get_tree_page_enforces_ceiling_when_page_size_is_zero() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             })
             .collect();
         let tree_id = vec![0x55; 20];
@@ -995,6 +1001,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
                     size_bytes: Some(10),
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "beta".to_string(),
@@ -1006,6 +1013,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
                     size_bytes: Some(20),
                 })),
             }),
+            ..Default::default()
         },
     ];
     meta.put_tree(&proj_a, &tree_id, &entries).await.unwrap();
@@ -1039,6 +1047,54 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
         .await
         .unwrap();
     assert_eq!(existing_trees, HashSet::from([tree_id]));
+
+    // Legacy tree fields (`raw_git_mode` and `raw_git_order`) must round-trip intact through
+    // both `get_tree` and paginated `get_tree_page` across every `MetadataStore` backend.
+    let legacy_tree_id = vec![0x43; jj_server_common::TREE_ID_LENGTH];
+    let legacy_entries = vec![
+        TreeEntry {
+            name: "alpha".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: vec![0x53; jj_server_common::FILE_ID_LENGTH],
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(12),
+                })),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+        TreeEntry {
+            name: "beta".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+    ];
+    meta.put_tree(&proj_a, &legacy_tree_id, &legacy_entries)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_tree(&proj_a, &legacy_tree_id).await.unwrap(),
+        Some(legacy_entries.clone())
+    );
+    let legacy_page1 = meta
+        .get_tree_page(&proj_a, &legacy_tree_id, None, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_page1, vec![legacy_entries[0].clone()]);
+    let legacy_page2 = meta
+        .get_tree_page(&proj_a, &legacy_tree_id, Some("alpha"), 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_page2, vec![legacy_entries[1].clone()]);
 
     // 3. Symlinks: put/get/find_existing_symlinks + project isolation.
     let sym_id = vec![0x61; jj_server_common::SYMLINK_ID_LENGTH];
@@ -1171,6 +1227,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
                 size_bytes: Some(size),
             })),
         }),
+        ..Default::default()
     };
     let first_tree = vec![
         make_file_entry("a.txt", 0xa1, 10),

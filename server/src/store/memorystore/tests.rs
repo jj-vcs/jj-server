@@ -74,6 +74,7 @@ fn test_memory_store_concurrent_blob_writes_and_tree_reads_do_not_deadlock() {
                                             size_bytes: None,
                                         })),
                                     }),
+                                    ..Default::default()
                                 };
                                 store
                                     .put_tree("repo-stress", &tree_id, &[entry])
