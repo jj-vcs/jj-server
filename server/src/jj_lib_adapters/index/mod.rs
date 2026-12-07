@@ -1,0 +1,1811 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Server-side `jj_lib::index::{Index, ReadonlyIndex, MutableIndex}` and `IndexStore`
+//! adapters backed by [`CompositeStore`].
+//!
+//! # Concurrency and Merge Invariants
+//! Prunes ancestry and head walks using commit generation numbers, falling back to unpruned
+//! traversal whenever any walked node has unknown generation (`0` / `u64::MAX`) or an
+//! observed parent edge violates monotonicity (`p_gen >= curr_gen`) (assuming arbitrary
+//! corrupt inversions are not hidden at or below `target_gen` / `min_gen`). Enforces
+//! per-walk and aggregate visit budgets via [`with_index_walk_budget`] or embedded
+//! [`IndexWalkBudget`] failing closed with [`IndexWalkBudgetExceeded`], keeps repo-scoped
+//! change-ID indexes bounded to [`MAX_CHANGE_ID_INDEX_COMMITS`], promotes persisted commits
+//! into the bounded commit-graph cache while isolating unpersisted mutations in bounded
+//! [`ServerMutableIndex`] `BTreeMap` overlays until [`ServerIndexStore::write_index`], and
+//! surfaces missing or malformed rows as [`StoreError::Corruption`].
+
+mod change_id;
+#[cfg(test)]
+mod tests;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::fmt::{self, Debug};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use async_trait::async_trait;
+use futures::stream::LocalBoxStream;
+use jj_lib::backend::{ChangeId, CommitId};
+use jj_lib::commit::Commit as JjCommit;
+use jj_lib::graph::GraphNode;
+use jj_lib::index::{ChangeIdIndex, Index, IndexError, IndexResult, MutableIndex, ReadonlyIndex};
+use jj_lib::index_store::{IndexStore, IndexStoreError, IndexStoreResult};
+use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
+use jj_lib::operation::Operation as JjOperation;
+use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::revset::{ResolvedExpression, Revset, RevsetContainingFn, RevsetEvaluationError};
+use jj_lib::store::Store as JjStore;
+
+use super::BoundedCache;
+use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
+use change_id::{ChangeIdIndexCache, new_change_id_index_cache};
+
+pub use change_id::{MAX_CHANGE_ID_INDEX_COMMITS, ServerChangeIdIndex};
+
+const COMMIT_GRAPH_CACHE_CAPACITY: usize = 65_536;
+const GRAPH_FETCH_BATCH_SIZE: usize = 64;
+
+/// Hard upper bound on unpersisted in-memory overlay entries held by [`ServerMutableIndex`]
+/// or promoted through [`ServerIndexStore::write_index`].
+const MAX_PROMOTED_OVERLAY_COMMITS: usize = 65_536;
+
+/// Maximum number of commits visited during a single server-side commit-graph traversal
+/// before failing closed.
+pub const MAX_ANCESTRY_WALK_COMMITS: usize = 4_096;
+
+/// Aggregate upper bound on commit visits across all traversals within a single
+/// reconciliation attempt or RPC (prevents quadratic CPU blowup over already-cached commits).
+pub const MAX_RECONCILE_TOTAL_COMMIT_VISITS: usize = 65_536;
+
+tokio::task_local! {
+    static ACTIVE_INDEX_WALK_BUDGET: IndexWalkBudget;
+}
+
+/// Runs `fut` with `budget` overriding [`ServerIndex`]'s embedded [`IndexWalkBudget`] for
+/// the current Tokio task, so a `ServerIndex` cached across requests enforces a fresh
+/// per-request traversal cap without accumulating visits across requests.
+///
+/// # Task-Local Propagation
+/// Backed by [`tokio::task_local!`], which does **not** propagate across [`tokio::spawn`]
+/// or [`tokio::task::spawn_local`] boundaries. Any spawned subtask that queries a shared
+/// [`ServerIndex`] must explicitly re-enter `with_index_walk_budget` with a clone of the
+/// request's [`IndexWalkBudget`], otherwise it will fall back to (and potentially exhaust)
+/// the index's embedded budget.
+pub async fn with_index_walk_budget<Fut: std::future::Future>(
+    budget: IndexWalkBudget,
+    fut: Fut,
+) -> Fut::Output {
+    ACTIVE_INDEX_WALK_BUDGET.scope(budget, fut).await
+}
+
+/// Typed error returned inside `IndexError::Other` or `RevsetEvaluationError::Other` when a
+/// `ServerIndex` commit-graph walk exceeds its per-walk or aggregate visit budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexWalkBudgetExceeded {
+    pub limit: usize,
+}
+
+impl fmt::Display for IndexWalkBudgetExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "commit ancestry walk exceeded budget of {} commits",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for IndexWalkBudgetExceeded {}
+
+/// Per-walk and aggregate commit-graph visit limits enforced by [`ServerIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexWalkLimits {
+    pub max_walk_commits: usize,
+    pub max_total_walk_visits: usize,
+}
+
+impl Default for IndexWalkLimits {
+    fn default() -> Self {
+        Self {
+            max_walk_commits: MAX_ANCESTRY_WALK_COMMITS,
+            max_total_walk_visits: MAX_RECONCILE_TOTAL_COMMIT_VISITS,
+        }
+    }
+}
+
+/// Shared per-reconciliation or per-RPC visit budget tracking aggregate commit-graph visits
+/// across precheck walks, change-ID lookups, and `RepoLoader::load_at_head`.
+#[derive(Debug, Clone)]
+pub struct IndexWalkBudget {
+    limits: IndexWalkLimits,
+    total_visits: Arc<AtomicUsize>,
+}
+
+impl Default for IndexWalkBudget {
+    fn default() -> Self {
+        Self::new(IndexWalkLimits::default())
+    }
+}
+
+impl IndexWalkBudget {
+    pub fn new(limits: IndexWalkLimits) -> Self {
+        Self {
+            limits,
+            total_visits: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn limits(&self) -> IndexWalkLimits {
+        self.limits
+    }
+
+    pub fn max_walk_commits(&self) -> usize {
+        self.limits.max_walk_commits
+    }
+
+    pub fn total_visits(&self) -> usize {
+        self.total_visits.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn check_walk_count(&self, walk_visits: usize) -> Result<(), IndexWalkBudgetExceeded> {
+        if walk_visits > self.limits.max_walk_commits {
+            return Err(IndexWalkBudgetExceeded {
+                limit: self.limits.max_walk_commits,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn record_aggregate_visit(&self) -> Result<(), IndexWalkBudgetExceeded> {
+        let prev = self.total_visits.fetch_add(1, AtomicOrdering::Relaxed);
+        if prev >= self.limits.max_total_walk_visits {
+            return Err(IndexWalkBudgetExceeded {
+                limit: self.limits.max_total_walk_visits,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn record_walk_visit(
+        &self,
+        walk_visits: &mut usize,
+    ) -> Result<(), IndexWalkBudgetExceeded> {
+        *walk_visits = walk_visits.saturating_add(1);
+        self.check_walk_count(*walk_visits)?;
+        self.record_aggregate_visit()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CommitGraphNode {
+    pub(super) generation: u64,
+    pub(super) change_id: ChangeId,
+    pub(super) parents: Vec<CommitId>,
+}
+
+type CommitGraphCache = Arc<Mutex<BoundedCache<CommitId, CommitGraphNode>>>;
+
+/// Immutable, size-tiered `BTreeMap` overlay for unpersisted commits.
+///
+/// Layers are strictly disjoint by `CommitId` and compacted geometrically on promotion
+/// (`layers[i].len() >= 2 * layers[i + 1].len()`), keeping layer depth at most
+/// `floor(log2(max_overlay_commits + 1))` (<= 16) and prefix scans `O(log N)` per layer while
+/// avoiding O(N^2) copying across chained overlays.
+#[derive(Clone, Default)]
+struct CommitOverlay {
+    layers: Vec<Arc<BTreeMap<CommitId, CommitGraphNode>>>,
+}
+
+impl CommitOverlay {
+    fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.layers.iter().map(|layer| layer.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn contains_key(&self, id: &CommitId) -> bool {
+        self.layers.iter().any(|layer| layer.contains_key(id))
+    }
+
+    fn get(&self, id: &CommitId) -> Option<&CommitGraphNode> {
+        self.layers.iter().find_map(|layer| layer.get(id))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&CommitId, &CommitGraphNode)> {
+        self.layers.iter().flat_map(|layer| layer.iter())
+    }
+
+    fn resolve_prefix(&self, prefix: &HexPrefix) -> PrefixResolution<CommitId> {
+        if self.layers.is_empty() {
+            return PrefixResolution::NoMatch;
+        }
+        let min_bytes = CommitId::from_bytes(prefix.min_prefix_bytes());
+        let mut res = PrefixResolution::NoMatch;
+        for layer in &self.layers {
+            for (cid, _) in layer
+                .range((Bound::Included(&min_bytes), Bound::Unbounded))
+                .take_while(|(cid, _)| prefix.matches(*cid))
+            {
+                res = merge_commit_prefix_resolutions(
+                    res,
+                    PrefixResolution::SingleMatch(cid.clone()),
+                );
+                if res == PrefixResolution::AmbiguousMatch {
+                    return PrefixResolution::AmbiguousMatch;
+                }
+            }
+        }
+        res
+    }
+
+    /// Appends a live transaction delta in O(1) for transient `ServerMutableIndex::snapshot`
+    /// views without compacting.
+    fn push_snapshot_layer(&mut self, delta: Arc<BTreeMap<CommitId, CommitGraphNode>>) {
+        if !delta.is_empty() {
+            self.layers.push(delta);
+        }
+    }
+
+    /// Pushes a promoted layer and compacts adjacent layers while `top.len() < 2 * pending.len()`
+    /// so `layers[i].len() >= 2 * layers[i + 1].len()`, keeping chained promotions O(N log N)
+    /// amortized with strictly logarithmic layer depth (`<= floor(log2(N + 1))`).
+    fn push_compacted_layer(&mut self, delta: Arc<BTreeMap<CommitId, CommitGraphNode>>) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut pending = delta;
+        while self
+            .layers
+            .last()
+            .is_some_and(|top| top.len() < pending.len().saturating_mul(2))
+        {
+            let Some(top) = self.layers.pop() else {
+                break;
+            };
+            let merged = if top.len() > pending.len() {
+                let mut merged = Arc::unwrap_or_clone(top);
+                match Arc::try_unwrap(pending) {
+                    Ok(pending_map) => merged.extend(pending_map),
+                    Err(pending_arc) => {
+                        for (k, v) in pending_arc.iter() {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                merged
+            } else {
+                let mut merged = Arc::unwrap_or_clone(pending);
+                match Arc::try_unwrap(top) {
+                    Ok(top_map) => {
+                        for (k, v) in top_map {
+                            merged.entry(k).or_insert(v);
+                        }
+                    }
+                    Err(top_arc) => {
+                        for (k, v) in top_arc.iter() {
+                            merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                merged
+            };
+            pending = Arc::new(merged);
+        }
+        self.layers.push(pending);
+    }
+}
+
+pub(super) fn root_commit_id() -> CommitId {
+    CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES)
+}
+
+pub(super) fn root_commit_node() -> CommitGraphNode {
+    CommitGraphNode {
+        generation: 0,
+        change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
+        parents: Vec::new(),
+    }
+}
+
+pub(super) fn is_root_commit_id(commit_id: &CommitId) -> bool {
+    commit_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES
+}
+
+/// Effective generation for ancestry pruning: non-root legacy `generation == 0` rows are
+/// treated as unknown (`u64::MAX`) so pruning never skips valid ancestors.
+pub(super) fn effective_generation(commit_id: &CommitId, generation: u64) -> u64 {
+    if is_root_commit_id(commit_id) {
+        0
+    } else if generation == 0 {
+        u64::MAX
+    } else {
+        generation
+    }
+}
+
+fn validate_stored_parent_ids(
+    commit_id: &CommitId,
+    parents: &[Vec<u8>],
+) -> Result<Vec<CommitId>, StoreError> {
+    let mut out = Vec::with_capacity(parents.len());
+    for p in parents {
+        if p.len() != jj_server_common::COMMIT_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "corrupt commit graph: stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
+                commit_id.hex(),
+                jj_server_common::COMMIT_ID_LENGTH,
+                p.len()
+            )));
+        }
+        out.push(CommitId::from_bytes(p));
+    }
+    Ok(out)
+}
+
+fn validate_stored_commit_node(
+    commit_id: &CommitId,
+    proto_commit: &jj_server_common::backend::Commit,
+    generation: u64,
+) -> Result<CommitGraphNode, StoreError> {
+    if proto_commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
+        return Err(StoreError::Corruption(format!(
+            "corrupt commit graph: stored commit {} change_id must be {} bytes (got {} bytes)",
+            commit_id.hex(),
+            jj_server_common::CHANGE_ID_LENGTH,
+            proto_commit.change_id.len()
+        )));
+    }
+    let parents = validate_stored_parent_ids(commit_id, &proto_commit.parent_commit_ids)?;
+    Ok(CommitGraphNode {
+        generation,
+        change_id: ChangeId::from_bytes(&proto_commit.change_id),
+        parents,
+    })
+}
+
+fn merge_commit_prefix_resolutions(
+    a: PrefixResolution<CommitId>,
+    b: PrefixResolution<CommitId>,
+) -> PrefixResolution<CommitId> {
+    match (a, b) {
+        (PrefixResolution::NoMatch, other) | (other, PrefixResolution::NoMatch) => other,
+        (PrefixResolution::AmbiguousMatch, _) | (_, PrefixResolution::AmbiguousMatch) => {
+            PrefixResolution::AmbiguousMatch
+        }
+        (PrefixResolution::SingleMatch(id1), PrefixResolution::SingleMatch(id2)) => {
+            if id1 == id2 {
+                PrefixResolution::SingleMatch(id1)
+            } else {
+                PrefixResolution::AmbiguousMatch
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct EmptyRevset;
+
+#[async_trait(?Send)]
+impl Revset for EmptyRevset {
+    fn stream<'a>(&self) -> LocalBoxStream<'a, Result<CommitId, RevsetEvaluationError>>
+    where
+        Self: 'a,
+    {
+        Box::pin(futures::stream::empty())
+    }
+
+    fn commit_change_ids<'a>(
+        &self,
+    ) -> LocalBoxStream<'a, Result<(CommitId, ChangeId), RevsetEvaluationError>>
+    where
+        Self: 'a,
+    {
+        Box::pin(futures::stream::empty())
+    }
+
+    fn stream_graph<'a>(
+        &self,
+    ) -> LocalBoxStream<'a, Result<GraphNode<CommitId>, RevsetEvaluationError>>
+    where
+        Self: 'a,
+    {
+        Box::pin(futures::stream::empty())
+    }
+
+    async fn is_empty(&self) -> Result<bool, RevsetEvaluationError> {
+        Ok(true)
+    }
+
+    async fn count_estimate(&self) -> Result<(usize, Option<usize>), RevsetEvaluationError> {
+        Ok((0, Some(0)))
+    }
+
+    fn containing_fn<'a>(&self) -> Box<RevsetContainingFn<'a>>
+    where
+        Self: 'a,
+    {
+        Box::new(|_id| Box::pin(async { Ok(false) }))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct GenCommitNode(pub(super) u64, pub(super) CommitId);
+
+impl Ord for GenCommitNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .cmp(&other.0)
+            .then_with(|| self.1.as_bytes().cmp(other.1.as_bytes()))
+    }
+}
+
+impl PartialOrd for GenCommitNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Graph-aware [`Index`] backed by [`CompositeStore`] commit headers and generation
+/// numbers, supporting commit/change prefix resolution, batched frontier prefetching,
+/// mutable transaction overlays, and task-local per-RPC visit budgets.
+#[derive(Clone)]
+pub struct ServerIndex {
+    store: Arc<CompositeStore>,
+    repo_id: Arc<String>,
+    project_id: Arc<OnceLock<String>>,
+    budget: IndexWalkBudget,
+    commit_graph_cache: CommitGraphCache,
+    change_id_cache: ChangeIdIndexCache,
+    overlay: CommitOverlay,
+    overlay_version: u64,
+    max_overlay_commits: usize,
+}
+
+impl Debug for ServerIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerIndex")
+            .field("repo_id", &self.repo_id)
+            .field("limits", &self.budget.limits())
+            .field("overlay_len", &self.overlay.len())
+            .finish()
+    }
+}
+
+impl ServerIndex {
+    pub fn new(store: Arc<CompositeStore>, repo_id: String) -> Self {
+        Self::with_budget(store, repo_id, IndexWalkBudget::default())
+    }
+
+    pub fn with_walk_limits(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        limits: IndexWalkLimits,
+    ) -> Self {
+        Self::with_budget(store, repo_id, IndexWalkBudget::new(limits))
+    }
+
+    pub fn with_budget(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self {
+            store,
+            repo_id: Arc::new(repo_id),
+            project_id: Arc::new(OnceLock::new()),
+            budget,
+            commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
+                COMMIT_GRAPH_CACHE_CAPACITY,
+            ))),
+            change_id_cache: new_change_id_index_cache(),
+            overlay: CommitOverlay::default(),
+            overlay_version: 0,
+            max_overlay_commits: MAX_PROMOTED_OVERLAY_COMMITS,
+        }
+    }
+
+    pub fn with_budget_and_project(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self::with_project_id_budget_and_cache_capacity(
+            store,
+            repo_id,
+            project_id,
+            budget,
+            COMMIT_GRAPH_CACHE_CAPACITY,
+        )
+    }
+
+    pub fn with_project_id(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+    ) -> Self {
+        Self::with_budget_and_project(store, repo_id, project_id, IndexWalkBudget::default())
+    }
+
+    pub fn with_project_id_and_cache_capacity(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        commit_graph_cache_capacity: usize,
+    ) -> Self {
+        Self::with_project_id_budget_and_cache_capacity(
+            store,
+            repo_id,
+            project_id,
+            IndexWalkBudget::default(),
+            commit_graph_cache_capacity,
+        )
+    }
+
+    pub fn with_project_id_budget_and_cache_capacity(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: IndexWalkBudget,
+        commit_graph_cache_capacity: usize,
+    ) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(project_id);
+        Self {
+            store,
+            repo_id: Arc::new(repo_id),
+            project_id: Arc::new(cell),
+            budget,
+            commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
+                commit_graph_cache_capacity,
+            ))),
+            change_id_cache: new_change_id_index_cache(),
+            overlay: CommitOverlay::default(),
+            overlay_version: 0,
+            max_overlay_commits: MAX_PROMOTED_OVERLAY_COMMITS,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_graph_cache_capacity(&self) -> usize {
+        self.commit_graph_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_max_overlay_commits(mut self, max_overlay_commits: usize) -> Self {
+        self.max_overlay_commits = max_overlay_commits;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn overlay_len(&self) -> usize {
+        self.overlay.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn overlay_layer_count(&self) -> usize {
+        self.overlay.layer_count()
+    }
+
+    pub fn walk_budget(&self) -> &IndexWalkBudget {
+        &self.budget
+    }
+
+    fn change_id_cache(&self) -> &ChangeIdIndexCache {
+        &self.change_id_cache
+    }
+
+    pub(super) fn overlay_version(&self) -> u64 {
+        self.overlay_version
+    }
+
+    pub(super) fn check_rpc_deadline() -> IndexResult<()> {
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+            return Err(IndexError::Other(
+                StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during server index traversal".to_string(),
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_active_budget<R>(&self, mut f: impl FnMut(&IndexWalkBudget) -> R) -> R {
+        ACTIVE_INDEX_WALK_BUDGET
+            .try_with(|b| f(b))
+            .unwrap_or_else(|_| f(&self.budget))
+    }
+
+    pub(super) fn record_walk_visit(&self, walk_visits: &mut usize) -> IndexResult<()> {
+        Self::check_rpc_deadline()?;
+        self.with_active_budget(|b| b.record_walk_visit(walk_visits))
+            .map_err(|e| IndexError::Other(Box::new(e)))
+    }
+
+    pub(super) fn record_aggregate_visit(&self) -> IndexResult<()> {
+        Self::check_rpc_deadline()?;
+        self.with_active_budget(IndexWalkBudget::record_aggregate_visit)
+            .map_err(|e| IndexError::Other(Box::new(e)))
+    }
+
+    pub(super) fn check_walk_count(&self, walk_visits: usize) -> IndexResult<()> {
+        Self::check_rpc_deadline()?;
+        self.with_active_budget(|b| b.check_walk_count(walk_visits))
+            .map_err(|e| IndexError::Other(Box::new(e)))
+    }
+
+    async fn resolve_project_id(&self) -> IndexResult<&str> {
+        if let Some(pid) = self.project_id.get() {
+            return Ok(pid.as_str());
+        }
+        let resolved = self
+            .store
+            .resolve_repo_project(&self.repo_id, "indexing server commits")
+            .await
+            .map_err(|e| IndexError::Other(e.into()))?;
+        Ok(self.project_id.get_or_init(|| resolved).as_str())
+    }
+
+    pub(super) async fn commit_node(&self, commit_id: &CommitId) -> IndexResult<CommitGraphNode> {
+        Self::check_rpc_deadline()?;
+        if is_root_commit_id(commit_id) {
+            return Ok(root_commit_node());
+        }
+        if let Some(node) = self.overlay.get(commit_id) {
+            return Ok(node.clone());
+        }
+        if let Some(entry) = self
+            .commit_graph_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(commit_id)
+            .cloned()
+        {
+            return Ok(entry);
+        }
+
+        let project_id = self.resolve_project_id().await?;
+        let (proto_commit, generation) = self
+            .store
+            .get_commit_with_generation_in_project(project_id, commit_id.as_bytes())
+            .await
+            .map_err(|e| IndexError::Other(e.into()))?
+            .ok_or_else(|| {
+                IndexError::Other(
+                    StoreError::Corruption(format!(
+                        "corrupt commit graph: missing commit {} in project {project_id}",
+                        commit_id.hex()
+                    ))
+                    .into(),
+                )
+            })?;
+        let node = validate_stored_commit_node(commit_id, &proto_commit, generation)
+            .map_err(|e| IndexError::Other(e.into()))?;
+
+        self.commit_graph_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(commit_id.clone(), node.clone());
+        Ok(node)
+    }
+
+    /// Resolves commit graph nodes for `ids`, deduplicating and serving hits from the virtual
+    /// root, in-memory overlay, and commit-graph cache before fetching only true cache misses in
+    /// bounded chunks of `GRAPH_FETCH_BATCH_SIZE` (checking the RPC deadline before each chunk).
+    async fn commit_nodes_batch_chunked(
+        &self,
+        ids: &[CommitId],
+    ) -> IndexResult<HashMap<CommitId, CommitGraphNode>> {
+        Self::check_rpc_deadline()?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut out = HashMap::with_capacity(ids.len());
+        let mut cache_check: Vec<CommitId> = Vec::new();
+        let mut seen_check: HashSet<&[u8]> = HashSet::new();
+
+        for cid in ids {
+            if out.contains_key(cid) {
+                continue;
+            }
+            if is_root_commit_id(cid) {
+                out.insert(cid.clone(), root_commit_node());
+                continue;
+            }
+            if let Some(node) = self.overlay.get(cid) {
+                out.insert(cid.clone(), node.clone());
+                continue;
+            }
+            if seen_check.insert(cid.as_bytes()) {
+                cache_check.push(cid.clone());
+            }
+        }
+
+        if cache_check.is_empty() {
+            return Ok(out);
+        }
+
+        let mut misses: Vec<CommitId> = Vec::new();
+        {
+            let cache = self
+                .commit_graph_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for cid in cache_check {
+                if let Some(node) = cache.get(&cid) {
+                    out.insert(cid, node.clone());
+                } else {
+                    misses.push(cid);
+                }
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok(out);
+        }
+
+        let project_id = self.resolve_project_id().await?;
+        for chunk in misses.chunks(GRAPH_FETCH_BATCH_SIZE) {
+            Self::check_rpc_deadline()?;
+            let miss_bytes: Vec<Vec<u8>> = chunk.iter().map(|c| c.as_bytes().to_vec()).collect();
+            let fetched = self
+                .store
+                .get_commits_with_generations_batch_in_project(project_id, &miss_bytes)
+                .await
+                .map_err(|e| IndexError::Other(e.into()))?;
+
+            let mut validated = Vec::with_capacity(chunk.len());
+            for cid in chunk {
+                let Some((proto_commit, generation)) = fetched.get(cid.as_bytes()) else {
+                    return Err(IndexError::Other(
+                        StoreError::Corruption(format!(
+                            "corrupt commit graph: missing commit {} in project {project_id}",
+                            cid.hex()
+                        ))
+                        .into(),
+                    ));
+                };
+                let node = validate_stored_commit_node(cid, proto_commit, *generation)
+                    .map_err(|e| IndexError::Other(e.into()))?;
+                validated.push((cid.clone(), node));
+            }
+
+            {
+                let mut cache = self
+                    .commit_graph_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (cid, node) in &validated {
+                    cache.insert(cid.clone(), node.clone());
+                }
+            }
+            for (cid, node) in validated {
+                out.insert(cid, node);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Enforces per-walk and aggregate visit budgets for `ids` BEFORE issuing any metadata
+    /// store queries, then fetches all nodes in bounded chunks of `GRAPH_FETCH_BATCH_SIZE`.
+    pub(super) async fn fetch_commit_nodes_budgeted(
+        &self,
+        ids: &[CommitId],
+        walk_visits: &mut usize,
+    ) -> IndexResult<HashMap<CommitId, CommitGraphNode>> {
+        Self::check_rpc_deadline()?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.check_walk_count(walk_visits.saturating_add(ids.len()))?;
+        for _ in ids {
+            self.record_walk_visit(walk_visits)?;
+        }
+        self.commit_nodes_batch_chunked(ids).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_parents(
+        &self,
+        commit_id: &CommitId,
+        curr_gen: u64,
+        min_gen: u64,
+        known_nodes: &mut HashMap<CommitId, CommitGraphNode>,
+        proper_ancestors: &mut HashMap<CommitId, u64>,
+        frontier: &mut BinaryHeap<GenCommitNode>,
+        walk_visits: &mut usize,
+    ) -> IndexResult<bool> {
+        let parents = if let Some(node) = known_nodes.get(commit_id) {
+            node.parents.clone()
+        } else {
+            let node = self.commit_node(commit_id).await?;
+            let parents = node.parents.clone();
+            known_nodes.insert(commit_id.clone(), node);
+            parents
+        };
+        let mut to_fetch = Vec::new();
+        let mut seen_fetch = HashSet::new();
+        for p in parents {
+            if is_root_commit_id(&p) {
+                proper_ancestors.entry(p).or_insert(0);
+                continue;
+            }
+            if let Some(&p_gen) = proper_ancestors.get(&p) {
+                if p_gen == u64::MAX || p_gen >= curr_gen {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if let Some(p_node) = known_nodes.get(&p) {
+                let p_gen = effective_generation(&p, p_node.generation);
+                proper_ancestors.insert(p.clone(), p_gen);
+                if p_gen == u64::MAX || p_gen >= curr_gen {
+                    return Ok(true);
+                }
+                if p_gen > min_gen {
+                    frontier.push(GenCommitNode(p_gen, p));
+                }
+                continue;
+            }
+            if seen_fetch.insert(p.clone()) {
+                to_fetch.push(p);
+            }
+        }
+        if to_fetch.is_empty() {
+            return Ok(false);
+        }
+        let fetched = self
+            .fetch_commit_nodes_budgeted(&to_fetch, walk_visits)
+            .await?;
+        let mut anomaly = false;
+        for p in to_fetch {
+            let p_gen = effective_generation(&p, fetched[&p].generation);
+            proper_ancestors.insert(p.clone(), p_gen);
+            if p_gen == u64::MAX || p_gen >= curr_gen {
+                anomaly = true;
+            } else if p_gen > min_gen {
+                frontier.push(GenCommitNode(p_gen, p));
+            }
+        }
+        known_nodes.extend(fetched);
+        Ok(anomaly)
+    }
+
+    async fn heads_unpruned(
+        &self,
+        unique: &[CommitId],
+        known_nodes: &mut HashMap<CommitId, CommitGraphNode>,
+        walk_visits: &mut usize,
+    ) -> IndexResult<Vec<CommitId>> {
+        *walk_visits = walk_visits.saturating_add(unique.len());
+        self.check_walk_count(*walk_visits)?;
+        let mut remaining: HashSet<CommitId> = unique.iter().cloned().collect();
+        let mut visited: HashSet<CommitId> = unique.iter().cloned().collect();
+        let mut wave: Vec<CommitId> = unique.to_vec();
+        let mut root_reached = false;
+        while remaining.len() > 1 && (wave.len() > 1 || (!wave.is_empty() && root_reached)) {
+            Self::check_rpc_deadline()?;
+            let to_fetch: Vec<CommitId> = wave
+                .iter()
+                .filter(|cid| !known_nodes.contains_key(*cid))
+                .cloned()
+                .collect();
+            if !to_fetch.is_empty() {
+                let fetched = self
+                    .fetch_commit_nodes_budgeted(&to_fetch, walk_visits)
+                    .await?;
+                known_nodes.extend(fetched);
+            }
+            let mut next_wave = Vec::new();
+            for cid in wave {
+                let mut has_non_root_parent = false;
+                for p in &known_nodes[&cid].parents {
+                    if !is_root_commit_id(p) {
+                        has_non_root_parent = true;
+                        remaining.remove(p);
+                        if visited.insert(p.clone()) {
+                            next_wave.push(p.clone());
+                        }
+                    }
+                }
+                root_reached |= !has_non_root_parent;
+            }
+            wave = next_wave;
+        }
+        let mut heads: Vec<CommitId> = remaining.into_iter().collect();
+        heads.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        Ok(heads)
+    }
+
+    pub(super) async fn heads_with_monotonicity(
+        &self,
+        candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
+    ) -> IndexResult<(Vec<CommitId>, bool)> {
+        Self::check_rpc_deadline()?;
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for c in candidates {
+            if seen.insert(c.clone()) {
+                unique.push(c.clone());
+            }
+        }
+        if unique.len() <= 1 {
+            return Ok((unique, true));
+        }
+        unique.retain(|c| !is_root_commit_id(c));
+        if unique.len() <= 1 {
+            return Ok((unique, true));
+        }
+
+        // Charge aggregate visit budget upfront before querying storage (so views with >
+        // `max_walk_commits` unchanged heads still reconcile within `max_total_walk_visits`,
+        // while oversized inputs fail with 0 store reads), and fetch in bounded chunks.
+        for _ in &unique {
+            self.record_aggregate_visit()?;
+        }
+        let mut known_nodes = self.commit_nodes_batch_chunked(&unique).await?;
+        let mut walk_visits = 0usize;
+
+        let mut cand_nodes = Vec::with_capacity(unique.len());
+        let mut has_anomaly = false;
+        for c in &unique {
+            let eff_gen = effective_generation(c, known_nodes[c].generation);
+            if eff_gen == u64::MAX {
+                has_anomaly = true;
+            } else {
+                for p in &known_nodes[c].parents {
+                    if let Some(p_node) = known_nodes.get(p) {
+                        let p_gen = effective_generation(p, p_node.generation);
+                        if p_gen == u64::MAX || p_gen >= eff_gen {
+                            has_anomaly = true;
+                        }
+                    }
+                }
+            }
+            cand_nodes.push(GenCommitNode(eff_gen, c.clone()));
+        }
+
+        if has_anomaly {
+            let heads = self
+                .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                .await?;
+            return Ok((heads, false));
+        }
+
+        let min_gen = cand_nodes.iter().map(|n| n.0).min().unwrap_or(0);
+        cand_nodes.sort_by(|a, b| b.cmp(a));
+
+        let mut proper_ancestors: HashMap<CommitId, u64> = HashMap::new();
+        let mut frontier: BinaryHeap<GenCommitNode> = BinaryHeap::new();
+        let mut heads = Vec::new();
+
+        for GenCommitNode(cand_gen, cand_id) in cand_nodes {
+            Self::check_rpc_deadline()?;
+            while frontier.peek().is_some_and(|top| top.0 > cand_gen) {
+                Self::check_rpc_deadline()?;
+                let Some(GenCommitNode(curr_gen, curr_id)) = frontier.pop() else {
+                    break;
+                };
+                if curr_gen > min_gen
+                    && self
+                        .enqueue_parents(
+                            &curr_id,
+                            curr_gen,
+                            min_gen,
+                            &mut known_nodes,
+                            &mut proper_ancestors,
+                            &mut frontier,
+                            &mut walk_visits,
+                        )
+                        .await?
+                {
+                    let unpruned = self
+                        .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                        .await?;
+                    return Ok((unpruned, false));
+                }
+            }
+            if proper_ancestors.contains_key(&cand_id) {
+                continue;
+            }
+            if cand_gen > min_gen
+                && self
+                    .enqueue_parents(
+                        &cand_id,
+                        cand_gen,
+                        min_gen,
+                        &mut known_nodes,
+                        &mut proper_ancestors,
+                        &mut frontier,
+                        &mut walk_visits,
+                    )
+                    .await?
+            {
+                let unpruned = self
+                    .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                    .await?;
+                return Ok((unpruned, false));
+            }
+            heads.push(cand_id);
+        }
+
+        heads.retain(|h| !proper_ancestors.contains_key(h));
+        heads.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        Ok((heads, true))
+    }
+}
+
+#[async_trait]
+impl Index for ServerIndex {
+    async fn shortest_unique_commit_id_prefix_len(
+        &self,
+        _commit_id: &CommitId,
+    ) -> IndexResult<usize> {
+        Ok(12)
+    }
+
+    async fn resolve_commit_id_prefix(
+        &self,
+        prefix: &HexPrefix,
+    ) -> IndexResult<PrefixResolution<CommitId>> {
+        Self::check_rpc_deadline()?;
+        let overlay_match = self.overlay.resolve_prefix(prefix);
+        if overlay_match == PrefixResolution::AmbiguousMatch {
+            return Ok(PrefixResolution::AmbiguousMatch);
+        }
+
+        let project_id = self.resolve_project_id().await?;
+        let store_res = self
+            .store
+            .resolve_commit_prefix_in_project(project_id, &prefix.hex())
+            .await
+            .map_err(|e| IndexError::Other(e.into()))?;
+        let store_match = match store_res {
+            IdPrefixResolution::NoMatch => PrefixResolution::NoMatch,
+            IdPrefixResolution::SingleMatch(bytes) => {
+                if bytes.len() != jj_server_common::COMMIT_ID_LENGTH {
+                    return Err(IndexError::Other(
+                        StoreError::Corruption(format!(
+                            "stored commit prefix match has invalid length {} (expected {})",
+                            bytes.len(),
+                            jj_server_common::COMMIT_ID_LENGTH
+                        ))
+                        .into(),
+                    ));
+                }
+                PrefixResolution::SingleMatch(CommitId::from_bytes(&bytes))
+            }
+            IdPrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+        };
+        Ok(merge_commit_prefix_resolutions(overlay_match, store_match))
+    }
+
+    async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool> {
+        Self::check_rpc_deadline()?;
+        if is_root_commit_id(commit_id) {
+            return Ok(true);
+        }
+        if self.overlay.contains_key(commit_id) {
+            return Ok(true);
+        }
+        if self
+            .commit_graph_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(commit_id)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let project_id = self.resolve_project_id().await?;
+        match self
+            .store
+            .get_commit_with_generation_in_project(project_id, commit_id.as_bytes())
+            .await
+            .map_err(|e| IndexError::Other(e.into()))?
+        {
+            Some((proto_commit, generation)) => {
+                let node = validate_stored_commit_node(commit_id, &proto_commit, generation)
+                    .map_err(|e| IndexError::Other(e.into()))?;
+                self.commit_graph_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(commit_id.clone(), node);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn is_ancestor(
+        &self,
+        ancestor_id: &CommitId,
+        descendant_id: &CommitId,
+    ) -> IndexResult<bool> {
+        Self::check_rpc_deadline()?;
+        if ancestor_id == descendant_id || is_root_commit_id(ancestor_id) {
+            return Ok(true);
+        }
+        if is_root_commit_id(descendant_id) {
+            return Ok(false);
+        }
+        let mut walk_visits = 0usize;
+        self.record_walk_visit(&mut walk_visits)?;
+        let mut node_map = self
+            .commit_nodes_batch_chunked(&[ancestor_id.clone(), descendant_id.clone()])
+            .await?;
+        let Some(desc_node) = node_map.remove(descendant_id) else {
+            return Err(IndexError::Other(
+                StoreError::Corruption(format!(
+                    "corrupt commit graph: missing descendant commit {}",
+                    descendant_id.hex()
+                ))
+                .into(),
+            ));
+        };
+        let Some(anc_node) = node_map.remove(ancestor_id) else {
+            return Err(IndexError::Other(
+                StoreError::Corruption(format!(
+                    "corrupt commit graph: missing ancestor commit {}",
+                    ancestor_id.hex()
+                ))
+                .into(),
+            ));
+        };
+
+        if desc_node.parents.contains(ancestor_id) {
+            return Ok(true);
+        }
+        if anc_node.parents.contains(descendant_id) {
+            return Ok(false);
+        }
+
+        let target_gen = effective_generation(ancestor_id, anc_node.generation);
+        let desc_gen = effective_generation(descendant_id, desc_node.generation);
+        let mut prune = target_gen < u64::MAX && desc_gen < u64::MAX;
+        if prune && desc_gen <= target_gen {
+            return Ok(false);
+        }
+
+        let mut visited: HashMap<CommitId, u64> =
+            HashMap::from([(descendant_id.clone(), desc_gen)]);
+        node_map.insert(descendant_id.clone(), desc_node);
+        let mut heap: BinaryHeap<GenCommitNode> =
+            BinaryHeap::from([GenCommitNode(desc_gen, descendant_id.clone())]);
+        let mut pruned_nodes: Vec<GenCommitNode> = Vec::new();
+
+        while let Some(GenCommitNode(curr_gen, curr_id)) = heap.pop() {
+            Self::check_rpc_deadline()?;
+            let node = match node_map.remove(&curr_id) {
+                Some(n) => n,
+                None => self.commit_node(&curr_id).await?,
+            };
+            let mut to_fetch = Vec::new();
+            let mut seen_fetch = HashSet::new();
+            for p in node.parents {
+                if &p == ancestor_id {
+                    return Ok(true);
+                }
+                if is_root_commit_id(&p) {
+                    continue;
+                }
+                if let Some(&p_gen) = visited.get(&p) {
+                    if prune && (p_gen == u64::MAX || p_gen >= curr_gen) {
+                        prune = false;
+                        heap.extend(pruned_nodes.drain(..));
+                    }
+                    continue;
+                }
+                if seen_fetch.insert(p.clone()) {
+                    to_fetch.push(p);
+                }
+            }
+            if to_fetch.is_empty() {
+                continue;
+            }
+            let fetched = self
+                .fetch_commit_nodes_budgeted(&to_fetch, &mut walk_visits)
+                .await?;
+            for p in to_fetch {
+                let p_gen = effective_generation(&p, fetched[&p].generation);
+                visited.insert(p.clone(), p_gen);
+                if prune && (p_gen == u64::MAX || p_gen >= curr_gen) {
+                    prune = false;
+                    heap.extend(pruned_nodes.drain(..));
+                }
+                if !prune || p_gen > target_gen || p_gen == u64::MAX {
+                    heap.push(GenCommitNode(p_gen, p));
+                } else {
+                    pruned_nodes.push(GenCommitNode(p_gen, p));
+                }
+            }
+            node_map.extend(fetched);
+        }
+        Ok(false)
+    }
+
+    async fn common_ancestors(
+        &self,
+        set1: &[CommitId],
+        set2: &[CommitId],
+    ) -> IndexResult<Vec<CommitId>> {
+        if set1.is_empty() || set2.is_empty() {
+            return Ok(Vec::new());
+        }
+        let walk_visits = Arc::new(AtomicUsize::new(0));
+        let record_ca_visit = |index: &ServerIndex, counter: &AtomicUsize| -> IndexResult<()> {
+            Self::check_rpc_deadline()?;
+            let prev = counter.fetch_add(1, AtomicOrdering::Relaxed);
+            index.check_walk_count(prev.saturating_add(1))?;
+            index.record_aggregate_visit()?;
+            Ok(())
+        };
+
+        let mut all_starts = Vec::with_capacity(set1.len() + set2.len());
+        for c in set1.iter().chain(set2.iter()) {
+            if !is_root_commit_id(c) {
+                record_ca_visit(self, &walk_visits)?;
+            }
+            all_starts.push(c.clone());
+        }
+        let fetched_starts = self.commit_nodes_batch_chunked(&all_starts).await?;
+        let start1: Vec<GenCommitNode> = set1
+            .iter()
+            .map(|c| {
+                GenCommitNode(
+                    effective_generation(c, fetched_starts[c].generation),
+                    c.clone(),
+                )
+            })
+            .collect();
+        let start2: Vec<GenCommitNode> = set2
+            .iter()
+            .map(|c| {
+                GenCommitNode(
+                    effective_generation(c, fetched_starts[c].generation),
+                    c.clone(),
+                )
+            })
+            .collect();
+
+        let root_id = root_commit_id();
+        let this = self.clone();
+        let walk_visits_for_closure = Arc::clone(&walk_visits);
+        let common_nodes = jj_lib::dag_walk_async::closest_common_nodes(
+            start1,
+            start2,
+            |n: &GenCommitNode| n.1.clone(),
+            move |n: &GenCommitNode| {
+                let this = this.clone();
+                let cid = n.1.clone();
+                let root_id = root_id.clone();
+                let walk_visits = Arc::clone(&walk_visits_for_closure);
+                async move {
+                    if cid == root_id {
+                        return Ok::<Vec<GenCommitNode>, IndexError>(Vec::new());
+                    }
+                    let mut parents = this.commit_node(&cid).await?.parents;
+                    if parents.is_empty() {
+                        parents.push(root_id.clone());
+                    }
+                    for p in &parents {
+                        Self::check_rpc_deadline()?;
+                        if p != &root_id {
+                            let prev = walk_visits.fetch_add(1, AtomicOrdering::Relaxed);
+                            this.check_walk_count(prev.saturating_add(1))?;
+                            this.record_aggregate_visit()?;
+                        }
+                    }
+                    let fetched = this.commit_nodes_batch_chunked(&parents).await?;
+                    let mut out = Vec::with_capacity(parents.len());
+                    for p in parents {
+                        let eff = effective_generation(&p, fetched[&p].generation);
+                        out.push(GenCommitNode(eff, p));
+                    }
+                    Ok(out)
+                }
+            },
+        )
+        .await?;
+        let common_ids: Vec<CommitId> = common_nodes.into_iter().map(|n| n.1).collect();
+        self.heads(&mut common_ids.iter()).await
+    }
+
+    fn all_heads_for_gc(&self) -> IndexResult<Box<dyn Iterator<Item = CommitId> + '_>> {
+        Err(IndexError::AllHeadsForGcUnsupported)
+    }
+
+    async fn heads(
+        &self,
+        candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
+    ) -> IndexResult<Vec<CommitId>> {
+        self.heads_with_monotonicity(candidates)
+            .await
+            .map(|(heads, _)| heads)
+    }
+
+    async fn changed_paths_in_commit(
+        &self,
+        _commit_id: &CommitId,
+    ) -> IndexResult<Option<Box<dyn Iterator<Item = RepoPathBuf> + '_>>> {
+        Ok(None)
+    }
+
+    fn evaluate_revset(
+        &self,
+        _expression: &ResolvedExpression,
+        _store: &Arc<JjStore>,
+    ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
+        Ok(Box::new(EmptyRevset))
+    }
+}
+
+impl ReadonlyIndex for ServerIndex {
+    fn as_index(&self) -> &dyn Index {
+        self
+    }
+
+    fn change_id_index(
+        &self,
+        heads: &mut dyn Iterator<Item = &CommitId>,
+    ) -> IndexResult<Box<dyn ChangeIdIndex>> {
+        Ok(Box::new(ServerChangeIdIndex::new(self.clone(), heads)))
+    }
+
+    fn start_modification(&self) -> Box<dyn MutableIndex> {
+        Box::new(ServerMutableIndex::from_readonly(self))
+    }
+}
+
+/// Copy-on-write mutable transaction overlay over an immutable [`ServerIndex`].
+///
+/// Already-persisted commits (written via `ServerBackend::write_commit`) are promoted
+/// directly into the bounded `commit_graph_cache` so chained transactions keep the overlay
+/// empty with O(1) cost and never hit the overlay cap. Unpersisted commits live strictly
+/// inside the transaction-local `delta` `BTreeMap` (capped at `max_overlay_commits`),
+/// without cloning or mutating the parent [`ServerIndex`].
+pub struct ServerMutableIndex {
+    parent: Arc<ServerIndex>,
+    delta: Arc<BTreeMap<CommitId, CommitGraphNode>>,
+    overlay_version: u64,
+    change_id_cache: ChangeIdIndexCache,
+}
+
+impl Clone for ServerMutableIndex {
+    fn clone(&self) -> Self {
+        Self {
+            parent: Arc::clone(&self.parent),
+            delta: Arc::clone(&self.delta),
+            overlay_version: self.overlay_version,
+            change_id_cache: new_change_id_index_cache(),
+        }
+    }
+}
+
+impl Debug for ServerMutableIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerMutableIndex")
+            .field("parent", &self.parent)
+            .field("delta_len", &self.delta.len())
+            .field("overlay_version", &self.overlay_version)
+            .finish()
+    }
+}
+
+impl ServerMutableIndex {
+    fn from_readonly(parent: &ServerIndex) -> Self {
+        Self {
+            parent: Arc::new(parent.clone()),
+            delta: Arc::new(BTreeMap::new()),
+            overlay_version: parent.overlay_version,
+            change_id_cache: new_change_id_index_cache(),
+        }
+    }
+
+    fn overlay_len(&self) -> usize {
+        self.parent.overlay.len().saturating_add(self.delta.len())
+    }
+
+    fn contains_overlay_key(&self, commit_id: &CommitId) -> bool {
+        self.delta.contains_key(commit_id) || self.parent.overlay.contains_key(commit_id)
+    }
+
+    fn snapshot(&self) -> ServerIndex {
+        let mut overlay = self.parent.overlay.clone();
+        if !self.delta.is_empty() {
+            overlay.push_snapshot_layer(Arc::clone(&self.delta));
+        }
+        ServerIndex {
+            store: Arc::clone(&self.parent.store),
+            repo_id: Arc::clone(&self.parent.repo_id),
+            project_id: Arc::clone(&self.parent.project_id),
+            budget: self.parent.budget.clone(),
+            commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
+            change_id_cache: Arc::clone(&self.change_id_cache),
+            overlay,
+            overlay_version: self.overlay_version,
+            max_overlay_commits: self.parent.max_overlay_commits,
+        }
+    }
+
+    fn into_readonly(self) -> IndexStoreResult<ServerIndex> {
+        let total = self.overlay_len();
+        if total > self.parent.max_overlay_commits {
+            return Err(IndexStoreError::Write(
+                format!(
+                    "in-memory mutable index overlay exceeded safety limit of {} commits (got {total})",
+                    self.parent.max_overlay_commits
+                )
+                .into(),
+            ));
+        }
+        let mut overlay = self.parent.overlay.clone();
+        overlay.push_compacted_layer(self.delta);
+        Ok(ServerIndex {
+            store: Arc::clone(&self.parent.store),
+            repo_id: Arc::clone(&self.parent.repo_id),
+            project_id: Arc::clone(&self.parent.project_id),
+            budget: self.parent.budget.clone(),
+            commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
+            change_id_cache: new_change_id_index_cache(),
+            overlay,
+            overlay_version: self.overlay_version,
+            max_overlay_commits: self.parent.max_overlay_commits,
+        })
+    }
+}
+
+#[async_trait]
+impl Index for ServerMutableIndex {
+    async fn shortest_unique_commit_id_prefix_len(
+        &self,
+        commit_id: &CommitId,
+    ) -> IndexResult<usize> {
+        self.snapshot()
+            .shortest_unique_commit_id_prefix_len(commit_id)
+            .await
+    }
+
+    async fn resolve_commit_id_prefix(
+        &self,
+        prefix: &HexPrefix,
+    ) -> IndexResult<PrefixResolution<CommitId>> {
+        self.snapshot().resolve_commit_id_prefix(prefix).await
+    }
+
+    async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool> {
+        self.snapshot().has_id(commit_id).await
+    }
+
+    async fn is_ancestor(
+        &self,
+        ancestor_id: &CommitId,
+        descendant_id: &CommitId,
+    ) -> IndexResult<bool> {
+        self.snapshot()
+            .is_ancestor(ancestor_id, descendant_id)
+            .await
+    }
+
+    async fn common_ancestors(
+        &self,
+        set1: &[CommitId],
+        set2: &[CommitId],
+    ) -> IndexResult<Vec<CommitId>> {
+        self.snapshot().common_ancestors(set1, set2).await
+    }
+
+    fn all_heads_for_gc(&self) -> IndexResult<Box<dyn Iterator<Item = CommitId> + '_>> {
+        Err(IndexError::AllHeadsForGcUnsupported)
+    }
+
+    async fn heads(
+        &self,
+        candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
+    ) -> IndexResult<Vec<CommitId>> {
+        self.snapshot().heads(candidates).await
+    }
+
+    async fn changed_paths_in_commit(
+        &self,
+        _commit_id: &CommitId,
+    ) -> IndexResult<Option<Box<dyn Iterator<Item = RepoPathBuf> + '_>>> {
+        Ok(None)
+    }
+
+    fn evaluate_revset(
+        &self,
+        _expression: &ResolvedExpression,
+        _store: &Arc<JjStore>,
+    ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
+        Ok(Box::new(EmptyRevset))
+    }
+}
+
+#[async_trait]
+impl MutableIndex for ServerMutableIndex {
+    fn as_index(&self) -> &dyn Index {
+        self
+    }
+
+    fn change_id_index(
+        &self,
+        heads: &mut dyn Iterator<Item = &CommitId>,
+    ) -> IndexResult<Box<dyn ChangeIdIndex + '_>> {
+        Ok(Box::new(ServerChangeIdIndex::new(self.snapshot(), heads)))
+    }
+
+    async fn add_commit(&mut self, commit: &JjCommit) -> IndexResult<()> {
+        ServerIndex::check_rpc_deadline()?;
+        if is_root_commit_id(commit.id()) || self.contains_overlay_key(commit.id()) {
+            return Ok(());
+        }
+        if self
+            .parent
+            .commit_graph_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(commit.id())
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        // In normal jj-lib transactions, `ServerBackend::write_commit` persists the commit
+        // into `CompositeStore` before `MutableIndex::add_commit` runs. Cache persisted
+        // commits in the bounded `commit_graph_cache` instead of accumulating them in the
+        // in-memory overlay across chained transactions.
+        let project_id = self.parent.resolve_project_id().await?;
+        if let Some((proto_commit, generation)) = self
+            .parent
+            .store
+            .get_commit_with_generation_in_project(project_id, commit.id().as_bytes())
+            .await
+            .map_err(|e| IndexError::Other(e.into()))?
+        {
+            let node = validate_stored_commit_node(commit.id(), &proto_commit, generation)
+                .map_err(|e| IndexError::Other(e.into()))?;
+            self.parent
+                .commit_graph_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(commit.id().clone(), node);
+            return Ok(());
+        }
+
+        let max_overlay = self.parent.max_overlay_commits;
+        if self.overlay_len() >= max_overlay {
+            return Err(IndexError::Other(
+                format!(
+                    "in-memory mutable index overlay exceeded safety limit of {max_overlay} commits"
+                )
+                .into(),
+            ));
+        }
+
+        let parents = commit.parent_ids();
+        let generation = if parents.is_empty() {
+            1
+        } else {
+            let parent_nodes = self.snapshot().commit_nodes_batch_chunked(parents).await?;
+            let mut max_parent_gen = 0u64;
+            for p in parents {
+                let eff = effective_generation(p, parent_nodes[p].generation);
+                max_parent_gen = max_parent_gen.max(eff);
+            }
+            if max_parent_gen >= u64::MAX - 1 {
+                0
+            } else {
+                max_parent_gen + 1
+            }
+        };
+        let node = CommitGraphNode {
+            generation,
+            change_id: commit.change_id().clone(),
+            parents: parents.to_vec(),
+        };
+        Arc::make_mut(&mut self.delta).insert(commit.id().clone(), node);
+        self.overlay_version = self.overlay_version.saturating_add(1);
+        Ok(())
+    }
+
+    fn merge_in(&mut self, other: &dyn ReadonlyIndex) -> IndexResult<()> {
+        let Some(other_idx) = other.downcast_ref::<ServerIndex>() else {
+            return Err(IndexError::Other(
+                "index to merge into ServerMutableIndex must be a ServerIndex".into(),
+            ));
+        };
+        if other_idx.repo_id != self.parent.repo_id {
+            return Err(IndexError::Other(
+                format!(
+                    "cannot merge ServerIndex for repo '{}' into repo '{}'",
+                    other_idx.repo_id, self.parent.repo_id
+                )
+                .into(),
+            ));
+        }
+        if let (Some(other_project), Some(self_project)) =
+            (other_idx.project_id.get(), self.parent.project_id.get())
+            && other_project != self_project
+        {
+            return Err(IndexError::Other(
+                format!(
+                    "cannot merge ServerIndex for project '{other_project}' into project '{self_project}'"
+                )
+                .into(),
+            ));
+        }
+        if other_idx.overlay.is_empty() {
+            return Ok(());
+        }
+        let mut new_entries = 0usize;
+        for (cid, _) in other_idx.overlay.iter() {
+            if !self.contains_overlay_key(cid) {
+                new_entries = new_entries.saturating_add(1);
+            }
+        }
+        if new_entries == 0 {
+            return Ok(());
+        }
+        let max_overlay = self.parent.max_overlay_commits;
+        let projected = self.overlay_len().saturating_add(new_entries);
+        if projected > max_overlay {
+            return Err(IndexError::Other(
+                format!(
+                    "in-memory mutable index overlay exceeded safety limit of {max_overlay} commits (projected {projected})"
+                )
+                .into(),
+            ));
+        }
+        let delta = Arc::make_mut(&mut self.delta);
+        for (cid, node) in other_idx.overlay.iter() {
+            if !self.parent.overlay.contains_key(cid) && !delta.contains_key(cid) {
+                delta.insert(cid.clone(), node.clone());
+            }
+        }
+        self.overlay_version = self.overlay_version.saturating_add(1);
+        Ok(())
+    }
+}
+
+pub struct ServerIndexStore {
+    index: ServerIndex,
+}
+
+impl Debug for ServerIndexStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerIndexStore")
+            .field("repo_id", &self.index.repo_id)
+            .field("limits", &self.index.budget.limits())
+            .field("pinned_project_id", &self.index.project_id.get())
+            .finish()
+    }
+}
+
+impl ServerIndexStore {
+    pub fn new(store: Arc<CompositeStore>, repo_id: String) -> Self {
+        Self::with_budget(store, repo_id, IndexWalkBudget::default())
+    }
+
+    pub fn with_budget(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self {
+            index: ServerIndex::with_budget(store, repo_id, budget),
+        }
+    }
+
+    pub fn with_project_id(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+    ) -> Self {
+        Self::with_project_id_and_budget(store, repo_id, project_id, IndexWalkBudget::default())
+    }
+
+    pub fn with_project_id_and_budget(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self {
+            index: ServerIndex::with_budget_and_project(store, repo_id, project_id, budget),
+        }
+    }
+
+    pub fn with_project_id_and_cache_capacity(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        commit_graph_cache_capacity: usize,
+    ) -> Self {
+        Self {
+            index: ServerIndex::with_project_id_and_cache_capacity(
+                store,
+                repo_id,
+                project_id,
+                commit_graph_cache_capacity,
+            ),
+        }
+    }
+
+    pub fn with_project_id_budget_and_cache_capacity(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: IndexWalkBudget,
+        commit_graph_cache_capacity: usize,
+    ) -> Self {
+        Self {
+            index: ServerIndex::with_project_id_budget_and_cache_capacity(
+                store,
+                repo_id,
+                project_id,
+                budget,
+                commit_graph_cache_capacity,
+            ),
+        }
+    }
+
+    pub(crate) fn from_index(index: ServerIndex) -> Self {
+        Self { index }
+    }
+}
+
+#[async_trait(?Send)]
+impl IndexStore for ServerIndexStore {
+    fn name(&self) -> &str {
+        "server"
+    }
+
+    async fn get_index_at_op(
+        &self,
+        _op: &JjOperation,
+        _store: &Arc<JjStore>,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        Ok(Box::new(self.index.clone()))
+    }
+
+    fn write_index(
+        &self,
+        index: Box<dyn MutableIndex>,
+        _op: &JjOperation,
+    ) -> IndexStoreResult<Box<dyn ReadonlyIndex>> {
+        let Some(mut_index) = index.downcast::<ServerMutableIndex>() else {
+            return Err(IndexStoreError::Write(
+                "ServerIndexStore::write_index requires a ServerMutableIndex".into(),
+            ));
+        };
+        Ok(Box::new(mut_index.into_readonly()?))
+    }
+}

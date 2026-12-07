@@ -650,8 +650,15 @@ impl CompositeStore {
                 .await?
         };
         let mut max_parent_gen = 0u64;
+        let mut has_unknown_parent_gen = false;
         for parent_id in &parent_ids {
             match parent_generations.get(parent_id.as_slice()) {
+                Some(&0) | Some(&u64::MAX) => {
+                    // Legacy non-root commits persisted with `generation == 0` (or sentinel
+                    // `u64::MAX`) must propagate `0` to descendants so generation-pruned walks
+                    // never see a finite generation sitting above an unknown ancestor.
+                    has_unknown_parent_gen = true;
+                }
                 Some(&gen_num) => {
                     max_parent_gen = max_parent_gen.max(gen_num);
                 }
@@ -662,7 +669,9 @@ impl CompositeStore {
                         id_hex: hex::encode(parent_id),
                     });
                 }
-                None => {}
+                None => {
+                    has_unknown_parent_gen = true;
+                }
             }
         }
 
@@ -690,7 +699,11 @@ impl CompositeStore {
             }
         }
 
-        let generation = max_parent_gen.saturating_add(1);
+        let generation = if has_unknown_parent_gen || max_parent_gen >= u64::MAX - 1 {
+            0
+        } else {
+            max_parent_gen + 1
+        };
         self.metadata
             .put_commit(&project_id, commit_id, commit, generation)
             .await
@@ -866,7 +879,15 @@ impl CompositeStore {
         let project_id = self
             .resolve_project_namespace(namespace_id, "resolving commit prefixes")
             .await?;
+        self.resolve_commit_prefix_in_project(&project_id, hex_prefix)
+            .await
+    }
 
+    pub(crate) async fn resolve_commit_prefix_in_project(
+        &self,
+        project_id: &str,
+        hex_prefix: &str,
+    ) -> StoreResult<IdPrefixResolution> {
         let normalized = hex_prefix.to_ascii_lowercase();
         let Some((min_id, max_id)) =
             hex_prefix_byte_bounds(&normalized, jj_server_common::COMMIT_ID_LENGTH)?
@@ -876,7 +897,7 @@ impl CompositeStore {
 
         let mut matches = self
             .metadata
-            .resolve_commit_id_prefix(&project_id, &min_id, &max_id)
+            .resolve_commit_id_prefix(project_id, &min_id, &max_id)
             .await?;
 
         let root_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
