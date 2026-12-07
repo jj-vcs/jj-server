@@ -89,6 +89,10 @@ pub const MAX_ANCESTRY_WALK_COMMITS: usize = 4_096;
 /// reconciliation attempt or RPC (prevents quadratic CPU blowup over already-cached commits).
 pub const MAX_RECONCILE_TOTAL_COMMIT_VISITS: usize = 65_536;
 
+/// Maximum number of `MetadataStore` commit-ID prefix lookups permitted within a single
+/// reconciliation attempt or RPC before failing closed with [`IndexWalkBudgetExceeded`].
+pub const MAX_COMMIT_PREFIX_LOOKUPS: usize = 256;
+
 tokio::task_local! {
     static ACTIVE_INDEX_WALK_BUDGET: IndexWalkBudget;
 }
@@ -110,30 +114,67 @@ pub async fn with_index_walk_budget<Fut: std::future::Future>(
     ACTIVE_INDEX_WALK_BUDGET.scope(budget, fut).await
 }
 
+/// Returns a clone of the active task-local [`IndexWalkBudget`], if one is set on the current task.
+pub fn active_index_walk_budget() -> Option<IndexWalkBudget> {
+    ACTIVE_INDEX_WALK_BUDGET.try_with(Clone::clone).ok()
+}
+
+/// Which per-RPC or per-reconciliation budget counter triggered [`IndexWalkBudgetExceeded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWalkBudgetKind {
+    CommitVisits,
+    PrefixLookups,
+}
+
 /// Typed error returned inside `IndexError::Other` or `RevsetEvaluationError::Other` when a
-/// `ServerIndex` commit-graph walk exceeds its per-walk or aggregate visit budget.
+/// `ServerIndex` commit-graph walk or commit-ID prefix lookup exceeds its budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexWalkBudgetExceeded {
     pub limit: usize,
+    pub kind: IndexWalkBudgetKind,
+}
+
+impl IndexWalkBudgetExceeded {
+    pub const fn commit_visits(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::CommitVisits,
+        }
+    }
+
+    pub const fn prefix_lookups(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::PrefixLookups,
+        }
+    }
 }
 
 impl fmt::Display for IndexWalkBudgetExceeded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "commit ancestry walk exceeded budget of {} commits",
-            self.limit
-        )
+        match self.kind {
+            IndexWalkBudgetKind::CommitVisits => write!(
+                f,
+                "commit ancestry walk exceeded budget of {} commits",
+                self.limit
+            ),
+            IndexWalkBudgetKind::PrefixLookups => write!(
+                f,
+                "commit prefix lookup exceeded budget of {} lookups",
+                self.limit
+            ),
+        }
     }
 }
 
 impl std::error::Error for IndexWalkBudgetExceeded {}
 
-/// Per-walk and aggregate commit-graph visit limits enforced by [`ServerIndex`].
+/// Per-walk, aggregate commit-graph visit, and prefix-lookup limits enforced by [`ServerIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexWalkLimits {
     pub max_walk_commits: usize,
     pub max_total_walk_visits: usize,
+    pub max_prefix_lookups: usize,
 }
 
 impl Default for IndexWalkLimits {
@@ -141,16 +182,19 @@ impl Default for IndexWalkLimits {
         Self {
             max_walk_commits: MAX_ANCESTRY_WALK_COMMITS,
             max_total_walk_visits: MAX_RECONCILE_TOTAL_COMMIT_VISITS,
+            max_prefix_lookups: MAX_COMMIT_PREFIX_LOOKUPS,
         }
     }
 }
 
 /// Shared per-reconciliation or per-RPC visit budget tracking aggregate commit-graph visits
-/// across precheck walks, change-ID lookups, and `RepoLoader::load_at_head`.
+/// and commit-ID prefix lookups across precheck walks, revsets, change-ID lookups, and
+/// `RepoLoader::load_at_head`.
 #[derive(Debug, Clone)]
 pub struct IndexWalkBudget {
     limits: IndexWalkLimits,
     total_visits: Arc<AtomicUsize>,
+    prefix_lookups: Arc<AtomicUsize>,
 }
 
 impl Default for IndexWalkBudget {
@@ -164,6 +208,7 @@ impl IndexWalkBudget {
         Self {
             limits,
             total_visits: Arc::new(AtomicUsize::new(0)),
+            prefix_lookups: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -179,11 +224,41 @@ impl IndexWalkBudget {
         self.total_visits.load(AtomicOrdering::Relaxed)
     }
 
+    pub fn prefix_lookups(&self) -> usize {
+        self.prefix_lookups.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn remaining_total_visits(&self) -> usize {
+        self.limits
+            .max_total_walk_visits
+            .saturating_sub(self.total_visits())
+    }
+
+    pub fn remaining_prefix_lookups(&self) -> usize {
+        self.limits
+            .max_prefix_lookups
+            .saturating_sub(self.prefix_lookups())
+    }
+
+    /// Clamps `ceiling` to the remaining headroom of this outer budget so a scoped sub-budget
+    /// enforces both `ceiling` and this budget's remaining limits.
+    pub fn clamp_child_limits(&self, ceiling: IndexWalkLimits) -> IndexWalkLimits {
+        IndexWalkLimits {
+            max_walk_commits: ceiling.max_walk_commits.min(self.limits.max_walk_commits),
+            max_total_walk_visits: ceiling
+                .max_total_walk_visits
+                .min(self.remaining_total_visits()),
+            max_prefix_lookups: ceiling
+                .max_prefix_lookups
+                .min(self.remaining_prefix_lookups()),
+        }
+    }
+
     pub fn check_walk_count(&self, walk_visits: usize) -> Result<(), IndexWalkBudgetExceeded> {
         if walk_visits > self.limits.max_walk_commits {
-            return Err(IndexWalkBudgetExceeded {
-                limit: self.limits.max_walk_commits,
-            });
+            return Err(IndexWalkBudgetExceeded::commit_visits(
+                self.limits.max_walk_commits,
+            ));
         }
         Ok(())
     }
@@ -191,11 +266,79 @@ impl IndexWalkBudget {
     pub fn record_aggregate_visit(&self) -> Result<(), IndexWalkBudgetExceeded> {
         let prev = self.total_visits.fetch_add(1, AtomicOrdering::Relaxed);
         if prev >= self.limits.max_total_walk_visits {
-            return Err(IndexWalkBudgetExceeded {
-                limit: self.limits.max_total_walk_visits,
-            });
+            return Err(IndexWalkBudgetExceeded::commit_visits(
+                self.limits.max_total_walk_visits,
+            ));
         }
         Ok(())
+    }
+
+    pub fn record_prefix_lookup(&self) -> Result<(), IndexWalkBudgetExceeded> {
+        let prev = self.prefix_lookups.fetch_add(1, AtomicOrdering::Relaxed);
+        if prev >= self.limits.max_prefix_lookups {
+            return Err(IndexWalkBudgetExceeded::prefix_lookups(
+                self.limits.max_prefix_lookups,
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_counter(
+        counter: &AtomicUsize,
+        limit: usize,
+        kind: IndexWalkBudgetKind,
+        count: usize,
+    ) -> Result<(), IndexWalkBudgetExceeded> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut prev = counter.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = prev.saturating_add(count);
+            match counter.compare_exchange_weak(
+                prev,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if next > limit {
+                        return Err(IndexWalkBudgetExceeded { limit, kind });
+                    }
+                    return Ok(());
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Charges `count` aggregate commit visits consumed by a scoped sub-budget back to this budget.
+    pub fn charge_total_visits(&self, count: usize) -> Result<(), IndexWalkBudgetExceeded> {
+        Self::charge_counter(
+            &self.total_visits,
+            self.limits.max_total_walk_visits,
+            IndexWalkBudgetKind::CommitVisits,
+            count,
+        )
+    }
+
+    /// Charges `count` prefix lookups consumed by a scoped sub-budget back to this budget.
+    pub fn charge_prefix_lookups(&self, count: usize) -> Result<(), IndexWalkBudgetExceeded> {
+        Self::charge_counter(
+            &self.prefix_lookups,
+            self.limits.max_prefix_lookups,
+            IndexWalkBudgetKind::PrefixLookups,
+            count,
+        )
+    }
+
+    /// Charges both aggregate commit visits and prefix lookups consumed by `child` back to this
+    /// budget without short-circuiting, returning the first exceeded limit if either overflows.
+    pub fn charge_from(&self, child: &IndexWalkBudget) -> Result<(), IndexWalkBudgetExceeded> {
+        let visits_res = self.charge_total_visits(child.total_visits());
+        let prefix_res = self.charge_prefix_lookups(child.prefix_lookups());
+        visits_res?;
+        prefix_res
     }
 
     pub fn record_walk_visit(
@@ -692,6 +835,10 @@ impl ServerIndex {
         self
     }
 
+    pub(crate) fn has_overlay(&self) -> bool {
+        !self.overlay.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_index_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
         self.index_read_slots = slots;
@@ -705,7 +852,7 @@ impl ServerIndex {
     }
 
     #[cfg(test)]
-    pub(super) fn overlay_len(&self) -> usize {
+    pub(crate) fn overlay_len(&self) -> usize {
         self.overlay.len()
     }
 
@@ -714,8 +861,53 @@ impl ServerIndex {
         self.overlay.layer_count()
     }
 
+    /// Promotes commits already persisted to `CompositeStore` from this index's transaction
+    /// overlay into the bounded `commit_graph_cache` and returns a clean `ServerIndex` with an
+    /// empty overlay and fresh change-ID cache. Callers must only invoke this on a `ReadonlyRepo`
+    /// after its transaction commits have been durably written (for example, before inserting a
+    /// committed repo into `RepoCache`).
+    pub(crate) fn flush_persisted_overlay_into_cache(&self) -> Self {
+        if !self.overlay.is_empty() {
+            let mut cache = self
+                .commit_graph_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (cid, node) in self.overlay.iter() {
+                cache.insert(cid.clone(), node.clone());
+            }
+        }
+        Self {
+            store: Arc::clone(&self.store),
+            repo_id: Arc::clone(&self.repo_id),
+            project_id: Arc::clone(&self.project_id),
+            budget: self.budget.clone(),
+            index_read_slots: Arc::clone(&self.index_read_slots),
+            detached_read_timeout: self.detached_read_timeout,
+            commit_graph_cache: Arc::clone(&self.commit_graph_cache),
+            change_id_cache: new_change_id_index_cache(),
+            overlay: CommitOverlay::default(),
+            overlay_version: 0,
+            max_overlay_commits: self.max_overlay_commits,
+        }
+    }
+
     pub fn walk_budget(&self) -> &IndexWalkBudget {
         &self.budget
+    }
+
+    pub(crate) fn check_active_walk_count(
+        &self,
+        walk_visits: usize,
+    ) -> Result<(), IndexWalkBudgetExceeded> {
+        self.with_active_budget(|b| b.check_walk_count(walk_visits))
+    }
+
+    pub(crate) fn record_active_aggregate_visit(&self) -> Result<(), IndexWalkBudgetExceeded> {
+        self.with_active_budget(IndexWalkBudget::record_aggregate_visit)
+    }
+
+    pub(crate) fn record_active_prefix_lookup(&self) -> Result<(), IndexWalkBudgetExceeded> {
+        self.with_active_budget(IndexWalkBudget::record_prefix_lookup)
     }
 
     fn change_id_cache(&self) -> &ChangeIdIndexCache {
@@ -759,6 +951,12 @@ impl ServerIndex {
     pub(super) fn check_walk_count(&self, walk_visits: usize) -> IndexResult<()> {
         Self::check_rpc_deadline()?;
         self.with_active_budget(|b| b.check_walk_count(walk_visits))
+            .map_err(|e| IndexError::Other(Box::new(e)))
+    }
+
+    pub(super) fn record_prefix_lookup(&self) -> IndexResult<()> {
+        Self::check_rpc_deadline()?;
+        self.record_active_prefix_lookup()
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
 
@@ -1209,16 +1407,48 @@ impl Index for ServerIndex {
         Ok(12)
     }
 
+    /// Resolves a commit-ID hex prefix against the transaction overlay and the project's
+    /// `Commits` table (matching the project-level read boundary). Because the `Commits` table is
+    /// project-scoped, short prefixes can resolve to or collide (`AmbiguousMatch`) with commits in
+    /// sibling repositories of the same project. Each uncached store lookup (exact point read or
+    /// prefix scan) is bounded per RPC by `max_prefix_lookups`.
     async fn resolve_commit_id_prefix(
         &self,
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>> {
         Self::check_rpc_deadline()?;
+        if prefix.min_prefix_bytes().len() > jj_server_common::COMMIT_ID_LENGTH {
+            return Ok(PrefixResolution::NoMatch);
+        }
+        if let Some(full_bytes) = prefix.as_full_bytes()
+            && full_bytes.len() == jj_server_common::COMMIT_ID_LENGTH
+        {
+            let exact_id = CommitId::from_bytes(full_bytes);
+            if is_root_commit_id(&exact_id)
+                || self.overlay.contains_key(&exact_id)
+                || self
+                    .commit_graph_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&exact_id)
+                    .is_some()
+            {
+                return Ok(PrefixResolution::SingleMatch(exact_id));
+            }
+            self.record_prefix_lookup()?;
+            return if self.has_id(&exact_id).await? {
+                Ok(PrefixResolution::SingleMatch(exact_id))
+            } else {
+                Ok(PrefixResolution::NoMatch)
+            };
+        }
+
         let overlay_match = self.overlay.resolve_prefix(prefix);
         if overlay_match == PrefixResolution::AmbiguousMatch {
             return Ok(PrefixResolution::AmbiguousMatch);
         }
 
+        self.record_prefix_lookup()?;
         let project_id = self.resolve_project_id().await?;
         let store_res = self
             .store

@@ -591,9 +591,9 @@ struct Args {
     #[arg(long, env = "MIGRATE_ONLY", default_value_t = false)]
     migrate_only: bool,
 
-    /// Replica-local cache directory for thin-client (`jj_server.v1.Workspaces`) commit indexes.
-    /// Holds no authoritative state and is rebuilt from the operation log on demand (defaults
-    /// to a per-process directory under the system temp directory)
+    /// Deprecated no-op: thin-client (`jj_server.v1.Workspaces`) now uses `MetadataStore`-backed
+    /// `ServerIndexStore` instead of a replica-local on-disk index directory. Accepted for
+    /// backwards compatibility and ignored.
     #[arg(long, env = "JJ_SERVER_WORKSPACES_INDEX_DIR")]
     workspaces_index_dir: Option<PathBuf>,
 
@@ -2064,8 +2064,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let workspace_service =
         JjServerWorkspaceService::with_authorized_store(authorizer.clone(), metrics.clone());
     let grpc_max_message_bytes = args.grpc_max_message_bytes;
+    if let Some(ref deprecated_index_dir) = args.workspaces_index_dir {
+        warn!(
+            path = %deprecated_index_dir.display(),
+            "--workspaces-index-dir (JJ_SERVER_WORKSPACES_INDEX_DIR) is deprecated and ignored; \
+             jj_server.v1.Workspaces now uses MetadataStore-backed ServerIndexStore"
+        );
+    }
     let workspaces_config = WorkspacesConfig {
-        index_dir: args.workspaces_index_dir.clone(),
         kill_switch: reconcile_kill_switch,
         max_message_bytes: grpc_max_message_bytes,
         repo_cache_entries: args.workspaces_repo_cache_entries,
@@ -3898,5 +3904,15 @@ mod tests {
                 "expected --workspaces-repo-cache-entries={bad} to fail"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_deprecated_workspaces_index_dir_still_accepted() {
+        let parsed =
+            Args::try_parse_from(["jj-server", "--workspaces-index-dir=/tmp/legacy-idx"]).unwrap();
+        assert_eq!(
+            parsed.workspaces_index_dir,
+            Some(PathBuf::from("/tmp/legacy-idx"))
+        );
     }
 }

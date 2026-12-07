@@ -21,28 +21,25 @@
 //! head and fails with [`StoreError::CasConflict`] if another writer advanced the heads first.
 //! An opt-in `RepoCache` (disabled by default) caches single-head `ReadonlyRepo` instances keyed
 //! by `(project_id, repo_id, caller)` after auth and `get_op_heads_for_project`, hitting only on
-//! a matching `op_id`.
-//! Divergent heads are merged with `RepoLoader::load_at_head` under the same CAS before a
-//! caller's transaction starts. In-process writers to one repository acquire
-//! [`RepoWriteLocks::lock_repo_write`] asynchronously before entering [`run_jj_blocking`] so
-//! queued waiters never occupy Tokio's blocking pool or starve other repositories.
+//! a matching `op_id`. Divergent heads run `requires_client_rewrite_resolution` first (failing
+//! closed with `FAILED_PRECONDITION` when concurrent rewrites require client rebasing) before
+//! merging with `RepoLoader::load_at_head` under CAS. In-process writers to one repository
+//! acquire [`RepoWriteLocks::lock_repo_write`] asynchronously before entering [`run_jj_blocking`].
 //!
 //! # Cross-Process and RPC Boundaries
 //! `ReadonlyRepo` and `Transaction` are `!Send`, so [`run_jj_blocking`] bounds concurrent workers
 //! behind a global semaphore before running each request on Tokio's blocking pool with the
-//! caller's gRPC deadline, metrics, and drop-cancellation signal enforced inside `block_on`.
-//! The `DefaultIndexStore` lives in a replica-local cache directory; it is rebuilt from the
-//! operation log on demand and never holds authoritative state.
+//! caller's gRPC deadline, metrics, per-RPC `OpWalkBudget`, per-RPC `IndexWalkBudget`, and
+//! drop-cancellation signal enforced inside `block_on`. All commit-graph indexing uses
+//! `MetadataStore`-backed `ServerIndexStore` with zero replica-local index files on disk.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
-use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
 use jj_lib::op_store::{OpStore, OperationId};
@@ -52,25 +49,41 @@ use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store as JjStore;
 use lru::LruCache;
-use sha2::{Digest as _, Sha256};
 
 use crate::auth::{CallerIdentity, CallerKind};
 use crate::jj_lib_adapters::{
-    OpWalkBudget, OpWalkCapExceeded, ServerBackend, ServerOpHeadsStore, ServerOpHeadsStoreNoLock,
-    ServerOpStore, ServerSubmoduleStore, ServerWorkspaceStore, with_op_walk_budget,
+    IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, MAX_COMMIT_PREFIX_LOOKUPS,
+    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerBackend, ServerIndex,
+    ServerIndexStore, ServerOpHeadsStore, ServerOpHeadsStoreNoLock, ServerOpStore,
+    ServerSubmoduleStore, ServerWorkspaceStore, active_index_walk_budget, active_op_walk_budget,
+    with_index_walk_budget, with_op_walk_budget,
 };
 use crate::metrics::ServerMetrics;
-use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
+use crate::reconcile_op_heads::{
+    ReconcileKillSwitch, ReconcileRepoMode, quarantine_status, requires_client_rewrite_resolution,
+};
 use crate::store::{CompositeStore, StoreError};
 
-/// Upper bound on operation reads per request. Building a cold `DefaultIndexStore` walks the
-/// whole operation log once, so this is far above the reconciler's interactive budget.
-const MAX_WORKSPACE_OP_READS: usize = 1_000_000;
+/// Upper bound on operation reads per thin-client RPC, sized for interactive `op log`,
+/// `evolog`, and workspace CAS ancestor walks now that `ServerIndexStore` eliminates
+/// full-oplog on-disk index rebuilds.
+const MAX_WORKSPACE_OP_READS: usize = 65_536;
 
-/// Per-cached-repo caps on decoded operations and views kept inside `ServerOpStore`,
-/// bounding total RAM across all entries in [`RepoCache`].
+/// Per-walk and aggregate commit-graph traversal caps enforced per thin-client RPC via
+/// [`with_index_walk_budget`].
+pub(crate) const WORKSPACE_INDEX_WALK_LIMITS: IndexWalkLimits = IndexWalkLimits {
+    max_walk_commits: 65_536,
+    max_total_walk_visits: 262_144,
+    max_prefix_lookups: MAX_COMMIT_PREFIX_LOOKUPS,
+};
+
+/// Per-cached-repo caps on decoded operations, views, and commit-graph nodes kept inside
+/// `ServerOpStore` and `ServerIndex`, bounding total RAM across all entries in [`RepoCache`].
 const CACHED_REPO_OP_CACHE_CAPACITY: usize = 512;
 const CACHED_REPO_VIEW_CACHE_CAPACITY: usize = 64;
+const CACHED_REPO_COMMIT_GRAPH_CACHE_CAPACITY: usize = 16_384;
+/// Per-request cap on commit-graph nodes kept inside `ServerIndex` when [`RepoCache`] is off.
+const PER_REQUEST_COMMIT_GRAPH_CACHE_CAPACITY: usize = 65_536;
 
 /// Attempts to publish one mutation before giving up with `ABORTED`.
 pub(crate) const MAX_PUBLISH_ATTEMPTS: usize = 16;
@@ -208,44 +221,51 @@ where
         handle.block_on(crate::resilience::with_rpc_context(
             deadline,
             metrics,
-            with_op_walk_budget(OpWalkBudget::new(MAX_WORKSPACE_OP_READS), async move {
-                if matches!(
-                    cancel_rx.try_recv(),
-                    Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-                ) {
-                    return Err(tonic::Status::cancelled("workspace action cancelled"));
-                }
-                if let Some(d) = deadline
-                    && d <= std::time::Instant::now()
-                {
-                    return Err(tonic::Status::deadline_exceeded(
-                        "workspace action deadline exceeded",
-                    ));
-                }
-                let deadline_fut = async {
-                    match deadline {
-                        Some(d) => {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await
+            with_op_walk_budget(
+                OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
+                with_index_walk_budget(
+                    IndexWalkBudget::new(WORKSPACE_INDEX_WALK_LIMITS),
+                    async move {
+                        if matches!(
+                            cancel_rx.try_recv(),
+                            Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                        ) {
+                            return Err(tonic::Status::cancelled("workspace action cancelled"));
                         }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::pin!(deadline_fut);
-                let work_fut = f();
-                tokio::pin!(work_fut);
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => {
-                        Err(tonic::Status::cancelled("workspace action cancelled"))
-                    }
-                    () = &mut deadline_fut => {
-                        Err(tonic::Status::deadline_exceeded(
-                            "workspace action deadline exceeded",
-                        ))
-                    }
-                    res = &mut work_fut => res,
-                }
-            }),
+                        if let Some(d) = deadline
+                            && d <= std::time::Instant::now()
+                        {
+                            return Err(tonic::Status::deadline_exceeded(
+                                "workspace action deadline exceeded",
+                            ));
+                        }
+                        let deadline_fut = async {
+                            match deadline {
+                                Some(d) => {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(d))
+                                        .await
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
+                        tokio::pin!(deadline_fut);
+                        let work_fut = f();
+                        tokio::pin!(work_fut);
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancel_rx => {
+                                Err(tonic::Status::cancelled("workspace action cancelled"))
+                            }
+                            () = &mut deadline_fut => {
+                                Err(tonic::Status::deadline_exceeded(
+                                    "workspace action deadline exceeded",
+                                ))
+                            }
+                            res = &mut work_fut => res,
+                        }
+                    },
+                ),
+            ),
         ))
     });
     let join_res = join.await;
@@ -269,9 +289,8 @@ where
 
 /// Walks `err`'s error chain including `jj_lib` `#[error(transparent)]` wrappers whose
 /// `Error::source()` skips boxed inner errors (`Other(Box<dyn Error>)`, `RepoLoaderError`,
-/// `TransactionCommitError`, `EditCommitError`, `DefaultIndexStoreError`, `UnifiedDiffError`,
-/// `WalkPredecessorsError`, `OpsetEvaluationError`, `RevsetEvaluationError`,
-/// `RevsetResolutionError`, `std::io::Error`).
+/// `TransactionCommitError`, `EditCommitError`, `UnifiedDiffError`, `WalkPredecessorsError`,
+/// `OpsetEvaluationError`, `RevsetEvaluationError`, `RevsetResolutionError`, `std::io::Error`).
 pub(crate) fn find_typed_error<'a, T: std::error::Error + 'static>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a T> {
@@ -330,19 +349,6 @@ pub(crate) fn find_typed_error<'a, T: std::error::Error + 'static>(
                 | jj_lib::index_store::IndexStoreError::Write(s) => s.as_ref(),
             };
             if let Some(found) = find_typed_error::<T>(inner) {
-                return Some(found);
-            }
-        } else if let Some(dise) = e.downcast_ref::<jj_lib::default_index::DefaultIndexStoreError>()
-        {
-            let inner: Option<&(dyn std::error::Error + 'static)> = match dise {
-                jj_lib::default_index::DefaultIndexStoreError::OpStore(oe) => Some(oe),
-                jj_lib::default_index::DefaultIndexStoreError::IndexCommits { source, .. } => {
-                    Some(source)
-                }
-                jj_lib::default_index::DefaultIndexStoreError::LoadIndex(le) => Some(le),
-                _ => None,
-            };
-            if let Some(found) = inner.and_then(find_typed_error::<T>) {
                 return Some(found);
             }
         } else if let Some(ude) =
@@ -444,16 +450,6 @@ pub(crate) fn is_cas_conflict(err: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
-/// Returns true when `err` is or wraps an `IndexStoreError` whose underlying I/O cause is
-/// `ErrorKind::NotFound` (for example, when a replica-local temp `index_dir` was reaped).
-pub(crate) fn is_index_store_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
-    let Some(index_err) = find_typed_error::<jj_lib::index_store::IndexStoreError>(err) else {
-        return false;
-    };
-    find_typed_error::<std::io::Error>(index_err)
-        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// Bounded jittered backoff between CAS retries that respects the active RPC deadline.
 pub(crate) async fn cas_backoff(attempt: usize) -> Result<(), tonic::Status> {
     let base_ms = 5u64 << attempt.min(6);
@@ -522,6 +518,11 @@ pub(crate) fn try_backend_status(
             crate::resilience::sanitize_grpc_error_message(&format!("{context}: {cap_err}")),
         ));
     }
+    if let Some(budget_err) = find_typed_error::<IndexWalkBudgetExceeded>(err_ref) {
+        return Some(tonic::Status::resource_exhausted(
+            crate::resilience::sanitize_grpc_error_message(&format!("{context}: {budget_err}")),
+        ));
+    }
     None
 }
 
@@ -533,8 +534,9 @@ pub(crate) fn is_storage_or_index_error(err_ref: &(dyn std::error::Error + 'stat
         || find_typed_error::<jj_lib::op_heads_store::OpHeadsStoreError>(err_ref).is_some()
         || find_typed_error::<jj_lib::index::IndexError>(err_ref).is_some()
         || find_typed_error::<jj_lib::index_store::IndexStoreError>(err_ref).is_some()
-        || find_typed_error::<jj_lib::default_index::DefaultIndexStoreError>(err_ref).is_some()
         || find_typed_error::<jj_lib::repo::RepoLoaderError>(err_ref).is_some()
+        || find_typed_error::<IndexWalkBudgetExceeded>(err_ref).is_some()
+        || find_typed_error::<OpWalkCapExceeded>(err_ref).is_some()
         || find_typed_error::<std::io::Error>(err_ref).is_some()
 }
 
@@ -725,6 +727,22 @@ impl RepoCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).hits
     }
 
+    #[cfg(test)]
+    pub(super) fn contains_repo_project(&self, project_id: &str, repo_id: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lru
+            .as_ref()
+            .is_some_and(|lru| {
+                lru.iter()
+                    .any(|(k, _)| k.project_id == project_id && k.repo_id == repo_id)
+            })
+    }
+
     pub(super) fn epoch(&self) -> u64 {
         if !self.enabled {
             return 0;
@@ -781,37 +799,31 @@ impl RepoCache {
     }
 
     /// Evicts every cached `ReadonlyRepo` for `repo_id`, advancing the cache epoch so an
-    /// in-flight read that began before deletion cannot re-insert a stale repo, and returns
-    /// the distinct `project_id`s that were cached for `repo_id`.
-    pub(crate) fn invalidate_repo(&self, repo_id: &str) -> Vec<String> {
+    /// in-flight read that began before deletion cannot re-insert a stale repo.
+    pub(crate) fn invalidate_repo(&self, repo_id: &str) {
         if !self.enabled {
-            return Vec::new();
+            return;
         }
-        let (projects, evicted) = {
+        let evicted = {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             state.epoch = state.epoch.wrapping_add(1);
             let Some(lru) = state.lru.as_mut() else {
-                return Vec::new();
+                return;
             };
             let keys: Vec<RepoCacheKey> = lru
                 .iter()
                 .filter(|(k, _)| k.repo_id == repo_id)
                 .map(|(k, _)| k.clone())
                 .collect();
-            let mut projects = Vec::new();
             let mut evicted = Vec::with_capacity(keys.len());
             for key in keys {
-                if !projects.iter().any(|p| p == &key.project_id) {
-                    projects.push(key.project_id.clone());
-                }
                 if let Some(entry) = lru.pop(&key) {
                     evicted.push(entry);
                 }
             }
-            (projects, evicted)
+            evicted
         };
         drop(evicted);
-        projects
     }
 
     /// Evicts cached `ReadonlyRepo` entries for `repo_id` belonging to any of `projects`,
@@ -831,6 +843,34 @@ impl RepoCache {
                 .filter(|(k, _)| {
                     k.repo_id == repo_id && projects.iter().any(|p| *p == k.project_id)
                 })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut evicted = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(entry) = lru.pop(&key) {
+                    evicted.push(entry);
+                }
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    /// Evicts cached `ReadonlyRepo` entries for `repo_id` belonging to any project other than
+    /// `keep_project`, advancing the cache epoch so stale in-flight loads cannot re-insert.
+    pub(crate) fn invalidate_repo_except_project(&self, repo_id: &str, keep_project: &str) {
+        if !self.enabled {
+            return;
+        }
+        let evicted = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.epoch = state.epoch.wrapping_add(1);
+            let Some(lru) = state.lru.as_mut() else {
+                return;
+            };
+            let keys: Vec<RepoCacheKey> = lru
+                .iter()
+                .filter(|(k, _)| k.repo_id == repo_id && k.project_id != keep_project)
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut evicted = Vec::with_capacity(keys.len());
@@ -918,61 +958,6 @@ impl OpHeadsStore for CasOpHeadsStore {
     }
 }
 
-/// Replica-local `DefaultIndexStore` directory for one repository.
-pub(crate) fn repo_index_dir(index_root: &Path, project_id: &str, repo_id: &str) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(project_id.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(repo_id.as_bytes());
-    index_root.join(hex::encode(&hasher.finalize()[..16]))
-}
-
-pub(crate) fn ensure_private_dir(path: &Path, context: &str) -> Result<(), tonic::Status> {
-    let reject_non_dir = |meta: &std::fs::Metadata| -> Result<(), tonic::Status> {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(backend_status(
-                context,
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "index path '{}' must be a real directory, not a symlink",
-                        path.display()
-                    ),
-                ),
-            ));
-        }
-        Ok(())
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => reject_non_dir(&meta)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder
-                    .create(path)
-                    .map_err(|e| backend_status(context, e))?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(path).map_err(|e| backend_status(context, e))?;
-            }
-            let meta = std::fs::symlink_metadata(path).map_err(|e| backend_status(context, e))?;
-            reject_non_dir(&meta)?;
-        }
-        Err(e) => return Err(backend_status(context, e)),
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| backend_status(context, e))?;
-    }
-    Ok(())
-}
-
 fn validate_op_head_lengths(repo_id: &str, heads: &[Vec<u8>]) -> Result<(), tonic::Status> {
     for head in heads {
         if head.len() != jj_server_common::OPERATION_ID_LENGTH {
@@ -994,7 +979,6 @@ pub(crate) struct RepoContext {
     pub project_id: String,
     pub repo_id: String,
     pub identity: Option<CallerIdentity>,
-    pub index_root: PathBuf,
     pub repo_cache: Arc<RepoCache>,
     pub kill_switch: ReconcileKillSwitch,
     pub metrics: ServerMetrics,
@@ -1017,28 +1001,30 @@ impl RepoContext {
 
     /// Caches a freshly published single-head `ReadonlyRepo` so the next request on this
     /// replica avoids reloading the operation, view, index, and store caches, guarded by
-    /// `expected_epoch`.
+    /// `expected_epoch`. Flushes any transaction overlay from `ServerIndex` into its bounded
+    /// commit-graph cache before caching so repeated mutations do not accumulate overlays.
     pub fn cache_repo(&self, repo: &Arc<ReadonlyRepo>, expected_epoch: u64) {
         if !self.repo_cache.is_enabled() {
             return;
         }
+        let cached_repo = match repo.readonly_index().downcast_ref::<ServerIndex>() {
+            Some(server_index) if server_index.has_overlay() => {
+                let clean_index = server_index.flush_persisted_overlay_into_cache();
+                repo.loader().create_from(
+                    repo.operation().clone(),
+                    repo.view().clone(),
+                    Box::new(clean_index),
+                )
+            }
+            _ => Arc::clone(repo),
+        };
         let key = self.cache_key();
         self.repo_cache.insert_if_epoch(
             key,
-            repo.op_id().as_bytes().to_vec(),
-            Arc::clone(repo),
+            cached_repo.op_id().as_bytes().to_vec(),
+            cached_repo,
             expected_epoch,
         );
-    }
-
-    /// Evicts cached `ReadonlyRepo` entries for this `(project_id, repo_id)` when `err` is an
-    /// `IndexStoreError` caused by `ErrorKind::NotFound` (for example, a reaped temp
-    /// `index_dir`), so the next attempt recreates `index_dir` and rebuilds the index cleanly.
-    pub(crate) fn evict_if_index_not_found(&self, err: &(dyn std::error::Error + 'static)) {
-        if is_index_store_not_found(err) {
-            self.repo_cache
-                .invalidate_repo_projects(&self.repo_id, &[self.project_id.as_str()]);
-        }
     }
 
     fn jj_store(
@@ -1068,15 +1054,8 @@ impl RepoContext {
         self.jj_store(&settings, false)
     }
 
-    fn loader(
-        &self,
-        expected_heads: Option<Vec<Vec<u8>>>,
-        bounded_op_cache: bool,
-    ) -> Result<RepoLoader, tonic::Status> {
-        let (name, email) = author_for_identity(self.identity.as_ref());
-        let settings = build_user_settings(&name, &email)?;
-        let jj_store = self.jj_store(&settings, bounded_op_cache)?;
-        let op_store: Arc<dyn OpStore> = if bounded_op_cache {
+    fn build_op_store(&self, bounded_op_cache: bool) -> Arc<dyn OpStore> {
+        if bounded_op_cache {
             Arc::new(ServerOpStore::with_project_id_budget_and_cache_capacities(
                 self.store.clone(),
                 self.repo_id.clone(),
@@ -1092,7 +1071,44 @@ impl RepoContext {
                 self.project_id.clone(),
                 OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
             ))
+        }
+    }
+
+    fn build_server_index(&self, bounded_cache: bool) -> ServerIndex {
+        let commit_graph_cache_capacity = if bounded_cache {
+            CACHED_REPO_COMMIT_GRAPH_CACHE_CAPACITY
+        } else {
+            PER_REQUEST_COMMIT_GRAPH_CACHE_CAPACITY
         };
+        ServerIndex::with_project_id_budget_and_cache_capacity(
+            self.store.clone(),
+            self.repo_id.clone(),
+            self.project_id.clone(),
+            IndexWalkBudget::new(WORKSPACE_INDEX_WALK_LIMITS),
+            commit_graph_cache_capacity,
+        )
+    }
+
+    fn loader(
+        &self,
+        expected_heads: Option<Vec<Vec<u8>>>,
+        bounded_op_cache: bool,
+    ) -> Result<RepoLoader, tonic::Status> {
+        let op_store = self.build_op_store(bounded_op_cache);
+        let index_store = ServerIndexStore::from_index(self.build_server_index(bounded_op_cache));
+        self.loader_with_stores(expected_heads, bounded_op_cache, op_store, index_store)
+    }
+
+    fn loader_with_stores(
+        &self,
+        expected_heads: Option<Vec<Vec<u8>>>,
+        bounded_op_cache: bool,
+        op_store: Arc<dyn OpStore>,
+        index_store: ServerIndexStore,
+    ) -> Result<RepoLoader, tonic::Status> {
+        let (name, email) = author_for_identity(self.identity.as_ref());
+        let settings = build_user_settings(&name, &email)?;
+        let jj_store = self.jj_store(&settings, bounded_op_cache)?;
         let op_heads_store: Arc<dyn OpHeadsStore> = match expected_heads {
             Some(heads) => Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
                 self.store.clone(),
@@ -1105,18 +1121,6 @@ impl RepoContext {
                 repo_id: self.repo_id.clone(),
                 project_id: self.project_id.clone(),
             }),
-        };
-        ensure_private_dir(&self.index_root, "create workspace index root directory")?;
-        let index_dir = repo_index_dir(&self.index_root, &self.project_id, &self.repo_id);
-        let index_store = if index_dir.join("op_links").is_dir()
-            && index_dir.join("segments").is_dir()
-            && index_dir.join("changed_paths").is_dir()
-        {
-            DefaultIndexStore::load(&index_dir)
-        } else {
-            ensure_private_dir(&index_dir, "create workspace index directory")?;
-            DefaultIndexStore::init(&index_dir)
-                .map_err(|e| backend_status("init workspace index", e))?
         };
         Ok(RepoLoader::new(
             settings,
@@ -1164,10 +1168,10 @@ impl RepoContext {
                     .load_operation(&OperationId::from_bytes(&heads[0]))
                     .await
                     .map_err(|e| backend_status("load operation head", e))?;
-                let repo = loader.load_at(&op).await.map_err(|e| {
-                    self.evict_if_index_not_found(&e);
-                    backend_status("load repository", e)
-                })?;
+                let repo = loader
+                    .load_at(&op)
+                    .await
+                    .map_err(|e| backend_status("load repository", e))?;
                 if let Some(key) = cache_key {
                     self.repo_cache.insert_if_epoch(
                         key,
@@ -1187,9 +1191,10 @@ impl RepoContext {
     }
 
     /// Loads the repository at its single operation head, first merging divergent heads with
-    /// `jj_lib` under compare-and-swap. The returned repo's op-heads store performs exact CAS
-    /// against its transaction base head, so committing fails with a CAS conflict if another
-    /// writer moved the head.
+    /// `jj_lib` under compare-and-swap after verifying no concurrent rewrites require
+    /// client-side rebasing. The returned repo's op-heads store performs exact CAS against its
+    /// transaction base head, so committing fails with a CAS conflict if another writer moved
+    /// the head.
     pub async fn load_at_single_head(&self) -> Result<Arc<ReadonlyRepo>, tonic::Status> {
         let cache_enabled = self.repo_cache.is_enabled();
         for attempt in 0..MAX_PUBLISH_ATTEMPTS {
@@ -1228,10 +1233,10 @@ impl RepoContext {
                     .load_operation(&OperationId::from_bytes(&heads[0]))
                     .await
                     .map_err(|e| backend_status("load operation head", e))?;
-                let repo = loader.load_at(&op).await.map_err(|e| {
-                    self.evict_if_index_not_found(&e);
-                    backend_status("load repository", e)
-                })?;
+                let repo = loader
+                    .load_at(&op)
+                    .await
+                    .map_err(|e| backend_status("load repository", e))?;
                 if let Some(key) = cache_key {
                     self.repo_cache.insert_if_epoch(
                         key,
@@ -1256,8 +1261,71 @@ impl RepoContext {
                     )));
                 }
             }
-            let loader = self.loader(Some(heads), false)?;
-            match loader.load_at_head(None).await {
+            // `jj-lib`'s `MutableRepo::merge` skips `record_rewrites` when not backed by
+            // `DefaultIndexStore`. Guard with `requires_client_rewrite_resolution` under the
+            // tighter `ReconcileOpHeads` ceilings clamped to any active outer per-RPC budgets,
+            // charge consumed op reads and index visits back to the outer budgets across retries,
+            // and reuse the warmed `op_store` and `ServerIndex` when safe to merge on the server.
+            let op_store = self.build_op_store(false);
+            let index = self.build_server_index(false);
+            let outer_op_budget = active_op_walk_budget();
+            let outer_index_budget = active_index_walk_budget();
+            let precheck_op_limit = outer_op_budget.as_ref().map_or(MAX_OP_WALK_VISITED, |b| {
+                MAX_OP_WALK_VISITED.min(b.remaining())
+            });
+            let precheck_op_budget = OpWalkBudget::new(precheck_op_limit);
+            let precheck_index_limits = outer_index_budget
+                .as_ref()
+                .map_or_else(IndexWalkLimits::default, |b| {
+                    b.clamp_child_limits(IndexWalkLimits::default())
+                });
+            let precheck_index_budget = IndexWalkBudget::new(precheck_index_limits);
+            let precheck_res = Box::pin(with_op_walk_budget(
+                precheck_op_budget.clone(),
+                with_index_walk_budget(
+                    precheck_index_budget.clone(),
+                    Box::pin(requires_client_rewrite_resolution(
+                        &self.store,
+                        &self.repo_id,
+                        &self.project_id,
+                        &op_store,
+                        &index,
+                        &heads,
+                        MAX_OP_WALK_VISITED,
+                    )),
+                ),
+            ))
+            .await;
+            let op_charge_res = outer_op_budget
+                .as_ref()
+                .map_or(Ok(()), |b| b.charge_reads(precheck_op_budget.reads()));
+            let index_charge_res = outer_index_budget
+                .as_ref()
+                .map_or(Ok(()), |b| b.charge_from(&precheck_index_budget));
+            match precheck_res {
+                Err(err) => return Err(err.status),
+                Ok(needs_client_resolution) => {
+                    op_charge_res
+                        .map_err(|e| backend_status("check divergent operation heads", e))?;
+                    index_charge_res
+                        .map_err(|e| backend_status("check divergent operation heads", e))?;
+                    if needs_client_resolution {
+                        return Err(tonic::Status::failed_precondition(format!(
+                            "repository {:?} has divergent operation heads with concurrent rewrites \
+                             or walks exceeding server reconciliation limits; resolve divergent heads \
+                             with the jj CLI before retrying",
+                            self.repo_id
+                        )));
+                    }
+                }
+            }
+            let loader = self.loader_with_stores(
+                Some(heads),
+                false,
+                op_store,
+                ServerIndexStore::from_index(index),
+            )?;
+            match Box::pin(loader.load_at_head(None)).await {
                 Ok(merged_repo) => {
                     let merged_op_id = merged_repo.operation().id().clone();
                     let merged_op_data = merged_repo.operation().store_operation().clone();
@@ -1269,10 +1337,10 @@ impl RepoContext {
                         merged_op_id,
                         merged_op_data,
                     );
-                    let repo = pinned_loader.load_at(&merged_op).await.map_err(|e| {
-                        self.evict_if_index_not_found(&e);
-                        backend_status("load repository", e)
-                    })?;
+                    let repo = pinned_loader
+                        .load_at(&merged_op)
+                        .await
+                        .map_err(|e| backend_status("load repository", e))?;
                     if cache_enabled {
                         self.repo_cache.insert_if_epoch(
                             self.cache_key(),
@@ -1289,7 +1357,6 @@ impl RepoContext {
                     }
                 }
                 Err(err) => {
-                    self.evict_if_index_not_found(&err);
                     return Err(backend_status("merge divergent operation heads", err));
                 }
             }

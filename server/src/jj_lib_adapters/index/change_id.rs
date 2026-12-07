@@ -30,12 +30,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::hex_util;
-use jj_lib::index::{ChangeIdIndex, IndexResult, ResolvedChangeState, ResolvedChangeTargets};
+use jj_lib::index::{
+    ChangeIdIndex, IndexError, IndexResult, ResolvedChangeState, ResolvedChangeTargets,
+};
 use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
 use tokio::sync::OnceCell;
 
 use super::super::BoundedCache;
 use super::{CommitGraphNode, GenCommitNode, IndexWalkBudget, ServerIndex, effective_generation};
+use crate::store::StoreError;
 
 /// Maximum number of commits indexed per repo-scoped [`ServerChangeIdIndex`] walk.
 pub const MAX_CHANGE_ID_INDEX_COMMITS: usize = 4_096;
@@ -58,6 +61,7 @@ pub(super) struct BuiltChangeIdIndex {
     /// `(generation, commit_id)` so newer commits have lower change offsets.
     by_change_id: BTreeMap<ChangeId, Vec<CommitId>>,
     truncated: bool,
+    prefetch_ceiling: usize,
 }
 
 /// Lazily populated, repo-scoped [`ChangeIdIndex`] over commits reachable from `heads`.
@@ -124,56 +128,97 @@ impl ServerChangeIdIndex {
         s
     }
 
-    async fn ensure_built(&self) -> IndexResult<&Arc<BuiltChangeIdIndex>> {
-        self.built
-            .get_or_try_init(|| async {
-                let cache_key = (self.heads.clone(), self.index.overlay_version());
-                if self.use_cache
-                    && let Some(hit) = self
-                        .index
-                        .change_id_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&cache_key)
-                        .cloned()
-                {
-                    return Ok(hit);
-                }
-
-                let built = Arc::new(self.build_index().await?);
-                if self.use_cache {
-                    self.index
-                        .change_id_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(cache_key, Arc::clone(&built));
-                }
-                Ok(built)
-            })
-            .await
+    fn prefetch_ceiling(&self) -> usize {
+        let active_max_walk_commits = self
+            .index
+            .with_active_budget(IndexWalkBudget::max_walk_commits);
+        active_max_walk_commits
+            .max(MAX_CHANGE_ID_INDEX_COMMITS)
+            .max(self.max_commits)
     }
 
-    async fn build_index(&self) -> IndexResult<BuiltChangeIdIndex> {
+    async fn ensure_built(&self) -> IndexResult<Arc<BuiltChangeIdIndex>> {
+        ServerIndex::check_rpc_deadline()?;
+        if let Some(built) = self.built.get() {
+            return Ok(Arc::clone(built));
+        }
+        let prefetch_ceiling = self.prefetch_ceiling();
+        let init_fut = self.built.get_or_try_init(|| async {
+            let cache_key = (self.heads.clone(), self.index.overlay_version());
+            if self.use_cache
+                && let Some(hit) = self
+                    .index
+                    .change_id_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned()
+                && !(hit.truncated && hit.prefetch_ceiling < prefetch_ceiling)
+            {
+                return Ok::<Arc<BuiltChangeIdIndex>, IndexError>(hit);
+            }
+
+            let built = Arc::new(self.build_index(prefetch_ceiling).await?);
+            if self.use_cache {
+                self.index
+                    .change_id_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Arc::clone(&built));
+            }
+            Ok(built)
+        });
+        let built = match crate::resilience::remaining_rpc_deadline() {
+            Some(remaining) => {
+                if remaining.is_zero() {
+                    return Err(IndexError::Other(
+                        StoreError::DeadlineExceeded(
+                            "gRPC deadline expired while waiting for change-ID index build"
+                                .to_string(),
+                        )
+                        .into(),
+                    ));
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    match tokio::time::timeout(remaining, init_fut).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            return Err(IndexError::Other(
+                                StoreError::DeadlineExceeded(
+                                    "gRPC deadline expired while waiting for change-ID index build"
+                                        .to_string(),
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                } else {
+                    let res = init_fut.await?;
+                    ServerIndex::check_rpc_deadline()?;
+                    res
+                }
+            }
+            None => init_fut.await?,
+        };
+        Ok(Arc::clone(built))
+    }
+
+    async fn build_index(&self, prefetch_ceiling: usize) -> IndexResult<BuiltChangeIdIndex> {
         ServerIndex::check_rpc_deadline()?;
         if self.heads.is_empty() {
             return Ok(BuiltChangeIdIndex {
                 by_change_id: BTreeMap::new(),
                 truncated: false,
+                prefetch_ceiling,
             });
         }
         if self.max_commits == 0 {
             return Ok(BuiltChangeIdIndex {
                 by_change_id: BTreeMap::new(),
                 truncated: true,
+                prefetch_ceiling,
             });
         }
-
-        let active_max_walk_commits = self
-            .index
-            .with_active_budget(IndexWalkBudget::max_walk_commits);
-        let prefetch_ceiling = active_max_walk_commits
-            .max(MAX_CHANGE_ID_INDEX_COMMITS)
-            .max(self.max_commits);
 
         let mut node_map: HashMap<CommitId, CommitGraphNode> =
             HashMap::with_capacity(self.heads.len().min(self.max_commits));
@@ -295,6 +340,7 @@ impl ServerChangeIdIndex {
         Ok(BuiltChangeIdIndex {
             by_change_id,
             truncated,
+            prefetch_ceiling,
         })
     }
 }

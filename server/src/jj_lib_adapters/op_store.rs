@@ -77,6 +77,11 @@ pub async fn with_op_walk_budget<Fut: std::future::Future>(
     ACTIVE_OP_WALK_BUDGET.scope(budget, fut).await
 }
 
+/// Returns a clone of the active task-local [`OpWalkBudget`], if one is set on the current task.
+pub fn active_op_walk_budget() -> Option<OpWalkBudget> {
+    ACTIVE_OP_WALK_BUDGET.try_with(Clone::clone).ok()
+}
+
 /// Typed error returned inside `OpStoreError::Other` when operation reads exceed
 /// [`OpWalkBudget`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,12 +131,42 @@ impl OpWalkBudget {
         self.reads.load(AtomicOrdering::Relaxed)
     }
 
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.reads())
+    }
+
     pub fn record_read(&self) -> Result<(), OpWalkCapExceeded> {
         let prev = self.reads.fetch_add(1, AtomicOrdering::Relaxed);
         if prev >= self.limit {
             return Err(OpWalkCapExceeded { limit: self.limit });
         }
         Ok(())
+    }
+
+    /// Charges `count` operation reads consumed by a scoped sub-budget back to this budget,
+    /// saturating on overflow and returning [`OpWalkCapExceeded`] when the total exceeds `limit`.
+    pub fn charge_reads(&self, count: usize) -> Result<(), OpWalkCapExceeded> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut prev = self.reads.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = prev.saturating_add(count);
+            match self.reads.compare_exchange_weak(
+                prev,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if next > self.limit {
+                        return Err(OpWalkCapExceeded { limit: self.limit });
+                    }
+                    return Ok(());
+                }
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
 
