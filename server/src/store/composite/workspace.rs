@@ -21,11 +21,14 @@
 //! # Concurrency and Merge Invariants
 //! Compare-and-swap precondition checks normalize empty and root operation identifiers so
 //! retried workspace updates stay idempotent across clients.
+//! `publish_operation_with_workspace_for_project` moves a record in the transaction that
+//! publishes its operation, so neither can happen without the other.
 
+use jj_server_common::op_store::{Operation, View};
 use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
-use crate::store::{StoreError, StoreResult};
+use crate::store::{OpId, StoreError, StoreResult};
 
 impl CompositeStore {
     pub async fn get_workspace(
@@ -109,6 +112,62 @@ impl CompositeStore {
             )
             .await;
         self.evict_repo_project_on_error(&workspace.repo_id, Some(expected_project_id), &res);
+        res
+    }
+
+    /// [`Self::publish_operation_for_project`], also moving `workspace`'s record in the same
+    /// transaction (see
+    /// [`crate::store::MetadataStore::publish_operation_with_workspace_for_project`]).
+    /// `workspace` must be normalized, belong to `repo_id`, and name `op_id` as its operation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_operation_with_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
+            return Err(StoreError::InvalidArgument(
+                "op_id must not be ROOT_OPERATION_ID".to_string(),
+            ));
+        }
+        validate_workspace_cas_inputs(workspace, Some(expected_operation_id))?;
+        if workspace.repo_id != repo_id {
+            return Err(StoreError::InvalidArgument(
+                "workspace repo_id must equal the published operation's repo_id".to_string(),
+            ));
+        }
+        if workspace.operation_id != op_id {
+            return Err(StoreError::InvalidArgument(
+                "workspace operation_id must equal the published operation's id".to_string(),
+            ));
+        }
+        if self.config.validate_dependencies {
+            self.validate_publish_dependencies(repo_id, expected_project_id, view_id, view, op)
+                .await?;
+        }
+        let res = self
+            .metadata
+            .publish_operation_with_workspace_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_ids,
+                self.config.validate_dependencies,
+                workspace,
+                expected_operation_id,
+            )
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
         res
     }
 
@@ -215,6 +274,21 @@ fn validate_workspace_cas_inputs(
         )));
     }
     Ok(())
+}
+
+/// The error of a publish with a workspace whose compare-and-swap check failed: a
+/// [`StoreError::CasConflict`] becomes [`StoreError::PublishedWorkspaceMoved`] when the
+/// operation was published before the call (by an earlier attempt), as it is in the log then.
+pub(crate) fn publish_with_workspace_conflict(
+    err: StoreError,
+    already_published: bool,
+) -> StoreError {
+    match err {
+        StoreError::CasConflict(message) if already_published => {
+            StoreError::PublishedWorkspaceMoved(message)
+        }
+        err => err,
+    }
 }
 
 pub(crate) fn check_workspace_cas_precondition(

@@ -25,6 +25,7 @@
 //! and enforce exact expected-set checks for compare-and-swap reconciliation.
 
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -998,6 +999,79 @@ impl SqliteMetadataStore {
             old_op_head_ids,
             require_dependencies_exist,
         )
+        .await
+    }
+
+    /// Publishes an operation and moves `workspace`'s record in one `IMMEDIATE` transaction: a
+    /// failed compare-and-swap rolls the publish back.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_operation_with_workspace_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let view_id = view_id.to_vec();
+        let view_bytes = view.encode_to_vec();
+        let op_id = op_id.to_vec();
+        let op_bytes = op.encode_to_vec();
+        let old_ids = old_op_head_ids.to_vec();
+        let external_view_id = (require_dependencies_exist
+            && op.view_id.as_slice() != view_id.as_slice()
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
+            .then(|| op.view_id.clone());
+        let required_parents = if require_dependencies_exist {
+            collect_non_root_op_parents(op)
+        } else {
+            Vec::new()
+        };
+        let ws = workspace.clone();
+        let expected_op = expected_operation_id.to_vec();
+        self.with_write_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin publish_operation_with_workspace tx failed: {e}"
+                    ))
+                })?;
+            let (current_heads, already_published) = publish_operation_in_tx(
+                &tx,
+                &repo_id,
+                Some(&expected_project_id),
+                &view_id,
+                &view_bytes,
+                &op_id,
+                &op_bytes,
+                &old_ids,
+                external_view_id.as_deref(),
+                &required_parents,
+            )?;
+            // The operation is in this transaction now: no separate existence check.
+            super::workspaces::put_workspace_cas_in_tx(
+                &tx,
+                Some(&expected_project_id),
+                &ws,
+                Some(&expected_op),
+                None,
+            )
+            .map_err(|err| crate::store::publish_with_workspace_conflict(err, already_published))?;
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!(
+                    "SQLite commit publish_operation_with_workspace failed: {e}"
+                ))
+            })?;
+            Ok(current_heads)
+        })
         .await
     }
 

@@ -899,6 +899,35 @@ impl MetadataStore for SpannerMetadataStore {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_operation_with_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        self.publish_operation_with_workspace_inner(
+            repo_id,
+            expected_project_id,
+            view_id,
+            view,
+            op_id,
+            op,
+            old_op_head_ids,
+            require_dependencies_exist,
+            workspace,
+            expected_operation_id,
+        )
+        .await
+    }
+
     async fn put_workspace_cas(
         &self,
         workspace: &WorkspaceState,
