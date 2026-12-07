@@ -937,6 +937,56 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     assert_eq!(gens.get(&c3_id), Some(&3));
     assert!(!gens.contains_key(&vec![0x99; 20]));
 
+    // Batched commit + generation fetch: empty, duplicates, missing IDs, non-standard ID lengths,
+    // legacy generation == 0, unregistered project, and project isolation.
+    assert!(
+        meta.get_commits_with_generations_batch(&proj_a, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let batch = meta
+        .get_commits_with_generations_batch(
+            &proj_a,
+            &[
+                c1_id.clone(),
+                c3_id.clone(),
+                c1_id.clone(),
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                vec![0x99; jj_server_common::COMMIT_ID_LENGTH],
+                vec![],
+                vec![0x77; 32],
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(&c1_id), Some(&(c1.clone(), 1)));
+    assert_eq!(batch.get(&c3_id), Some(&(c3.clone(), 3)));
+    assert!(
+        meta.get_commits_with_generations_batch(&proj_b, &[c1_id.clone(), c3_id.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        meta.get_commits_with_generations_batch("unregistered-proj", std::slice::from_ref(&c1_id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let legacy_gen0_id = vec![0x49; jj_server_common::COMMIT_ID_LENGTH];
+    let legacy_gen0 = make_commit(&legacy_gen0_id, 0xa4, "legacy-gen-0\n");
+    meta.put_commit(&proj_b, &legacy_gen0_id, &legacy_gen0, 0)
+        .await
+        .unwrap();
+    let legacy_batch = meta
+        .get_commits_with_generations_batch(&proj_b, &[legacy_gen0_id.clone(), c1_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(legacy_batch.len(), 1);
+    assert_eq!(legacy_batch.get(&legacy_gen0_id), Some(&(legacy_gen0, 0)));
+
     let page1 = meta.list_commit_ids(&proj_a, None, 2).await.unwrap();
     assert_eq!(page1.len(), 2);
     let page2 = meta
@@ -1579,4 +1629,172 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
             .as_ref(),
         file_bytes
     );
+}
+
+#[tokio::test]
+async fn composite_and_default_get_commits_with_generations_batch_filter_root_dedup_and_propagate_errors()
+ {
+    let spy = Arc::new(super::repos::NamespaceLookupCountingMeta::new());
+    let store = CompositeStore::new(spy.clone(), Arc::new(MemoryBlobStore::new()));
+    store
+        .register_repo_in_project("repo-a", Some("proj-a"), None)
+        .await
+        .unwrap();
+    store
+        .register_repo_in_project("repo-b", Some("proj-b"), None)
+        .await
+        .unwrap();
+
+    let empty_tree = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let c1_id = vec![0x31; jj_server_common::COMMIT_ID_LENGTH];
+    let c1 = Commit {
+        commit_id: c1_id.clone(),
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![empty_tree.clone()],
+        change_id: vec![0x41; jj_server_common::CHANGE_ID_LENGTH],
+        description: "c1".to_string(),
+        ..Default::default()
+    };
+    let c2_id = vec![0x32; jj_server_common::COMMIT_ID_LENGTH];
+    let c2 = Commit {
+        commit_id: c2_id.clone(),
+        parent_commit_ids: vec![c1_id.clone()],
+        root_tree_id: vec![empty_tree.clone()],
+        change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
+        description: "c2".to_string(),
+        ..Default::default()
+    };
+    let legacy_gen0_id = vec![0x33; jj_server_common::COMMIT_ID_LENGTH];
+    let legacy_gen0 = Commit {
+        commit_id: legacy_gen0_id.clone(),
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![empty_tree],
+        change_id: vec![0x43; jj_server_common::CHANGE_ID_LENGTH],
+        description: "legacy-gen-0".to_string(),
+        ..Default::default()
+    };
+    store.put_commit("repo-a", &c1_id, &c1).await.unwrap();
+    store.put_commit("repo-a", &c2_id, &c2).await.unwrap();
+    spy.put_commit("proj-a", &legacy_gen0_id, &legacy_gen0, 0)
+        .await
+        .unwrap();
+
+    // Unregistered namespaces fail closed even on empty or root-only inputs.
+    assert!(matches!(
+        store
+            .get_commits_with_generations_batch("unknown-repo", &[])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        store
+            .get_commits_with_generations_batch(
+                "unknown-repo",
+                &[jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            )
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+
+    // Only root commit or empty slice short-circuits with zero backend reads.
+    spy.commit_with_gen_reads.lock().unwrap().clear();
+    assert!(
+        store
+            .get_commits_with_generations_batch(
+                "repo-a",
+                &[jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_commits_with_generations_batch("repo-a", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        spy.commit_with_gen_reads.lock().unwrap().is_empty(),
+        "empty and root-only batches must not hit MetadataStore"
+    );
+
+    // Mixed batch strips root, deduplicates repeats, preserves legacy gen 0, and isolates projects.
+    let missing_id = vec![0x99; jj_server_common::COMMIT_ID_LENGTH];
+    let batch = store
+        .get_commits_with_generations_batch(
+            "repo-a",
+            &[
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                c1_id.clone(),
+                c2_id.clone(),
+                legacy_gen0_id.clone(),
+                c1_id.clone(),
+                missing_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch.get(&c1_id), Some(&(c1.clone(), 1)));
+    assert_eq!(batch.get(&c2_id), Some(&(c2.clone(), 2)));
+    assert_eq!(batch.get(&legacy_gen0_id), Some(&(legacy_gen0.clone(), 0)));
+    let recorded_reads: Vec<Vec<u8>> = spy
+        .commit_with_gen_reads
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
+    assert_eq!(recorded_reads.len(), 4);
+    assert!(
+        !recorded_reads.contains(&jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        "ROOT_COMMIT_ID_BYTES must be stripped before hitting MetadataStore"
+    );
+    let recorded_set: HashSet<Vec<u8>> = recorded_reads.into_iter().collect();
+    assert_eq!(
+        recorded_set,
+        HashSet::from([
+            c1_id.clone(),
+            c2_id.clone(),
+            legacy_gen0_id.clone(),
+            missing_id.clone(),
+        ])
+    );
+
+    // Project isolation: repo-b in proj-b sees none of proj-a's commits.
+    assert!(
+        store
+            .get_commits_with_generations_batch("repo-b", &[c1_id.clone(), c2_id.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Default MetadataStore::get_commits_with_generations_batch deduplicates direct callers
+    // and propagates backend errors.
+    spy.commit_with_gen_reads.lock().unwrap().clear();
+    let direct = spy
+        .get_commits_with_generations_batch(
+            "proj-a",
+            &[
+                c1_id.clone(),
+                c1_id.clone(),
+                legacy_gen0_id.clone(),
+                missing_id,
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct.get(&c1_id), Some(&(c1, 1)));
+    assert_eq!(direct.get(&legacy_gen0_id), Some(&(legacy_gen0, 0)));
+    assert_eq!(spy.commit_with_gen_reads.lock().unwrap().len(), 3);
+
+    *spy.fail_commit_with_gen_id.lock().unwrap() = Some(c2_id.clone());
+    assert!(matches!(
+        spy.get_commits_with_generations_batch("proj-a", &[c1_id, c2_id])
+            .await,
+        Err(StoreError::Unavailable(_))
+    ));
 }

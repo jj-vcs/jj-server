@@ -199,6 +199,65 @@ impl PostgresMetadataStore {
         Ok(out)
     }
 
+    pub(super) async fn get_commits_with_generations_batch_impl(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        if commit_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT commit_id, proto_bytes, generation FROM commits
+                 WHERE project_id = $1 AND commit_id = ANY($2)",
+            )
+            .await?;
+        let mut out = HashMap::with_capacity(commit_ids.len());
+        for chunk in commit_ids.chunks(UNNEST_BATCH_SIZE) {
+            conn.arm_for_query("PostgreSQL read")?;
+            let res = run_pg_bounded(
+                "PostgreSQL read",
+                conn.client().query(&stmt, &[&project_id, &chunk]),
+            )
+            .await?;
+            let rows = match res {
+                Ok(rows) => {
+                    conn.disarm_cancel_on_drop();
+                    rows
+                }
+                Err(err) => {
+                    conn.mark_clean_if_db_error(&err);
+                    return Err(map_pg_err(err));
+                }
+            };
+            for row in rows {
+                let cid: Vec<u8> = row.get(0);
+                let bytes: Vec<u8> = row.get(1);
+                let gen_i64: i64 = row.get(2);
+                let Ok(gen_u64) = u64::try_from(gen_i64) else {
+                    conn.mark_clean();
+                    return Err(StoreError::Corruption(format!(
+                        "negative PostgreSQL commit generation {gen_i64}"
+                    )));
+                };
+                let commit = match Commit::decode(bytes.as_slice()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        conn.mark_clean();
+                        return Err(StoreError::Corruption(format!(
+                            "failed to decode PostgreSQL Commit protobuf: {e}"
+                        )));
+                    }
+                };
+                out.insert(cid, (commit, gen_u64));
+            }
+        }
+        conn.mark_clean();
+        Ok(out)
+    }
+
     pub(super) async fn put_commit_impl(
         &self,
         project_id: &str,

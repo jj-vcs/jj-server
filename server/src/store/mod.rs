@@ -201,6 +201,36 @@ pub trait MetadataStore: Send + Sync {
             .await?;
         Ok(found.into_iter().flatten().collect())
     }
+    /// Returns both the stored [`Commit`] and its generation number for every commit in
+    /// `commit_ids` that exists in `project_id`; missing commits are omitted. The default
+    /// implementation runs up to 16 [`MetadataStore::get_commit_with_generation`] reads
+    /// concurrently, so backends with a native batched read should override it.
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(commit_ids.len());
+        let mut lookups = Vec::with_capacity(commit_ids.len());
+        for commit_id in commit_ids {
+            if !seen.insert(commit_id.as_slice()) {
+                continue;
+            }
+            lookups.push(async move {
+                let row = self
+                    .get_commit_with_generation(project_id, commit_id)
+                    .await?;
+                Ok::<_, StoreError>(row.map(|pair| (commit_id.clone(), pair)))
+            });
+        }
+        let found: Vec<_> = futures::stream::iter(lookups)
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        Ok(found.into_iter().flatten().collect())
+    }
     async fn put_commit(
         &self,
         project_id: &str,

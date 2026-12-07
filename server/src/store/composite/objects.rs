@@ -726,6 +726,39 @@ impl CompositeStore {
             .await
     }
 
+    pub async fn get_commits_with_generations_batch(
+        &self,
+        namespace_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "requesting commits")
+            .await?;
+        self.get_commits_with_generations_batch_in_project(&project_id, commit_ids)
+            .await
+    }
+
+    pub(crate) async fn get_commits_with_generations_batch_in_project(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(commit_ids.len());
+        let mut unique: Vec<Vec<u8>> = Vec::with_capacity(commit_ids.len());
+        for id in commit_ids {
+            if id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES && seen.insert(id.as_slice())
+            {
+                unique.push(id.clone());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.metadata
+            .get_commits_with_generations_batch(project_id, &unique)
+            .await
+    }
+
     pub async fn has_commit(&self, namespace_id: &str, commit_id: &[u8]) -> StoreResult<bool> {
         let project_id = self
             .resolve_project_namespace(namespace_id, "checking commits")
