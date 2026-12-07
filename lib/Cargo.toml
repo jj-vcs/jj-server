@@ -31,3 +31,5 @@ libc = "0.2"
 [dev-dependencies]
 sha1 = "0.10"
 tempfile = "3"
+# Only to name `gix::hash::Kind` for `Workspace::init_internal_git`, which takes jj-lib's gix.
+jj-lib-gix-hash = { package = "gix-hash", version = "0.28.1" }
