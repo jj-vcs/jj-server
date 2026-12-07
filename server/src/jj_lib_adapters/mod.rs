@@ -47,8 +47,8 @@ mod tests;
 pub use backend::ServerBackend;
 pub use index::{
     EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits,
-    MAX_ANCESTRY_WALK_COMMITS, MAX_RECONCILE_TOTAL_COMMIT_VISITS, ServerChangeIdIndex, ServerIndex,
-    ServerIndexStore,
+    MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS, MAX_RECONCILE_TOTAL_COMMIT_VISITS,
+    ServerChangeIdIndex, ServerIndex, ServerIndexStore, ServerMutableIndex, with_index_walk_budget,
 };
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
 pub use op_store::{
