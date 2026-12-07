@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement;
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message;
 
 use super::codec::{drain_first_row, is_already_exists, map_spanner_err};
@@ -232,6 +233,19 @@ pub(super) async fn plan_publish_in_tx(
         heads: current_heads,
         mutations,
     }))
+}
+
+/// The error of a publish with a workspace whose read-write transaction failed for good (after
+/// its retries): contention (`ABORTED`, or an insert race on a view, operation or record row),
+/// retryable as for a plain publish. A moved record is not reported here: the transaction's own
+/// read of the record finds it, and returns [`StoreError::CasConflict`].
+pub(super) fn publish_with_workspace_error(err: google_cloud_spanner::Error) -> StoreError {
+    if is_already_exists(&err) {
+        return StoreError::Unavailable(format!(
+            "insert race retries exhausted publishing an operation with a workspace: {err}"
+        ));
+    }
+    map_spanner_err(err)
 }
 
 impl SpannerMetadataStore {
@@ -636,6 +650,114 @@ impl SpannerMetadataStore {
                     continue;
                 }
                 Err(err) => return Err(map_spanner_err(err)),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    /// Publishes an operation and moves `workspace`'s record (normalized by the caller) in one
+    /// `Serializable` read-write transaction: both are planned from reads first, and their
+    /// mutations are buffered together, so a failed compare-and-swap writes nothing. An insert
+    /// race (a concurrent writer created a view, operation or record row) retries the whole
+    /// transaction, which then sees that row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_operation_with_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let view_bytes = view.encode_to_vec();
+        let op_bytes = op.encode_to_vec();
+        let external_view_id = (require_dependencies_exist
+            && op.view_id.as_slice() != view_id
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
+            .then(|| op.view_id.clone());
+        let required_parents = if require_dependencies_exist {
+            collect_non_root_op_parents(op)
+        } else {
+            Vec::new()
+        };
+        for attempt in 0..MAX_INSERT_RACE_RETRIES {
+            let repo_id = repo_id.to_string();
+            let expected_project_id = expected_project_id.to_string();
+            let view_id = view_id.to_vec();
+            let view_bytes = view_bytes.clone();
+            let op_id = op_id.to_vec();
+            let op_bytes = op_bytes.clone();
+            let old_ids = old_ids.to_vec();
+            let external_view_id = external_view_id.clone();
+            let required_parents = required_parents.clone();
+            let ws = workspace.clone();
+            let expected_op = expected_operation_id.to_vec();
+
+            let res = self
+                .run_rw_tx(async move |tx| {
+                    let publish = match plan_publish_in_tx(
+                        &tx,
+                        &repo_id,
+                        Some(&expected_project_id),
+                        &view_id,
+                        &view_bytes,
+                        &op_id,
+                        &op_bytes,
+                        &old_ids,
+                        external_view_id.as_deref(),
+                        &required_parents,
+                    )
+                    .await?
+                    {
+                        Ok(plan) => plan,
+                        Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                    };
+                    let already_published = matches!(publish, PublishPlan::AlreadyPublished(_));
+                    // The operation's mutations are buffered in this transaction: no separate
+                    // existence check.
+                    let workspace_mutation = match super::workspaces::plan_workspace_in_tx(
+                        &tx,
+                        &ws,
+                        Some(&expected_project_id),
+                        Some(&expected_op),
+                        None,
+                    )
+                    .await?
+                    {
+                        Ok(mutation) => mutation,
+                        Err(err) => {
+                            return Ok(TxAction::Rollback(Err(
+                                crate::store::publish_with_workspace_conflict(
+                                    err,
+                                    already_published,
+                                ),
+                            )));
+                        }
+                    };
+                    let (heads, mut mutations) = match publish {
+                        PublishPlan::AlreadyPublished(heads) => (heads, Vec::new()),
+                        PublishPlan::Apply { heads, mutations } => (heads, mutations),
+                    };
+                    mutations.extend(workspace_mutation);
+                    if mutations.is_empty() {
+                        return Ok(TxAction::Rollback(Ok(heads)));
+                    }
+                    tx.buffer(mutations)?;
+                    Ok(TxAction::Commit(heads))
+                })
+                .await;
+
+            match res {
+                Ok(outcome) => return outcome,
+                Err(err) if is_already_exists(&err) && attempt + 1 < MAX_INSERT_RACE_RETRIES => {
+                    continue;
+                }
+                Err(err) => return Err(publish_with_workspace_error(err)),
             }
         }
         unreachable!("loop returns on final attempt")

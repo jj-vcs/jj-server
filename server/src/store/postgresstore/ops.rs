@@ -23,6 +23,7 @@
 use std::collections::HashSet;
 
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message as _;
 use tokio_postgres::Transaction;
 use tokio_postgres::error::SqlState;
@@ -578,6 +579,96 @@ impl PostgresMetadataStore {
                 )
                 .await
                 .map(|res| res.map(|(heads, _)| heads))
+            })
+        })
+        .await
+    }
+
+    /// Publishes an operation and moves `workspace`'s record (normalized by the caller) in one
+    /// transaction: the repository row is locked `FOR NO KEY UPDATE` by the publish, which
+    /// covers the workspace path's `FOR KEY SHARE`, and a failed compare-and-swap rolls the
+    /// publish back.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_operation_with_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let view_id = view_id.to_vec();
+        let view_bytes = view.encode_to_vec();
+        let op_id = op_id.to_vec();
+        let op_bytes = op.encode_to_vec();
+        let old_ids = old_ids.to_vec();
+        let external_view_id = (require_dependencies_exist
+            && op.view_id.as_slice() != view_id.as_slice()
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
+            .then(|| op.view_id.clone());
+        let required_parents = if require_dependencies_exist {
+            crate::store::collect_non_root_op_parents(op)
+        } else {
+            Vec::new()
+        };
+        let ws = workspace.clone();
+        let expected_op = expected_operation_id.to_vec();
+        let updated_at = super::codec::current_unix_millis();
+
+        self.run_tx_with_retry(|tx| {
+            let repo_id = repo_id.clone();
+            let expected_project_id = expected_project_id.clone();
+            let view_id = view_id.clone();
+            let view_bytes = view_bytes.clone();
+            let op_id = op_id.clone();
+            let op_bytes = op_bytes.clone();
+            let old_ids = old_ids.clone();
+            let external_view_id = external_view_id.clone();
+            let required_parents = required_parents.clone();
+            let ws = ws.clone();
+            let expected_op = expected_op.clone();
+            Box::pin(async move {
+                let (heads, already_published) = match publish_operation_in_tx(
+                    tx,
+                    &repo_id,
+                    Some(&expected_project_id),
+                    &view_id,
+                    &view_bytes,
+                    &op_id,
+                    &op_bytes,
+                    &old_ids,
+                    external_view_id.as_deref(),
+                    &required_parents,
+                )
+                .await?
+                {
+                    Ok(published) => published,
+                    Err(err) => return Ok(Err(err)),
+                };
+                // The operation is in this transaction now: no separate existence check.
+                if let Err(err) = super::workspaces::put_workspace_cas_in_tx(
+                    tx,
+                    Some(&expected_project_id),
+                    &ws,
+                    Some(&expected_op),
+                    None,
+                    updated_at,
+                )
+                .await?
+                {
+                    return Ok(Err(crate::store::publish_with_workspace_conflict(
+                        err,
+                        already_published,
+                    )));
+                }
+                Ok(Ok(heads))
             })
         })
         .await
