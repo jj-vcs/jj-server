@@ -39,7 +39,7 @@ use tonic::{Request, Response, Status};
 use super::{
     DaemonProxy, MAX_TREE_PAGE_SIZE, ResolvedScope, backend_client, validate_optional_path,
 };
-use crate::cache::{CacheScope, ObjectKind};
+use crate::cache::{CacheScope, ObjectKind, matches_git_tree_id};
 use crate::upstream::extract_auth_header;
 
 pub(super) fn is_valid_tree_entry_name(name: &str) -> bool {
@@ -64,6 +64,25 @@ pub(super) fn validate_sorted_tree_entries(entries: &[TreeEntry]) -> Result<(), 
         prev_name = Some(entry.name.as_str());
     }
     Ok(())
+}
+
+/// Verifies that trees carrying legacy Git mode or ordering metadata (`raw_git_mode` or
+/// `raw_git_order`) validate and hash to the exact 20-byte `expected_tree_id` returned by
+/// upstream.
+///
+/// Canonical trees (no legacy metadata on any entry) return `true` without hashing so
+/// canonical writes avoid redundant digest work and synthetic test IDs keep working.
+pub(super) fn legacy_tree_digest_matches(entries: &[TreeEntry], expected_tree_id: &[u8]) -> bool {
+    if !entries
+        .iter()
+        .any(|e| e.raw_git_mode.is_some() || e.raw_git_order.is_some())
+    {
+        return true;
+    }
+    if expected_tree_id.len() != jj_server_common::TREE_ID_LENGTH {
+        return false;
+    }
+    matches_git_tree_id(expected_tree_id, entries)
 }
 
 pub(super) fn slice_tree_page(
@@ -338,6 +357,12 @@ impl DaemonProxy {
         }
         all_entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         validate_sorted_tree_entries(&all_entries)?;
+        if !matches_git_tree_id(fetch_tree_id, &all_entries) {
+            return Err(Status::data_loss(format!(
+                "upstream ReadTree entries for {} failed Git tree digest verification",
+                hex::encode(fetch_tree_id),
+            )));
+        }
         let full = ReadTreeResponse {
             tree_id: fetch_tree_id.to_vec(),
             entries: all_entries,
@@ -586,52 +611,57 @@ impl DaemonProxy {
             // (`"foo" < "foo.rs"`) expected by `jj_lib::backend::Tree::from_sorted_entries`.
             sorted_entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
             if validate_sorted_tree_entries(&sorted_entries).is_ok() {
-                let file_ids: Vec<Vec<u8>> = sorted_entries
-                    .iter()
-                    .filter_map(
-                        |entry| match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
-                            Some(tree_value::Value::File(f)) => Some(f.id.clone()),
-                            _ => None,
-                        },
-                    )
-                    .collect();
-                let sizes = self
-                    .inner
-                    .cache
-                    .blob_sizes_async(scope.clone(), file_ids)
-                    .await;
-                let mut size_iter = sizes.into_iter();
-                let mut all_file_sizes_known = true;
-                for entry in &mut sorted_entries {
-                    if let Some(tree_value::Value::File(f)) =
-                        entry.value.as_mut().and_then(|v| v.value.as_mut())
-                    {
-                        if let Some(sz) = size_iter.next().flatten() {
-                            f.size_bytes = Some(sz);
-                        } else {
-                            all_file_sizes_known = false;
+                if !legacy_tree_digest_matches(&sorted_entries, &res.tree_id) {
+                    tracing::warn!(
+                        "skipping WriteTree write-through cache for {}: legacy entries do not match upstream tree_id",
+                        hex::encode(&res.tree_id),
+                    );
+                } else {
+                    let file_ids: Vec<Vec<u8>> = sorted_entries
+                        .iter()
+                        .filter_map(|entry| {
+                            match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+                                Some(tree_value::Value::File(f)) => Some(f.id.clone()),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let sizes = self
+                        .inner
+                        .cache
+                        .blob_sizes_async(scope.clone(), file_ids)
+                        .await;
+                    let mut size_iter = sizes.into_iter();
+                    let mut all_file_sizes_known = true;
+                    for entry in &mut sorted_entries {
+                        if let Some(tree_value::Value::File(f)) =
+                            entry.value.as_mut().and_then(|v| v.value.as_mut())
+                        {
+                            if let Some(sz) = size_iter.next().flatten() {
+                                f.size_bytes = Some(sz);
+                            } else {
+                                all_file_sizes_known = false;
+                            }
                         }
                     }
-                }
-                if all_file_sizes_known
-                    && sorted_entries.len() <= self.inner.max_cached_tree_entries
-                {
-                    let cached_tree = ReadTreeResponse {
-                        tree_id: res.tree_id.clone(),
-                        entries: sorted_entries,
-                        next_page_token: String::new(),
-                    };
-                    if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes {
-                        self.inner
-                            .cache
-                            .put_write_through_if_epoch_async(
-                                scope,
-                                ObjectKind::Tree,
-                                res.tree_id.clone(),
-                                Bytes::from(cached_tree.encode_to_vec()),
-                                Some(cache_epoch),
-                            )
-                            .await;
+                    if all_file_sizes_known {
+                        let cached_tree = ReadTreeResponse {
+                            tree_id: res.tree_id.clone(),
+                            entries: sorted_entries,
+                            next_page_token: String::new(),
+                        };
+                        if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes {
+                            self.inner
+                                .cache
+                                .put_write_through_if_epoch_async(
+                                    scope,
+                                    ObjectKind::Tree,
+                                    res.tree_id.clone(),
+                                    Bytes::from(cached_tree.encode_to_vec()),
+                                    Some(cache_epoch),
+                                )
+                                .await;
+                        }
                     }
                 }
             }

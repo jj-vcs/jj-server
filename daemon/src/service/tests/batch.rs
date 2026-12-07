@@ -26,7 +26,7 @@ use sha1::{Digest as _, Sha1};
 use tonic::{Request, Response, Status, Streaming};
 
 use super::super::DaemonProxy;
-use super::req_with_upstream;
+use super::{git_tree_id, req_with_upstream};
 use crate::cache::TwoTierCache;
 use crate::upstream::UpstreamPool;
 
@@ -182,7 +182,20 @@ impl BackendService for BatchUpstream {
             .trees
             .iter()
             .enumerate()
-            .map(|(i, _)| vec![0x40 + i as u8; 20])
+            .map(|(i, item)| {
+                if item.entries.is_empty() {
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()
+                } else if let Ok(raw) =
+                    jj_server_common::validate_and_serialize_git_tree_bytes(&item.entries)
+                {
+                    let mut h = Sha1::new();
+                    h.update(format!("tree {}\0", raw.len()).as_bytes());
+                    h.update(&raw);
+                    h.finalize().to_vec()
+                } else {
+                    vec![0x40 + i as u8; 20]
+                }
+            })
             .collect();
         let mut commit_ids = Vec::new();
         for (i, item) in req.commits.into_iter().enumerate() {
@@ -748,10 +761,17 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
 
     // 2. Per-tree and cumulative tree byte caps skip oversized and over-budget trees while
     //    still caching trees within budget.
-    let small_entry = TreeEntry {
+    let small_entry_a = TreeEntry {
         name: "a".to_string(),
         value: Some(TreeValue {
             value: Some(tree_value::Value::SymlinkId(vec![0x22; 20])),
+        }),
+        ..Default::default()
+    };
+    let small_entry_b = TreeEntry {
+        name: "b".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::SymlinkId(vec![0x23; 20])),
         }),
         ..Default::default()
     };
@@ -763,8 +783,9 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
         ..Default::default()
     };
     let tree_cache = Arc::new(TwoTierCache::new_ram_only(8 * 1024 * 1024));
-    // A single-entry `small_entry` tree encodes to ~55 bytes; cap at 90 bytes so tree 0 fits,
-    // tree 1 (same size) pushes cumulative bytes over 90, and tree 2 exceeds 90 individually.
+    // Each single-entry small tree encodes to ~55 bytes; cap at 90 bytes so tree 0 fits,
+    // tree 1 (same size, distinct id) pushes cumulative bytes over 90, and tree 2 exceeds 90
+    // individually.
     let tree_proxy = DaemonProxy::new_with_tree_limits(
         Arc::clone(&tree_cache),
         Arc::new(UpstreamPool::new(None)),
@@ -782,12 +803,12 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
                 trees: vec![
                     BatchTreeItem {
                         path: "t0".to_string(),
-                        entries: vec![small_entry.clone()],
+                        entries: vec![small_entry_a],
                         expected_tree_id: None,
                     },
                     BatchTreeItem {
                         path: "t1".to_string(),
-                        entries: vec![small_entry],
+                        entries: vec![small_entry_b],
                         expected_tree_id: None,
                     },
                     BatchTreeItem {
@@ -897,4 +918,712 @@ async fn daemon_batch_write_gates_pre_call_cache_clones_on_caps_and_cache_limits
     .await
     .unwrap();
     assert_eq!(disabled_cache.stats().write_through_objects, 0);
+}
+
+#[tokio::test]
+async fn daemon_batch_write_legacy_tree_digest_guard_prevents_cache_poisoning() {
+    use std::sync::Mutex;
+
+    use prost::Message as _;
+
+    use crate::cache::{CacheScope, ObjectKind};
+
+    #[derive(Clone, Default)]
+    struct LegacyBatchUpstream {
+        strip_legacy_fields: Arc<AtomicBool>,
+        read_tree_calls: Arc<AtomicUsize>,
+        files: Arc<Mutex<HashMap<Vec<u8>, u64>>>,
+        trees: Arc<Mutex<HashMap<Vec<u8>, Vec<TreeEntry>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl BackendService for LegacyBatchUpstream {
+        type ReadFileStream =
+            Pin<Box<dyn Stream<Item = Result<ReadFileResponse, Status>> + Send + 'static>>;
+
+        async fn register_project(
+            &self,
+            _: Request<RegisterProjectRequest>,
+        ) -> Result<Response<RegisterProjectResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn register_repository(
+            &self,
+            _: Request<RegisterRepositoryRequest>,
+        ) -> Result<Response<RegisterRepositoryResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn read_commit(
+            &self,
+            _: Request<ReadCommitRequest>,
+        ) -> Result<Response<ReadCommitResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn write_commit(
+            &self,
+            _: Request<WriteCommitRequest>,
+        ) -> Result<Response<WriteCommitResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn list_commits(
+            &self,
+            _: Request<ListCommitsRequest>,
+        ) -> Result<Response<ListCommitsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn resolve_commit_prefix(
+            &self,
+            _: Request<ResolveCommitPrefixRequest>,
+        ) -> Result<Response<ResolveCommitPrefixResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn resolve_change_prefix(
+            &self,
+            _: Request<ResolveChangePrefixRequest>,
+        ) -> Result<Response<ResolveChangePrefixResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn read_tree(
+            &self,
+            request: Request<ReadTreeRequest>,
+        ) -> Result<Response<ReadTreeResponse>, Status> {
+            self.read_tree_calls.fetch_add(1, Ordering::SeqCst);
+            let req = request.into_inner();
+            let entries = self
+                .trees
+                .lock()
+                .unwrap()
+                .get(&req.tree_id)
+                .cloned()
+                .ok_or_else(|| Status::not_found("tree not found"))?;
+            Ok(Response::new(ReadTreeResponse {
+                tree_id: req.tree_id,
+                entries,
+                next_page_token: String::new(),
+            }))
+        }
+        async fn write_tree(
+            &self,
+            _: Request<WriteTreeRequest>,
+        ) -> Result<Response<WriteTreeResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn read_file(
+            &self,
+            _: Request<ReadFileRequest>,
+        ) -> Result<Response<Self::ReadFileStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn write_file(
+            &self,
+            _: Request<WriteFileRequest>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn write_file_stream(
+            &self,
+            _: Request<Streaming<WriteFileChunk>>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn read_symlink(
+            &self,
+            _: Request<ReadSymlinkRequest>,
+        ) -> Result<Response<ReadSymlinkResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn write_symlink(
+            &self,
+            _: Request<WriteSymlinkRequest>,
+        ) -> Result<Response<WriteSymlinkResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn write_files(
+            &self,
+            _: Request<WriteFilesRequest>,
+        ) -> Result<Response<WriteFilesResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn batch_write(
+            &self,
+            request: Request<BatchWriteRequest>,
+        ) -> Result<Response<BatchWriteResponse>, Status> {
+            let req = request.into_inner();
+            let mut file_ids = Vec::with_capacity(req.files.len());
+            {
+                let mut files = self.files.lock().unwrap();
+                for f in &req.files {
+                    let id = sha1_20(&f.content);
+                    files.insert(id.clone(), f.content.len() as u64);
+                    file_ids.push(id);
+                }
+            }
+            let strip = self.strip_legacy_fields.load(Ordering::SeqCst);
+            let mut tree_ids = Vec::with_capacity(req.trees.len());
+            for item in req.trees {
+                let mut entries = item.entries;
+                entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+                if strip {
+                    for entry in &mut entries {
+                        entry.raw_git_mode = None;
+                        entry.raw_git_order = None;
+                    }
+                }
+                {
+                    let files = self.files.lock().unwrap();
+                    for entry in &mut entries {
+                        if let Some(tree_value::Value::File(f)) =
+                            entry.value.as_mut().and_then(|v| v.value.as_mut())
+                            && let Some(&sz) = files.get(&f.id)
+                        {
+                            f.size_bytes = Some(sz);
+                        }
+                    }
+                }
+                let tid = git_tree_id(&entries);
+                self.trees
+                    .lock()
+                    .unwrap()
+                    .entry(tid.clone())
+                    .or_insert(entries);
+                tree_ids.push(tid);
+            }
+            Ok(Response::new(BatchWriteResponse {
+                file_ids,
+                symlink_ids: Vec::new(),
+                tree_ids,
+                commit_ids: Vec::new(),
+                publish: None,
+            }))
+        }
+    }
+
+    let upstream = LegacyBatchUpstream::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(BackendServiceServer::new(upstream.clone()))
+            .serve_with_incoming(incoming),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 64 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj-legacy");
+
+    let file_entry =
+        |name: &str, id: &[u8], raw_git_mode: Option<&str>, raw_git_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: id.to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: raw_git_mode.map(ToOwned::to_owned),
+            raw_git_order,
+        };
+
+    let fa = b"batch-a".to_vec();
+    let fb = b"batch-b".to_vec();
+    let fc = b"batch-c".to_vec();
+    let fd = b"batch-d".to_vec();
+    let fe = b"batch-e".to_vec();
+    let fa_id = sha1_20(&fa);
+    let fb_id = sha1_20(&fb);
+    let fc_id = sha1_20(&fc);
+    let fd_id = sha1_20(&fd);
+    let fe_id = sha1_20(&fe);
+
+    // 1. Older server strips legacy tags and returns H_canonical: BatchWrite must not poison L1/L2.
+    upstream.strip_legacy_fields.store(true, Ordering::SeqCst);
+    let h_a_canonical = git_tree_id(&[file_entry("a.txt", &fa_id, None, None)]);
+    let h_ab_canonical = git_tree_id(&[
+        file_entry("a.txt", &fa_id, None, None),
+        file_entry("b.txt", &fb_id, None, None),
+    ]);
+    let bw_old = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: vec![
+                    WriteFileItem {
+                        content: fa,
+                        path: "a.txt".to_string(),
+                        expected_file_id: None,
+                    },
+                    WriteFileItem {
+                        content: fb,
+                        path: "b.txt".to_string(),
+                        expected_file_id: None,
+                    },
+                ],
+                symlinks: Vec::new(),
+                trees: vec![
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("a.txt", &fa_id, Some("100664"), None)],
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![
+                            file_entry("a.txt", &fa_id, None, Some(1)),
+                            file_entry("b.txt", &fb_id, None, Some(0)),
+                        ],
+                        expected_tree_id: None,
+                    },
+                ],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        bw_old.tree_ids,
+        vec![h_a_canonical.clone(), h_ab_canonical.clone()]
+    );
+    for tid in [&h_a_canonical, &h_ab_canonical] {
+        assert!(!cache.is_authorized(&scope, ObjectKind::Tree, tid));
+        assert!(
+            !cache
+                .object_path(&scope, ObjectKind::Tree, tid)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    // Fetch canonical H_a_canonical via ReadTree (populates L1 and L2 cleanly), then resend
+    // legacy BatchWrite returning H_a_canonical and confirm neither tier is overwritten.
+    let fetched = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_a_canonical.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fetched.entries[0].raw_git_mode, None);
+
+    let _ = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: Vec::new(),
+                symlinks: Vec::new(),
+                trees: vec![BatchTreeItem {
+                    path: String::new(),
+                    entries: vec![file_entry("a.txt", &fa_id, Some("100664"), None)],
+                    expected_tree_id: None,
+                }],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let cached_after = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_a_canonical.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_after.entries[0].raw_git_mode, None);
+    let l2_canon = ReadTreeResponse::decode(
+        std::fs::read(
+            cache
+                .object_path(&scope, ObjectKind::Tree, &h_a_canonical)
+                .unwrap(),
+        )
+        .unwrap()
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(l2_canon.entries[0].raw_git_mode, None);
+
+    // 2. Mixed batch with [legacy_tree, canonical_tree] returning the same H_canonical on an
+    //    older server skips the legacy entry and still caches the canonical entry cleanly.
+    let h_c_canonical = git_tree_id(&[file_entry("c.txt", &fc_id, None, None)]);
+    let bw_mixed = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: vec![WriteFileItem {
+                    content: fc,
+                    path: "c.txt".to_string(),
+                    expected_file_id: None,
+                }],
+                symlinks: Vec::new(),
+                trees: vec![
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("c.txt", &fc_id, Some("100664"), None)],
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("c.txt", &fc_id, None, None)],
+                        expected_tree_id: None,
+                    },
+                ],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        bw_mixed.tree_ids,
+        vec![h_c_canonical.clone(), h_c_canonical.clone()]
+    );
+    let cached_c = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_c_canonical,
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_c.entries[0].raw_git_mode, None);
+
+    // 2b. Reverse order `[canonical_tree, legacy_tree]` returning the same H_canonical on an
+    //     older server caches the canonical tree and ensures the trailing legacy tree does not
+    //     overwrite L1 or L2.
+    let ff = b"batch-f".to_vec();
+    let ff_id = sha1_20(&ff);
+    let h_f_canonical = git_tree_id(&[file_entry("f.txt", &ff_id, None, None)]);
+    let wt_before_rev = cache.stats().write_through_objects;
+    let bw_rev = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: vec![WriteFileItem {
+                    content: ff,
+                    path: "f.txt".to_string(),
+                    expected_file_id: None,
+                }],
+                symlinks: Vec::new(),
+                trees: vec![
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("f.txt", &ff_id, None, None)],
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("f.txt", &ff_id, Some("100664"), None)],
+                        expected_tree_id: None,
+                    },
+                ],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        bw_rev.tree_ids,
+        vec![h_f_canonical.clone(), h_f_canonical.clone()]
+    );
+    // Exactly 1 file + 1 canonical tree written through (trailing legacy tree skipped).
+    assert_eq!(cache.stats().write_through_objects, wt_before_rev + 2);
+    let cached_f = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_f_canonical.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_f.entries[0].raw_git_mode, None);
+    let l2_f = ReadTreeResponse::decode(
+        std::fs::read(
+            cache
+                .object_path(&scope, ObjectKind::Tree, &h_f_canonical)
+                .unwrap(),
+        )
+        .unwrap()
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(l2_f.entries[0].raw_git_mode, None);
+
+    // 2c. Repeated identical non-legacy uncacheable trees (referencing a file whose size is not
+    //     cached locally) hit `TreeCacheWriteOutcome::SkippedOther`, deduplicate via `seen`, and
+    //     leave both L1 and L2 unpopulated until a subsequent `ReadTree`.
+    let uncached_file_id = sha1_20(b"not-written-to-daemon-cache");
+    let uncacheable_entries = vec![file_entry("ghost.txt", &uncached_file_id, None, None)];
+    let h_uncacheable = git_tree_id(&uncacheable_entries);
+    let wt_before_uncacheable = cache.stats().write_through_objects;
+    let bw_uncacheable = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: Vec::new(),
+                symlinks: Vec::new(),
+                trees: vec![
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: uncacheable_entries.clone(),
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: uncacheable_entries,
+                        expected_tree_id: None,
+                    },
+                ],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        bw_uncacheable.tree_ids,
+        vec![h_uncacheable.clone(), h_uncacheable.clone()]
+    );
+    assert_eq!(cache.stats().write_through_objects, wt_before_uncacheable);
+    assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &h_uncacheable));
+    assert!(
+        !cache
+            .object_path(&scope, ObjectKind::Tree, &h_uncacheable)
+            .unwrap()
+            .exists()
+    );
+    let fetched_uncacheable = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_uncacheable,
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fetched_uncacheable.entries[0].name, "ghost.txt");
+
+    // 3. Malformed raw_git_mode / raw_git_order accepted by an older server do not cache.
+    let bw_malformed = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: vec![
+                    WriteFileItem {
+                        content: fd,
+                        path: "d.txt".to_string(),
+                        expected_file_id: None,
+                    },
+                    WriteFileItem {
+                        content: fe,
+                        path: "e.txt".to_string(),
+                        expected_file_id: None,
+                    },
+                ],
+                symlinks: Vec::new(),
+                trees: vec![
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("d.txt", &fd_id, Some("100644"), None)],
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![file_entry("e.txt", &fe_id, Some("999999"), None)],
+                        expected_tree_id: None,
+                    },
+                    BatchTreeItem {
+                        path: String::new(),
+                        entries: vec![
+                            file_entry("d.txt", &fd_id, None, Some(0)),
+                            file_entry("e.txt", &fe_id, None, None),
+                        ],
+                        expected_tree_id: None,
+                    },
+                ],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    for tid in &bw_malformed.tree_ids {
+        assert!(!cache.is_authorized(&scope, ObjectKind::Tree, tid));
+        assert!(
+            !cache
+                .object_path(&scope, ObjectKind::Tree, tid)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    // 4. Upgraded server returning H_legacy caches into L1/L2 and round-trips legacy metadata.
+    upstream.strip_legacy_fields.store(false, Ordering::SeqCst);
+    let legacy_entries = vec![
+        file_entry("b.txt", &fb_id, None, Some(0)),
+        file_entry("a.txt", &fa_id, Some("100664"), Some(1)),
+    ];
+    let h_legacy = git_tree_id(&legacy_entries);
+    assert_ne!(h_legacy, h_ab_canonical);
+
+    let bw_new = BackendService::batch_write(
+        &proxy,
+        req_with_upstream(
+            BatchWriteRequest {
+                project_id: "proj-legacy".to_string(),
+                files: Vec::new(),
+                symlinks: Vec::new(),
+                trees: vec![BatchTreeItem {
+                    path: String::new(),
+                    entries: legacy_entries,
+                    expected_tree_id: None,
+                }],
+                commits: Vec::new(),
+                publish: None,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(bw_new.tree_ids, vec![h_legacy.clone()]);
+    assert!(cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+
+    let read_calls_before = upstream.read_tree_calls.load(Ordering::SeqCst);
+    let cached_legacy = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-legacy".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        upstream.read_tree_calls.load(Ordering::SeqCst),
+        read_calls_before
+    );
+    assert_eq!(cached_legacy.entries.len(), 2);
+    assert_eq!(cached_legacy.entries[0].name, "a.txt");
+    assert_eq!(
+        cached_legacy.entries[0].raw_git_mode.as_deref(),
+        Some("100664")
+    );
+    assert_eq!(cached_legacy.entries[0].raw_git_order, Some(1));
+    assert_eq!(cached_legacy.entries[1].name, "b.txt");
+    assert_eq!(cached_legacy.entries[1].raw_git_mode, None);
+    assert_eq!(cached_legacy.entries[1].raw_git_order, Some(0));
+
+    let l2_legacy = ReadTreeResponse::decode(
+        std::fs::read(
+            cache
+                .object_path(&scope, ObjectKind::Tree, &h_legacy)
+                .unwrap(),
+        )
+        .unwrap()
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(l2_legacy.entries, cached_legacy.entries);
 }

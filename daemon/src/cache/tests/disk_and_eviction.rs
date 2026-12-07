@@ -29,7 +29,7 @@ use super::super::{
     CACHE_STREAM_CHUNK_BYTES, CacheScope, CacheStatsSnapshot, DEFAULT_MAX_L2_OBJECT_BYTES,
     MAX_L1_OBJECT_BYTES, ObjectKind, TwoTierCache, effective_max_l2_object_bytes,
 };
-use super::{collect_range_chunks, git_blob_id, tree_payload};
+use super::{collect_range_chunks, git_blob_id, tree_payload, valid_tree};
 use bytes::Bytes;
 use jj_server_common::backend::Commit;
 use jj_server_common::op_store::{Operation, View};
@@ -1561,15 +1561,10 @@ fn is_authorized_locked_does_not_reenter_scope_io_lock_with_queued_writer() {
     let dir = tempfile::tempdir().unwrap();
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
     let scope = CacheScope::new("http://127.0.0.1:8080", "proj-reentrant-guard");
-    let tree_id = vec![0x7a; 20];
+    let (tree_id, tree_bytes) = valid_tree("shared-tree");
     let missing_file_id = git_blob_id(b"never-cached");
 
-    cache.put_write_through(
-        &scope,
-        ObjectKind::Tree,
-        &tree_id,
-        tree_payload(&tree_id, "shared-tree"),
-    );
+    cache.put_write_through(&scope, ObjectKind::Tree, &tree_id, tree_bytes);
     // Clear in-memory `authorized` so `is_authorized_locked` must take the cold on-disk marker
     // check path while already holding the caller's `scope_io_lock.read()` guard.
     cache.inner.authorized.lock().unwrap().clear();
@@ -1663,8 +1658,7 @@ async fn cold_is_authorized_and_lookup_cached_complete_under_concurrent_purge_na
     {
         let seed_cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
         for i in 0u8..32 {
-            let tree_id = vec![i.wrapping_add(1); 20];
-            let tree_bytes = tree_payload(&tree_id, &format!("entry-{i}"));
+            let (tree_id, tree_bytes) = valid_tree(&format!("entry-{i}"));
             seed_cache.put_write_through(
                 &reader_scope,
                 ObjectKind::Tree,
@@ -2587,7 +2581,7 @@ fn evict_l2_never_traverses_or_deletes_through_symlinks() {
 
 #[tokio::test]
 async fn ram_only_cache_serves_l1_isolates_scopes_coalesces_singleflight_and_skips_disk_io() {
-    use super::{tree_payload, view_payload};
+    use super::{valid_tree, view_payload};
 
     let cache = TwoTierCache::new_ram_only(16 * 1024 * 1024);
     assert!(cache.is_ram_only());
@@ -2693,8 +2687,7 @@ async fn ram_only_cache_serves_l1_isolates_scopes_coalesces_singleflight_and_ski
     );
 
     // Singleflight coalesces concurrent cold misses in RAM-only mode without coalescing across scopes.
-    let tree_id = vec![0x77; 20];
-    let expected_tree = tree_payload(&tree_id, "main.rs");
+    let (tree_id, expected_tree) = valid_tree("main.rs");
     let fetch_calls = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -2843,7 +2836,7 @@ async fn ram_only_cache_serves_l1_isolates_scopes_coalesces_singleflight_and_ski
 
 #[tokio::test]
 async fn ram_only_zero_budget_never_caches_or_authorizes() {
-    use super::tree_payload;
+    use super::valid_tree;
 
     let cache = TwoTierCache::new_ram_only(0);
     assert!(cache.is_ram_only());
@@ -2918,8 +2911,7 @@ async fn ram_only_zero_budget_never_caches_or_authorizes() {
     );
 
     // `get_or_fetch` calls upstream on every lookup without populating L1.
-    let tree_id = vec![0x99; 20];
-    let tree = tree_payload(&tree_id, "uncached.rs");
+    let (tree_id, tree) = valid_tree("uncached.rs");
     let fetch_calls = Arc::new(AtomicUsize::new(0));
     for expected in [1usize, 2usize] {
         let calls = Arc::clone(&fetch_calls);
@@ -3983,7 +3975,9 @@ async fn same_length_corrupt_cached_tree_is_healed_on_reinsert_from_second_scope
     let scope_a = CacheScope::new("http://127.0.0.1:8080", "proj-heal-tree-a");
     let scope_b = CacheScope::new("http://127.0.0.1:8080", "proj-heal-tree-b");
 
-    let tree_id = vec![0x42; 20];
+    // Use non-20-byte synthetic ids so same-length corrupt payloads still pass structural checks
+    // and exercise L2 byte-comparison healing on re-insertion.
+    let tree_id = vec![0x42; 16];
     let good_tree = tree_payload(&tree_id, "good-entry.txt");
     let corrupt_tree = tree_payload(&tree_id, "bad!-entry.txt");
     assert_eq!(corrupt_tree.len(), good_tree.len());
@@ -4061,7 +4055,7 @@ async fn same_length_corrupt_cached_tree_is_healed_on_reinsert_from_second_scope
 
     // Buffered objects larger than `MAX_L1_OBJECT_BYTES` never skip rewrites, healing same-length
     // corruption without double-counting disk usage.
-    let large_tree_id = vec![0x43; 20];
+    let large_tree_id = vec![0x43; 16];
     let large_good_tree = tree_payload(
         &large_tree_id,
         &format!("A{}", "x".repeat(MAX_L1_OBJECT_BYTES + 128)),
@@ -4704,8 +4698,7 @@ async fn ram_only_purge_namespace_revokes_l1_coupled_shared_auth_preserves_other
 
     let shared_file = Bytes::from_static(b"ram-only shared file payload");
     let shared_file_id = git_blob_id(&shared_file);
-    let shared_tree_id = vec![0x7a; 20];
-    let shared_tree = tree_payload(&shared_tree_id, "entry.rs");
+    let (shared_tree_id, shared_tree) = valid_tree("entry.rs");
     let shared_symlink = Bytes::from_static(b"dir/target");
     let shared_symlink_id = git_blob_id(&shared_symlink);
 

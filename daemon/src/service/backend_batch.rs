@@ -34,7 +34,7 @@ use jj_server_common::backend::{
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
-use super::backend_tree::validate_sorted_tree_entries;
+use super::backend_tree::{legacy_tree_digest_matches, validate_sorted_tree_entries};
 use super::{DaemonProxy, backend_client, validate_optional_path};
 use crate::cache::{CacheScope, ObjectKind};
 use crate::upstream::extract_auth_header;
@@ -53,6 +53,13 @@ fn estimated_cached_tree_bytes(entries: &[TreeEntry]) -> usize {
         bytes = bytes.saturating_add(field_len);
     }
     bytes
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeCacheWriteOutcome {
+    Cached,
+    SkippedLegacyDigestMismatch,
+    SkippedOther,
 }
 
 impl DaemonProxy {
@@ -101,10 +108,20 @@ impl DaemonProxy {
         tree_id: &[u8],
         mut sorted_entries: Vec<TreeEntry>,
         cache_epoch: u64,
-    ) {
+    ) -> TreeCacheWriteOutcome {
+        if sorted_entries.len() > self.inner.max_cached_tree_entries {
+            return TreeCacheWriteOutcome::SkippedOther;
+        }
         sorted_entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         if validate_sorted_tree_entries(&sorted_entries).is_err() {
-            return;
+            return TreeCacheWriteOutcome::SkippedOther;
+        }
+        if !legacy_tree_digest_matches(&sorted_entries, tree_id) {
+            tracing::warn!(
+                "skipping BatchWrite tree write-through cache for {}: legacy entries do not match upstream tree_id",
+                hex::encode(tree_id),
+            );
+            return TreeCacheWriteOutcome::SkippedLegacyDigestMismatch;
         }
         let file_ids: Vec<Vec<u8>> = sorted_entries
             .iter()
@@ -133,14 +150,15 @@ impl DaemonProxy {
                 }
             }
         }
-        if all_file_sizes_known && sorted_entries.len() <= self.inner.max_cached_tree_entries {
+        if all_file_sizes_known {
             let cached_tree = ReadTreeResponse {
                 tree_id: tree_id.to_vec(),
                 entries: sorted_entries,
                 next_page_token: String::new(),
             };
-            if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes {
-                self.inner
+            if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes
+                && self
+                    .inner
                     .cache
                     .put_write_through_if_epoch_async(
                         scope.clone(),
@@ -149,9 +167,12 @@ impl DaemonProxy {
                         Bytes::from(cached_tree.encode_to_vec()),
                         Some(cache_epoch),
                     )
-                    .await;
+                    .await
+            {
+                return TreeCacheWriteOutcome::Cached;
             }
         }
+        TreeCacheWriteOutcome::SkippedOther
     }
 
     pub(super) async fn handle_write_files(
@@ -383,10 +404,14 @@ impl DaemonProxy {
             let mut seen: HashSet<&[u8]> = HashSet::with_capacity(res.tree_ids.len());
             for (tree_id, entries_opt) in res.tree_ids.iter().zip(tree_entries) {
                 if let Some(entries) = entries_opt
-                    && seen.insert(tree_id.as_slice())
+                    && !seen.contains(tree_id.as_slice())
                 {
-                    self.cache_written_tree(&project_scope, tree_id, entries, cache_epoch)
+                    let outcome = self
+                        .cache_written_tree(&project_scope, tree_id, entries, cache_epoch)
                         .await;
+                    if !matches!(outcome, TreeCacheWriteOutcome::SkippedLegacyDigestMismatch) {
+                        seen.insert(tree_id.as_slice());
+                    }
                 }
             }
         }
