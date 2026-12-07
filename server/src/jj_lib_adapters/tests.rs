@@ -1212,14 +1212,12 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
     let u2 = vec![0x22; 20];
     let u_side = vec![0x2f; 20];
     for (cid, parent) in [(&u0, &root), (&u1, &u0), (&u2, &u1), (&u_side, &root)] {
-        meta.put_commit(
+        meta.insert_commit_raw_generation_for_test(
             "budget-repo",
             cid,
             &dummy_proto_commit(cid, vec![parent.clone()]),
             u64::MAX,
-        )
-        .await
-        .unwrap();
+        );
     }
 
     let jj_c0 = CommitId::from_bytes(&c0);

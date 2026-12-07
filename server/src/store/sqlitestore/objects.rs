@@ -30,7 +30,9 @@ use prost::Message;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::SqliteMetadataStore;
-use crate::store::{BlobRecord, StoreError, StoreResult};
+use crate::store::{
+    BlobRecord, StoreError, StoreResult, merge_blob_records_by_id, merge_replicated_locations,
+};
 
 impl SqliteMetadataStore {
     pub(super) async fn get_tree_impl(
@@ -196,6 +198,78 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn put_trees_batch_impl(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        if trees.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::with_capacity(trees.len());
+        let mut prepared = Vec::with_capacity(trees.len());
+        for &(tree_id, entries) in trees {
+            if seen.insert(tree_id) {
+                let encoded_entries: Vec<(String, Vec<u8>)> = entries
+                    .iter()
+                    .map(|e| (e.name.clone(), e.encode_to_vec()))
+                    .collect();
+                prepared.push((tree_id.to_vec(), encoded_entries));
+            }
+        }
+        let project_id = project_id.to_string();
+
+        self.with_write_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite begin put_trees_batch tx failed: {e}"))
+                })?;
+            {
+                let mut tree_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO trees (project_id, tree_id) VALUES (?1, ?2)
+                         ON CONFLICT(project_id, tree_id) DO NOTHING",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!("SQLite prepare put_trees_batch failed: {e}"))
+                    })?;
+                let mut entry_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO tree_entries (project_id, tree_id, name, entry_proto)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(project_id, tree_id, name) DO NOTHING",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!("SQLite prepare tree_entry batch failed: {e}"))
+                    })?;
+                for (tree_id, entries) in prepared {
+                    let inserted =
+                        tree_stmt
+                            .execute(params![project_id, tree_id])
+                            .map_err(|e| {
+                                StoreError::Backend(format!("SQLite insert tree batch failed: {e}"))
+                            })?;
+                    if inserted > 0 {
+                        for (name, entry_proto) in entries {
+                            entry_stmt
+                                .execute(params![project_id, tree_id, name, entry_proto])
+                                .map_err(|e| {
+                                    StoreError::Backend(format!(
+                                        "SQLite insert tree_entry batch failed: {e}"
+                                    ))
+                                })?;
+                        }
+                    }
+                }
+            }
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!("SQLite commit put_trees_batch failed: {e}"))
+            })
+        })
+        .await
+    }
+
     pub(super) async fn find_existing_trees_impl(
         &self,
         project_id: &str,
@@ -293,6 +367,55 @@ impl SqliteMetadataStore {
             )
             .map_err(|e| StoreError::Backend(format!("SQLite put_symlink failed: {e}")))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn put_symlinks_batch_impl(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        if symlinks.is_empty() {
+            return Ok(());
+        }
+        let mut seen = HashSet::with_capacity(symlinks.len());
+        let mut prepared = Vec::with_capacity(symlinks.len());
+        for &(symlink_id, target) in symlinks {
+            if seen.insert(symlink_id) {
+                prepared.push((symlink_id.to_vec(), target.to_string()));
+            }
+        }
+        let project_id = project_id.to_string();
+
+        self.with_write_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite begin put_symlinks_batch tx failed: {e}"))
+                })?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO symlinks (project_id, symlink_id, target)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(project_id, symlink_id) DO NOTHING",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!(
+                            "SQLite prepare put_symlinks_batch failed: {e}"
+                        ))
+                    })?;
+                for (symlink_id, target) in prepared {
+                    stmt.execute(params![project_id, symlink_id, target])
+                        .map_err(|e| {
+                            StoreError::Backend(format!("SQLite put_symlinks_batch failed: {e}"))
+                        })?;
+                }
+            }
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!("SQLite commit put_symlinks_batch failed: {e}"))
+            })
         })
         .await
     }
@@ -578,6 +701,155 @@ impl SqliteMetadataStore {
 
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!("SQLite commit put_blob_record failed: {e}"))
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn put_blob_records_batch_impl(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for record in records {
+            i64::try_from(record.content_size).map_err(|_| {
+                StoreError::InvalidArgument(format!(
+                    "blob content_size {} exceeds i64::MAX",
+                    record.content_size
+                ))
+            })?;
+        }
+        let merged = merge_blob_records_by_id(records, false);
+        let project_id = project_id.to_string();
+
+        self.with_write_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin put_blob_records_batch tx failed: {e}"
+                    ))
+                })?;
+            {
+                let mut select_stmt = tx
+                    .prepare_cached(
+                        "SELECT (inline_content IS NULL), primary_location, replicated_locations_json
+                         FROM blobs WHERE blob_id = ?1",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!("SQLite prepare select blob batch failed: {e}"))
+                    })?;
+                let mut upsert_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO blobs
+                         (blob_id, content_size, inline_content, primary_location, replicated_locations_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(blob_id) DO UPDATE SET
+                           inline_content = COALESCE(blobs.inline_content, excluded.inline_content),
+                           primary_location = COALESCE(blobs.primary_location, excluded.primary_location),
+                           replicated_locations_json = excluded.replicated_locations_json",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!("SQLite prepare upsert blob batch failed: {e}"))
+                    })?;
+                let mut link_stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO project_blobs (project_id, blob_id) VALUES (?1, ?2)
+                         ON CONFLICT(project_id, blob_id) DO NOTHING",
+                    )
+                    .map_err(|e| {
+                        StoreError::Backend(format!(
+                            "SQLite prepare project_blobs batch failed: {e}"
+                        ))
+                    })?;
+
+                for record in merged {
+                    let content_size_i64 = record.content_size as i64;
+                    let existing = select_stmt
+                        .query_row(params![record.blob_id], |r| {
+                            Ok((
+                                r.get::<_, bool>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite read existing blob batch failed: {e}"
+                            ))
+                        })?;
+
+                    let update_row = match existing {
+                        Some((prev_inline_is_null, prev_primary, prev_repl_json)) => {
+                            let mut locs: Vec<String> = serde_json::from_str(&prev_repl_json)
+                                .map_err(|e| {
+                                    StoreError::Corruption(format!(
+                                        "invalid replicated_locations_json: {e}"
+                                    ))
+                                })?;
+                            let locs_changed =
+                                merge_replicated_locations(&mut locs, &record.replicated_locations);
+                            let inline_changed =
+                                prev_inline_is_null && record.inline_content.is_some();
+                            let primary_changed =
+                                prev_primary.is_none() && record.primary_location.is_some();
+                            if inline_changed || primary_changed || locs_changed {
+                                Some((
+                                    if prev_inline_is_null {
+                                        record.inline_content.as_deref()
+                                    } else {
+                                        None
+                                    },
+                                    prev_primary.or(record.primary_location),
+                                    locs,
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        None => Some((
+                            record.inline_content.as_deref(),
+                            record.primary_location,
+                            record.replicated_locations,
+                        )),
+                    };
+
+                    if let Some((merged_inline, merged_primary, merged_locations)) = update_row {
+                        let repl_json = serde_json::to_string(&merged_locations).map_err(|e| {
+                            StoreError::Corruption(format!(
+                                "failed to serialize replicated_locations: {e}"
+                            ))
+                        })?;
+                        upsert_stmt
+                            .execute(params![
+                                record.blob_id,
+                                content_size_i64,
+                                merged_inline,
+                                merged_primary,
+                                repl_json
+                            ])
+                            .map_err(|e| {
+                                StoreError::Backend(format!(
+                                    "SQLite upsert blobs batch failed: {e}"
+                                ))
+                            })?;
+                    }
+
+                    link_stmt
+                        .execute(params![project_id, record.blob_id])
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite insert project_blobs batch failed: {e}"
+                            ))
+                        })?;
+                }
+            }
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!("SQLite commit put_blob_records_batch failed: {e}"))
             })
         })
         .await
