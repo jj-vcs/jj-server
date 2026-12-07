@@ -222,7 +222,7 @@ That one-to-one match describes the current implementation and may change. The p
 
 Enabling the per-user [local caching daemon](daemon/) routes workspace traffic over a local socket and serves warm commit, tree, symlink, file, view, and operation reads from memory and local disk. Pairing with [jj-vfs](https://github.com/jj-vcs/jj-vfs) mounts trees on demand without downloading untouched files.
 
-On the server, the metadata store and the blob store are independent choices; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
+On the server, the metadata store and the blob store are independent choices; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz` (liveness), `/readyz` (metadata-store readiness), `/statz`, `/perfz`, and Prometheus `/metrics` endpoints.
 
 ## Documentation
 
