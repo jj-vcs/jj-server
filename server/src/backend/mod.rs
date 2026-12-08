@@ -52,7 +52,9 @@ use jj_server_common::backend::*;
 
 use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
-use crate::jj_lib_adapters::{MAX_ANCESTRY_WALK_COMMITS, resolve_change_prefix_batched};
+use crate::jj_lib_adapters::{
+    MAX_ANCESTRY_WALK_COMMITS, SharedCommitGraphCache, resolve_change_prefix_batched,
+};
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
 use crate::store::{
@@ -161,6 +163,7 @@ pub struct JjServerBackendService {
     metrics: ServerMetrics,
     reconcile_kill_switch: ReconcileKillSwitch,
     workspace_repo_cleanup: Option<WorkspaceRepoCleanup>,
+    shared_commit_graph_cache: Option<Arc<SharedCommitGraphCache>>,
 }
 
 impl JjServerBackendService {
@@ -187,7 +190,22 @@ impl JjServerBackendService {
             metrics,
             reconcile_kill_switch: ReconcileKillSwitch::new(),
             workspace_repo_cleanup: None,
+            shared_commit_graph_cache: None,
         }
+    }
+
+    /// Attaches an opt-in shared commit-graph LRU cache for authorized `ResolveChangePrefix`
+    /// walks. Disabled caches (`capacity == 0`) are ignored.
+    pub fn with_shared_commit_graph_cache(
+        mut self,
+        cache: Option<Arc<SharedCommitGraphCache>>,
+    ) -> Self {
+        self.shared_commit_graph_cache = cache.filter(|c| c.is_enabled());
+        if let Some(cache) = self.shared_commit_graph_cache.as_ref() {
+            self.metrics
+                .attach_commit_graph_cache_stats(Arc::clone(cache.stats()));
+        }
+        self
     }
 
     pub fn with_reconcile_kill_switch(mut self, kill_switch: ReconcileKillSwitch) -> Self {
@@ -697,6 +715,11 @@ impl JjServerBackendService {
             (req.max_results as usize).min(MAX_CHANGE_PREFIX_CAP)
         };
 
+        let shared_cache = store.authorized_commit_graph_cache(
+            &effective_project_id,
+            self.shared_commit_graph_cache.as_ref(),
+        )?;
+
         let resolved = resolve_change_prefix_batched(
             store,
             &effective_project_id,
@@ -705,6 +728,7 @@ impl JjServerBackendService {
             &max_id,
             cap,
             max_walk_commits,
+            shared_cache.as_ref(),
         )
         .await?;
         Ok(ResolveChangePrefixResponse {

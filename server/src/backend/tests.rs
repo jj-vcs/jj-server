@@ -4969,3 +4969,215 @@ async fn test_resolve_change_prefix_lazy_deferred_parents_does_not_starve_main()
         assert!(resp.truncated);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_resolve_change_prefix_shared_commit_graph_cache_returns_not_found_and_data_loss() {
+    use crate::auth::AuthorizedStoreFactory;
+    use crate::jj_lib_adapters::SharedCommitGraphCache;
+    use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
+    use crate::metrics::ServerMetrics;
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore, MetadataStore};
+
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("shared-err-repo", Some("shared-err-proj"), None)
+        .await
+        .unwrap();
+
+    let shared_cache = Arc::new(SharedCommitGraphCache::new(1024));
+    let metrics = ServerMetrics::new();
+    let svc = JjServerBackendService::with_authorized_store(
+        AuthorizedStoreFactory::new(store.clone()),
+        metrics.clone(),
+    )
+    .with_shared_commit_graph_cache(Some(Arc::clone(&shared_cache)));
+
+    let make_cid = |tag: u8, seq: u32| -> Vec<u8> {
+        let mut b = vec![tag; jj_server_common::COMMIT_ID_LENGTH];
+        b[16..20].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_chid = |prefix: u16, seq: u32| -> Vec<u8> {
+        let mut b = vec![0x66u8; jj_server_common::CHANGE_ID_LENGTH];
+        b[0..2].copy_from_slice(&prefix.to_be_bytes());
+        b[12..16].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_proto = |cid: &[u8], chid: &[u8], parents: Vec<Vec<u8>>| Commit {
+        commit_id: cid.to_vec(),
+        change_id: chid.to_vec(),
+        parent_commit_ids: parents,
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+
+    // 1) Missing visible head commit returns NOT_FOUND and is not cached in L2.
+    let missing_head = make_cid(0xa1, 1);
+    let err_missing_head = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "cafe".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![missing_head.clone()],
+            max_results: 10,
+        }))
+        .await
+        .expect_err("missing visible head must return NOT_FOUND with shared cache enabled");
+    assert_eq!(err_missing_head.code(), tonic::Code::NotFound);
+    assert_eq!(shared_cache.len(), 0);
+    assert_eq!(shared_cache.inflight_len(), 0);
+
+    // Persisting the commit afterward succeeds and populates L2.
+    let found_chid = make_chid(0xCAFE, 1);
+    counting_meta
+        .put_commit(
+            "shared-err-proj",
+            &missing_head,
+            &make_proto(
+                &missing_head,
+                &found_chid,
+                vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    let recovered = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "cafe".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![missing_head.clone()],
+            max_results: 10,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        recovered.status,
+        ObjectPrefixStatus::ObjectPrefixSingleMatch as i32
+    );
+    assert_eq!(recovered.commit_ids, vec![missing_head]);
+    assert_eq!(shared_cache.len(), 1);
+
+    // 2) Missing parent commit encountered during traversal returns NOT_FOUND.
+    let missing_parent = make_cid(0xa2, 1);
+    let orphan_child = make_cid(0xa2, 2);
+    counting_meta
+        .put_commit(
+            "shared-err-proj",
+            &orphan_child,
+            &make_proto(&orphan_child, &make_chid(0x1111, 2), vec![missing_parent]),
+            2,
+        )
+        .await
+        .unwrap();
+    let err_missing_parent = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "9999".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![orphan_child],
+            max_results: 10,
+        }))
+        .await
+        .expect_err("missing parent must return NOT_FOUND with shared cache enabled");
+    assert_eq!(err_missing_parent.code(), tonic::Code::NotFound);
+    assert_eq!(shared_cache.inflight_len(), 0);
+
+    // 3) Corrupt commit rows (invalid change_id or parent_commit_ids length) return DATA_LOSS
+    //    and are never cached in L2.
+    let cache_len_before_corrupt = shared_cache.len();
+    let bad_change_cid = make_cid(0xb1, 1);
+    counting_meta
+        .put_commit(
+            "shared-err-proj",
+            &bad_change_cid,
+            &make_proto(
+                &bad_change_cid,
+                &[0xaa; 3],
+                vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    let err_bad_change = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "aaaa".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![bad_change_cid],
+            max_results: 10,
+        }))
+        .await
+        .expect_err("corrupt change_id must return DATA_LOSS with shared cache enabled");
+    assert_eq!(err_bad_change.code(), tonic::Code::DataLoss);
+    assert_eq!(shared_cache.len(), cache_len_before_corrupt);
+    assert_eq!(shared_cache.inflight_len(), 0);
+
+    let bad_parent_cid = make_cid(0xb2, 1);
+    counting_meta
+        .put_commit(
+            "shared-err-proj",
+            &bad_parent_cid,
+            &make_proto(&bad_parent_cid, &make_chid(0x2222, 1), vec![vec![0xbb; 5]]),
+            1,
+        )
+        .await
+        .unwrap();
+    let err_bad_parent = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "2222".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![bad_parent_cid],
+            max_results: 10,
+        }))
+        .await
+        .expect_err("corrupt parent_commit_ids must return DATA_LOSS with shared cache enabled");
+    assert_eq!(err_bad_parent.code(), tonic::Code::DataLoss);
+    assert_eq!(shared_cache.len(), cache_len_before_corrupt);
+    assert_eq!(shared_cache.inflight_len(), 0);
+
+    // 4) Passing 192 (> 64) nonexistent visible heads aborts after chunk 1 (1 batch read, not 3).
+    let missing_batch: Vec<Vec<u8>> = (1..=192).map(|i| make_cid(0xc3, i)).collect();
+    counting_meta.reset_commit_reads();
+    let err_many_missing = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "shared-err-proj".to_string(),
+            prefix: "dead".to_string(),
+            repo_id: None,
+            visible_head_ids: missing_batch,
+            max_results: 10,
+        }))
+        .await
+        .expect_err("192 missing visible heads must return NOT_FOUND");
+    assert_eq!(err_many_missing.code(), tonic::Code::NotFound);
+    assert_eq!(
+        counting_meta.batch_commit_reads(),
+        1,
+        "ResolveChangePrefix with 192 nonexistent heads must abort after chunk 1"
+    );
+    assert_eq!(counting_meta.max_batch_size(), 64);
+    assert_eq!(shared_cache.inflight_len(), 0);
+    let statz = metrics.snapshot();
+    assert_eq!(statz.commit_graph_cache_hits, shared_cache.stats().hits());
+    assert_eq!(
+        statz.commit_graph_cache_misses,
+        shared_cache.stats().misses()
+    );
+    assert!(
+        statz.commit_graph_cache_misses > 0,
+        "with_shared_commit_graph_cache must attach cache stats to backend metrics"
+    );
+}

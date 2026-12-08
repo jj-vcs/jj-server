@@ -1434,6 +1434,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         repo_id: repo.clone(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -1576,6 +1577,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
         repo_id: repo.clone(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -1915,6 +1917,7 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         repo_id: "app_ns_bob".into(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: ks.clone(),
         metrics: metrics.clone(),
     };
@@ -2272,6 +2275,7 @@ async fn conflicted_root_tree_returns_empty_tree_id_in_open_and_checkout() {
         repo_id: repo.clone(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2394,6 +2398,7 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
         repo_id: repo.clone(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2492,6 +2497,7 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
         repo_id: repo.clone(),
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2889,6 +2895,7 @@ async fn small_hardening_fixes_regressions() {
         repo_id: repo,
         identity: None,
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -3514,6 +3521,7 @@ async fn snapshot_diff_rejects_oversized_file_and_conflict_without_reading_blobs
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
@@ -3657,6 +3665,7 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
@@ -4156,6 +4165,7 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
     let big_commit_hex = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
@@ -8096,6 +8106,7 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         repo_id: repo_rereg.clone(),
         identity: None,
         repo_cache: Arc::clone(&svc.inner.repo_cache),
+        shared_commit_graph_cache: None,
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -10764,6 +10775,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 repo_id: repo_b,
                 identity: None,
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                shared_commit_graph_cache: None,
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
             };
@@ -10895,6 +10907,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 repo_id: repo_race,
                 identity: None,
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                shared_commit_graph_cache: None,
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
             };
@@ -11015,6 +11028,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 repo_id: repo_qrace,
                 identity: None,
                 repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                shared_commit_graph_cache: None,
                 kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
                 metrics: ServerMetrics::new(),
             };
@@ -11968,6 +11982,7 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
             kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
             metrics: ServerMetrics::new(),
             repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+            shared_commit_graph_cache: None,
         };
         let (base_tree_hex, wide_commit_hex) = run_jj_blocking(move || async move {
             let loaded = ctx.load_at_single_head().await?;
@@ -12128,6 +12143,7 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
     let meta1_for_chunks = meta1.clone();
     let wide_cid = jj_lib::backend::CommitId::from_bytes(&hex::decode(&wide_commit_hex1).unwrap());
@@ -12333,6 +12349,7 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
 
     // Build:
@@ -12641,6 +12658,7 @@ async fn diff_trees_to_changes_chunks_conflict_file_sizes_and_fails_fast_before_
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
 
     let meta_worker = meta.clone();
@@ -14942,6 +14960,7 @@ where
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
         repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
     };
     run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
@@ -15560,4 +15579,538 @@ async fn test_revset_resolution_appends_change_id_truncation_hint_only_when_trun
     }
 
     assert_eq!(commit_ok, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_commit_graph_cache_reuses_entries_across_resolve_change_prefix_and_workspaces_query()
+ {
+    use jj_server_common::backend::backend_service_server::BackendService as _;
+    use jj_server_common::backend::{ObjectPrefixStatus, ResolveChangePrefixRequest};
+
+    use crate::auth::{CallerIdentity, CallerKind};
+    use crate::backend::JjServerBackendService;
+    use crate::jj_lib_adapters::SharedCommitGraphCache;
+    use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
+
+    assert_eq!(
+        WorkspacesConfig::default().shared_commit_graph_cache_entries,
+        0
+    );
+    assert!(
+        WorkspacesConfig::default()
+            .shared_commit_graph_cache
+            .is_none()
+    );
+
+    let meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let metrics = ServerMetrics::new();
+    let shared_cache = Arc::new(SharedCommitGraphCache::new(1024));
+
+    let backend_svc =
+        JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
+            .with_shared_commit_graph_cache(Some(Arc::clone(&shared_cache)));
+    let ws_svc = JjServerWorkspacesService::new(
+        authorizer,
+        metrics.clone(),
+        WorkspacesConfig {
+            repo_cache_entries: 0,
+            shared_commit_graph_cache_entries: 1024,
+            shared_commit_graph_cache: Some(Arc::clone(&shared_cache)),
+            ..WorkspacesConfig::default()
+        },
+    );
+
+    let project = "proj-shared-l2".to_string();
+    let repo = "repo-shared-l2".to_string();
+    store.register_project(&project, None).await.unwrap();
+    let open = ws_svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let ws_id = open.workspace_id;
+
+    // Create a chain of 4 commits so ResolveChangePrefix and Workspaces.Query traverse multiple
+    // commit-graph nodes.
+    let mut tip_change_id = String::new();
+    for i in 1..=4 {
+        let ra = ws_svc
+            .run_actions(Request::new(RunActionsRequest {
+                workspace_id: ws_id.clone(),
+                min_seq: 0,
+                actions: vec![Action {
+                    action: Some(action::Action::Commit(CommitAction {
+                        message: format!("shared-cache-commit-{i}"),
+                        paths: vec![],
+                    })),
+                }],
+                inline_changes: vec![ChangeEntry {
+                    path: format!("f{i}.txt"),
+                    kind: ChangeKind::File as i32,
+                    content: format!("payload-{i}\n").into_bytes(),
+                    ..Default::default()
+                }],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        tip_change_id = ra.wc_change_id;
+    }
+
+    let alice = CallerIdentity {
+        subject: "alice@example.com".to_string(),
+        actor_uid: Some("uid-alice".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcUser,
+    };
+    let bob = CallerIdentity {
+        subject: "bob@example.com".to_string(),
+        actor_uid: Some("uid-bob".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcUser,
+    };
+
+    // 1) Alice calls ResolveChangePrefix (cold): fetches graph nodes from MetadataStore and warms L2.
+    meta.reset_commit_reads();
+    let mut req1 = Request::new(ResolveChangePrefixRequest {
+        project_id: project.clone(),
+        prefix: tip_change_id[..8].to_string(),
+        max_results: 16,
+        repo_id: Some(repo.clone()),
+        visible_head_ids: vec![],
+    });
+    req1.extensions_mut().insert(alice.clone());
+    let resp1 = backend_svc
+        .resolve_change_prefix(req1)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp1.status(), ObjectPrefixStatus::ObjectPrefixSingleMatch);
+    assert!(
+        meta.batch_commit_reads() >= 1,
+        "cold ResolveChangePrefix must read from MetadataStore"
+    );
+    assert!(shared_cache.stats().misses() >= 4);
+
+    // 2) Alice calls ResolveChangePrefix again: 100% L2 hits, 0 MetadataStore batch reads!
+    meta.reset_commit_reads();
+    let mut req2 = Request::new(ResolveChangePrefixRequest {
+        project_id: project.clone(),
+        prefix: tip_change_id[..8].to_string(),
+        max_results: 16,
+        repo_id: Some(repo.clone()),
+        visible_head_ids: vec![],
+    });
+    req2.extensions_mut().insert(alice.clone());
+    let resp2 = backend_svc
+        .resolve_change_prefix(req2)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp2.status(), ObjectPrefixStatus::ObjectPrefixSingleMatch);
+    assert_eq!(resp2.commit_ids, resp1.commit_ids);
+    assert_eq!(
+        meta.batch_commit_reads(),
+        0,
+        "warm ResolveChangePrefix for same caller must hit SharedCommitGraphCache with 0 DB batch reads"
+    );
+    let hits_after_resolve = shared_cache.stats().hits();
+    assert!(hits_after_resolve >= 4);
+
+    // 3) Alice runs Workspaces.Query (`log -r ::@`) with RepoCache disabled: the fresh per-request
+    //    ServerIndex reuses Alice's L2 commit-graph entries warmed by ResolveChangePrefix with 0
+    //    commit-graph batch reads!
+    meta.reset_commit_reads();
+    let mut q_alice = Request::new(QueryRequest {
+        workspace_id: ws_id.clone(),
+        min_seq: 0,
+        command: "log".into(),
+        args: vec!["-r".into(), "::@".into()],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    });
+    q_alice.extensions_mut().insert(alice.clone());
+    let q_alice_resp = ws_svc.query(q_alice).await.unwrap().into_inner();
+    assert_eq!(
+        q_alice_resp.exit_code, 0,
+        "query failed: {}",
+        q_alice_resp.output
+    );
+    assert!(q_alice_resp.output.contains("shared-cache-commit-1"));
+    assert!(q_alice_resp.output.contains("shared-cache-commit-4"));
+    assert_eq!(
+        meta.batch_commit_reads(),
+        0,
+        "Workspaces.Query for Alice must reuse L2 commit-graph nodes warmed by ResolveChangePrefix"
+    );
+    assert!(shared_cache.stats().hits() > hits_after_resolve);
+
+    // 4) Bob (distinct principal) runs ResolveChangePrefix: must NOT hit Alice's L2 partition!
+    meta.reset_commit_reads();
+    let mut req_bob = Request::new(ResolveChangePrefixRequest {
+        project_id: project.clone(),
+        prefix: tip_change_id[..8].to_string(),
+        max_results: 16,
+        repo_id: Some(repo.clone()),
+        visible_head_ids: vec![],
+    });
+    req_bob.extensions_mut().insert(bob.clone());
+    let resp_bob = backend_svc
+        .resolve_change_prefix(req_bob)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        resp_bob.status(),
+        ObjectPrefixStatus::ObjectPrefixSingleMatch
+    );
+    assert!(
+        meta.batch_commit_reads() >= 1,
+        "distinct principal Bob must miss Alice's SharedCommitGraphCache partition"
+    );
+
+    // Metrics snapshot reflects live shared commit-graph cache counters.
+    let snap = metrics.snapshot();
+    assert_eq!(snap.commit_graph_cache_hits, shared_cache.stats().hits());
+    assert_eq!(
+        snap.commit_graph_cache_misses,
+        shared_cache.stats().misses()
+    );
+
+    // Standalone `shared_commit_graph_cache_entries > 0` without pre-built `shared_commit_graph_cache`
+    // also constructs an enabled L2 cache and reuses entries across requests for the same caller.
+    let standalone_metrics = ServerMetrics::new();
+    let standalone_ws = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        standalone_metrics.clone(),
+        WorkspacesConfig {
+            repo_cache_entries: 0,
+            shared_commit_graph_cache_entries: 128,
+            ..WorkspacesConfig::default()
+        },
+    );
+    meta.reset_commit_reads();
+    let mut sq1 = Request::new(QueryRequest {
+        workspace_id: ws_id.clone(),
+        min_seq: 0,
+        command: "log".into(),
+        args: vec!["-r".into(), "::@".into()],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    });
+    sq1.extensions_mut().insert(alice.clone());
+    assert_eq!(
+        standalone_ws
+            .query(sq1)
+            .await
+            .unwrap()
+            .into_inner()
+            .exit_code,
+        0
+    );
+    assert!(meta.batch_commit_reads() >= 1);
+
+    meta.reset_commit_reads();
+    let mut sq2 = Request::new(QueryRequest {
+        workspace_id: ws_id,
+        min_seq: 0,
+        command: "log".into(),
+        args: vec!["-r".into(), "::@".into()],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    });
+    sq2.extensions_mut().insert(alice);
+    assert_eq!(
+        standalone_ws
+            .query(sq2)
+            .await
+            .unwrap()
+            .into_inner()
+            .exit_code,
+        0
+    );
+    assert_eq!(meta.batch_commit_reads(), 0);
+    assert!(standalone_metrics.snapshot().commit_graph_cache_hits >= 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_denial() {
+    use jj_server_common::v1::DeleteRepositoryRequest;
+    use jj_server_common::v1::admin_server::Admin as _;
+
+    use crate::auth::{CallerIdentity, CallerKind, ProjectAccessPolicy};
+    use crate::jj_lib_adapters::SharedCommitGraphCache;
+    use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
+
+    let meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+
+    // Explicit `Some(disabled_cache)` overrides non-zero `shared_commit_graph_cache_entries`.
+    let override_disabled = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            repo_cache_entries: 0,
+            shared_commit_graph_cache_entries: 128,
+            shared_commit_graph_cache: Some(Arc::new(SharedCommitGraphCache::new(0))),
+            ..WorkspacesConfig::default()
+        },
+    );
+    assert!(
+        override_disabled.inner.shared_commit_graph_cache.is_none(),
+        "explicit disabled SharedCommitGraphCache override must not fall back to shared_commit_graph_cache_entries"
+    );
+
+    let proj_a = unique("proj-combo-a");
+    let proj_b = unique("proj-combo-b");
+    let repo_id = unique("repo-combo");
+    store.register_project(&proj_a, None).await.unwrap();
+    store.register_project(&proj_b, None).await.unwrap();
+
+    let policy = Arc::new(
+        ProjectAccessPolicy::parse(&format!(
+            "{proj_a}=ns/sa-both,ns/sa-a-only;{proj_b}=ns/sa-both"
+        ))
+        .unwrap(),
+    );
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+    let metrics = ServerMetrics::new();
+    let svc = JjServerWorkspacesService::new(
+        authorizer,
+        metrics.clone(),
+        WorkspacesConfig {
+            repo_cache_entries: 16,
+            shared_commit_graph_cache_entries: 1024,
+            shared_commit_graph_cache: None,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let admin = svc.admin_service(memory_info());
+
+    let sa_both = CallerIdentity {
+        subject: "system:serviceaccount:ns:sa-both".to_string(),
+        actor_uid: Some("uid-sa-both".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+    let sa_a_only = CallerIdentity {
+        subject: "system:serviceaccount:ns:sa-a-only".to_string(),
+        actor_uid: Some("uid-sa-a-only".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+    let sa_denied = CallerIdentity {
+        subject: "system:serviceaccount:ns:sa-denied".to_string(),
+        actor_uid: Some("uid-sa-denied".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+
+    // 1) Open workspace in `proj_a`, write two commits, and warm BOTH RepoCache and
+    //    SharedCommitGraphCache for `sa_both` and `sa_a_only`.
+    let mut open_a = Request::new(OpenWorkspaceRequest {
+        project_id: proj_a.clone(),
+        repo_id: repo_id.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    });
+    open_a.extensions_mut().insert(sa_both.clone());
+    let ws_id = svc
+        .open_workspace(open_a)
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    for i in 1..=2 {
+        let mut ra = Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![Action {
+                action: Some(action::Action::Commit(CommitAction {
+                    message: format!("combo-proj-a-commit-{i}"),
+                    paths: vec![],
+                })),
+            }],
+            inline_changes: vec![ChangeEntry {
+                path: format!("a{i}.txt"),
+                kind: ChangeKind::File as i32,
+                content: format!("proj-a-{i}\n").into_bytes(),
+                ..Default::default()
+            }],
+            expected_wc_commit_id: String::new(),
+        });
+        ra.extensions_mut().insert(sa_both.clone());
+        svc.run_actions(ra).await.unwrap();
+    }
+
+    for (label, id) in [("sa_both", &sa_both), ("sa_a_only", &sa_a_only)] {
+        let mut q = Request::new(QueryRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            command: "log".into(),
+            args: vec!["-r".into(), "::@".into()],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        });
+        q.extensions_mut().insert(id.clone());
+        let resp = svc.query(q).await.unwrap().into_inner();
+        assert_eq!(resp.exit_code, 0, "{label} query failed: {}", resp.output);
+        assert!(resp.output.contains("combo-proj-a-commit-1"));
+        assert!(resp.output.contains("combo-proj-a-commit-2"));
+    }
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_id)
+    );
+    assert!(svc.inner.shared_commit_graph_cache.as_ref().unwrap().len() >= 2);
+
+    // 2) Delete repository in `proj_a` and re-register the SAME `repo_id` under `proj_b`.
+    let mut del_req = Request::new(DeleteRepositoryRequest {
+        project_id: proj_a.clone(),
+        repo_id: repo_id.clone(),
+    });
+    del_req.extensions_mut().insert(sa_both.clone());
+    let del_resp = admin.delete_repository(del_req).await.unwrap().into_inner();
+    assert!(del_resp.deleted);
+    assert!(
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_id),
+        "delete_repository must evict proj_a RepoCache entries"
+    );
+
+    let mut open_b = Request::new(OpenWorkspaceRequest {
+        project_id: proj_b.clone(),
+        repo_id: repo_id.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    });
+    open_b.extensions_mut().insert(sa_both.clone());
+    let ws_id_b = svc
+        .open_workspace(open_b)
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    assert_eq!(ws_id_b, ws_id);
+
+    let mut ra_b = Request::new(RunActionsRequest {
+        workspace_id: ws_id_b.clone(),
+        min_seq: 0,
+        actions: vec![Action {
+            action: Some(action::Action::Commit(CommitAction {
+                message: "combo-proj-b-commit-1".into(),
+                paths: vec![],
+            })),
+        }],
+        inline_changes: vec![ChangeEntry {
+            path: "b1.txt".into(),
+            kind: ChangeKind::File as i32,
+            content: b"proj-b-1\n".to_vec(),
+            ..Default::default()
+        }],
+        expected_wc_commit_id: String::new(),
+    });
+    ra_b.extensions_mut().insert(sa_both.clone());
+    svc.run_actions(ra_b).await.unwrap();
+
+    // 3) `sa_both` queries re-registered `repo_id` in `proj_b`: sees ONLY `proj_b` history (never
+    //    stale `proj_a` RepoCache or SharedCommitGraphCache entries), and warms `proj_b` caches.
+    let mut q_b1 = Request::new(QueryRequest {
+        workspace_id: ws_id_b.clone(),
+        min_seq: 0,
+        command: "log".into(),
+        args: vec!["-r".into(), "::@".into()],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    });
+    q_b1.extensions_mut().insert(sa_both.clone());
+    let resp_b1 = svc.query(q_b1).await.unwrap().into_inner();
+    assert_eq!(resp_b1.exit_code, 0);
+    assert!(resp_b1.output.contains("combo-proj-b-commit-1"));
+    assert!(!resp_b1.output.contains("combo-proj-a-commit-1"));
+    assert!(
+        svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_b, &repo_id)
+    );
+    assert!(
+        !svc.inner
+            .repo_cache
+            .contains_repo_project(&proj_a, &repo_id)
+    );
+
+    // 4) `sa_a_only` (who previously warmed BOTH caches for `repo_id` in `proj_a`) and `sa_denied`
+    //    must BOTH fail closed with PermissionDenied under ProjectAccessPolicy now that `repo_id`
+    //    is bound to `proj_b`.
+    for (label, denied_id) in [("sa_a_only", &sa_a_only), ("sa_denied", &sa_denied)] {
+        let mut q_denied = Request::new(QueryRequest {
+            workspace_id: ws_id_b.clone(),
+            min_seq: 0,
+            command: "log".into(),
+            args: vec!["-r".into(), "::@".into()],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        });
+        q_denied.extensions_mut().insert(denied_id.clone());
+        let err = svc.query(q_denied).await.expect_err(&format!(
+            "{label} must be denied on re-registered proj_b repo"
+        ));
+        assert_eq!(err.code(), Code::PermissionDenied, "{label}: {err}");
+    }
+
+    // 5) Denials are never cached: `sa_both` still hits `proj_b` cleanly right afterward.
+    let repo_hits_before = svc.inner.repo_cache.hits();
+    let mut q_b2 = Request::new(QueryRequest {
+        workspace_id: ws_id_b,
+        min_seq: 0,
+        command: "log".into(),
+        args: vec!["-r".into(), "::@".into()],
+        max_bytes: 0,
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    });
+    q_b2.extensions_mut().insert(sa_both);
+    let resp_b2 = svc.query(q_b2).await.unwrap().into_inner();
+    assert_eq!(resp_b2.exit_code, 0);
+    assert!(resp_b2.output.contains("combo-proj-b-commit-1"));
+    assert!(!resp_b2.output.contains("combo-proj-a-commit-1"));
+    assert!(
+        svc.inner.repo_cache.hits() > repo_hits_before,
+        "RepoCache hit should succeed for authorized sa_both after denied callers"
+    );
+    assert!(metrics.snapshot().commit_graph_cache_misses > 0);
 }

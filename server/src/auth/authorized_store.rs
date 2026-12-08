@@ -50,6 +50,7 @@ use super::{
     apply_commit_actor_attribution, enforce_actor_repo_suffix,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
+use crate::jj_lib_adapters::{CallerCacheKey, ScopedCommitGraphCache, SharedCommitGraphCache};
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
     ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_access_policy,
@@ -63,6 +64,11 @@ pub struct ReadAccess;
 /// Compile-time capability marker permitting reads and policy-enforced mutations.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteAccess;
+
+/// Zero-sized capability proof constructible only inside `crate::auth::authorized_store`,
+/// guaranteeing that [`ScopedCommitGraphCache`] views are minted exclusively through
+/// [`AuthorizedStore::authorized_commit_graph_cache`] after project ACL checks succeed.
+pub(crate) struct CommitGraphCacheAuthProof(());
 
 /// A commit that has already had client-supplied `actor-sub`/`actor-uid` keys stripped,
 /// server-verified caller attribution stamped, and its canonical Git SHA-1 `commit_id`
@@ -417,6 +423,53 @@ impl<M> AuthorizedStore<'_, M> {
     /// `ServerBackend::with_actor_identity`.
     pub(crate) fn composite_store(&self) -> Arc<CompositeStore> {
         Arc::clone(self.store)
+    }
+
+    /// Mints a `(project_id, caller_key)`-partitioned [`ScopedCommitGraphCache`] handle from an
+    /// opt-in [`SharedCommitGraphCache`] after verifying project access policy.
+    ///
+    /// Always returns `Ok(None)` when the shared cache is unset/disabled or when the caller holds
+    /// a [`CallerKind::CommitScoped`] token, and emits a structured `audit` debug log on binding
+    /// or bypass.
+    pub(crate) fn authorized_commit_graph_cache(
+        &self,
+        project_id: &str,
+        shared: Option<&Arc<SharedCommitGraphCache>>,
+    ) -> StoreResult<Option<ScopedCommitGraphCache>> {
+        self.check_project_access_store(project_id)?;
+        let Some(shared) = shared else {
+            return Ok(None);
+        };
+        if !shared.is_enabled() {
+            return Ok(None);
+        }
+        let caller = self.identity.as_ref();
+        if caller.is_some_and(|c| c.kind == CallerKind::CommitScoped) {
+            tracing::debug!(
+                target: "audit",
+                event = "shared_commit_graph_cache_bypass",
+                project_id = %project_id,
+                caller_kind = CallerKind::CommitScoped.as_str(),
+                reason = "commit_scoped_token",
+                "Bypassing shared commit-graph cache for commit-scoped caller"
+            );
+            return Ok(None);
+        }
+        tracing::debug!(
+            target: "audit",
+            event = "shared_commit_graph_cache_bind",
+            project_id = %project_id,
+            caller_kind = caller.map_or("unauthenticated", |c| c.kind.as_str()),
+            caller_subject = ?caller.map(|c| c.subject.as_str()),
+            caller_uid = ?caller.and_then(|c| c.actor_uid.as_deref()),
+            "Authorized shared commit-graph cache access"
+        );
+        let caller_key = CallerCacheKey::from_identity(caller);
+        Ok(Some(shared.bind_authorized(
+            Arc::<str>::from(project_id),
+            caller_key,
+            CommitGraphCacheAuthProof(()),
+        )))
     }
 
     pub async fn verify_repo_project(
