@@ -35,7 +35,7 @@ async fn read_range(
     length: Option<u64>,
 ) -> Vec<u8> {
     let mut chunks = backend
-        .read_file_range(RepoPath::root(), id, offset, length)
+        .read_file_range(RepoPath::root(), id, offset, length, None)
         .await
         .unwrap();
     let mut content = vec![];
