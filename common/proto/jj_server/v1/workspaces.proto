@@ -48,7 +48,9 @@ package jj_server.v1;
 // - NOT_FOUND: unknown repository, commit, or tree.
 // - FAILED_PRECONDITION: quarantined/bypassed repository, divergent heads on
 //   read-only Query/Checkout, missing pre-uploaded `file_id`, stale working
-//   copy (`expected_wc_commit_id` mismatch), or a refused bookmark move.
+//   copy (`expected_wc_commit_id` mismatch), a refused bookmark move, or an
+//   attempt to rewrite, snapshot onto, or abandon an immutable commit reachable
+//   from the project's default bookmark (`::trunk()`).
 // - RESOURCE_EXHAUSTED: `inline_changes` exceeds per-file (1 MiB), per-request
 //   (100 MiB), or entry count (10,000) limits.
 // - UNIMPLEMENTED: `WriteChanges` or `min_seq > 0`.
@@ -57,10 +59,16 @@ package jj_server.v1;
 service Workspaces {
   // OpenWorkspace registers the project and repository when missing, then
   // reopens workspace `<repo_id>/<name>` or creates it with `@` as a new empty
-  // commit on `base_commit_id`. Idempotent: reopening without a base returns
-  // the existing `@` and publishes no operation; reopening with `base_commit_id`
-  // reuses `@` only when `@` already sits on that base, has an empty diff, and
-  // has no description (otherwise it creates a new empty `@` on `base_commit_id`).
+  // commit on `base_commit_id`. When `base_commit_id` is empty on a new
+  // workspace, `@` starts on the project's initialized default global bookmark
+  // (`Projects.default_bookmark`, `"main"` when unset) and falls back to the
+  // virtual root commit when uninitialized. `base_commit_id` revsets (such as
+  // `trunk()`) receive the project-scoped `trunk()`, `builtin_immutable_heads()`,
+  // `immutable_heads()`, `immutable()`, and `mutable()` revset aliases.
+  // Idempotent: reopening without a base returns the existing `@` and publishes
+  // no operation; reopening with `base_commit_id` reuses `@` only when `@`
+  // already sits on that base, has an empty diff, and has no description
+  // (otherwise it creates a new empty `@` on `base_commit_id`).
   rpc OpenWorkspace(OpenWorkspaceRequest) returns (OpenWorkspaceResponse);
 
   // WriteChanges exists only for wire compatibility with the demo thin client
@@ -71,23 +79,31 @@ service Workspaces {
 
   // RunActions applies optional `inline_changes` onto `@`, executes `actions`
   // in one transaction, and publishes one operation. Actions are applied in
-  // order and either all land or none do. When `expected_wc_commit_id` is set,
-  // it must match `@` before snapshotting and before any actions run (checked
-  // on every CAS retry attempt; returns `FAILED_PRECONDITION` on mismatch and
-  // `INVALID_ARGUMENT` if malformed). Requires repository write permission
-  // (rejects read-only, worker-for-actor, and commit-scoped callers with
-  // `PERMISSION_DENIED`) and rejects quarantined repositories with
-  // `FAILED_PRECONDITION`. Passing `min_seq > 0` returns `UNIMPLEMENTED`.
+  // order and either all land or none do. Revset arguments inject `trunk()`,
+  // `builtin_immutable_heads()`, `immutable_heads()`, `immutable()`, and
+  // `mutable()` bound to the project's default global bookmark (or `root()`
+  // when uninitialized). Rewriting actions and `inline_changes` snapshotting
+  // refuse to mutate or abandon commits in `::trunk()` (`FAILED_PRECONDITION`).
+  // When `expected_wc_commit_id` is set, it must match `@` before snapshotting
+  // and before any actions run (checked on every CAS retry attempt; returns
+  // `FAILED_PRECONDITION` on mismatch and `INVALID_ARGUMENT` if malformed).
+  // Requires repository write permission (rejects read-only, worker-for-actor,
+  // and commit-scoped callers with `PERMISSION_DENIED`) and rejects quarantined
+  // repositories with `FAILED_PRECONDITION`. Passing `min_seq > 0` returns
+  // `UNIMPLEMENTED`.
   rpc RunActions(RunActionsRequest) returns (RunActionsResponse);
 
   // Query applies optional `inline_changes` onto `@` (publishing a snapshot
-  // operation only when `@`'s tree changes) and runs a bounded read command
-  // (`status`, `diff`, `log`, `show`, `op log`, `evolog`, `resolve`, or
-  // `revset`). When `expected_wc_commit_id` is set, it must match `@` before
-  // snapshotting or running the query (re-checked on every CAS retry attempt
-  // when `inline_changes` is non-empty; returns `FAILED_PRECONDITION` on
-  // mismatch and `INVALID_ARGUMENT` if malformed). Always rejects
-  // commit-scoped tokens (`PERMISSION_DENIED`).
+  // operation only when `@`'s tree changes; rejected with `FAILED_PRECONDITION`
+  // when `@` is in `::trunk()`) and runs a bounded read command (`status`,
+  // `diff`, `log`, `show`, `op log`, `evolog`, `resolve`, or `revset`) with
+  // project-scoped `trunk()`, `builtin_immutable_heads()`, `immutable_heads()`,
+  // `immutable()`, and `mutable()` revset aliases injected. When
+  // `expected_wc_commit_id` is set, it must match `@` before snapshotting or
+  // running the query (re-checked on every CAS retry attempt when
+  // `inline_changes` is non-empty; returns `FAILED_PRECONDITION` on mismatch
+  // and `INVALID_ARGUMENT` if malformed). Always rejects commit-scoped tokens
+  // (`PERMISSION_DENIED`).
   // When `inline_changes` is empty, Query runs read-only and is allowed on
   // quarantined repositories; when `inline_changes` is non-empty, Query
   // requires repository write permission (rejecting read-only and
@@ -97,8 +113,10 @@ service Workspaces {
   rpc Query(QueryRequest) returns (QueryResponse);
 
   // Checkout computes the file changes that transform `from_tree_id` (or the
-  // empty tree when unset) into `to_commit_id`'s tree. Read-only and
-  // idempotent.
+  // empty tree when unset) into `to_commit_id`'s tree. When `to_commit_id` is
+  // evaluated as a revset (with `repo_id` set), project-scoped `trunk()`,
+  // `builtin_immutable_heads()`, `immutable_heads()`, `immutable()`, and
+  // `mutable()` aliases are injected. Read-only and idempotent.
   rpc Checkout(CheckoutRequest) returns (CheckoutResponse);
 
   // CloseWorkspace removes the workspace from the repository View and
@@ -170,8 +188,10 @@ message OpenWorkspaceRequest {
   // Workspace name within the repository (empty means "default"); must not
   // contain '/'.
   string name = 3;
-  // Base commit hex digest or revset on which to create `@` (empty uses the
-  // root commit for a new workspace and keeps `@` for an existing one).
+  // Base commit hex digest or revset on which to create `@`. When empty, a new
+  // workspace starts on the project's initialized default global bookmark
+  // (falling back to the root commit when uninitialized), and an existing
+  // workspace keeps its current `@`.
   string base_commit_id = 4;
 }
 

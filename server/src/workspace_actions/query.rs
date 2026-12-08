@@ -892,6 +892,15 @@ impl ParsedQuery {
         })
     }
 
+    /// Returns `true` when executing this query evaluates revsets and needs the Project
+    /// `trunk()` anchor (`Status` and `OpLog` evaluate no revsets).
+    pub(crate) fn evaluates_revsets(&self) -> bool {
+        !matches!(
+            self.kind,
+            ParsedQueryKind::Status | ParsedQueryKind::OpLog { .. }
+        )
+    }
+
     /// Returns only the revset-bearing arguments of this query, excluding non-revset commands
     /// (`status`, `op log`), paths, limits, flags, and `--template` values.
     pub(crate) fn revset_args(&self) -> Vec<&str> {
@@ -929,9 +938,16 @@ impl ParsedQuery {
         repo: &dyn Repo,
         workspace_name: &WorkspaceName,
         wc_commit: &Commit,
+        project_trunk: Option<&CommitId>,
     ) -> Result<QueryExecutionResult, tonic::Status> {
-        self.execute_with_diff_budget(repo, workspace_name, wc_commit, DiffInputBudget::default())
-            .await
+        self.execute_with_diff_budget(
+            repo,
+            workspace_name,
+            wc_commit,
+            DiffInputBudget::default(),
+            project_trunk,
+        )
+        .await
     }
 
     /// Executes this parsed query against a repository snapshot with an explicit diff-input
@@ -942,6 +958,7 @@ impl ParsedQuery {
         workspace_name: &WorkspaceName,
         wc_commit: &Commit,
         mut diff_budget: DiffInputBudget,
+        project_trunk: Option<&CommitId>,
     ) -> Result<QueryExecutionResult, tonic::Status> {
         let cap = self.max_bytes;
         let (raw_output, exit_code, resolved_commit_ids) = match self.kind {
@@ -964,6 +981,7 @@ impl ParsedQuery {
                     paths,
                     cap,
                     &mut diff_budget,
+                    project_trunk,
                 )
                 .await?
             }
@@ -989,6 +1007,7 @@ impl ParsedQuery {
                     paths,
                     cap,
                     &mut diff_budget,
+                    project_trunk,
                 )
                 .await?
             }
@@ -1005,6 +1024,7 @@ impl ParsedQuery {
                     no_patch,
                     cap,
                     &mut diff_budget,
+                    project_trunk,
                 )
                 .await?
             }
@@ -1026,17 +1046,23 @@ impl ParsedQuery {
                     no_graph,
                     cap,
                     &mut diff_budget,
+                    project_trunk,
                 )
                 .await?
             }
             ParsedQueryKind::Resolve { rev, paths } => {
-                query_resolve(repo, workspace_name, rev, paths, cap).await?
+                query_resolve(repo, workspace_name, rev, paths, cap, project_trunk).await?
             }
             ParsedQueryKind::Revset { expr } => {
                 let expr_str = expr.as_deref().unwrap_or("@");
-                let commits =
-                    evaluate_commits_bounded(repo, workspace_name, expr_str, MAX_QUERY_LIST_LIMIT)
-                        .await?;
+                let commits = evaluate_commits_bounded(
+                    repo,
+                    workspace_name,
+                    expr_str,
+                    MAX_QUERY_LIST_LIMIT,
+                    project_trunk,
+                )
+                .await?;
                 let hexes: Vec<String> = commits.iter().map(|c| c.id().hex()).collect();
                 let body = hexes.iter().map(|h| format!("{h}\n")).collect::<String>();
                 (body, 0, hexes)
@@ -1341,15 +1367,25 @@ async fn query_diff(
     paths: Vec<String>,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    project_trunk: Option<&CommitId>,
 ) -> Result<QueryOutput, tonic::Status> {
     let matcher = build_path_matcher(&paths)?;
 
     if from_rev.is_some() || to_rev.is_some() {
-        let from_c =
-            evaluate_single_commit(repo, workspace_name, from_rev.as_deref().unwrap_or("@"))
-                .await?;
-        let to_c =
-            evaluate_single_commit(repo, workspace_name, to_rev.as_deref().unwrap_or("@")).await?;
+        let from_c = evaluate_single_commit(
+            repo,
+            workspace_name,
+            from_rev.as_deref().unwrap_or("@"),
+            project_trunk,
+        )
+        .await?;
+        let to_c = evaluate_single_commit(
+            repo,
+            workspace_name,
+            to_rev.as_deref().unwrap_or("@"),
+            project_trunk,
+        )
+        .await?;
         let mut text = String::new();
         render_tree_diff(
             repo,
@@ -1375,6 +1411,7 @@ async fn query_diff(
             workspace_name,
             &revisions,
             Some(MAX_QUERY_LIST_LIMIT),
+            project_trunk,
         )
         .await?;
         let mut out = String::new();
@@ -1433,6 +1470,7 @@ async fn query_log(
     paths: Vec<String>,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    project_trunk: Option<&CommitId>,
 ) -> Result<QueryOutput, tonic::Status> {
     if revisions.is_empty() {
         revisions.push("all()".to_string());
@@ -1445,7 +1483,8 @@ async fn query_log(
         Some(MAX_QUERY_LIST_LIMIT)
     };
     let commits =
-        evaluate_union_commits_bounded(repo, workspace_name, &revisions, stream_cap).await?;
+        evaluate_union_commits_bounded(repo, workspace_name, &revisions, stream_cap, project_trunk)
+            .await?;
 
     let mut out = String::new();
     let mut resolved = Vec::new();
@@ -1597,6 +1636,7 @@ fn render_simple_template(out: &mut String, tmpl: &str, commit: &Commit, max_byt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_show(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
@@ -1605,9 +1645,15 @@ async fn query_show(
     no_patch: bool,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    project_trunk: Option<&CommitId>,
 ) -> Result<QueryOutput, tonic::Status> {
-    let commit =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let commit = evaluate_single_commit(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        project_trunk,
+    )
+    .await?;
 
     let mut out = String::new();
     let _ = writeln!(out, "Commit ID: {}", commit.id().hex());
@@ -1739,9 +1785,15 @@ async fn query_evolog(
     no_graph: bool,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    project_trunk: Option<&CommitId>,
 ) -> Result<QueryOutput, tonic::Status> {
-    let target =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let target = evaluate_single_commit(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        project_trunk,
+    )
+    .await?;
     let start_ids: Vec<CommitId> = vec![target.id().clone()];
     let mut stream = pin!(walk_predecessors(repo.base_repo(), &start_ids));
     let mut out = String::new();
@@ -1807,9 +1859,15 @@ async fn query_resolve(
     rev: Option<String>,
     paths: Vec<String>,
     max_bytes: usize,
+    project_trunk: Option<&CommitId>,
 ) -> Result<QueryOutput, tonic::Status> {
-    let commit =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let commit = evaluate_single_commit(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        project_trunk,
+    )
+    .await?;
     let matcher = build_path_matcher(&paths)?;
     let tree = commit.tree();
     let mut out = String::new();
