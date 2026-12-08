@@ -368,9 +368,10 @@ impl MemoryMetadataStore {
             .and_then(|m| m.get(op_id))
             .is_some_and(|stored| stored.published);
         let mut workspaces = self.workspaces.lock().unwrap();
-        let repo_map = workspaces.entry(workspace.repo_id.clone()).or_default();
         let unchanged = crate::store::check_workspace_cas_precondition(
-            repo_map.get(&workspace.workspace_name),
+            workspaces
+                .get(&workspace.repo_id)
+                .and_then(|repo_map| repo_map.get(&workspace.workspace_name)),
             workspace,
             Some(expected_operation_id),
         )
@@ -388,7 +389,10 @@ impl MemoryMetadataStore {
             require_dependencies_exist,
         )?;
         if !unchanged {
-            repo_map.insert(workspace.workspace_name.clone(), workspace.clone());
+            workspaces
+                .entry(workspace.repo_id.clone())
+                .or_default()
+                .insert(workspace.workspace_name.clone(), workspace.clone());
         }
         Ok(heads)
     }
