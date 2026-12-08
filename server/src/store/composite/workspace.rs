@@ -278,7 +278,8 @@ fn validate_workspace_cas_inputs(
 
 /// The error of a publish with a workspace whose compare-and-swap check failed: a
 /// [`StoreError::CasConflict`] becomes [`StoreError::PublishedWorkspaceMoved`] when the
-/// operation was published before the call (by an earlier attempt), as it is in the log then.
+/// operation was published before the call (by any client, typically an earlier attempt), as
+/// it is in the log then.
 pub(crate) fn publish_with_workspace_conflict(
     err: StoreError,
     already_published: bool,

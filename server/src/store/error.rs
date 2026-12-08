@@ -40,9 +40,9 @@ pub enum StoreError {
     #[error("compare-and-swap conflict: {0}")]
     CasConflict(String),
 
-    /// `PublishOperation` with a workspace found the operation already published (by an
-    /// earlier attempt whose outcome the caller didn't see) and the workspace's record at
-    /// another operation: the call changed nothing, but the operation is in the log.
+    /// `PublishOperation` with a workspace found the operation already published (by any
+    /// client, typically an earlier attempt whose outcome the caller didn't see) and the
+    /// workspace record check failed: the call changed nothing, but the operation is in the log.
     #[error("operation already published, but the workspace record moved since: {0}")]
     PublishedWorkspaceMoved(String),
 

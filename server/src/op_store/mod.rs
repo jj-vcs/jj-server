@@ -599,6 +599,10 @@ impl JjServerOpStoreService {
             .await?;
         crate::workspace::check_workspace_objects(store, &project_id, &ws, "publishing operation")
             .await?;
+        info!(
+            "Update workspace '{}' for user '{}' in repo '{}' with PublishOperation",
+            ws.workspace_name, ws.user, ws.repo_id
+        );
         let current_op_head_ids = store
             .publish_operation_with_workspace_for_project(
                 repo_id,

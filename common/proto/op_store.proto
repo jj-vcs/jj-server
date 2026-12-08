@@ -45,9 +45,9 @@ import "workspace.proto";
 // - `NOT_FOUND`: `repo_id` is unregistered, or requested `view_id` /
 //   `operation_id` is absent.
 // - `ALREADY_EXISTS`: a `PublishOperation` with `workspace` found the
-//   operation already published (by an earlier attempt whose answer was lost)
-//   and the workspace record at another operation: the call changed nothing,
-//   but the operation is in the log.
+//   operation already published (by any client, typically an earlier attempt
+//   whose answer was lost) and the workspace record check failed: the call
+//   changed nothing, but the operation is in the log.
 // - `FAILED_PRECONDITION`: `WriteView`, `WriteOperation`, or `PublishOperation`
 //   references an unpersisted non-root `commit_id`, `WriteOperation` or
 //   `PublishOperation` references an unpersisted `view_id` or parent
@@ -168,12 +168,13 @@ service OpStoreService {
   // normalized as by `UpdateWorkspace`; an empty `commit_id` is taken from
   // `view.wc_commit_ids[workspace_name]`. A retry after an unknown outcome is
   // safe and never publishes twice: an already published operation and a
-  // record already equal to the target return `OK`. If the record moved on
-  // since (another client built on the operation), the retry returns
-  // `ALREADY_EXISTS` rather than `ABORTED`, as the operation is published. This closes the window between publishing an
-  // operation and recording it as a workspace's `@` (a crash there leaves the
-  // record pointing at an unpublished operation, or the operation published
-  // without its record).
+  // record already equal to the target return `OK`. When the operation is
+  // already published (by any client, typically an earlier attempt) and the
+  // record check fails, the call returns `ALREADY_EXISTS` rather than
+  // `ABORTED`, as the operation is in the log. This closes the
+  // window between publishing an operation and recording it as a workspace's
+  // `@` (a crash there leaves the record pointing at an unpublished
+  // operation, or the operation published without its record).
   rpc PublishOperation(PublishOperationRequest)
       returns (PublishOperationResponse);
 }
