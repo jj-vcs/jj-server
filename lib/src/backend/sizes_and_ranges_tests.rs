@@ -97,6 +97,12 @@ struct FakeServer {
     always_out_of_range: bool,
     /// Sends the rest of the file from the offset, ignoring `max_bytes`.
     ignore_max_bytes: bool,
+    /// Ends every `ReadFile` stream with this error after the data, as
+    /// jj-server does when its blob store finds the object longer than its
+    /// record.
+    error_after_data: Option<tonic::Code>,
+    /// Sends an empty chunk before each chunk.
+    empty_chunks: bool,
     /// Set when a `ReadFile` response stream is dropped: the client reset or
     /// finished the call.
     stream_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -241,6 +247,8 @@ impl BackendService for FakeServer {
             .collect();
         self.bytes_sent.fetch_add(end - start, Ordering::SeqCst);
         let hold = self.hold_after_first_chunk.clone();
+        let error_after_data = self.error_after_data;
+        let empty_chunks = self.empty_chunks;
         let (mut tx, rx) = futures::channel::mpsc::channel(1);
         tokio::spawn(async move {
             use futures::SinkExt as _;
@@ -250,9 +258,22 @@ impl BackendService for FakeServer {
                 {
                     hold.notified().await;
                 }
+                if empty_chunks
+                    && tx
+                        .send(Ok(ReadFileResponse { chunk: vec![] }))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
                 if tx.send(Ok(ReadFileResponse { chunk })).await.is_err() {
                     return;
                 }
+            }
+            if let Some(code) = error_after_data {
+                tx.send(Err(Status::new(code, "found after the data")))
+                    .await
+                    .ok();
             }
         });
         Ok(Response::new(Box::pin(DropFlag(
@@ -676,6 +697,63 @@ fn test_a_range_never_yields_more_than_its_length() {
     );
     let across_chunks = read_range(&backend, &id, 1, Some(CHUNK as u64 + 5)).unwrap();
     assert_eq!(across_chunks, &content[1..CHUNK + 6]);
+}
+
+/// An error the server sends after the range's last byte ends the stream with
+/// that error, whether the range stops before the end of the file, ends
+/// exactly at it, or has no length.
+#[test]
+fn test_an_error_after_the_last_byte_of_a_range_ends_it() {
+    let content = content_of(300 << 10);
+    let id = git_blob_id(&content);
+    let (backend, _fake) = backend_on(FakeServer {
+        files: HashMap::from([(id.clone(), content.clone())]),
+        error_after_data: Some(tonic::Code::DataLoss),
+        ..FakeServer::default()
+    });
+    let id = FileId::new(id);
+    let len = content.len() as u64;
+    for (offset, length) in [
+        (10, Some(100)),
+        (0, Some(len)),
+        (5, Some(len - 5)),
+        (0, None),
+    ] {
+        let err = read_range(&backend, &id, offset, length).unwrap_err();
+        assert!(
+            err.to_string().contains("found after the data"),
+            "offset {offset}, length {length:?}: {err}"
+        );
+    }
+}
+
+/// Empty chunks from the server are skipped, as some consumers take an empty
+/// chunk for the end of the file.
+#[test]
+fn test_empty_chunks_are_not_passed_on() {
+    let content = content_of(300 << 10);
+    let id = git_blob_id(&content);
+    let (backend, _fake) = backend_on(FakeServer {
+        files: HashMap::from([(id.clone(), content.clone())]),
+        empty_chunks: true,
+        ..FakeServer::default()
+    });
+    let id = FileId::new(id);
+    for (offset, length) in [(0, None), (10, Some(CHUNK as u64 * 2))] {
+        let chunks: Vec<Vec<u8>> = block_on(async {
+            backend
+                .read_file_range(RepoPath::root(), &id, offset, length)
+                .await
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+                .await
+        });
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        let start = offset as usize;
+        let end = length.map_or(content.len(), |length| start + length as usize);
+        assert_eq!(chunks.concat(), &content[start..end]);
+    }
 }
 
 /// Dropping the stream ends the call to the server even while the server is

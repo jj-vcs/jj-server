@@ -815,17 +815,22 @@ impl JjServerBackend {
     /// the file if `length` is `None`. Chunks are passed on as the server sends
     /// them (64 KiB each), so the first arrives before the file is read and a
     /// partial read costs only its range. The stream never yields more than
-    /// `length` bytes, whatever the server sends. A range that starts at or
-    /// past the end of the file is empty. A file staged in the write batcher
-    /// needs no call. Dropping the stream ends the call to the server.
+    /// `length` bytes, whatever the server sends, and never an empty chunk. A
+    /// range that starts at or past the end of the file is empty. A file staged
+    /// in the write batcher needs no call. Dropping the stream ends the call to
+    /// the server. An error the server sends after the range's last byte still
+    /// ends the stream with that error.
     ///
     /// A read of the whole file is checked against `id` once it has been read:
     /// on a mismatch, the stream ends with an error after the bytes. A read is
     /// of the whole file if it starts at 0 and has no `length`, or ends before
     /// its `length` (it reached the end of the file). The check holds the read
-    /// in memory, up to the same 512 MiB as [`Backend::read_file`]. Any other
-    /// read is not checked, since a Git blob id covers the whole file only;
-    /// that includes one from 0 whose `length` is exactly the file's.
+    /// in memory, up to the same 512 MiB as [`Backend::read_file`]: a read from
+    /// 0 with no `length` of a larger file ends with an error at 512 MiB, so
+    /// such a file has to be read in ranges. Any other read is not checked,
+    /// since a Git blob id covers the whole file only. That includes one from 0
+    /// whose `length` is exactly the file's, and one from 0 whose `length` is
+    /// over 512 MiB, even when it reaches the end of the file.
     pub async fn read_file_range(
         &self,
         path: &RepoPath,
@@ -904,7 +909,10 @@ impl JjServerBackend {
                 }
                 // The range starts past the end of the file. A whole read
                 // starts at 0, which is never past the end: there the file
-                // must be the empty one.
+                // must be the empty one. jj-server checks the offset against
+                // the file's size before it streams anything, and reports a
+                // blob store's out-of-range after that as corruption, so this
+                // comes only as the call's status.
                 Err(status) if status.code() == tonic::Code::OutOfRange => {
                     if check {
                         verify_git_blob_digest(b"", &file_id_bytes, "ReadFile").map_err(|err| {
@@ -924,6 +932,17 @@ impl JjServerBackend {
             tokio::spawn(async move {
                 // Keeps the channel to the server while the stream is read.
                 let _client = client;
+                let status_error = |status: tonic::Status| {
+                    if status.code() == tonic::Code::NotFound {
+                        BackendError::ObjectNotFound {
+                            object_type: "file".into(),
+                            hash: file_id_hex.clone(),
+                            source: Some(status.into()),
+                        }
+                    } else {
+                        BackendError::Other(status.into())
+                    }
+                };
                 let mut content = check.then(Vec::new);
                 let mut remaining = length.unwrap_or(u64::MAX);
                 while remaining > 0 {
@@ -939,19 +958,15 @@ impl JjServerBackend {
                     let mut chunk = match chunk {
                         Ok(chunk) => chunk.chunk,
                         Err(status) => {
-                            let err = if status.code() == tonic::Code::NotFound {
-                                BackendError::ObjectNotFound {
-                                    object_type: "file".into(),
-                                    hash: file_id_hex,
-                                    source: Some(status.into()),
-                                }
-                            } else {
-                                BackendError::Other(status.into())
-                            };
-                            tx.send(Err(err)).await.ok();
+                            tx.send(Err(status_error(status))).await.ok();
                             return;
                         }
                     };
+                    // Some consumers take an empty chunk for the end of the
+                    // file.
+                    if chunk.is_empty() {
+                        continue;
+                    }
                     // A server that sends more than asked for: keep only the
                     // range.
                     if chunk.len() as u64 > remaining {
@@ -979,6 +994,28 @@ impl JjServerBackend {
                     if tx.send(Ok(chunk)).await.is_err() {
                         // The caller dropped the stream.
                         return;
+                    }
+                }
+                // The range is complete, but the server may still end the call
+                // with an error, as when its blob store finds the object longer
+                // than its record only after the range's last byte. The server
+                // stops at `max_bytes`, so this reads no more data, unless it
+                // ignores `max_bytes`: then there is nothing more to learn.
+                if remaining == 0 {
+                    loop {
+                        let item = tokio::select! {
+                            () = tx.closed() => return,
+                            item = stream.next() => item,
+                        };
+                        match item {
+                            None => break,
+                            Some(Ok(extra)) if extra.chunk.is_empty() => {}
+                            Some(Ok(_)) => break,
+                            Some(Err(status)) => {
+                                tx.send(Err(status_error(status))).await.ok();
+                                return;
+                            }
+                        }
                     }
                 }
                 // The read is of the whole file if it ended before its length.
