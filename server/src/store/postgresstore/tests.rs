@@ -1510,6 +1510,7 @@ fn classify_query_canceled_distinguishes_rpc_deadline_from_session_timeout_and_o
 fn postgres_schema_ddl_has_required_tables_collation_cascade_and_xid8_watermarks() {
     for needle in [
         "CREATE TABLE IF NOT EXISTS projects",
+        "default_bookmark TEXT COLLATE \"C\"",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_name",
         "CREATE TABLE IF NOT EXISTS repositories",
         "CREATE TABLE IF NOT EXISTS op_heads",
@@ -1530,6 +1531,9 @@ fn postgres_schema_ddl_has_required_tables_collation_cascade_and_xid8_watermarks
         "\"user\" TEXT NOT NULL",
         "workspace_name TEXT COLLATE \"C\" NOT NULL",
         "PRIMARY KEY (repo_id, workspace_name)",
+        "CREATE TABLE IF NOT EXISTS global_bookmarks",
+        "CREATE TABLE IF NOT EXISTS global_bookmark_history",
+        "CREATE UNIQUE INDEX IF NOT EXISTS global_bookmark_history_by_version",
         "ON DELETE CASCADE",
     ] {
         assert!(
@@ -1537,6 +1541,13 @@ fn postgres_schema_ddl_has_required_tables_collation_cascade_and_xid8_watermarks
             "postgres_schema.sql missing expected DDL fragment: {needle}"
         );
     }
+    assert_eq!(
+        POSTGRES_SCHEMA
+            .matches("\n  name TEXT COLLATE \"C\" NOT NULL")
+            .count(),
+        3,
+        "tree_entries, global_bookmarks, and global_bookmark_history must all declare name TEXT COLLATE \"C\" NOT NULL"
+    );
 
     for forbidden in [
         "commit_seq",
@@ -1544,6 +1555,7 @@ fn postgres_schema_ddl_has_required_tables_collation_cascade_and_xid8_watermarks
         "commits_by_seq",
         "DROP COLUMN",
         "ADD COLUMN",
+        "project_id TEXT COLLATE \"C\"",
     ] {
         assert!(
             !POSTGRES_SCHEMA.contains(forbidden),
