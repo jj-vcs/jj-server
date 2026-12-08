@@ -165,3 +165,30 @@ tofu_apply() {
   fi
   tofu_run apply "${flags[@]}" "${TOFU_VARS[@]}" "$@"
 }
+
+# The line of k8s.yaml.tmpl from which on only setups with client VMs need the objects.
+CLIENT_VMS_ONLY="# CLIENT VMS ONLY:"
+
+# GKE: points kubectl at the setup's cluster, through a kubeconfig of this setup's own, so the
+# user's kubectl settings are left alone.
+connect_cluster() {
+  [ "${KUBECONFIG:-}" != "$TF_DATA_DIR/kubeconfig" ] || return 0
+  command -v kubectl >/dev/null \
+    || die "GKE needs kubectl on PATH (e.g. 'gcloud components install kubectl')"
+  export KUBECONFIG="$TF_DATA_DIR/kubeconfig"
+  step "Connecting kubectl to the GKE cluster $(tofu_run output -raw cluster_name)"
+  gcloud container clusters get-credentials "$(tofu_run output -raw cluster_name)" \
+    --region="$REGION" --project="$PROJECT"
+}
+
+# GKE: deletes the client VMs' internal load balancer Service (k8s.yaml.tmpl), if the state read
+# by read_state has its reserved address and the cluster. kubectl waits until GKE has deleted the
+# load balancer, whose forwarding rule would otherwise keep the address in use.
+delete_internal_lb() {
+  in_state 'google_compute_address.server_internal[0]' || return 0
+  in_state 'google_container_cluster.cc[0]' || return 0
+  connect_cluster
+  step "Deleting the client VMs' internal load balancer; they lose the server from now on"
+  kubectl --namespace="$(tofu_run output -raw k8s_namespace)" delete service jj-server-internal \
+    --ignore-not-found --wait=true --timeout=10m
+}

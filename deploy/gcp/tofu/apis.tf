@@ -24,12 +24,12 @@ resource "google_project_service" "this" {
     "secretmanager.googleapis.com",
     "spanner.googleapis.com",
     "storage.googleapis.com",
-    ], local.vm ? [
-    "iap.googleapis.com",
-    ] : [
+    ], local.vm || local.clients > 0 ? [
+    "iap.googleapis.com", # SSH to the server VM and the client VMs
+    ] : [], local.gke ? [
     "container.googleapis.com",
     "monitoring.googleapis.com",
-  ]))
+  ] : []))
 
   service            = each.value
   disable_on_destroy = false

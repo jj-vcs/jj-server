@@ -35,7 +35,7 @@ variable "platform" {
 }
 
 variable "zone" {
-  description = "Zone of the VM, in the region. up.sh picks one that exists and keeps it."
+  description = "Zone of the server VM and the client VMs, in the region. up.sh picks one that exists and keeps it."
   type        = string
   default     = ""
 }
@@ -88,7 +88,7 @@ variable "token_readers" {
 }
 
 variable "client_count" {
-  description = "Client VMs next to the server VM (platform \"vm\"): <prefix>-client-a, -b, ... 0 creates none. up.sh keeps the number of an existing setup."
+  description = "Client VMs in the server's VPC, on either platform: <prefix>-client-a, -b, ... 0 creates none. up.sh keeps the number of an existing setup."
   type        = number
   default     = 0
 
@@ -101,7 +101,7 @@ variable "client_count" {
 variable "client_machine_type" {
   description = "Machine type of the client VMs."
   type        = string
-  default     = "e2-standard-4"
+  default     = "e2-standard-2"
 }
 
 variable "client_disk_size_gb" {
