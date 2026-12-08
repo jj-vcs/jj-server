@@ -46,8 +46,8 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store as JjStore;
 
 use super::revset_eval::{
-    build_path_matcher, evaluate_commits_bounded, evaluate_single_commit,
-    evaluate_union_commits_bounded,
+    RevsetScanPolicy, build_path_matcher, evaluate_commits_bounded_with_policy,
+    evaluate_single_commit_with_policy, evaluate_union_commits_bounded_with_policy,
 };
 use super::snapshot::{BoundedVecWriter, read_file_bounded};
 use crate::jj_lib_adapters::ServerBackend;
@@ -922,28 +922,35 @@ impl ParsedQuery {
         }
     }
 
-    /// Executes this parsed query against a repository snapshot using the default diff-input
-    /// byte budget.
-    pub(crate) async fn execute(
-        self,
-        repo: &dyn Repo,
-        workspace_name: &WorkspaceName,
-        wc_commit: &Commit,
-    ) -> Result<QueryExecutionResult, tonic::Status> {
-        self.execute_with_diff_budget(repo, workspace_name, wc_commit, DiffInputBudget::default())
-            .await
-    }
-
     /// Executes this parsed query against a repository snapshot with an explicit diff-input
     /// byte budget.
+    #[cfg(test)]
     pub(crate) async fn execute_with_diff_budget(
         self,
         repo: &dyn Repo,
         workspace_name: &WorkspaceName,
         wc_commit: &Commit,
+        diff_budget: DiffInputBudget,
+    ) -> Result<QueryExecutionResult, tonic::Status> {
+        self.execute_with_options(repo, workspace_name, wc_commit, diff_budget, false)
+            .await
+    }
+
+    /// Executes this parsed query against a repository snapshot with an explicit diff-input
+    /// byte budget and `reject_unbounded_scans` policy.
+    pub(crate) async fn execute_with_options(
+        self,
+        repo: &dyn Repo,
+        workspace_name: &WorkspaceName,
+        wc_commit: &Commit,
         mut diff_budget: DiffInputBudget,
+        reject_unbounded_scans: bool,
     ) -> Result<QueryExecutionResult, tonic::Status> {
         let cap = self.max_bytes;
+        let strict_policy = RevsetScanPolicy {
+            reject_unbounded_scans,
+            allow_streaming_unbounded: false,
+        };
         let (raw_output, exit_code, resolved_commit_ids) = match self.kind {
             ParsedQueryKind::Status => query_status(repo, wc_commit, cap, &mut diff_budget).await?,
             ParsedQueryKind::Diff {
@@ -964,6 +971,7 @@ impl ParsedQuery {
                     paths,
                     cap,
                     &mut diff_budget,
+                    strict_policy,
                 )
                 .await?
             }
@@ -989,6 +997,7 @@ impl ParsedQuery {
                     paths,
                     cap,
                     &mut diff_budget,
+                    reject_unbounded_scans,
                 )
                 .await?
             }
@@ -1005,6 +1014,7 @@ impl ParsedQuery {
                     no_patch,
                     cap,
                     &mut diff_budget,
+                    strict_policy,
                 )
                 .await?
             }
@@ -1026,17 +1036,23 @@ impl ParsedQuery {
                     no_graph,
                     cap,
                     &mut diff_budget,
+                    strict_policy,
                 )
                 .await?
             }
             ParsedQueryKind::Resolve { rev, paths } => {
-                query_resolve(repo, workspace_name, rev, paths, cap).await?
+                query_resolve(repo, workspace_name, rev, paths, cap, strict_policy).await?
             }
             ParsedQueryKind::Revset { expr } => {
                 let expr_str = expr.as_deref().unwrap_or("@");
-                let commits =
-                    evaluate_commits_bounded(repo, workspace_name, expr_str, MAX_QUERY_LIST_LIMIT)
-                        .await?;
+                let commits = evaluate_commits_bounded_with_policy(
+                    repo,
+                    workspace_name,
+                    expr_str,
+                    MAX_QUERY_LIST_LIMIT,
+                    strict_policy,
+                )
+                .await?;
                 let hexes: Vec<String> = commits.iter().map(|c| c.id().hex()).collect();
                 let body = hexes.iter().map(|h| format!("{h}\n")).collect::<String>();
                 (body, 0, hexes)
@@ -1341,15 +1357,25 @@ async fn query_diff(
     paths: Vec<String>,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    policy: RevsetScanPolicy,
 ) -> Result<QueryOutput, tonic::Status> {
     let matcher = build_path_matcher(&paths)?;
 
     if from_rev.is_some() || to_rev.is_some() {
-        let from_c =
-            evaluate_single_commit(repo, workspace_name, from_rev.as_deref().unwrap_or("@"))
-                .await?;
-        let to_c =
-            evaluate_single_commit(repo, workspace_name, to_rev.as_deref().unwrap_or("@")).await?;
+        let from_c = evaluate_single_commit_with_policy(
+            repo,
+            workspace_name,
+            from_rev.as_deref().unwrap_or("@"),
+            policy,
+        )
+        .await?;
+        let to_c = evaluate_single_commit_with_policy(
+            repo,
+            workspace_name,
+            to_rev.as_deref().unwrap_or("@"),
+            policy,
+        )
+        .await?;
         let mut text = String::new();
         render_tree_diff(
             repo,
@@ -1370,11 +1396,12 @@ async fn query_diff(
     }
 
     if !revisions.is_empty() {
-        let commits = evaluate_union_commits_bounded(
+        let commits = evaluate_union_commits_bounded_with_policy(
             repo,
             workspace_name,
             &revisions,
             Some(MAX_QUERY_LIST_LIMIT),
+            policy,
         )
         .await?;
         let mut out = String::new();
@@ -1433,6 +1460,7 @@ async fn query_log(
     paths: Vec<String>,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    reject_unbounded_scans: bool,
 ) -> Result<QueryOutput, tonic::Status> {
     if revisions.is_empty() {
         revisions.push("all()".to_string());
@@ -1444,8 +1472,18 @@ async fn query_log(
     } else {
         Some(MAX_QUERY_LIST_LIMIT)
     };
-    let commits =
-        evaluate_union_commits_bounded(repo, workspace_name, &revisions, stream_cap).await?;
+    let policy = RevsetScanPolicy {
+        reject_unbounded_scans,
+        allow_streaming_unbounded: limit.is_some_and(|n| n > 0) && paths.is_empty(),
+    };
+    let commits = evaluate_union_commits_bounded_with_policy(
+        repo,
+        workspace_name,
+        &revisions,
+        stream_cap,
+        policy,
+    )
+    .await?;
 
     let mut out = String::new();
     let mut resolved = Vec::new();
@@ -1597,6 +1635,7 @@ fn render_simple_template(out: &mut String, tmpl: &str, commit: &Commit, max_byt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_show(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
@@ -1605,9 +1644,15 @@ async fn query_show(
     no_patch: bool,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    policy: RevsetScanPolicy,
 ) -> Result<QueryOutput, tonic::Status> {
-    let commit =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let commit = evaluate_single_commit_with_policy(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        policy,
+    )
+    .await?;
 
     let mut out = String::new();
     let _ = writeln!(out, "Commit ID: {}", commit.id().hex());
@@ -1739,9 +1784,15 @@ async fn query_evolog(
     no_graph: bool,
     max_bytes: usize,
     diff_budget: &mut DiffInputBudget,
+    policy: RevsetScanPolicy,
 ) -> Result<QueryOutput, tonic::Status> {
-    let target =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let target = evaluate_single_commit_with_policy(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        policy,
+    )
+    .await?;
     let start_ids: Vec<CommitId> = vec![target.id().clone()];
     let mut stream = pin!(walk_predecessors(repo.base_repo(), &start_ids));
     let mut out = String::new();
@@ -1807,9 +1858,15 @@ async fn query_resolve(
     rev: Option<String>,
     paths: Vec<String>,
     max_bytes: usize,
+    policy: RevsetScanPolicy,
 ) -> Result<QueryOutput, tonic::Status> {
-    let commit =
-        evaluate_single_commit(repo, workspace_name, rev.as_deref().unwrap_or("@")).await?;
+    let commit = evaluate_single_commit_with_policy(
+        repo,
+        workspace_name,
+        rev.as_deref().unwrap_or("@"),
+        policy,
+    )
+    .await?;
     let matcher = build_path_matcher(&paths)?;
     let tree = commit.tree();
     let mut out = String::new();

@@ -508,6 +508,14 @@ pub(super) struct CommitGraphNode {
     pub(super) parents: Vec<CommitId>,
 }
 
+/// Per-commit graph metadata used by bounded-revset validation (`min_generation` lower bound on
+/// shortest-path distance to `root()`, plus cached `committer_timestamp_millis`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitValidationInfo {
+    pub(crate) min_generation: Option<u64>,
+    pub(crate) committer_timestamp_millis: i64,
+}
+
 type CommitGraphCache = Arc<Mutex<BoundedCache<CommitId, CommitGraphNode>>>;
 
 /// Immutable, size-tiered `BTreeMap` overlay for unpersisted commits.
@@ -1580,6 +1588,44 @@ impl ServerIndex {
             Self::record_walk_visit_with_budget(budget, walk_visits)?;
         }
         self.commit_nodes_batch_chunked(ids).await
+    }
+
+    /// Resolves per-commit graph metadata needed for bounded-revset validation: a lower bound on
+    /// the shortest-path distance to `root()` (`Some(0)` for the virtual root commit, `Some(1)`
+    /// for valid non-root commits with a direct root parent or `generation == 1`, `Some(2)` for
+    /// valid non-root commits with `generation >= 2` and no direct root parent because
+    /// `node.generation` tracks the longest rather than shortest path to `root()`, and `None` for
+    /// legacy `generation == 0` / `u64::MAX` commits), together with cached
+    /// `committer_timestamp_millis`, honoring the active `IndexWalkBudget` and RPC deadline.
+    pub(crate) async fn commit_validation_info(
+        &self,
+        ids: &[CommitId],
+    ) -> IndexResult<HashMap<CommitId, CommitValidationInfo>> {
+        let budget = self.active_budget();
+        let mut walk_visits = 0usize;
+        let nodes = self
+            .fetch_commit_nodes_budgeted(&budget, ids, &mut walk_visits)
+            .await?;
+        let mut out = HashMap::with_capacity(nodes.len());
+        for (cid, node) in nodes {
+            let min_generation = if is_root_commit_id(&cid) {
+                Some(0)
+            } else if !is_valid_generation(&cid, node.generation) {
+                None
+            } else if node.parents.iter().any(is_root_commit_id) {
+                Some(1)
+            } else {
+                Some(node.generation.min(2))
+            };
+            out.insert(
+                cid,
+                CommitValidationInfo {
+                    min_generation,
+                    committer_timestamp_millis: node.committer_timestamp_millis,
+                },
+            );
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
