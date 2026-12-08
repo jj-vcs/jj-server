@@ -417,10 +417,11 @@ pub trait MetadataStore: Send + Sync {
     /// against `expected_operation_id` with [`check_workspace_cas_precondition`] (empty: the
     /// record must not exist), then writes `workspace`. Either the operation is published and
     /// the record written, or neither: a failed check returns [`StoreError::CasConflict`] and
-    /// persists nothing, unless the operation was published before the call (by an earlier
-    /// attempt): then the failed check returns [`StoreError::PublishedWorkspaceMoved`]. A record
-    /// already equal to `workspace` is left as is, and an operation already published is not
-    /// published again, so a retry never publishes twice. `workspace` is
+    /// persists nothing, unless the operation was published before the call (by any client,
+    /// typically an earlier attempt): then the failed check returns
+    /// [`StoreError::PublishedWorkspaceMoved`]. A record already equal to `workspace` is left as
+    /// is, and an operation already published is not published again, so a retry never
+    /// publishes twice. `workspace` is
     /// normalized by the caller, belongs to `repo_id`, and its `operation_id` is `op_id`; the
     /// operation's existence is not checked separately, as it is published here.
     ///

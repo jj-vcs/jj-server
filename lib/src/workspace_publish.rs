@@ -53,9 +53,9 @@ pub enum WorkspacePublish {
     },
     /// The record wasn't at `expected_operation_id` (`ABORTED`): nothing was published.
     Moved,
-    /// The operation was published already, by an earlier attempt whose outcome the caller
-    /// didn't see, and the record moved to another operation since (`ALREADY_EXISTS`): this
-    /// call changed nothing, but the operation is in the log.
+    /// The operation was published already (by any client, typically an earlier attempt whose
+    /// outcome the caller didn't see) and the record check failed (`ALREADY_EXISTS`): this call
+    /// changed nothing, but the operation is in the log.
     PublishedRecordMoved,
 }
 
@@ -82,7 +82,8 @@ pub async fn publish_operation_with_workspace(
         .collect();
     let config = config.clone();
     run_on_tokio(async move {
-        tokio::time::timeout(timeout, async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, async move {
             if let Some(batcher) = get_shared_write_batcher(
                 &config.server_url,
                 config.effective_project_id(),
@@ -92,7 +93,7 @@ pub async fn publish_operation_with_workspace(
                 batcher.flush_all().await?;
             }
             let mut client = connect_op_store_client(config.server_url.clone()).await?;
-            let request = PublishOperationRequest {
+            let mut request = tonic::Request::new(PublishOperationRequest {
                 repo_id: config.repo_id.clone(),
                 view: Some(view),
                 operation: Some(operation_proto),
@@ -101,7 +102,10 @@ pub async fn publish_operation_with_workspace(
                     workspace: Some(workspace),
                     expected_operation_id,
                 }),
-            };
+            });
+            // The server bounds its storage calls by the time left (they get its default
+            // deadline otherwise), and jj-server-daemon passes it on upstream.
+            request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
             let response = match client.publish_operation(request).await {
                 Ok(response) => response.into_inner(),
                 Err(status) if status.code() == tonic::Code::Aborted => {
@@ -109,6 +113,16 @@ pub async fn publish_operation_with_workspace(
                 }
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
                     return Ok(WorkspacePublish::PublishedRecordMoved);
+                }
+                // The deadline ran out: the server answers `DEADLINE_EXCEEDED` (a little
+                // before it), or tonic gives up on the client with `CANCELLED`.
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                    ) =>
+                {
+                    return Err(timed_out(timeout).into());
                 }
                 Err(status) => return Err(status.into()),
             };
@@ -133,9 +147,13 @@ pub async fn publish_operation_with_workspace(
             })
         })
         .await
-        .map_err(|_| format!("PublishOperation didn't finish within {timeout:?}"))?
+        .map_err(|_| timed_out(timeout))?
     })
     .await
+}
+
+fn timed_out(timeout: std::time::Duration) -> String {
+    format!("PublishOperation didn't finish within {timeout:?}")
 }
 
 #[cfg(test)]
@@ -168,6 +186,8 @@ mod tests {
         Status(tonic::Code),
         /// Never.
         Hang,
+        /// As `Echo` when the request carries a `grpc-timeout`, else `INVALID_ARGUMENT`.
+        EchoWithDeadline,
     }
 
     struct MockServer(Answer);
@@ -226,10 +246,22 @@ mod tests {
             &self,
             request: Request<PublishOperationRequest>,
         ) -> Result<Response<PublishOperationResponse>, Status> {
+            let has_deadline = request.metadata().contains_key("grpc-timeout");
             let request = request.into_inner();
             let operation_id = hash_operation_id(&request);
             let workspace = request.workspace.and_then(|update| update.workspace);
             match &self.0 {
+                Answer::EchoWithDeadline => {
+                    if !has_deadline {
+                        return Err(Status::invalid_argument("no grpc-timeout"));
+                    }
+                    Ok(Response::new(PublishOperationResponse {
+                        view_id: Vec::new(),
+                        operation_id,
+                        current_op_head_ids: Vec::new(),
+                        workspace,
+                    }))
+                }
                 Answer::Echo => Ok(Response::new(PublishOperationResponse {
                     view_id: Vec::new(),
                     operation_id,
@@ -364,6 +396,21 @@ mod tests {
     #[test]
     fn test_other_errors_are_errors() {
         assert!(publish(Answer::Status(tonic::Code::FailedPrecondition)).is_err());
+    }
+
+    #[test]
+    fn test_the_request_carries_a_deadline() {
+        assert!(matches!(
+            publish(Answer::EchoWithDeadline),
+            Ok(WorkspacePublish::Published { .. })
+        ));
+    }
+
+    /// jj-server answers `DEADLINE_EXCEEDED` a little before the client's deadline.
+    #[test]
+    fn test_deadline_exceeded_from_the_server_is_a_timeout() {
+        let err = publish(Answer::Status(tonic::Code::DeadlineExceeded)).unwrap_err();
+        assert!(err.contains("didn't finish within"), "{err}");
     }
 
     #[test]
