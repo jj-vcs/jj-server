@@ -27,6 +27,7 @@ main() {
   read_current_setup     # deployed image and zone, the VM's last start, the server's last report
   choose_platform        # as given, or as deployed, or vm
   choose_zone            # as given, as deployed, or the region's first zone
+  choose_clients         # as given, or as deployed, or none
   check_image_option     # --image must be in the setup's own repository
   apply_setup            # everything except a new VM
   apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
@@ -51,8 +52,10 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
   --rebuild             build a new image from this checkout
   --machine-type T      VM only: machine type (default: e2-standard-2)
   --token-reader M      also let M read the bearer token, e.g. user:alice@example.com (repeatable)
+  --clients N           VM only: N client VMs next to the server, PREFIX-client-a, -b, ...
+                        (default: as deployed, else 0); 0 deletes them
   --stop                stop the server, keeping everything else (start it again with up.sh):
-                        on a VM, stop the VM; on GKE, scale the server to 0 pods
+                        on a VM, stop the VM and the client VMs; on GKE, scale the server to 0 pods
   -y, --yes             apply without asking
 
 Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform;
@@ -65,6 +68,7 @@ rebuild=false     # --rebuild
 running=true      # false with --stop
 machine_type=""   # --machine-type
 new_readers=()    # --token-reader
+clients=""        # --clients, then the number of client VMs this run keeps
 
 read_options() {
   while [ $# -gt 0 ]; do
@@ -78,6 +82,7 @@ read_options() {
       --rebuild) rebuild=true; shift ;;
       --machine-type) machine_type="$(value_of "$@")"; shift 2 ;;
       --token-reader) new_readers+=("$(value_of "$@")"); shift 2 ;;
+      --clients) clients="$(value_of "$@")"; shift 2 ;;
       --stop) running=false; shift ;;
       -y | --yes) ASSUME_YES=true; shift ;;
       -h | --help) usage; exit 0 ;;
@@ -92,6 +97,9 @@ read_options() {
     "" | vm | gke) ;;
     *) die "--platform must be vm or gke, not '$PLATFORM'" ;;
   esac
+  if [ -n "$clients" ] && ! [[ "$clients" =~ ^([0-9]|1[0-9]|2[0-6])$ ]]; then
+    die "--clients must be a number from 0 to 26, not '$clients'"
+  fi
 }
 
 # Enables the APIs OpenTofu needs before it can enable the others, and creates the state bucket.
@@ -118,7 +126,7 @@ prepare_state_bucket() {
 }
 
 deployed_image=""   # the image the VM runs, or "" if there is no VM
-deployed_zone=""    # the VM's zone, or "" if there is no VM
+deployed_zone=""    # the zone of the VM and the client VMs, or "" if there are none
 vm_before=""        # the VM's id and last start time before this run, or "" if there is no VM
 report_before=""    # the startup script's last report before this run
 
@@ -129,6 +137,8 @@ read_current_setup() {
     deployed_zone="$(tofu_run output -raw zone)"
     vm_before="$(vm_start "$deployed_zone")"
     report_before="$(server_report "$deployed_zone")"
+  elif [ "$(clients_in_state)" -gt 0 ]; then
+    deployed_zone="$(tofu_run output -raw zone)"  # client VMs without a server VM yet
   fi
 }
 
@@ -159,6 +169,15 @@ choose_zone() {
   fi
 }
 
+# A setup keeps its client VMs unless --clients changes their number. They exist on a VM only:
+# on GKE the server has no address in the VPC for them to reach.
+choose_clients() {
+  clients="${clients:-$(clients_in_state)}"
+  if [ "$PLATFORM" = gke ] && [ "$clients" -gt 0 ]; then
+    die "--clients needs --platform vm"
+  fi
+}
+
 # The server may pull only from the setup's own repository. Checked before anything is applied.
 check_image_option() {
   local repository
@@ -177,7 +196,8 @@ apply_setup() {
     | sort -u | tofu_list)"
 
   set_tofu_vars
-  TOFU_VARS+=(-var "server_running=$running" -var "token_readers=$readers")
+  TOFU_VARS+=(-var "server_running=$running" -var "token_readers=$readers"
+    -var "client_count=$clients")
   if [ -n "$machine_type" ]; then
     TOFU_VARS+=(-var "machine_type=$machine_type")
   fi
@@ -335,7 +355,8 @@ print_next_steps() {
     if [ "$PLATFORM" = gke ]; then
       echo "The server has 0 pods; Spanner, the buckets and the cluster stay (and keep billing)."
     else
-      echo "The VM is stopped; Spanner and the buckets keep their data (and Spanner keeps billing)."
+      echo "The VM and any client VMs are stopped; Spanner and the buckets keep their data (and"
+      echo "Spanner keeps billing)."
     fi
     echo "Start it again with: deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX"
     return 0
@@ -364,6 +385,21 @@ jj-server runs on $(vm_name) ($ZONE), with Cloud Spanner $instance/$database and
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and zone:
   Stop the VM:      deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
   Remove the setup: deploy/gcp/tofu/down.sh --project $PROJECT --prefix $PREFIX
+SUMMARY
+  print_clients
+}
+
+# The client VMs, if any, with their internal IPs and SSH commands.
+print_clients() {
+  [ "$clients" -gt 0 ] || return 0
+  local vms="client VMs run"
+  [ "$clients" -gt 1 ] || vms="client VM runs"
+  cat <<SUMMARY
+
+$clients $vms next to the server. About a minute after boot, each has the server address in
+/etc/jj-demo/env and the jj-demo-token command, and takes the jj binaries in /opt/jj-demo/bin
+(deploy/gcp/tofu/README.md, Client VMs). Names, internal IPs and SSH commands:
+$(tofu_run output clients)
 SUMMARY
 }
 

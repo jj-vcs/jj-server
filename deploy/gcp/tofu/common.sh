@@ -100,6 +100,11 @@ token_readers_in_state() {
     <<<"$STATE_RESOURCES"
 }
 
+# The number of client VMs in the state read by read_state (clients.tf), 0 if none.
+clients_in_state() {
+  grep -cE '^google_compute_instance\.client\[[0-9]+\]$' <<<"$STATE_RESOURCES" || true
+}
+
 # The platform of the setup in the state read by read_state: vm or gke, or "" for an empty state.
 # Setups made before the platform switch have no platform output; they are all on a VM. A
 # state without the output but with GKE resources is from a GKE run that stopped early. (One

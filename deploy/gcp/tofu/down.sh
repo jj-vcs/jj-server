@@ -46,8 +46,8 @@ read_options() {
   [ -n "$PROJECT" ] || { usage >&2; die "--project is required"; }
 }
 
-# Reads the setup's region from its state bucket, and its platform and the VM's image and zone
-# from its state.
+# Reads the setup's region from its state bucket, and its platform, the VM's image and zone, and
+# the number of client VMs from its state.
 # They are passed back unchanged, so destroying needs no flags beyond --project and --prefix.
 read_current_setup() {
   check_state_bucket
@@ -62,17 +62,20 @@ read_current_setup() {
   local deployed_image=""
   if in_state 'google_compute_instance.server[0]'; then
     deployed_image="$(tofu_run output -raw server_image)"
+  fi
+  if in_state 'google_compute_instance.server[0]' || [ "$(clients_in_state)" -gt 0 ]; then
     ZONE="$(tofu_run output -raw zone)"
   fi
   set_tofu_vars
-  TOFU_VARS+=(-var "image=$deployed_image" -var "protect_data=false")
+  TOFU_VARS+=(-var "image=$deployed_image" -var "protect_data=false"
+    -var "client_count=$(clients_in_state)")
 }
 
 confirm() {
   [ "$ASSUME_YES" = true ] && return 0
   [ -t 0 ] || die "no terminal to confirm in; run with --yes to delete without asking"
-  echo "This deletes the '$PREFIX' setup in $PROJECT, including every repository stored in it"
-  echo "and the Spanner backups of its database."
+  echo "This deletes the '$PREFIX' setup in $PROJECT, including every repository stored in it,"
+  echo "the Spanner backups of its database, and its client VMs with their disks, if any."
   local answer
   read -r -p "Type the prefix ($PREFIX) to confirm: " answer
   [ "$answer" = "$PREFIX" ] || die "not confirmed; nothing was deleted"

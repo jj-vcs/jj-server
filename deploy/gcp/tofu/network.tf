@@ -43,7 +43,8 @@ resource "google_compute_subnetwork" "cc" {
   }
 }
 
-# Only Google's IAP range may connect, and only to the server VM: SSH and the gRPC port.
+# Google's IAP range may connect to the server VM: SSH and the gRPC port. The optional client
+# VMs have rules of their own (clients.tf).
 resource "google_compute_firewall" "iap" {
   count = local.vm ? 1 : 0
 

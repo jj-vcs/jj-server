@@ -103,3 +103,13 @@ output "token_command" {
   description = "Prints the bearer token for JJ_SERVER_CLIENT_AUTH_TOKEN."
   value       = "gcloud secrets versions access latest --secret=${google_secret_manager_secret.auth_token.secret_id} --project=${var.project}"
 }
+
+output "clients" {
+  description = "The client VMs (client_count): name => internal IP and the SSH command through IAP."
+  value = {
+    for vm in google_compute_instance.client : vm.name => {
+      internal_ip = vm.network_interface[0].network_ip
+      ssh_command = "gcloud compute ssh ${vm.name} --tunnel-through-iap --zone=${vm.zone} --project=${var.project}"
+    }
+  }
+}
