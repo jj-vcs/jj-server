@@ -39,9 +39,10 @@ use jj_server_common::v1::{
 };
 
 use super::revset_eval::{
-    ForeignCommitScanBudget, build_path_matcher, check_commit_id_refs_with_budget,
-    evaluate_ordered_commits, evaluate_rewritable_commits, evaluate_single_commit,
-    evaluate_single_rewritable_commit, revset_evaluation_status, write_commit_dedup,
+    ForeignCommitScanBudget, RevsetScanPolicy, build_path_matcher,
+    check_commit_id_refs_with_budget, evaluate_ordered_commits_with_policy,
+    evaluate_rewritable_commits_with_policy, evaluate_single_commit_with_policy,
+    evaluate_single_rewritable_commit_with_policy, revset_evaluation_status, write_commit_dedup,
 };
 
 /// Accumulates output text and commit provenance across the ordered actions of one
@@ -54,6 +55,7 @@ pub(crate) struct ActionBatchOutcome {
     touched_seen: HashSet<CommitId>,
     pub tx_descriptions: Vec<String>,
     pub foreign_commit_scan_budget: ForeignCommitScanBudget,
+    pub revset_scan_policy: RevsetScanPolicy,
 }
 
 impl ActionBatchOutcome {
@@ -252,8 +254,13 @@ async fn run_new(
         act.parent_revisions.iter().map(String::as_str).collect()
     };
     check_commit_id_refs_with_budget(&parent_exprs, &mut outcome.foreign_commit_scan_budget)?;
-    let parent_commits =
-        evaluate_ordered_commits(tx.repo_mut(), workspace_name, &parent_exprs).await?;
+    let parent_commits = evaluate_ordered_commits_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &parent_exprs,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;
     let parent_ids: Vec<CommitId> = parent_commits.iter().map(|c| c.id().clone()).collect();
 
@@ -423,7 +430,13 @@ async fn run_describe(
         act.revision.as_str()
     };
     check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
-    let target = evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, rev).await?;
+    let target = evaluate_single_rewritable_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        rev,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     if target.description() == act.message {
         let _ = writeln!(
             outcome.output,
@@ -471,8 +484,13 @@ async fn run_edit(
         &[act.revision.as_str()],
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let commit =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, &act.revision).await?;
+    let commit = evaluate_single_rewritable_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &act.revision,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     let current_wc_id = tx.repo().view().get_wc_commit_id(workspace_name).cloned();
     if current_wc_id.as_ref() != Some(commit.id()) {
         tx.repo_mut()
@@ -496,6 +514,7 @@ async fn compute_rebase_destination(
     workspace_name: &WorkspaceName,
     act: &RebaseAction,
     scan_budget: &mut ForeignCommitScanBudget,
+    policy: RevsetScanPolicy,
 ) -> Result<(Vec<Commit>, Vec<Commit>, bool), tonic::Status> {
     let has_dest = !act.destinations.is_empty();
     let has_insertion = !act.insert_after.is_empty() || !act.insert_before.is_empty();
@@ -511,8 +530,13 @@ async fn compute_rebase_destination(
     }
     let (new_parents, new_children, is_direct_dest) = if has_dest {
         check_commit_id_refs_with_budget(&act.destinations, scan_budget)?;
-        let dest_commits =
-            evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.destinations).await?;
+        let dest_commits = evaluate_ordered_commits_with_policy(
+            tx.repo_mut(),
+            workspace_name,
+            &act.destinations,
+            policy,
+        )
+        .await?;
         (dest_commits, Vec::new(), true)
     } else {
         check_commit_id_refs_with_budget(&act.insert_after, scan_budget)?;
@@ -520,14 +544,27 @@ async fn compute_rebase_destination(
         let after_opt = if act.insert_after.is_empty() {
             None
         } else {
-            Some(evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.insert_after).await?)
+            Some(
+                evaluate_ordered_commits_with_policy(
+                    tx.repo_mut(),
+                    workspace_name,
+                    &act.insert_after,
+                    policy,
+                )
+                .await?,
+            )
         };
         let before_opt = if act.insert_before.is_empty() {
             None
         } else {
             Some(
-                evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &act.insert_before)
-                    .await?,
+                evaluate_rewritable_commits_with_policy(
+                    tx.repo_mut(),
+                    workspace_name,
+                    &act.insert_before,
+                    policy,
+                )
+                .await?,
             )
         };
 
@@ -617,13 +654,19 @@ async fn run_rebase(
         vec!["@".to_string()]
     };
     check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
-    let target_commits =
-        evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
+    let target_commits = evaluate_rewritable_commits_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &source_exprs,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     let (new_parents, new_children, is_direct_dest) = compute_rebase_destination(
         tx,
         workspace_name,
         act,
         &mut outcome.foreign_commit_scan_budget,
+        outcome.revset_scan_policy,
     )
     .await?;
 
@@ -719,9 +762,20 @@ async fn run_squash(
     };
     check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
     check_commit_id_refs_with_budget(&[dest_expr], &mut outcome.foreign_commit_scan_budget)?;
-    let sources = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
-    let destination =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, dest_expr).await?;
+    let sources = evaluate_rewritable_commits_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &source_exprs,
+        outcome.revset_scan_policy,
+    )
+    .await?;
+    let destination = evaluate_single_rewritable_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        dest_expr,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     if sources.iter().any(|s| s.id() == destination.id()) {
         return Err(tonic::Status::invalid_argument(
             "cannot squash a commit into itself",
@@ -811,7 +865,13 @@ async fn run_abandon(
         act.revisions.clone()
     };
     check_commit_id_refs_with_budget(&rev_exprs, &mut outcome.foreign_commit_scan_budget)?;
-    let commits = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &rev_exprs).await?;
+    let commits = evaluate_rewritable_commits_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &rev_exprs,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     let total = commits.len();
     for commit in &commits {
         tx.repo_mut().record_abandoned_commit(commit);
@@ -853,9 +913,20 @@ async fn run_restore(
         &[from_rev, into_rev],
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let source_commit = evaluate_single_commit(tx.repo_mut(), workspace_name, from_rev).await?;
-    let dest_commit =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, into_rev).await?;
+    let source_commit = evaluate_single_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        from_rev,
+        outcome.revset_scan_policy,
+    )
+    .await?;
+    let dest_commit = evaluate_single_rewritable_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        into_rev,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     let matcher = build_path_matcher(&act.paths)?;
     let new_tree = restore_tree(
         &source_commit.tree(),
@@ -946,7 +1017,13 @@ async fn run_bookmark_set(
         act.revision.as_str()
     };
     check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
-    let target = evaluate_single_commit(tx.repo_mut(), workspace_name, rev).await?;
+    let target = evaluate_single_commit_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        rev,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     if target.id() == tx.repo().store().root_commit_id() {
         return Err(tonic::Status::invalid_argument(
             "cannot point bookmark to the root commit",
@@ -989,8 +1066,13 @@ async fn run_merge(
         &act.parent_revisions,
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let parent_commits =
-        evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.parent_revisions).await?;
+    let parent_commits = evaluate_ordered_commits_with_policy(
+        tx.repo_mut(),
+        workspace_name,
+        &act.parent_revisions,
+        outcome.revset_scan_policy,
+    )
+    .await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;
     let parent_ids: Vec<CommitId> = parent_commits.iter().map(|c| c.id().clone()).collect();
     let merged_tree = merge_commit_trees(tx.repo().store(), tx.repo().index(), &parent_commits)
