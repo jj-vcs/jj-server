@@ -13,14 +13,14 @@ The server, jj-server, runs on a Compute Engine VM with no public IP. Repository
 
 With `--platform gke` on the first run, the server runs on a private [GKE Autopilot](https://cloud.google.com/kubernetes-engine/docs/concepts/autopilot-overview) cluster instead, as two pods behind an internal Service, and you reach it with `kubectl port-forward` ([On GKE Autopilot](#on-gke-autopilot)). Everything else (Spanner, Cloud Storage, the token, the client, the smoke test) is the same.
 
-With `--clients N`, `up.sh` also creates N client VMs next to the server VM, for running jj clients inside the network ([Client VMs](#client-vms)).
+With `--clients N`, `up.sh` also creates N client VMs in the server's network, on either platform, for running jj clients inside it ([Client VMs](#client-vms)).
 
 This page covers the setup, a smoke test that checks it end to end, hands-on scenarios, and what the setup can and cannot do today. You pay for the resources while they exist ([Costs](#costs)).
 
 ## Before You Start
 
 * A Google Cloud project with billing enabled, and an account that can create resources and grant IAM roles in it, such as a project Owner.
-* A free quota of 2 vCPUs in the region (default `europe-west3`; choose another with `--region` on the first run). With `--platform gke`, allow 8: Autopilot sizes the nodes itself, and in test runs it put the pods on one 8-vCPU node, which counts against the region's CPU quota (you pay only for what the pods request). Each client VM (`--clients`) needs 4 more.
+* A free quota of 2 vCPUs in the region (default `europe-west3`; choose another with `--region` on the first run). With `--platform gke`, allow 8: Autopilot sizes the nodes itself, and in test runs it put the pods on one 8-vCPU node, which counts against the region's CPU quota (you pay only for what the pods request). Each client VM (`--clients`) needs 2 more.
 * On your machine:
   * the [gcloud CLI](https://cloud.google.com/sdk/docs/install), signed in twice: `gcloud auth login` for gcloud, and `gcloud auth application-default login` for OpenTofu;
   * [OpenTofu](https://opentofu.org/docs/intro/install/) 1.6 or later, or Terraform 1.5 or later;
@@ -70,9 +70,9 @@ The first run takes 10 to 15 minutes, most of it building the server image (7 to
 | [storage.tf](storage.tf) | Blob bucket, build bucket, image repository |
 | [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
 | [vm.tf](vm.tf) | The VM and its [startup script](startup.sh.tftpl) (`--platform vm`) |
-| [clients.tf](clients.tf) | Optional client VMs, their service account, firewall rules and Cloud NAT, and their [startup script](client-startup.sh.tftpl) (`--clients`) |
+| [clients.tf](clients.tf) | Optional client VMs, their service account, firewall rules and Cloud NAT, their [startup script](client-startup.sh.tftpl), and on GKE the internal load balancer's reserved address (`--clients`) |
 | [gke.tf](gke.tf) | The Autopilot cluster, its node account, and the server's Workload Identity grant (`--platform gke`) |
-| [k8s.yaml.tmpl](k8s.yaml.tmpl) | The Kubernetes objects `up.sh` applies on GKE |
+| [k8s.yaml.tmpl](k8s.yaml.tmpl) | The Kubernetes objects `up.sh` applies on GKE, with the client VMs' internal load balancer at the end |
 
 All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. A setup keeps the platform it was created with; for the other one, use another prefix. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
 
@@ -86,7 +86,8 @@ The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for
 
 * applies the Kubernetes objects in [k8s.yaml.tmpl](k8s.yaml.tmpl) with kubectl, using its own kubeconfig under `deploy/gcp/tofu/.terraform/`, so your `~/.kube/config` stays as it is;
 * runs a Job that applies the schema built into the image (the server with `MIGRATE_ONLY=true`) and waits for it before it changes the server. If the migration fails, `up.sh` prints the Job's logs and stops, and the running server stays as it was. Each image migrates once;
-* deploys the server as two pods and waits until they are ready.
+* deploys the server as two pods behind the ClusterIP Service `jj-server` and waits until they are ready;
+* with client VMs (`--clients`), also creates the Service `jj-server-internal`, an internal load balancer for them, and waits until it has its address ([Client VMs](#client-vms)).
 
 The pods reach Spanner and Cloud Storage as the server's service account through [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), with no service account keys. They read the token from Secret Manager through GKE's [Secret Manager add-on](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component), so it is never stored in a Kubernetes Secret or in the OpenTofu state. The cluster has private nodes and a public control plane endpoint that needs Google credentials and Kubernetes permissions.
 
@@ -96,13 +97,15 @@ The pods reach Spanner and Cloud Storage as the server's service account through
 deploy/gcp/tofu/up.sh --project YOUR_PROJECT --prefix demo3 --clients 2 --yes
 ```
 
-`--clients N` (`--platform vm` only) adds N Ubuntu 24.04 VMs next to the server, `demo3-client-a`, `demo3-client-b` and so on, to run jj clients and FUSE mounts inside the VPC instead of through the tunnel. Later runs keep the number found in the OpenTofu state, and `--clients 0` deletes them. After a run that failed before it created every client, pass `--clients N` again: a plain run keeps only the clients in the state. A setup created or updated without the option gets no client resources. Each client gets:
+`--clients N` adds N Ubuntu 24.04 VMs in the server's VPC, `demo3-client-a`, `demo3-client-b` and so on, to run jj clients and FUSE mounts inside the VPC instead of through the tunnel or a port-forward. They work on both platforms, and they are ordinary Compute Engine VMs on GKE too, outside the cluster. Later runs keep the number found in the OpenTofu state, and `--clients 0` deletes them. After a run that failed before it created every client, pass `--clients N` again: a plain run keeps only the clients in the state. A setup created or updated without the option gets no client resources. An existing setup gets its clients on a later run, `up.sh --project YOUR_PROJECT --prefix demo3 --clients 2`, which adds them and leaves the server, and on GKE the cluster, as they are. Each client gets:
 
-* **Machine:** `e2-standard-4` with a 30 GB `pd-balanced` disk, no public IP, in the server's zone and VPC, in a subnet of its own (`demo3-client-subnet`, 10.20.1.0/24). To change them, set `TF_VAR_client_machine_type` or `TF_VAR_client_disk_size_gb` on every `up.sh` run.
+* **Machine:** `e2-standard-2` with a 30 GB `pd-balanced` disk, no public IP, in the server's zone (on GKE, the region's first zone, or `--zone`) and VPC, in a subnet of its own (`demo3-client-subnet`, 10.20.1.0/24). To change them, set `TF_VAR_client_machine_type` or `TF_VAR_client_disk_size_gb` on every `up.sh` run.
 * **Access:** SSH through IAP with OS Login. `up.sh` prints the `gcloud compute ssh ... --tunnel-through-iap` command of each client. A user needs, in the project, the IAP-secured Tunnel User and Compute OS Admin Login roles (the latter gives sudo), and the Service Account User role on the `demo3-client` service account.
-* **Network:** one firewall rule lets the client service account reach the server's port 8080 and nothing else on the server, and another lets IAP reach port 22 on the clients. Cloud NAT gives the client subnet, and only that subnet, outbound internet access for package installs; the server VM keeps having none. Nothing accepts connections from the internet.
+* **Network:** a firewall rule lets IAP reach port 22 on the clients. Cloud NAT gives the client subnet, and only that subnet, outbound internet access for package installs; the server VM or the GKE nodes keep having none. Nothing accepts connections from the internet. How the clients reach port 8080 depends on the platform:
+  * **On a VM:** at the server's internal DNS name (`demo3-server.ZONE.c.YOUR_PROJECT.internal`). A firewall rule lets the client service account reach the server's port 8080 and nothing else on the server.
+  * **On GKE:** the `jj-server` Service is a ClusterIP, which only the cluster reaches, so `up.sh` adds a second Service, `jj-server-internal`, of type LoadBalancer with `networking.gke.io/load-balancer-type: "Internal"`. GKE builds an [internal passthrough Network Load Balancer](https://cloud.google.com/kubernetes-engine/docs/how-to/internal-load-balancing) for it on an internal address that OpenTofu reserves in the cluster's subnet (`demo3-server-internal`), on port 8080, sent on to the pods. `loadBalancerSourceRanges` admits the client subnet only, and GKE creates the VPC firewall rules for that and for the load balancer's health checks itself, so OpenTofu adds none. The load balancer has no external address. `up.sh` prints the address; `kubectl port-forward` keeps working as before. `--clients 0` deletes the Service, and with it the load balancer, before OpenTofu releases the address; without `--yes` it asks first, since the clients lose the server from then on.
 * **Service account:** `demo3-client`, which may read the token secret and write logs, and nothing else.
-* **Startup script** ([client-startup.sh.tftpl](client-startup.sh.tftpl)), run on every boot: writes `/etc/jj-demo/env` with `JJ_SERVER_URL` (the variable jj-server-thin reads), which holds the server's internal DNS name and so stays the same when a new image replaces the server VM; adds `jj-demo-token`, which prints the bearer token; and creates `/opt/jj-demo/bin`, which login shells have on `PATH` along with `SERVER` and `JJ_SERVER_URL`. On the first boot it then installs fuse3, curl, jq, tmux and, if available, asciinema; later boots skip that. Ubuntu already lets every user mount with FUSE. The env file appears about a minute after boot. The token is never written to disk.
+* **Startup script** ([client-startup.sh.tftpl](client-startup.sh.tftpl)), run on every boot: writes `/etc/jj-demo/env` with `JJ_SERVER_URL` (the variable jj-server-thin reads): on a VM, the server's internal DNS name, which stays the same when a new image replaces the server VM; on GKE, the load balancer's reserved address, which stays the same across new images and pod restarts; adds `jj-demo-token`, which prints the bearer token; and creates `/opt/jj-demo/bin`, which login shells have on `PATH` along with `SERVER` and `JJ_SERVER_URL`. On the first boot it installs fuse3, curl, jq and tmux if the image lacks them, and asciinema if it is available (it is optional, so an apt failure there is only logged); later boots skip both. Ubuntu already lets every user mount with FUSE. The env file appears about a minute after boot. The token is never written to disk.
 
 The startup script installs no jj binaries. Copy binaries built for x86-64 Linux (glibc 2.39 or older) yourself:
 
@@ -122,7 +125,7 @@ jj server clone --server "$SERVER" hello-repo ~/ws
 
 While recording a terminal (asciinema), keep the token off the screen: running `jj-demo-token` on its own, or `env`, prints it into the recording.
 
-`up.sh --stop` stops the client VMs along with the server; their disks, and the binaries on them, stay. `down.sh` deletes them.
+`up.sh --stop` stops the client VMs along with the server (on GKE, along with scaling it to 0 pods); their disks, and the binaries on them, stay. On GKE the internal load balancer stays too. `down.sh` deletes them all; on GKE it deletes the `jj-server-internal` Service first, which deletes the load balancer, and then the rest. If the cluster cannot be reached, `down.sh` warns and goes on; if a forwarding rule then keeps the address in use, delete that rule by hand and run `down.sh` again.
 
 ## Connect
 
@@ -266,7 +269,7 @@ Limits:
 
 * **No virtual file system yet:** every workspace is a full checkout. On-demand checkouts are the work of the companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs).
 * **One token for everyone:** anyone with the bearer token can read and write every repository on the server.
-* **Plaintext gRPC behind IAP or kubectl:** the IAP tunnel and `kubectl port-forward` encrypt traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does on a VM; on GKE the Service has no external address). Client VMs (`--clients`) talk to the server over the VPC without the tunnel, so their requests, bearer token included, cross the VPC as plaintext HTTP/2.
+* **Plaintext gRPC behind IAP or kubectl:** the IAP tunnel and `kubectl port-forward` encrypt traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does on a VM; on GKE the Services have no external address). Client VMs (`--clients`) talk to the server over the VPC without the tunnel, so their requests, bearer token included, cross the VPC as plaintext HTTP/2.
 * **Slow bulk transfer:** import and export send one object per request, and a second import uploads everything again.
 * **Git tags are not imported.**
 * **One region, files up to 512 MiB each.**
@@ -274,9 +277,9 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-4`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
-* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server to 0 pods; the cluster stays, and its management fee and Spanner keep billing.
+* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server to 0 pods and stops the client VMs; the cluster and the clients' internal load balancer stay, and they and Spanner keep billing.
 * **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database (with the backups Spanner takes of it daily) and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
 
 While the setup exists, the database has drop protection (gcloud, the console and OpenTofu all refuse to delete it), the Spanner instance cannot be deleted while it has backups, the blob bucket cannot be deleted with objects in it, and deleted objects stay recoverable for 7 days. `down.sh` turns these off before it deletes, so nothing stays billed afterwards.
