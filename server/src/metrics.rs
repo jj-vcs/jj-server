@@ -27,7 +27,7 @@
 //! probes behind a singleflight gate with a brief result TTL.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] must wrap `ResilienceLayer`. It records calls on the five JJ Server services:
+//! [`MetricsLayer`] must wrap `ResilienceLayer`. It records calls on the six JJ Server services:
 //! latency at the response headers, and the final status from the headers or the trailers
 //! (`CANCELLED` if the client goes away first). It skips health probes, unknown paths, and every
 //! call that `ServerAuthLayer` did not let through, which it counts by reason in
@@ -83,7 +83,7 @@ const MAX_TRACKED_WORKSPACES: usize = 100_000;
 /// `common/proto`. A call to any other method of these services is labelled `unknown`, so a
 /// client cannot add series by inventing method names. A test keeps this list equal to the
 /// protos.
-const RECORDED_GRPC_SERVICES: [(&str, &[&str]); 5] = [
+const RECORDED_GRPC_SERVICES: [(&str, &[&str]); 6] = [
     (
         "jj_server.backend.BackendService",
         &[
@@ -141,6 +141,21 @@ const RECORDED_GRPC_SERVICES: [(&str, &[&str]); 5] = [
             "CloseWorkspace",
             "ReadTree",
             "ReadBlob",
+        ],
+    ),
+    (
+        "jj_server.v1.Bookmarks",
+        &[
+            "GetProjectMain",
+            "SetProjectDefaultBookmark",
+            "GetGlobalBookmark",
+            "ListGlobalBookmarks",
+            "SetGlobalBookmark",
+            "UpdateGlobalBookmarkPolicy",
+            "DeleteGlobalBookmark",
+            "ListGlobalBookmarkHistory",
+            "LandCommit",
+            "SyncGlobalBookmarks",
         ],
     ),
     (
@@ -1077,16 +1092,17 @@ impl ServerMetrics {
     }
 }
 
-/// Tower layer that records each call to the five JJ Server services
+/// Tower layer that records each call to the six JJ Server services
 /// (`jj_server.backend.BackendService`, `jj_server.op_store.OpStoreService`,
-/// `jj_server.workspace.WorkspaceService`, `jj_server.v1.Workspaces`, and `jj_server.v1.Admin`):
+/// `jj_server.workspace.WorkspaceService`, `jj_server.v1.Workspaces`, `jj_server.v1.Bookmarks`,
+/// and `jj_server.v1.Admin`):
 /// its latency in `jj_server_rpc_duration_seconds{grpc_service,grpc_method}` and its final gRPC
 /// status in `jj_server_rpc_requests_total{grpc_service,grpc_method,grpc_code}`. It skips gRPC
 /// health check probes, unknown gRPC/HTTP paths that bypass per-service auth, and every call that
 /// does not pass `ServerAuthLayer` (see [`AuthGate`]), so readiness polling and callers without
 /// a valid credential cannot add RPC samples or create series. It counts the calls that
 /// `ServerAuthLayer` refuses in the fixed series of `jj_server_auth_rejections_total`, and every
-/// call to the five services, authenticated or not, in `jj_server_rpc_in_flight{grpc_service}`
+/// call to the six services, authenticated or not, in `jj_server_rpc_in_flight{grpc_service}`
 /// while it is in progress.
 ///
 /// The latency covers time until the response headers, also for server-streaming RPCs (such as
@@ -2287,6 +2303,13 @@ mod tests {
             Some(READ_COMMIT)
         );
         assert_eq!(
+            RpcLabels::from_path("/jj_server.v1.Bookmarks/GetProjectMain"),
+            Some(RpcLabels {
+                grpc_service: "jj_server.v1.Bookmarks",
+                grpc_method: "GetProjectMain",
+            })
+        );
+        assert_eq!(
             RpcLabels::from_path("/jj_server.v1.Admin/NoSuchMethod"),
             Some(RpcLabels {
                 grpc_service: "jj_server.v1.Admin",
@@ -2299,6 +2322,7 @@ mod tests {
             "",
             "/jj_server.backend.BackendService/",
             "/jj_server.backend.BackendService",
+            "/jj_server.v1.Bookmarks/",
             "/unknown.Service/ReadCommit",
             "jj_server.backend.BackendService/ReadCommit",
         ] {
@@ -2442,9 +2466,13 @@ mod tests {
             "/jj_server.backend.BackendService/",
             "/jj_server.op_store.OpStoreService/",
             "/jj_server.workspace.WorkspaceService/",
+            "/jj_server.v1.Workspaces/",
+            "/jj_server.v1.Bookmarks/",
+            "/jj_server.v1.Admin/",
             "/jj_server.backend.BackendService/Rejected16",
             "/jj_server.op_store.OpStoreService/Rejected16",
             "/jj_server.workspace.WorkspaceService/Rejected16",
+            "/jj_server.v1.Bookmarks/Rejected16",
             // Any status returned before the gate opens, such as a token verifier that runs
             // out of time or cannot reach its backend.
             "/jj_server.backend.BackendService/Rejected4",
@@ -2494,6 +2522,20 @@ mod tests {
         )
         .await;
         drain(
+            call(&mut svc, "/jj_server.v1.Bookmarks/GetProjectMain")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        drain(
+            call(&mut svc, "/jj_server.v1.Bookmarks/Status5")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        drain(
             call(&mut svc, "/jj_server.v1.Workspaces/Trailers4")
                 .await
                 .unwrap()
@@ -2530,6 +2572,16 @@ mod tests {
                 1.0,
             ),
             (
+                r#"grpc_service="jj_server.v1.Bookmarks",grpc_method="GetProjectMain""#,
+                "OK",
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Bookmarks",grpc_method="unknown""#,
+                "NOT_FOUND",
+                1.0,
+            ),
+            (
                 r#"grpc_service="jj_server.v1.Workspaces",grpc_method="unknown""#,
                 "DEADLINE_EXCEEDED",
                 2.0,
@@ -2555,6 +2607,14 @@ mod tests {
             (
                 r#"grpc_service="jj_server.v1.Workspaces",grpc_method="unknown""#,
                 3.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Bookmarks",grpc_method="GetProjectMain""#,
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Bookmarks",grpc_method="unknown""#,
+                1.0,
             ),
             (
                 r#"grpc_service="jj_server.v1.Admin",grpc_method="unknown""#,
@@ -2952,6 +3012,7 @@ jj_server_blob_singleflight_coalesced_total 0
             r#"jj_server_rpc_in_flight{grpc_service="jj_server.backend.BackendService"} 0
 jj_server_rpc_in_flight{grpc_service="jj_server.op_store.OpStoreService"} 0
 jj_server_rpc_in_flight{grpc_service="jj_server.v1.Admin"} 0
+jj_server_rpc_in_flight{grpc_service="jj_server.v1.Bookmarks"} 0
 jj_server_rpc_in_flight{grpc_service="jj_server.v1.Workspaces"} 0
 jj_server_rpc_in_flight{grpc_service="jj_server.workspace.WorkspaceService"} 0
 "#
