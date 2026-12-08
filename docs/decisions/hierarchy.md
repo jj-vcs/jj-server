@@ -8,7 +8,7 @@ JJ Server divides commit storage into three scopes so unrelated codebases and ag
 * Every RPC taking both a repository ID and a workspace identifier verifies their binding. Planned lifecycle work adds single-owner transactions and snapshot-pinned pagination.
 * Concurrent agents run in separate Repositories inside one Project with eager indexing off (`jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0`) to avoid *O*(*N*<sup>2</sup>) fan-out. Change IDs remain repository-scoped.
 * Core history never uses plain row-deletion TTLs. Planned, unvalidated lifecycle targets add pre-allocation quotas with negative caches (`FAILED_PRECONDITION`), soft-delete holds, and reachability-based GC.
-* Milestone 1 shares work across Repositories by commit ID. Repository Groups are an early additive design, and Global Bookmarks and upstream Independent Workspaces are unshipped proposals. Access control and provenance live in [Access Control](access-control.md).
+* Milestone 1 shares work across Repositories by commit ID. [Global Bookmarks](global-bookmarks.md) is a planned additive design for shared Project branches and `trunk()`, Repository Groups are an early additive design, and upstream Independent Workspaces remains an unshipped exploratory proposal. Access control and provenance live in [Access Control](access-control.md).
 
 ## Context and Constraints
 
@@ -95,7 +95,7 @@ Multi-workspace human checkouts share bookmarks, visible heads, and operation hi
 
 Large shared Projects disable eager cross-repository indexing in the client commit-index backend via `jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0`. Opt-out mode indexes only visible heads and requested commit IDs on demand, avoiding *O*(*N*<sup>2</sup>) amplification across *N* peers while keeping watermark sync for smaller teams. Change IDs stay repository-scoped. Do not build a Project-wide change-ID index. Refer to landed or shared changes by commit ID or stable review ID, and treat cross-repository change-ID semantics as an open question.
 
-Cross-repository visibility layers on top of this hierarchy without changing it. Milestone 1 uses commit-ID handoff. Repository Groups are an early additive design for read-only views with no read or follow ACL of their own. Global Bookmarks and upstream Independent Workspaces remain unshipped exploratory proposals.
+Cross-repository visibility layers on top of this hierarchy without changing it. Milestone 1 uses commit-ID handoff. [Global Bookmarks](global-bookmarks.md) is a planned additive design for Project-scoped branches, `Projects.default_bookmark`, and `LandCommit`. Repository Groups are an early additive design for read-only views with no read or follow ACL of their own, while upstream Independent Workspaces remains an unshipped exploratory proposal.
 
 **Concrete scenario (planned):** Five hundred agents start TTL-tagged ephemeral Repositories with opaque UUIDv4 IDs under Project webapp (`jj-server.sync-project-commits = false`). Agent 42 writes commit c9a1 to its own operation log and sends c9a1 to Alice. Alice's laptop checkout fetches c9a1 with zero copying while her remote checkout stays untouched. An over-limit burst hits the separate short-TTL negative quota cache and fails with `FAILED_PRECONDITION`. After expiration, Agent 42's Repository enters soft-delete. Background GC re-verifies state and version token before purging repo-scoped rows while keeping c9a1 for Alice, aborting if restored.
 
@@ -122,7 +122,7 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 | :--- | :--- | :--- | :--- |
 | **Commit-ID Handoff (Milestone 1)** | Exchange commit IDs across isolated Repositories in one Project. | Zero extra schema, zero op-log contention, zero *O*(*N*<sup>2</sup>) discovery. | Needs an orchestrator or side channel; no continuous peer discovery. |
 | **Repository Groups (Early Additive Design)** | Members publish heads; followers subscribe read-only via local aliases (no group read/follow ACL). | Zero op-log contention, clean `jj undo`, independent ACLs, zero upstream changes, bounded-stale discovery. | JJ Server-specific primitive; busy-group noise; cross-repo change IDs stay separate. |
-| **Global Bookmarks (Unshipped Proposal)** | Project-scoped refs updated via CAS fast-forwards (`--force` for rebases) and per-ref ACLs. | Serves small collaborative teams needing one shared integration branch. | Needs per-ref concurrency and write ACLs; unsuited for large swarms. |
+| **[Global Bookmarks](global-bookmarks.md) (Planned)** | Project-scoped refs outside repo OpLogs updated via CAS, plus configurable `Projects.default_bookmark` and `LandCommit`. | Shared integration branches, automatic workspace bootstrapping, and `trunk()` across isolated Repositories. | Requires single-row CAS coordination and, at monorepo landing rates, a batched merge queue behind `LandCommit`. |
 | **Upstream Independent Workspaces (Unshipped Proposal)** | Workspaces inside one Repository own separate OpLogs queried via `at_workspace(ws, revset)`. | Unified local and remote model; workspace-scoped ACLs in one Repository. | Weakens one-OpLog-per-Repository; needs evolution, bookmark sync, and upstream work. |
 
 ## Current Implementation vs. Planned Evolution
@@ -140,7 +140,7 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 * **Atomic workspace workflows and aliases:** Add single-owner atomic rename and delete-plus-forget, plus scoped repository aliases backed by per-entry point-lookup caches.
 * **Snapshot-pinned pagination:** Add a pinned read timestamp to workspace cursors (currently `workspace_name`) and paginated repository listings.
 * **Lifecycle, quotas, and GC (planned, unproven):** Add Repository lifecycle state, version token, and expiration columns, soft-delete holds, pre-allocation quotas with separate short-TTL negative caches returning `FAILED_PRECONDITION`, TTL-tagged ephemeral tiers, and reachability-based, version-checked background GC.
-* **CLI hooks and additive visibility:** Wire upstream `jj workspace` subcommands to the remote registry, and add Repository Groups as an early additive design or Global Bookmarks as an unshipped proposal in additive tables.
+* **CLI hooks and additive visibility:** Wire upstream `jj workspace` subcommands to the remote registry, add Repository Groups as an early additive design, and implement project-scoped [Global Bookmarks](global-bookmarks.md) in additive tables.
 * **Repository Groups ACL and cascade rules:** Cascade deletes from parent groups and repositories onto membership and follow rows. Require membership in both current and proposed writer ACLs on ACL updates so admins cannot orphan a group, and keep follow mutations owner-only unless a follow ACL is designed.
 
 ## Non-Negotiable Invariants
