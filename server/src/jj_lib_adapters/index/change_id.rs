@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jj_lib::backend::{ChangeId, CommitId};
@@ -44,7 +45,8 @@ use tokio::sync::OnceCell;
 
 use super::super::BoundedCache;
 use super::{
-    CommitGraphNode, GenCommitNode, IndexWalkBudget, IndexWalkBudgetExceeded, ServerIndex,
+    BACKEND_INDEX_READ_SLOTS, CommitGraphNode, GRAPH_FETCH_BATCH_SIZE, GenCommitNode,
+    IndexWalkBudget, IndexWalkBudgetExceeded, ScopedCommitGraphCache, ServerIndex,
     effective_generation, is_root_commit_id, is_valid_generation, root_commit_node,
     validate_stored_commit_node,
 };
@@ -93,6 +95,22 @@ pub(super) enum WalkCapPolicy {
     BudgetError,
 }
 
+fn missing_commit_error(
+    project_id: &str,
+    cid: &CommitId,
+    missing_policy: MissingCommitPolicy,
+) -> StoreError {
+    match missing_policy {
+        MissingCommitPolicy::NotFound => StoreError::ObjectNotFound {
+            message: format!("commit {} not found in project '{project_id}'", cid.hex()),
+        },
+        MissingCommitPolicy::Corruption => StoreError::Corruption(format!(
+            "corrupt commit graph: missing commit {} in project {project_id}",
+            cid.hex()
+        )),
+    }
+}
+
 pub(super) fn decode_fetched_commit_batch(
     project_id: &str,
     chunk: &[CommitId],
@@ -102,15 +120,7 @@ pub(super) fn decode_fetched_commit_batch(
     let mut validated = Vec::with_capacity(chunk.len());
     for cid in chunk {
         let Some((proto_commit, generation)) = fetched.get(cid.as_bytes()) else {
-            return Err(match missing_policy {
-                MissingCommitPolicy::NotFound => StoreError::ObjectNotFound {
-                    message: format!("commit {} not found in project '{project_id}'", cid.hex()),
-                },
-                MissingCommitPolicy::Corruption => StoreError::Corruption(format!(
-                    "corrupt commit graph: missing commit {} in project {project_id}",
-                    cid.hex()
-                )),
-            });
+            return Err(missing_commit_error(project_id, cid, missing_policy));
         };
         let node = validate_stored_commit_node(cid, proto_commit, *generation)?;
         validated.push((cid.clone(), node));
@@ -190,6 +200,7 @@ struct AuthorizedStoreFetcher<'a> {
     store: &'a AuthorizedStore<'a, ReadAccess>,
     project_id: &'a str,
     missing_policy: MissingCommitPolicy,
+    shared_cache: Option<&'a ScopedCommitGraphCache>,
 }
 
 #[async_trait]
@@ -244,17 +255,59 @@ impl CommitGraphFetcher for AuthorizedStoreFetcher<'_> {
             }
         }
 
-        for chunk in misses.chunks(CHANGE_ID_FRONTIER_BATCH_SIZE) {
-            self.check_deadline()?;
-            let miss_bytes: Vec<Vec<u8>> = chunk.iter().map(|c| c.as_bytes().to_vec()).collect();
-            let fetched = self
-                .store
-                .get_commits_with_generations_batch_in_project(self.project_id, &miss_bytes)
-                .await?;
-            let validated =
-                decode_fetched_commit_batch(self.project_id, chunk, &fetched, self.missing_policy)?;
-            for (cid, node) in validated {
-                out.insert(cid, node);
+        if let Some(scoped) = self
+            .shared_cache
+            .filter(|cache| cache.project_id() == self.project_id)
+        {
+            if !misses.is_empty() {
+                let to_fetch = if misses.len() > GRAPH_FETCH_BATCH_SIZE {
+                    scoped.lookup_lru_hits(&misses, &mut out)?
+                } else {
+                    misses
+                };
+                if !to_fetch.is_empty() {
+                    let composite = self.store.composite_store();
+                    for chunk in to_fetch.chunks(GRAPH_FETCH_BATCH_SIZE) {
+                        self.check_deadline()?;
+                        let mut fetched = scoped
+                            .get_or_fetch_batch(
+                                chunk,
+                                &composite,
+                                &BACKEND_INDEX_READ_SLOTS,
+                                Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
+                            )
+                            .await?;
+                        for cid in chunk {
+                            let Some(node) = fetched.remove(cid) else {
+                                return Err(missing_commit_error(
+                                    self.project_id,
+                                    cid,
+                                    self.missing_policy,
+                                ));
+                            };
+                            out.insert(cid.clone(), node);
+                        }
+                    }
+                }
+            }
+        } else {
+            for chunk in misses.chunks(CHANGE_ID_FRONTIER_BATCH_SIZE) {
+                self.check_deadline()?;
+                let miss_bytes: Vec<Vec<u8>> =
+                    chunk.iter().map(|c| c.as_bytes().to_vec()).collect();
+                let fetched = self
+                    .store
+                    .get_commits_with_generations_batch_in_project(self.project_id, &miss_bytes)
+                    .await?;
+                let validated = decode_fetched_commit_batch(
+                    self.project_id,
+                    chunk,
+                    &fetched,
+                    self.missing_policy,
+                )?;
+                for (cid, node) in validated {
+                    out.insert(cid, node);
+                }
             }
         }
         *walk_visits = walk_visits.saturating_add(ids.len());
@@ -1107,6 +1160,7 @@ pub(crate) struct ResolvedChangePrefix {
 
 /// Resolves a byte-bounded `change_id` prefix across commits reachable from `start_roots` using
 /// the shared 64-commit batched stratified walker.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_change_prefix_batched(
     store: &AuthorizedStore<'_, ReadAccess>,
     project_id: &str,
@@ -1115,6 +1169,7 @@ pub(crate) async fn resolve_change_prefix_batched(
     max_change_id: &[u8],
     max_results: usize,
     max_walk_commits: usize,
+    shared_cache: Option<&ScopedCommitGraphCache>,
 ) -> Result<ResolvedChangePrefix, StoreError> {
     let mut unique_heads: Vec<CommitId> = Vec::with_capacity(start_roots.len());
     let mut seen: HashSet<&[u8]> = HashSet::with_capacity(start_roots.len());
@@ -1128,6 +1183,7 @@ pub(crate) async fn resolve_change_prefix_batched(
         store,
         project_id,
         missing_policy: MissingCommitPolicy::NotFound,
+        shared_cache,
     };
 
     let mut matched_change_id: Option<ChangeId> = None;

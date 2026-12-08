@@ -53,6 +53,7 @@ use jj_server::backend::{
     DEFAULT_STREAM_SPILL_BUDGET_BYTES, DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
     JjServerBackendService, MAX_STREAM_FILE_BYTES,
 };
+use jj_server::jj_lib_adapters::SharedCommitGraphCache;
 use jj_server::metrics::{
     GRPC_HTTP2_MAX_HEADER_LIST_SIZE, Http2GrpcOnlyLayer, MetricsLayer, ReadinessProbe,
     ServerMetrics, bind_and_serve_metrics_with_readiness,
@@ -645,6 +646,17 @@ struct Args {
         default_value_t = 0
     )]
     workspaces_repo_cache_entries: usize,
+
+    /// Opt-in entry capacity of the cross-request shared commit-graph LRU cache (`0` disables it
+    /// so commit-graph caches stay per-request by default). Partitioned by
+    /// `(project_id, caller_identity, commit_id)` behind `AuthorizedStore` and bypassed for
+    /// commit-scoped tokens
+    #[arg(
+        long = "shared-commit-graph-cache-entries",
+        env = "SHARED_COMMIT_GRAPH_CACHE_ENTRIES",
+        default_value_t = 0
+    )]
+    shared_commit_graph_cache_entries: usize,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -2143,11 +2155,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
         .with_project_access_policy(project_access_policy);
+    let shared_commit_graph_cache = (args.shared_commit_graph_cache_entries > 0).then(|| {
+        let cache = Arc::new(SharedCommitGraphCache::new(
+            args.shared_commit_graph_cache_entries,
+        ));
+        metrics.attach_commit_graph_cache_stats(Arc::clone(cache.stats()));
+        info!(
+            entries = args.shared_commit_graph_cache_entries,
+            "Opt-in shared commit-graph cache enabled"
+        );
+        cache
+    });
+
     let mut backend_service =
         JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_stream_spill_budget_bytes(stream_spill_budget_bytes)
             .with_max_file_bytes(args.max_file_mb * 1024 * 1024)
-            .with_reconcile_kill_switch(reconcile_kill_switch.clone());
+            .with_reconcile_kill_switch(reconcile_kill_switch.clone())
+            .with_shared_commit_graph_cache(shared_commit_graph_cache.clone());
     info!(
         "File write limits: stream memory budget {stream_memory_budget_bytes} bytes, max file {} \
          bytes",
@@ -2178,6 +2203,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         kill_switch: reconcile_kill_switch,
         max_message_bytes: grpc_max_message_bytes,
         repo_cache_entries: args.workspaces_repo_cache_entries,
+        shared_commit_graph_cache_entries: args.shared_commit_graph_cache_entries,
+        shared_commit_graph_cache,
     };
     let workspaces_service =
         JjServerWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
@@ -4124,5 +4151,31 @@ mod tests {
             parsed.workspaces_index_dir,
             Some(PathBuf::from("/tmp/legacy-idx"))
         );
+    }
+
+    #[test]
+    fn test_cli_shared_commit_graph_cache_entries_defaults_to_zero() {
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        assert_eq!(default_args.shared_commit_graph_cache_entries, 0);
+
+        let enabled_args =
+            Args::try_parse_from(["jj-server", "--shared-commit-graph-cache-entries=65536"])
+                .unwrap();
+        assert_eq!(enabled_args.shared_commit_graph_cache_entries, 65536);
+
+        let disabled_args =
+            Args::try_parse_from(["jj-server", "--shared-commit-graph-cache-entries=0"]).unwrap();
+        assert_eq!(disabled_args.shared_commit_graph_cache_entries, 0);
+
+        for bad in ["-1", "abc"] {
+            assert!(
+                Args::try_parse_from([
+                    "jj-server",
+                    &format!("--shared-commit-graph-cache-entries={bad}"),
+                ])
+                .is_err(),
+                "expected --shared-commit-graph-cache-entries={bad} to fail"
+            );
+        }
     }
 }

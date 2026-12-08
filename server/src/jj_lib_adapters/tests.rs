@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -5222,4 +5222,91 @@ fn test_walk_budget_clamp_and_charge_saturation() {
         "commit prefix lookup exceeded budget of 5 lookups"
     );
     assert_eq!(outer.prefix_lookups(), usize::MAX);
+}
+
+#[test]
+fn test_bounded_cache_true_lru_eviction_and_update_promotion() {
+    let mut cache: BoundedCache<&str, usize> = BoundedCache::with_capacity(3);
+    assert_eq!(cache.capacity(), 3);
+    assert_eq!(cache.len(), 0);
+
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+    cache.insert("c", 3);
+    assert_eq!(cache.len(), 3);
+
+    // Touching the oldest key ("a") promotes it to MRU, so inserting "d" evicts "b" (not "a",
+    // which FIFO would have evicted).
+    assert_eq!(cache.get(&"a"), Some(&1));
+    cache.insert("d", 4);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.get(&"b"), None);
+    assert_eq!(cache.get(&"a"), Some(&1));
+    assert_eq!(cache.get(&"c"), Some(&3));
+    assert_eq!(cache.get(&"d"), Some(&4));
+
+    // Order from LRU -> MRU is now: a, c, d. Updating "a" in place replaces its value AND
+    // promotes it to MRU, so inserting "e" evicts "c" while keeping updated "a".
+    cache.insert("a", 10);
+    cache.insert("e", 5);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.get(&"c"), None);
+    assert_eq!(cache.get(&"a"), Some(&10));
+    assert_eq!(cache.get(&"d"), Some(&4));
+    assert_eq!(cache.get(&"e"), Some(&5));
+
+    // Removing a present key returns its value and frees a slot so the next insert does not evict
+    // the remaining entries.
+    assert_eq!(cache.remove(&"d"), Some(4));
+    assert_eq!(cache.remove(&"d"), None);
+    assert_eq!(cache.len(), 2);
+    cache.insert("f", 6);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.get(&"a"), Some(&10));
+    assert_eq!(cache.get(&"e"), Some(&5));
+    assert_eq!(cache.get(&"f"), Some(&6));
+}
+
+#[test]
+fn test_bounded_cache_zero_capacity_is_noop() {
+    let mut cache: BoundedCache<&str, usize> = BoundedCache::with_capacity(0);
+    assert_eq!(cache.capacity(), 0);
+    assert_eq!(cache.len(), 0);
+    assert!(!cache.is_allocated());
+
+    cache.insert("a", 1);
+    assert_eq!(cache.len(), 0);
+    assert!(!cache.is_allocated());
+    assert_eq!(cache.get(&"a"), None);
+}
+
+#[test]
+fn test_bounded_cache_defers_allocation_until_first_insert() {
+    let mut cache: BoundedCache<u64, u64> = BoundedCache::with_capacity(65_536);
+    assert_eq!(cache.capacity(), 65_536);
+    assert_eq!(cache.len(), 0);
+    assert!(
+        !cache.is_allocated(),
+        "BoundedCache must not eagerly allocate an LruCache before first insert"
+    );
+    assert_eq!(cache.get(&1), None);
+    assert!(
+        !cache.is_allocated(),
+        "read misses must not allocate the backing LruCache"
+    );
+
+    cache.insert(1, 99);
+    assert!(cache.is_allocated());
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(&1), Some(&99));
+
+    // Constructing and inserting into a usize::MAX-capped cache would panic with capacity overflow
+    // if `LruCache::new(cap)` were used eagerly instead of `LruCache::unbounded()` + `resize(cap)`.
+    let mut huge: BoundedCache<u64, u64> = BoundedCache::with_capacity(usize::MAX);
+    assert_eq!(huge.capacity(), usize::MAX);
+    assert!(!huge.is_allocated());
+    huge.insert(42, 7);
+    assert!(huge.is_allocated());
+    assert_eq!(huge.len(), 1);
+    assert_eq!(huge.get(&42), Some(&7));
 }

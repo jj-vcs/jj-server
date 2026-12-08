@@ -90,6 +90,7 @@ use self::snapshot::{
 use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind, CommitTokenScope};
 use crate::backend::validate_identifier;
 use crate::hash_utils::try_compute_git_blob_hash;
+use crate::jj_lib_adapters::SharedCommitGraphCache;
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
 
@@ -115,6 +116,13 @@ pub struct WorkspacesConfig {
     /// Opt-in capacity of the per-caller single-head `ReadonlyRepo` LRU cache (`0` disables it
     /// so server caches stay per-request by default).
     pub repo_cache_entries: usize,
+    /// Opt-in entry capacity of the cross-request shared commit-graph LRU cache (`0` disables it
+    /// so commit-graph caches stay per-request by default). Used when `shared_commit_graph_cache`
+    /// is `None`.
+    pub shared_commit_graph_cache_entries: usize,
+    /// Optional pre-constructed [`SharedCommitGraphCache`] shared across services (overrides
+    /// `shared_commit_graph_cache_entries` when `Some`).
+    pub shared_commit_graph_cache: Option<Arc<SharedCommitGraphCache>>,
 }
 
 impl Default for WorkspacesConfig {
@@ -123,6 +131,8 @@ impl Default for WorkspacesConfig {
             kill_switch: ReconcileKillSwitch::new(),
             max_message_bytes: jj_server_common::MAX_GRPC_MESSAGE_BYTES,
             repo_cache_entries: 0,
+            shared_commit_graph_cache_entries: 0,
+            shared_commit_graph_cache: None,
         }
     }
 }
@@ -534,6 +544,7 @@ struct Inner {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
     repo_cache: Arc<RepoCache>,
+    shared_commit_graph_cache: Option<Arc<SharedCommitGraphCache>>,
     commit_scope_cache: Mutex<CommitScopeCache>,
     commit_scope_in_flight: Mutex<HashMap<CommitTokenScope, InFlightCommitScopeWalk>>,
     next_commit_scope_flight_id: AtomicU64,
@@ -1047,11 +1058,23 @@ impl JjServerWorkspacesService {
         config: WorkspacesConfig,
     ) -> Self {
         let repo_cache = Arc::new(RepoCache::new(config.repo_cache_entries));
+        let shared_commit_graph_cache = match config.shared_commit_graph_cache {
+            Some(cache) => cache.is_enabled().then_some(cache),
+            None => (config.shared_commit_graph_cache_entries > 0).then(|| {
+                Arc::new(SharedCommitGraphCache::new(
+                    config.shared_commit_graph_cache_entries,
+                ))
+            }),
+        };
+        if let Some(cache) = shared_commit_graph_cache.as_ref() {
+            metrics.attach_commit_graph_cache_stats(Arc::clone(cache.stats()));
+        }
         Self {
             inner: Arc::new(Inner {
                 authorizer,
                 metrics,
                 repo_cache,
+                shared_commit_graph_cache,
                 commit_scope_cache: Mutex::new(CommitScopeCache::new(
                     COMMIT_SCOPE_CACHE_CAPACITY,
                     MAX_COMMIT_SCOPE_CACHE_BYTES,
@@ -1096,12 +1119,17 @@ impl JjServerWorkspacesService {
     ) -> Result<RepoContext, tonic::Status> {
         let store = self.inner.authorizer.authorize_read_identity(identity);
         let project_id = store.resolve_repo_project(repo_id, action).await?;
+        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
+            &project_id,
+            self.inner.shared_commit_graph_cache.as_ref(),
+        )?;
         Ok(RepoContext {
             store: store.composite_store(),
             project_id,
             repo_id: repo_id.to_string(),
             identity: identity.cloned(),
             repo_cache: Arc::clone(&self.inner.repo_cache),
+            shared_commit_graph_cache,
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         })
@@ -1119,12 +1147,17 @@ impl JjServerWorkspacesService {
             .authorizer
             .authorize_repo_write_identity(identity, repo_id)?;
         let project_id = store.resolve_repo_project(repo_id, action).await?;
+        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
+            &project_id,
+            self.inner.shared_commit_graph_cache.as_ref(),
+        )?;
         Ok(RepoContext {
             store: store.composite_store(),
             project_id,
             repo_id: repo_id.to_string(),
             identity: identity.cloned(),
             repo_cache: Arc::clone(&self.inner.repo_cache),
+            shared_commit_graph_cache,
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         })
@@ -2100,12 +2133,17 @@ impl Workspaces for JjServerWorkspacesService {
                 "repository {repo_id:?} does not belong to project {project_id:?}"
             )));
         }
+        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
+            &project_id,
+            self.inner.shared_commit_graph_cache.as_ref(),
+        )?;
         let ctx = RepoContext {
             store: store.composite_store(),
             project_id,
             repo_id: repo_id.clone(),
             identity,
             repo_cache: Arc::clone(&self.inner.repo_cache),
+            shared_commit_graph_cache,
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         };
@@ -2411,6 +2449,10 @@ impl Workspaces for JjServerWorkspacesService {
             let resolved_project = store
                 .resolve_project_namespace(&project_id, "checking out commits")
                 .await?;
+            let shared_commit_graph_cache = store.authorized_commit_graph_cache(
+                &resolved_project,
+                self.inner.shared_commit_graph_cache.as_ref(),
+            )?;
             RepoContext {
                 store: store.composite_store(),
                 project_id: resolved_project,
@@ -2421,6 +2463,7 @@ impl Workspaces for JjServerWorkspacesService {
                 },
                 identity,
                 repo_cache: Arc::clone(&self.inner.repo_cache),
+                shared_commit_graph_cache,
                 kill_switch: self.inner.kill_switch.clone(),
                 metrics: self.inner.metrics.clone(),
             }
@@ -2438,12 +2481,17 @@ impl Workspaces for JjServerWorkspacesService {
                     "repository {repo_id:?} does not belong to project {project_id:?}"
                 )));
             }
+            let shared_commit_graph_cache = store.authorized_commit_graph_cache(
+                &bound,
+                self.inner.shared_commit_graph_cache.as_ref(),
+            )?;
             RepoContext {
                 store: store.composite_store(),
                 project_id: bound,
                 repo_id: repo_id.clone(),
                 identity,
                 repo_cache: Arc::clone(&self.inner.repo_cache),
+                shared_commit_graph_cache,
                 kill_switch: self.inner.kill_switch.clone(),
                 metrics: self.inner.metrics.clone(),
             }

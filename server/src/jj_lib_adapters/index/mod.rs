@@ -25,12 +25,14 @@
 //! change-ID indexes bounded to [`MAX_CHANGE_ID_INDEX_COMMITS`], promotes persisted commits
 //! into the bounded commit-graph cache while isolating unpersisted mutations in bounded
 //! [`ServerMutableIndex`] `BTreeMap` overlays until [`ServerIndexStore::write_index`],
-//! spawn-isolates commit-graph storage reads behind `BACKEND_INDEX_READ_SLOTS` so paused or
-//! early-dropped revset streams cannot pin or evict pooled DB connections, and surfaces
-//! missing or malformed rows as [`StoreError::Corruption`].
+//! optionally layers an `AuthorizedStore`-minted [`ScopedCommitGraphCache`] behind the
+//! per-request LRU cache, spawn-isolates commit-graph storage reads behind
+//! `BACKEND_INDEX_READ_SLOTS` so paused or early-dropped revset streams cannot pin or evict
+//! pooled DB connections, and surfaces missing or malformed rows as [`StoreError::Corruption`].
 
 mod change_id;
 mod revset;
+mod shared_cache;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -64,6 +66,9 @@ use change_id::{
 
 pub(crate) use change_id::resolve_change_prefix_batched;
 pub use change_id::{MAX_CHANGE_ID_INDEX_COMMITS, ServerChangeIdIndex};
+pub use shared_cache::{
+    CallerCacheKey, ScopedCommitGraphCache, SharedCommitGraphCache, SharedCommitGraphCacheStats,
+};
 
 const COMMIT_GRAPH_CACHE_CAPACITY: usize = 65_536;
 const GRAPH_FETCH_BATCH_SIZE: usize = 64;
@@ -770,6 +775,7 @@ pub struct ServerIndex {
     index_read_slots: Arc<tokio::sync::Semaphore>,
     detached_read_timeout: Duration,
     commit_graph_cache: CommitGraphCache,
+    shared_commit_graph_cache: Option<ScopedCommitGraphCache>,
     change_id_cache: ChangeIdIndexCache,
     overlay: CommitOverlay,
     overlay_version: u64,
@@ -814,6 +820,7 @@ impl ServerIndex {
             commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
                 COMMIT_GRAPH_CACHE_CAPACITY,
             ))),
+            shared_commit_graph_cache: None,
             change_id_cache: new_change_id_index_cache(),
             overlay: CommitOverlay::default(),
             overlay_version: 0,
@@ -878,11 +885,19 @@ impl ServerIndex {
             commit_graph_cache: Arc::new(Mutex::new(BoundedCache::with_capacity(
                 commit_graph_cache_capacity,
             ))),
+            shared_commit_graph_cache: None,
             change_id_cache: new_change_id_index_cache(),
             overlay: CommitOverlay::default(),
             overlay_version: 0,
             max_overlay_commits: MAX_PROMOTED_OVERLAY_COMMITS,
         }
+    }
+
+    /// Attaches an opt-in, `AuthorizedStore`-minted [`ScopedCommitGraphCache`] as the L2
+    /// read-through commit-graph cache behind this index's per-request L1 LRU cache.
+    pub fn with_shared_commit_graph_cache(mut self, shared_cache: ScopedCommitGraphCache) -> Self {
+        self.shared_commit_graph_cache = Some(shared_cache);
+        self
     }
 
     #[cfg(test)]
@@ -948,6 +963,7 @@ impl ServerIndex {
             index_read_slots: Arc::clone(&self.index_read_slots),
             detached_read_timeout: self.detached_read_timeout,
             commit_graph_cache: Arc::clone(&self.commit_graph_cache),
+            shared_commit_graph_cache: self.shared_commit_graph_cache.clone(),
             change_id_cache: new_change_id_index_cache(),
             overlay: CommitOverlay::default(),
             overlay_version: 0,
@@ -1028,6 +1044,39 @@ impl ServerIndex {
         resolve_project_id_cell(&self.store, &self.repo_id, &self.project_id).await
     }
 
+    async fn matching_shared_cache(&self) -> IndexResult<Option<&ScopedCommitGraphCache>> {
+        let Some(scoped) = self.shared_commit_graph_cache.as_ref() else {
+            return Ok(None);
+        };
+        let resolved;
+        let project_id = if let Some(pid) = self.project_id.get() {
+            pid.as_str()
+        } else {
+            let store = Arc::clone(&self.store);
+            let repo_id = Arc::clone(&self.repo_id);
+            let project_id_cell = Arc::clone(&self.project_id);
+            resolved = self
+                .run_isolated_index_read(move |_cancel| async move {
+                    resolve_project_id_cell(&store, &repo_id, &project_id_cell)
+                        .await
+                        .map(str::to_owned)
+                })
+                .await?;
+            resolved.as_str()
+        };
+        if scoped.project_id() == project_id {
+            Ok(Some(scoped))
+        } else {
+            tracing::warn!(
+                repo_id = %self.repo_id,
+                resolved_project_id = %project_id,
+                scoped_project_id = %scoped.project_id(),
+                "Bypassing shared commit-graph cache due to project_id mismatch"
+            );
+            Ok(None)
+        }
+    }
+
     async fn run_isolated_index_read<T, MakeFetch, Fut>(
         &self,
         make_fetch: MakeFetch,
@@ -1067,6 +1116,26 @@ impl ServerIndex {
             .cloned()
         {
             return Ok(Some(entry));
+        }
+
+        if let Some(scoped) = self.matching_shared_cache().await? {
+            let mut found = scoped
+                .get_or_fetch_batch(
+                    std::slice::from_ref(commit_id),
+                    &self.store,
+                    &self.index_read_slots,
+                    self.detached_read_timeout,
+                )
+                .await
+                .map_err(|e| IndexError::Other(e.into()))?;
+            let Some(node) = found.remove(commit_id) else {
+                return Ok(None);
+            };
+            self.commit_graph_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(commit_id.clone(), node.clone());
+            return Ok(Some(node));
         }
 
         let store = Arc::clone(&self.store);
@@ -1144,7 +1213,7 @@ impl ServerIndex {
 
         let mut misses: Vec<CommitId> = Vec::new();
         {
-            let cache = self
+            let mut cache = self
                 .commit_graph_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1158,6 +1227,70 @@ impl ServerIndex {
         }
 
         if misses.is_empty() {
+            return Ok(out);
+        }
+
+        if let Some(scoped) = self.matching_shared_cache().await? {
+            let to_fetch = if misses.len() > GRAPH_FETCH_BATCH_SIZE {
+                let mut l2_hits = HashMap::new();
+                let l2_misses = scoped
+                    .lookup_lru_hits(&misses, &mut l2_hits)
+                    .map_err(|e| IndexError::Other(e.into()))?;
+                if !l2_hits.is_empty() {
+                    {
+                        let mut cache = self
+                            .commit_graph_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (cid, node) in &l2_hits {
+                            cache.insert(cid.clone(), node.clone());
+                        }
+                    }
+                    out.extend(l2_hits);
+                }
+                l2_misses
+            } else {
+                misses
+            };
+
+            let project_id = scoped.project_id();
+            for chunk in to_fetch.chunks(GRAPH_FETCH_BATCH_SIZE) {
+                Self::check_rpc_deadline()?;
+                let mut fetched = scoped
+                    .get_or_fetch_batch(
+                        chunk,
+                        &self.store,
+                        &self.index_read_slots,
+                        self.detached_read_timeout,
+                    )
+                    .await
+                    .map_err(|e| IndexError::Other(e.into()))?;
+                let mut validated = Vec::with_capacity(chunk.len());
+                for cid in chunk {
+                    let Some(node) = fetched.remove(cid) else {
+                        return Err(IndexError::Other(
+                            StoreError::Corruption(format!(
+                                "corrupt commit graph: missing commit {} in project {project_id}",
+                                cid.hex()
+                            ))
+                            .into(),
+                        ));
+                    };
+                    validated.push((cid.clone(), node));
+                }
+                {
+                    let mut cache = self
+                        .commit_graph_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (cid, node) in &validated {
+                        cache.insert(cid.clone(), node.clone());
+                    }
+                }
+                for (cid, node) in validated {
+                    out.insert(cid, node);
+                }
+            }
             return Ok(out);
         }
 
@@ -1841,6 +1974,7 @@ impl ServerMutableIndex {
             index_read_slots: Arc::clone(&self.parent.index_read_slots),
             detached_read_timeout: self.parent.detached_read_timeout,
             commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
+            shared_commit_graph_cache: self.parent.shared_commit_graph_cache.clone(),
             change_id_cache: Arc::clone(&self.change_id_cache),
             overlay,
             overlay_version: self.overlay_version,
@@ -1869,6 +2003,7 @@ impl ServerMutableIndex {
             index_read_slots: Arc::clone(&self.parent.index_read_slots),
             detached_read_timeout: self.parent.detached_read_timeout,
             commit_graph_cache: Arc::clone(&self.parent.commit_graph_cache),
+            shared_commit_graph_cache: self.parent.shared_commit_graph_cache.clone(),
             change_id_cache: new_change_id_index_cache(),
             overlay,
             overlay_version: self.overlay_version,
@@ -2160,6 +2295,13 @@ impl ServerIndexStore {
 
     pub(crate) fn from_index(index: ServerIndex) -> Self {
         Self { index }
+    }
+
+    /// Attaches an opt-in, `AuthorizedStore`-minted [`ScopedCommitGraphCache`] to the underlying
+    /// [`ServerIndex`].
+    pub fn with_shared_commit_graph_cache(mut self, shared_cache: ScopedCommitGraphCache) -> Self {
+        self.index = self.index.with_shared_commit_graph_cache(shared_cache);
+        self
     }
 }
 

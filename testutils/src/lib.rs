@@ -343,6 +343,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "MIGRATE_ONLY",
     "JJ_SERVER_WORKSPACES_INDEX_DIR",
     "JJ_SERVER_WORKSPACES_REPO_CACHE_ENTRIES",
+    "SHARED_COMMIT_GRAPH_CACHE_ENTRIES",
 ];
 
 enum StdoutStartupError {
@@ -1251,6 +1252,7 @@ mod tests {
     fn sanitized_server_env_vars_includes_spanner_emulator() {
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SPANNER_EMULATOR"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SERVER_PROJECT_CACHE_ENTRIES"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SHARED_COMMIT_GRAPH_CACHE_ENTRIES"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"STREAM_SPILL_BUDGET_MB"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SPILL_DIR"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"K_SERVICE"));
