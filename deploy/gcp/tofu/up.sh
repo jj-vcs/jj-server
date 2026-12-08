@@ -275,24 +275,26 @@ deploy_to_gke() {
 
 # Runs the migration Job for the image (a new one, or again after one that failed) and waits for
 # it, then deletes the Jobs of earlier images. A Job that already succeeded for the image is left
-# as it is: its pod template cannot change, so applying a changed k8s.yaml.tmpl to it would fail.
+# as it is, and one that an interrupted run left running is waited for, not cut short.
 migrate_schema() {
   local namespace="$1" manifest="$2" job state
   job="$(migration_job)"
   state="$(job_state "$namespace" "$job")"
-  if [ "$state" = Failed ]; then
-    kubectl --namespace="$namespace" delete job "$job" --wait=true
+  if [ -z "$state" ] && kubectl --namespace="$namespace" get job "$job" -o name >/dev/null 2>&1; then
+    step "Waiting for the migration Job $job, which an earlier run started"
+    state="$(wait_for_job "$namespace" "$job")"
+    [ -n "$state" ] || die "the migration Job $job is still running; see:" \
+      "kubectl --namespace=$namespace describe job $job"
   fi
-  if [ "$state" != Complete ]; then
+  # A failed Job starts over. It is deleted, not applied again: its pod template cannot change.
+  if [ "$state" = Failed ]; then
+    kubectl --namespace="$namespace" delete job "$job" --cascade=foreground --wait=true
+  fi
+  if [ -z "$state" ] || [ "$state" = Failed ]; then
     step "Migrating the schema with the Job $job (up to 15 minutes)"
     kubectl apply -f - --selector=jj-server/step=migrate <<<"$manifest"
+    state="$(wait_for_job "$namespace" "$job")"
   fi
-  # A minute past the Job's activeDeadlineSeconds, so the Job has failed by then if it is late.
-  local deadline=$((SECONDS + 960))
-  while state="$(job_state "$namespace" "$job")"; [ -z "$state" ]; do
-    [ "$SECONDS" -lt "$deadline" ] || break
-    sleep 5
-  done
   if [ "$state" != Complete ]; then
     kubectl --namespace="$namespace" logs "job/$job" --all-containers --tail=50 >&2 || true
     die "the schema migration did not succeed (${state:-still running}); the server was not" \
@@ -300,6 +302,16 @@ migrate_schema() {
   fi
   kubectl --namespace="$namespace" delete job --selector=jj-server/step=migrate \
     --field-selector="metadata.name!=$job" --ignore-not-found
+}
+
+# Waits until the Job is done and prints Complete or Failed, or "" if it is still running a
+# minute past its activeDeadlineSeconds (by then Kubernetes has failed it, unless it is stuck).
+wait_for_job() {
+  local deadline=$((SECONDS + 960)) state
+  while state="$(job_state "$1" "$2")"; [ -z "$state" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 5
+  done
+  echo "$state"
 }
 
 # If this run created, replaced, started or restarted the VM (any change to its id or last start

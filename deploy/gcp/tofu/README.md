@@ -68,7 +68,7 @@ The first run takes 10 to 15 minutes, most of it building the server image (7 to
 | [storage.tf](storage.tf) | Blob bucket, build bucket, image repository |
 | [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
 | [vm.tf](vm.tf) | The VM and its [startup script](startup.sh.tftpl) (`--platform vm`) |
-| [gke.tf](gke.tf) | The Autopilot cluster, its node account, and the server's Workload Identity grants (`--platform gke`) |
+| [gke.tf](gke.tf) | The Autopilot cluster, its node account, and the server's Workload Identity grant (`--platform gke`) |
 | [k8s.yaml.tmpl](k8s.yaml.tmpl) | The Kubernetes objects `up.sh` applies on GKE |
 
 All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. A setup keeps the platform it was created with; for the other one, use another prefix. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
@@ -111,7 +111,7 @@ gcloud container clusters get-credentials jj-gke --region=europe-west3 --project
 kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke port-forward service/jj-server 8080:8080
 ```
 
-Use the token secret of that prefix, `jj-gke-auth-token`. You need the Kubernetes Engine Developer role (or one with port-forward rights) in the project.
+Use the token secret of that prefix, `jj-gke-auth-token`. You need the Kubernetes Engine Developer role (or one with port-forward rights) in the project. That role is broader than what a teammate needs on a VM: it also allows running commands in the pods (`kubectl exec`), and so reading the token and acting as the server's service account. For a teammate who only connects, the Kubernetes Engine Cluster Viewer role (to fetch the cluster's credentials) and a Role in the setup's namespace that allows `get` on services, `get`, `list` and `watch` on pods, and `create` on `pods/portforward` are enough.
 
 `JJ_SERVER_USE_DAEMON=0` connects jj directly to the server; [Share a Local Cache](#share-a-local-cache-between-two-clients) turns the cache on.
 

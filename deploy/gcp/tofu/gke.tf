@@ -18,9 +18,8 @@
 #
 # Accounts, none with keys:
 #   node:   the nodes; GKE's default node permissions, and pulling from this setup's repository
-#   server: the server pods act as it through Workload Identity (Spanner, Cloud Storage)
-# The token is mounted by GKE's Secret Manager add-on, which reads it as the pods' Kubernetes
-# service account itself, so that account gets the secret directly.
+#   server: the server pods act as it through Workload Identity (Spanner, Cloud Storage, and
+#           the token, which GKE's Secret Manager add-on reads as this account to mount it)
 #
 # Trade-offs: the control plane has a public endpoint (no authorized networks), which IAM and
 # Kubernetes RBAC still guard, so kubectl works from anywhere without a bastion. Workload
@@ -33,11 +32,6 @@ locals {
   k8s_service_account = "jj-server"
   # The Workload Identity name of the server pods' Kubernetes service account.
   k8s_principal = "${var.project}.svc.id.goog[${local.k8s_namespace}/${local.k8s_service_account}]"
-}
-
-data "google_project" "this" {
-  count      = local.gke ? 1 : 0
-  project_id = var.project
 }
 
 resource "google_service_account" "node" {
@@ -118,12 +112,4 @@ resource "google_service_account_iam_member" "server_workload_identity" {
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${local.k8s_principal}"
   depends_on         = [google_container_cluster.cc]
-}
-
-resource "google_secret_manager_secret_iam_member" "server_token_pods" {
-  count      = local.gke ? 1 : 0
-  secret_id  = google_secret_manager_secret.auth_token.id
-  role       = "roles/secretmanager.secretAccessor"
-  member     = "principal://iam.googleapis.com/projects/${data.google_project.this[0].number}/locations/global/workloadIdentityPools/${var.project}.svc.id.goog/subject/ns/${local.k8s_namespace}/sa/${local.k8s_service_account}"
-  depends_on = [google_container_cluster.cc]
 }

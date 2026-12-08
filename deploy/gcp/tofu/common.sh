@@ -101,15 +101,27 @@ token_readers_in_state() {
 }
 
 # The platform of the setup in the state read by read_state: vm or gke, or "" for an empty state.
-# Setups made before the platform switch have no platform output; they are all on a VM.
+# Setups made before the platform switch have no platform output; they are all on a VM. A
+# state without the output but with GKE resources is from a GKE run that stopped early. (One
+# that stopped before creating any GKE resource reads as vm; OpenTofu normally writes the output
+# even when an apply fails, so this needs an interrupted first run.)
 platform_in_state() {
   [ -n "$STATE_RESOURCES" ] || return 0
-  local out
-  if out="$(tofu_run output -no-color -raw platform 2>&1)"; then
+  local out errors
+  errors="$(mktemp)"
+  if out="$(tofu_run output -no-color -raw platform 2>"$errors")"; then
+    rm -f "$errors"
     echo "$out"
-  elif grep -q 'Output "platform" not found' <<<"$out"; then
-    echo vm
+  elif grep -q 'Output "platform" not found' "$errors"; then
+    rm -f "$errors"
+    if in_state 'google_container_cluster.cc[0]' || in_state 'google_service_account.node[0]'; then
+      echo gke
+    else
+      echo vm
+    fi
   else
+    out="$(<"$errors")"
+    rm -f "$errors"
     die "cannot read the setup's platform from its state: $out"
   fi
 }
