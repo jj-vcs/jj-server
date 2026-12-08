@@ -4447,3 +4447,528 @@ async fn test_legacy_git_trees_full_roundtrip_import_read_tree_export_and_fsck()
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_resolve_change_prefix_batched_fetch_policies_and_deterministic_selection() {
+    use std::time::{Duration, Instant};
+
+    use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore, MetadataStore};
+
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("batch-repo", Some("batch-proj"), None)
+        .await
+        .unwrap();
+    let svc = JjServerBackendService::new(store.clone());
+
+    let make_cid = |tag: u8, seq: u32| -> Vec<u8> {
+        let mut b = vec![tag; jj_server_common::COMMIT_ID_LENGTH];
+        b[16..20].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_chid = |prefix: u16, seq: u32| -> Vec<u8> {
+        let mut b = vec![0x33u8; jj_server_common::CHANGE_ID_LENGTH];
+        b[0..2].copy_from_slice(&prefix.to_be_bytes());
+        b[12..16].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_proto = |cid: &[u8], chid: &[u8], parents: Vec<Vec<u8>>| Commit {
+        commit_id: cid.to_vec(),
+        change_id: chid.to_vec(),
+        parent_commit_ids: parents,
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // 1. Wide multi-head DAG (64 branches x depth 3 = 192 commits): verify batched 64-commit
+    //    fetching uses `get_commits_with_generations_batch` (0 single-commit reads, <= 6 batch
+    //    DB calls instead of 192 single reads).
+    let mut wide_heads = Vec::with_capacity(64);
+    let mut target_deep_cid = Vec::new();
+    let mut target_deep_ch = Vec::new();
+    for branch in 0..64u32 {
+        let mut prev = root_b.clone();
+        for depth in 1..=3u32 {
+            let seq = branch * 10 + depth;
+            let cid = make_cid(0x10, seq);
+            let chid = if branch == 37 && depth == 1 {
+                target_deep_cid = cid.clone();
+                let ch = make_chid(0xBEEF, seq);
+                target_deep_ch = ch.clone();
+                ch
+            } else {
+                make_chid(0x1111, seq)
+            };
+            counting_meta
+                .put_commit(
+                    "batch-proj",
+                    &cid,
+                    &make_proto(&cid, &chid, vec![prev]),
+                    u64::from(depth),
+                )
+                .await
+                .unwrap();
+            if depth == 3 {
+                wide_heads.push(cid.clone());
+            }
+            prev = cid;
+        }
+    }
+
+    counting_meta.reset_commit_reads();
+    let batched = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "beef".to_string(),
+            repo_id: None,
+            visible_head_ids: wide_heads.clone(),
+            max_results: 10,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        batched.status,
+        ObjectPrefixStatus::ObjectPrefixSingleMatch as i32
+    );
+    assert_eq!(batched.matched_change_id, target_deep_ch);
+    assert_eq!(batched.commit_ids, vec![target_deep_cid]);
+    assert!(!batched.truncated);
+    assert_eq!(
+        counting_meta.single_commit_reads(),
+        0,
+        "ResolveChangePrefix must not fall back to single-commit get_commit calls"
+    );
+    assert!(
+        counting_meta.batch_commit_reads() <= 6,
+        "192-commit wide DAG should take <= 6 batched DB calls, got {}",
+        counting_meta.batch_commit_reads()
+    );
+    assert_eq!(
+        counting_meta.max_batch_size(),
+        64,
+        "batched walker should issue full 64-commit batches on wide frontiers"
+    );
+
+    // 2. Virtual `ROOT_COMMIT_ID` resolves via both hex ("0000") and reverse-hex ("zzzz").
+    for root_prefix in ["0000", "zzzz"] {
+        let root_resp = svc
+            .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+                project_id: "batch-proj".to_string(),
+                prefix: root_prefix.to_string(),
+                repo_id: None,
+                visible_head_ids: vec![wide_heads[0].clone()],
+                max_results: 10,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            root_resp.status,
+            ObjectPrefixStatus::ObjectPrefixSingleMatch as i32
+        );
+        assert_eq!(
+            root_resp.matched_change_id,
+            jj_server_common::ROOT_CHANGE_ID_BYTES
+        );
+        assert_eq!(root_resp.commit_ids, vec![root_b.clone()]);
+        assert!(!root_resp.truncated);
+    }
+
+    // 3. Missing head and missing ancestor both return `NOT_FOUND` (NOT `DATA_LOSS`).
+    let missing_head = make_cid(0xfe, 1);
+    let err_missing_head = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "beef".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![missing_head.clone()],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing_head.code(), tonic::Code::NotFound);
+
+    let dangling_child = make_cid(0xfe, 2);
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &dangling_child,
+            &make_proto(&dangling_child, &make_chid(0x2222, 1), vec![missing_head]),
+            2,
+        )
+        .await
+        .unwrap();
+    let err_missing_anc = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "beef".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![dangling_child],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing_anc.code(), tonic::Code::NotFound);
+
+    // 4. Malformed stored `change_id` and `parent_commit_ids` return `DATA_LOSS`.
+    let bad_ch_cid = make_cid(0xfd, 1);
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &bad_ch_cid,
+            &make_proto(&bad_ch_cid, &[0xaa; 15], vec![root_b.clone()]),
+            1,
+        )
+        .await
+        .unwrap();
+    let err_bad_ch = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "aa".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![bad_ch_cid],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_bad_ch.code(), tonic::Code::DataLoss);
+
+    let bad_parent_cid = make_cid(0xfd, 2);
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &bad_parent_cid,
+            &make_proto(&bad_parent_cid, &make_chid(0x4444, 1), vec![vec![0xbb; 19]]),
+            1,
+        )
+        .await
+        .unwrap();
+    let err_bad_parent = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "4444".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![bad_parent_cid],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_bad_parent.code(), tonic::Code::DataLoss);
+
+    // 5. `AmbiguousMatch` with `max_results = 1` MUST NOT stop early after matching 1 commit,
+    //    must return `OBJECT_PREFIX_AMBIGUOUS_MATCH` with `truncated = false`, and must stop
+    //    walking once 2 distinct matching ChangeIds are observed.
+    let ambig_parent = make_cid(0xc0, 1);
+    let ambig_head_a = make_cid(0xc0, 2);
+    let ambig_head_b = make_cid(0xc0, 3);
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &ambig_parent,
+            &make_proto(&ambig_parent, &make_chid(0x5555, 1), vec![root_b.clone()]),
+            1,
+        )
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &ambig_head_a,
+            &make_proto(
+                &ambig_head_a,
+                &make_chid(0xCAFE, 1),
+                vec![ambig_parent.clone()],
+            ),
+            2,
+        )
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(
+            "batch-proj",
+            &ambig_head_b,
+            &make_proto(&ambig_head_b, &make_chid(0xCAFE, 2), vec![ambig_parent]),
+            2,
+        )
+        .await
+        .unwrap();
+    counting_meta.reset_commit_reads();
+    let ambig_resp = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "cafe".to_string(),
+            repo_id: None,
+            visible_head_ids: vec![ambig_head_a, ambig_head_b],
+            max_results: 1,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        ambig_resp.status,
+        ObjectPrefixStatus::ObjectPrefixAmbiguousMatch as i32
+    );
+    assert!(ambig_resp.matched_change_id.is_empty());
+    assert!(ambig_resp.commit_ids.is_empty());
+    assert!(
+        !ambig_resp.truncated,
+        "ambiguous match must always return truncated = false"
+    );
+    assert_eq!(
+        counting_meta.batch_commit_reads(),
+        1,
+        "early exit on AmbiguousMatch at the heads must not fetch parents"
+    );
+
+    // 6. `walk_limit = 1` with `heads.len() > walk_limit` visits 1 commit and returns
+    //    `truncated = true` cleanly (NEVER `RESOURCE_EXHAUSTED`).
+    counting_meta.reset_commit_reads();
+    let heads_over_limit = svc
+        .resolve_change_prefix_with_walk_limit(
+            ResolveChangePrefixRequest {
+                project_id: "batch-proj".to_string(),
+                prefix: "9999".to_string(),
+                repo_id: None,
+                visible_head_ids: wide_heads[..5].to_vec(),
+                max_results: 10,
+            },
+            1,
+        )
+        .await
+        .expect("heads.len() > walk_limit must truncate cleanly without ResourceExhausted");
+    assert_eq!(
+        heads_over_limit.status,
+        ObjectPrefixStatus::ObjectPrefixNoMatch as i32
+    );
+    assert!(heads_over_limit.truncated);
+    assert_eq!(
+        counting_meta.max_batch_size(),
+        1,
+        "walk_limit = 1 must fetch at most 1 head commit"
+    );
+
+    // 7. Deterministic top-`cap` commit selection by descending `(generation, commit_id)`
+    //    (preferring finite generations over legacy `generation == 0`) before final byte-sort,
+    //    invariant to `visible_head_ids` input permutation!
+    let shared_ch = make_chid(0xDEAD, 42);
+    let c_legacy_big = make_cid(0xee, 1); // gen 0 (legacy), largest bytes
+    let c_low_gen = make_cid(0xdd, 2); // gen 5
+    let c_mid_gen_small = make_cid(0x11, 3); // gen 10, smaller bytes
+    let c_mid_gen_big = make_cid(0x22, 4); // gen 10, larger bytes
+    let c_high_gen = make_cid(0x05, 5); // gen 20, smallest bytes!
+    for (cid, gen_num) in [
+        (&c_legacy_big, 0u64),
+        (&c_low_gen, 5),
+        (&c_mid_gen_small, 10),
+        (&c_mid_gen_big, 10),
+        (&c_high_gen, 20),
+    ] {
+        counting_meta
+            .put_commit(
+                "batch-proj",
+                cid,
+                &make_proto(cid, &shared_ch, vec![root_b.clone()]),
+                gen_num,
+            )
+            .await
+            .unwrap();
+    }
+    let expected_top2_sorted = vec![c_high_gen.clone(), c_mid_gen_big.clone()]; // sorted by bytes!
+    for perm in [
+        vec![
+            c_legacy_big.clone(),
+            c_low_gen.clone(),
+            c_mid_gen_small.clone(),
+            c_mid_gen_big.clone(),
+            c_high_gen.clone(),
+        ],
+        vec![
+            c_high_gen.clone(),
+            c_mid_gen_big.clone(),
+            c_mid_gen_small.clone(),
+            c_low_gen.clone(),
+            c_legacy_big.clone(),
+        ],
+    ] {
+        let resp = svc
+            .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+                project_id: "batch-proj".to_string(),
+                prefix: "dead".to_string(),
+                repo_id: None,
+                visible_head_ids: perm,
+                max_results: 2,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            resp.status,
+            ObjectPrefixStatus::ObjectPrefixSingleMatch as i32
+        );
+        assert_eq!(resp.matched_change_id, shared_ch);
+        assert_eq!(
+            resp.commit_ids, expected_top2_sorted,
+            "top-2 selection must pick highest (generation, commit_id) and return ascending byte-sorted"
+        );
+        assert!(resp.truncated);
+    }
+
+    // 8. Expired RPC deadline fails closed with `DEADLINE_EXCEEDED`.
+    let expired = Instant::now() - Duration::from_secs(1);
+    let err_deadline = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        svc.resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "batch-proj".to_string(),
+            prefix: "beef".to_string(),
+            repo_id: None,
+            visible_head_ids: wide_heads,
+            max_results: 10,
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_deadline.code(), tonic::Code::DeadlineExceeded);
+}
+
+/// Verifies that Phase A -> Phase B handoff materializes deferred parents lazily in generation
+/// order instead of eagerly filling `prefetch_ceiling` with stale branch parents. With `main@500`
+/// plus 64 stale depth-10 branches (`65` heads total) under `max_walk_commits = 80`, `main@498`
+/// and `main@486` still resolve cleanly while reporting `truncated = true`.
+#[tokio::test]
+async fn test_resolve_change_prefix_lazy_deferred_parents_does_not_starve_main() {
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore, MetadataStore};
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("lazy-repo", Some("lazy-proj"), None)
+        .await
+        .unwrap();
+    let svc = JjServerBackendService::new(store);
+
+    let make_cid = |tag: u8, seq: u32| -> Vec<u8> {
+        let mut b = vec![tag; jj_server_common::COMMIT_ID_LENGTH];
+        b[16..20].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_chid = |prefix: u16, seq: u32| -> Vec<u8> {
+        let mut b = vec![0x55u8; jj_server_common::CHANGE_ID_LENGTH];
+        b[0..2].copy_from_slice(&prefix.to_be_bytes());
+        b[12..16].copy_from_slice(&seq.to_be_bytes());
+        b
+    };
+    let make_proto = |cid: &[u8], chid: &[u8], parents: Vec<Vec<u8>>| Commit {
+        commit_id: cid.to_vec(),
+        change_id: chid.to_vec(),
+        parent_commit_ids: parents,
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_498_cid = Vec::new();
+    let mut main_498_ch = Vec::new();
+    let mut main_486_cid = Vec::new();
+    let mut main_486_ch = Vec::new();
+    for g in 1..=500u32 {
+        let cid = make_cid(0x10, g);
+        let chid = match g {
+            498 => {
+                main_498_cid = cid.clone();
+                let ch = make_chid(0xA498, g);
+                main_498_ch = ch.clone();
+                ch
+            }
+            486 => {
+                main_486_cid = cid.clone();
+                let ch = make_chid(0xA486, g);
+                main_486_ch = ch.clone();
+                ch
+            }
+            _ => make_chid(0x1234, g),
+        };
+        meta.put_commit(
+            "lazy-proj",
+            &cid,
+            &make_proto(&cid, &chid, vec![main_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        main_parent = cid;
+    }
+    let main_tip = main_parent;
+
+    // 64 stale depth-10 branches off root (`gen = 1..=10`).
+    let mut heads = Vec::with_capacity(65);
+    heads.push(main_tip);
+    for branch in 0..64u32 {
+        let mut prev = root_b.clone();
+        for depth in 1..=10u32 {
+            let seq = branch * 100 + depth;
+            let cid = make_cid(0x20, seq);
+            let chid = make_chid(0x5678, seq);
+            meta.put_commit(
+                "lazy-proj",
+                &cid,
+                &make_proto(&cid, &chid, vec![prev]),
+                u64::from(depth),
+            )
+            .await
+            .unwrap();
+            if depth == 10 {
+                heads.push(cid.clone());
+            }
+            prev = cid;
+        }
+    }
+
+    for (prefix, expected_cid, expected_ch, label) in [
+        ("a498", &main_498_cid, &main_498_ch, "main@498"),
+        ("a486", &main_486_cid, &main_486_ch, "main@486"),
+    ] {
+        let resp = svc
+            .resolve_change_prefix_with_walk_limit(
+                ResolveChangePrefixRequest {
+                    project_id: "lazy-proj".to_string(),
+                    prefix: prefix.to_string(),
+                    repo_id: None,
+                    visible_head_ids: heads.clone(),
+                    max_results: 10,
+                },
+                80,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status,
+            ObjectPrefixStatus::ObjectPrefixSingleMatch as i32,
+            "{label} must not be starved by stale Phase A parents under max_walk_commits = 80"
+        );
+        assert_eq!(&resp.matched_change_id, expected_ch);
+        assert_eq!(resp.commit_ids, vec![expected_cid.clone()]);
+        assert!(resp.truncated);
+    }
+}

@@ -32,14 +32,14 @@
 mod change_id;
 mod revset;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -58,8 +58,11 @@ use jj_lib::store::Store as JjStore;
 use super::BoundedCache;
 use super::backend::{IsolatedReadKind, ReadCancelToken, run_isolated_metadata_read};
 use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
-use change_id::{ChangeIdIndexCache, new_change_id_index_cache};
+use change_id::{
+    ChangeIdIndexCache, MissingCommitPolicy, decode_fetched_commit_batch, new_change_id_index_cache,
+};
 
+pub(crate) use change_id::resolve_change_prefix_batched;
 pub use change_id::{MAX_CHANGE_ID_INDEX_COMMITS, ServerChangeIdIndex};
 
 const COMMIT_GRAPH_CACHE_CAPACITY: usize = 65_536;
@@ -124,10 +127,12 @@ pub fn active_index_walk_budget() -> Option<IndexWalkBudget> {
 pub enum IndexWalkBudgetKind {
     CommitVisits,
     PrefixLookups,
+    ChangeIdWindow,
 }
 
 /// Typed error returned inside `IndexError::Other` or `RevsetEvaluationError::Other` when a
-/// `ServerIndex` commit-graph walk or commit-ID prefix lookup exceeds its budget.
+/// `ServerIndex` commit-graph walk, commit-ID prefix lookup, or change-ID index window exceeds
+/// its budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexWalkBudgetExceeded {
     pub limit: usize,
@@ -148,6 +153,13 @@ impl IndexWalkBudgetExceeded {
             kind: IndexWalkBudgetKind::PrefixLookups,
         }
     }
+
+    pub const fn change_id_window(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::ChangeIdWindow,
+        }
+    }
 }
 
 impl fmt::Display for IndexWalkBudgetExceeded {
@@ -161,6 +173,11 @@ impl fmt::Display for IndexWalkBudgetExceeded {
             IndexWalkBudgetKind::PrefixLookups => write!(
                 f,
                 "commit prefix lookup exceeded budget of {} lookups",
+                self.limit
+            ),
+            IndexWalkBudgetKind::ChangeIdWindow => write!(
+                f,
+                "divergent() could not verify commit outside the {}-commit change-ID index window; narrow the revset",
                 self.limit
             ),
         }
@@ -187,14 +204,16 @@ impl Default for IndexWalkLimits {
     }
 }
 
-/// Shared per-reconciliation or per-RPC visit budget tracking aggregate commit-graph visits
-/// and commit-ID prefix lookups across precheck walks, revsets, change-ID lookups, and
-/// `RepoLoader::load_at_head`.
+/// Shared per-reconciliation or per-RPC visit budget tracking aggregate commit-graph visits,
+/// commit-ID prefix lookups, and change-ID index truncation state across precheck walks,
+/// revsets, change-ID lookups, and `RepoLoader::load_at_head`.
 #[derive(Debug, Clone)]
 pub struct IndexWalkBudget {
     limits: IndexWalkLimits,
     total_visits: Arc<AtomicUsize>,
     prefix_lookups: Arc<AtomicUsize>,
+    change_id_index_truncated: Arc<AtomicBool>,
+    change_id_prefix_truncations: Arc<AtomicUsize>,
 }
 
 impl Default for IndexWalkBudget {
@@ -209,11 +228,47 @@ impl IndexWalkBudget {
             limits,
             total_visits: Arc::new(AtomicUsize::new(0)),
             prefix_lookups: Arc::new(AtomicUsize::new(0)),
+            change_id_index_truncated: Arc::new(AtomicBool::new(false)),
+            change_id_prefix_truncations: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn record_change_id_truncated(&self) {
+        self.change_id_index_truncated
+            .store(true, AtomicOrdering::Relaxed);
+    }
+
+    pub fn change_id_truncated(&self) -> bool {
+        self.change_id_index_truncated.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn record_change_id_prefix_truncation(&self) {
+        self.change_id_index_truncated
+            .store(true, AtomicOrdering::Relaxed);
+        self.change_id_prefix_truncations
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    pub fn change_id_prefix_truncations(&self) -> usize {
+        self.change_id_prefix_truncations
+            .load(AtomicOrdering::Relaxed)
     }
 
     pub fn limits(&self) -> IndexWalkLimits {
         self.limits
+    }
+
+    /// Returns a weak handle identifying this shared budget instance without keeping its strong
+    /// reference count alive or suffering pointer-reuse ABA while the handle exists.
+    pub(super) fn identity(&self) -> Weak<AtomicUsize> {
+        Arc::downgrade(&self.total_visits)
+    }
+
+    /// Returns whether `identity` refers to this exact shared budget instance.
+    pub(super) fn matches_identity(&self, identity: &Weak<AtomicUsize>) -> bool {
+        identity
+            .upgrade()
+            .is_some_and(|strong| Arc::ptr_eq(&strong, &self.total_visits))
     }
 
     pub fn max_walk_commits(&self) -> usize {
@@ -333,8 +388,17 @@ impl IndexWalkBudget {
     }
 
     /// Charges both aggregate commit visits and prefix lookups consumed by `child` back to this
-    /// budget without short-circuiting, returning the first exceeded limit if either overflows.
+    /// budget without short-circuiting, returning the first exceeded limit if either overflows,
+    /// and propagates any recorded change-ID index truncation state and prefix-truncation count.
     pub fn charge_from(&self, child: &IndexWalkBudget) -> Result<(), IndexWalkBudgetExceeded> {
+        if child.change_id_truncated() {
+            self.record_change_id_truncated();
+        }
+        let child_prefix_truncations = child.change_id_prefix_truncations();
+        if child_prefix_truncations > 0 {
+            self.change_id_prefix_truncations
+                .fetch_add(child_prefix_truncations, AtomicOrdering::Relaxed);
+        }
         let visits_res = self.charge_total_visits(child.total_visits());
         let prefix_res = self.charge_prefix_lookups(child.prefix_lookups());
         visits_res?;
@@ -1116,22 +1180,14 @@ impl ServerIndex {
                 })
                 .await?;
 
-            let mut validated = Vec::with_capacity(chunk.len());
-            for cid in chunk {
-                let Some((proto_commit, generation)) = fetched.get(cid.as_bytes()) else {
-                    let project_id = self.resolve_project_id().await?;
-                    return Err(IndexError::Other(
-                        StoreError::Corruption(format!(
-                            "corrupt commit graph: missing commit {} in project {project_id}",
-                            cid.hex()
-                        ))
-                        .into(),
-                    ));
-                };
-                let node = validate_stored_commit_node(cid, proto_commit, *generation)
-                    .map_err(|e| IndexError::Other(e.into()))?;
-                validated.push((cid.clone(), node));
-            }
+            let project_id = self.resolve_project_id().await?;
+            let validated = decode_fetched_commit_batch(
+                project_id,
+                chunk,
+                &fetched,
+                MissingCommitPolicy::Corruption,
+            )
+            .map_err(|e| IndexError::Other(e.into()))?;
 
             {
                 let mut cache = self

@@ -15262,3 +15262,311 @@ async fn get_server_info_lists_the_object_formats_registration_accepts() {
     assert_eq!(reported, project_formats);
     assert_eq!(reported, repository_formats);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revset_resolution_appends_change_id_truncation_hint_only_when_truncated() {
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::revset::RevsetResolutionError;
+
+    use super::revset_eval::{evaluate_commits, evaluate_single_commit, revset_resolution_status};
+    use crate::jj_lib_adapters::{IndexWalkBudget, IndexWalkLimits, with_index_walk_budget};
+    use crate::store::{CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore, MetadataStore};
+
+    // 1. Unit checks on `revset_resolution_status`:
+    //    - No hint when budget was not truncated.
+    //    - No hint when only `change_id_truncated` (e.g. `divergent()`) was flagged without a
+    //      change-ID prefix lookup truncation.
+    //    - Actionable hint for reverse-hex names (`"zzzz"`, `"zzzz/0"`) when a prefix lookup
+    //      truncated, and NO hint for non-reverse-hex names (`"nonexistent_bookmark"`, `"deadbeef"`).
+    let fresh_budget = IndexWalkBudget::default();
+    let without_hint = with_index_walk_budget(fresh_budget.clone(), async {
+        revset_resolution_status(
+            "zzzz",
+            RevsetResolutionError::NoSuchRevision {
+                name: "zzzz".into(),
+                candidates: vec![],
+            },
+        )
+    })
+    .await;
+    assert_eq!(without_hint.code(), Code::InvalidArgument);
+    assert!(
+        !without_hint.message().contains("4,096"),
+        "non-truncated budget must not emit truncation hint: {}",
+        without_hint.message()
+    );
+
+    fresh_budget.record_change_id_truncated();
+    let divergent_only_no_hint = with_index_walk_budget(fresh_budget.clone(), async {
+        revset_resolution_status(
+            "zzzz",
+            RevsetResolutionError::NoSuchRevision {
+                name: "zzzz".into(),
+                candidates: vec![],
+            },
+        )
+    })
+    .await;
+    assert_eq!(divergent_only_no_hint.code(), Code::InvalidArgument);
+    assert!(
+        !divergent_only_no_hint.message().contains("4,096"),
+        "non-prefix change-ID truncation must not emit prefix lookup hint: {}",
+        divergent_only_no_hint.message()
+    );
+
+    fresh_budget.record_change_id_prefix_truncation();
+    for change_like in ["zzzz", "zzzz/0"] {
+        let with_hint = with_index_walk_budget(fresh_budget.clone(), async {
+            revset_resolution_status(
+                change_like,
+                RevsetResolutionError::NoSuchRevision {
+                    name: change_like.into(),
+                    candidates: vec![],
+                },
+            )
+        })
+        .await;
+        assert_eq!(with_hint.code(), Code::InvalidArgument);
+        assert!(
+            with_hint.message().contains("4,096") && with_hint.message().contains("full commit ID"),
+            "truncated prefix budget must append actionable hint for {change_like:?}: {}",
+            with_hint.message()
+        );
+    }
+    for non_change in ["nonexistent_bookmark", "deadbeef", "zzzz/notnum", "zzzz/"] {
+        let no_hint = with_index_walk_budget(fresh_budget.clone(), async {
+            revset_resolution_status(
+                non_change,
+                RevsetResolutionError::NoSuchRevision {
+                    name: non_change.into(),
+                    candidates: vec![],
+                },
+            )
+        })
+        .await;
+        assert_eq!(no_hint.code(), Code::InvalidArgument);
+        assert!(
+            !no_hint.message().contains("4,096"),
+            "non-change-ID symbol {non_change:?} must not emit spurious hint: {}",
+            no_hint.message()
+        );
+    }
+
+    // 2. End-to-end checks on a >4,096-commit repo:
+    //    - Looking up an ancient commit by change ID (or change ID with `/0` offset, or
+    //      `present(...)` via `evaluate_single_commit`) fails with `INVALID_ARGUMENT` containing
+    //      the truncation hint, whereas its full commit ID succeeds.
+    //    - Subsequent `"nonexistent_bookmark"` and `"divergent() & @"` evaluations sharing the
+    //      SAME `IndexWalkBudget` do NOT receive spurious truncation hints.
+    //    - Evaluating `"divergent()"` and `"~divergent()"` fails closed with
+    //      `Code::ResourceExhausted` carrying the actionable `"4096-commit change-ID index window"`
+    //      and `"narrow the revset"` message (NOT generic storage backend exhaustion).
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    let project = unique("proj-trunc-hint");
+    let repo = unique("repo-trunc-hint");
+    store
+        .register_repo_in_project(&repo, Some(&project), None)
+        .await
+        .unwrap();
+
+    let empty_tree_id = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut oldest_cid = Vec::new();
+    let mut oldest_chid = Vec::new();
+    for g in 1..=4_110u32 {
+        let mut cid = vec![0x22u8; jj_server_common::COMMIT_ID_LENGTH];
+        cid[0..4].copy_from_slice(&g.to_be_bytes());
+        cid[16..20].copy_from_slice(&g.to_be_bytes());
+        let mut chid = vec![0x44u8; jj_server_common::CHANGE_ID_LENGTH];
+        chid[0..4].copy_from_slice(&g.to_be_bytes());
+        chid[12..16].copy_from_slice(&g.to_be_bytes());
+        let proto = jj_server_common::backend::Commit {
+            commit_id: cid.clone(),
+            change_id: chid.clone(),
+            parent_commit_ids: vec![parent],
+            root_tree_id: vec![empty_tree_id.clone()],
+            description: format!("commit {g}\n"),
+            author: Some(jj_server_common::backend::Signature {
+                name: "Hint Bot".into(),
+                email: "hint@example.com".into(),
+                timestamp: Some(jj_server_common::backend::Timestamp {
+                    millis_since_epoch: 1_700_000_000_000 + i64::from(g) * 1_000,
+                    tz_offset: 0,
+                }),
+            }),
+            committer: Some(jj_server_common::backend::Signature {
+                name: "Hint Bot".into(),
+                email: "hint@example.com".into(),
+                timestamp: Some(jj_server_common::backend::Timestamp {
+                    millis_since_epoch: 1_700_000_000_000 + i64::from(g) * 1_000,
+                    tz_offset: 0,
+                }),
+            }),
+            ..Default::default()
+        };
+        meta.put_commit(&project, &cid, &proto, u64::from(g))
+            .await
+            .unwrap();
+        if g == 1 {
+            oldest_cid = cid.clone();
+            oldest_chid = chid;
+        }
+        parent = cid;
+    }
+
+    let tip_cid = parent;
+    let view = jj_server_common::op_store::View {
+        head_ids: vec![tip_cid.clone()],
+        wc_commit_ids: std::collections::HashMap::from([("default".to_string(), tip_cid)]),
+        local_bookmarks: Default::default(),
+        remote_bookmarks: Default::default(),
+    };
+    let view_id = crate::hash_utils::hash_view(&view).unwrap();
+    let op = jj_server_common::op_store::Operation {
+        view_id: view_id.clone(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let op_id = crate::hash_utils::hash_operation(&op).unwrap();
+    store
+        .publish_operation(
+            &repo,
+            &view_id,
+            &view,
+            &op_id,
+            &op,
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        )
+        .await
+        .unwrap();
+
+    let h = harness(store.clone());
+    let ctx = h
+        .svc
+        .read_context(None, &repo, "truncation hint check")
+        .await
+        .unwrap();
+    let oldest_change_revhex = jj_lib::backend::ChangeId::from_bytes(&oldest_chid).reverse_hex();
+    let oldest_commit_hex = jj_lib::backend::CommitId::from_bytes(&oldest_cid).hex();
+
+    let (
+        change_err,
+        change_offset_err,
+        present_err,
+        bookmark_err,
+        divergent_at_err,
+        divergent_all_err,
+        not_divergent_all_err,
+        commit_ok,
+    ) = super::engine::run_jj_blocking(move || async move {
+        let budget = IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 16_384,
+            max_total_walk_visits: 65_536,
+            ..IndexWalkLimits::default()
+        });
+        with_index_walk_budget(budget, async move {
+            let loaded = ctx.load_single_head_readonly().await?;
+            let ws_name = jj_lib::ref_name::WorkspaceNameBuf::from("default");
+            let err = evaluate_commits(loaded.as_ref(), &ws_name, &oldest_change_revhex)
+                .await
+                .expect_err("ancient change ID beyond 4,096 commits must return NoSuchRevision");
+            let offset_expr = format!("{oldest_change_revhex}/0");
+            let offset_err = evaluate_commits(loaded.as_ref(), &ws_name, &offset_expr)
+                .await
+                .expect_err("ancient change ID with /0 offset must return NoSuchRevision");
+            let present_expr = format!("present({oldest_change_revhex})");
+            let present_err = evaluate_single_commit(loaded.as_ref(), &ws_name, &present_expr)
+                .await
+                .expect_err("present(ancient_change_id) must resolve to 0 commits");
+            let bookmark_err = evaluate_commits(loaded.as_ref(), &ws_name, "nonexistent_bookmark")
+                .await
+                .expect_err("unknown bookmark must return NoSuchRevision");
+            let divergent_at_err =
+                evaluate_single_commit(loaded.as_ref(), &ws_name, "divergent() & @")
+                    .await
+                    .expect_err("divergent() & @ on non-divergent tip must resolve to 0 commits");
+            let divergent_all_err = evaluate_commits(loaded.as_ref(), &ws_name, "divergent()")
+                .await
+                .expect_err("divergent() on >4,096-commit repo must fail closed");
+            let not_divergent_all_err = evaluate_commits(loaded.as_ref(), &ws_name, "~divergent()")
+                .await
+                .expect_err("~divergent() on >4,096-commit repo must fail closed");
+            let found = evaluate_commits(loaded.as_ref(), &ws_name, &oldest_commit_hex)
+                .await
+                .expect("full commit ID must still resolve ancient commits");
+            Ok((
+                err,
+                offset_err,
+                present_err,
+                bookmark_err,
+                divergent_at_err,
+                divergent_all_err,
+                not_divergent_all_err,
+                found.len(),
+            ))
+        })
+        .await
+    })
+    .await
+    .unwrap();
+
+    for (label, err) in [
+        ("ancient change ID", &change_err),
+        ("ancient change ID with /0 offset", &change_offset_err),
+        ("present(ancient change ID)", &present_err),
+    ] {
+        assert_eq!(err.code(), Code::InvalidArgument, "{label}: {err}");
+        assert!(
+            err.message().contains("4,096") && err.message().contains("full commit ID"),
+            "expected actionable truncation hint for {label}, got: {}",
+            err.message()
+        );
+    }
+
+    assert_eq!(bookmark_err.code(), Code::InvalidArgument);
+    assert!(
+        !bookmark_err.message().contains("4,096")
+            && !bookmark_err.message().contains("full commit ID"),
+        "nonexistent_bookmark must NOT get spurious truncation hint after prior truncated lookup: {}",
+        bookmark_err.message()
+    );
+
+    assert_eq!(divergent_at_err.code(), Code::InvalidArgument);
+    assert!(
+        !divergent_at_err.message().contains("4,096")
+            && !divergent_at_err.message().contains("full commit ID"),
+        "divergent() & @ must NOT get spurious truncation hint after prior truncated lookup: {}",
+        divergent_at_err.message()
+    );
+
+    for (label, err) in [
+        ("divergent()", &divergent_all_err),
+        ("~divergent()", &not_divergent_all_err),
+    ] {
+        assert_eq!(err.code(), Code::ResourceExhausted, "{label}: {err}");
+        assert!(
+            err.message().contains("4096-commit change-ID index window")
+                && err.message().contains("narrow the revset"),
+            "{label} must surface actionable ChangeIdWindow message, got: {}",
+            err.message()
+        );
+        assert!(
+            !err.message().contains("storage backend resource exhausted"),
+            "{label} must NOT be redacted as a storage backend error: {}",
+            err.message()
+        );
+    }
+
+    assert_eq!(commit_ok, 1);
+}

@@ -38,13 +38,17 @@
 #![allow(elided_lifetimes_in_paths)]
 
 mod backend;
+#[cfg(not(test))]
 mod index;
+#[cfg(test)]
+pub(crate) mod index;
 mod op_heads;
 mod op_store;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use backend::ServerBackend;
+pub(crate) use index::resolve_change_prefix_batched;
 pub use index::{
     EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind, IndexWalkLimits,
     MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS, MAX_COMMIT_PREFIX_LOOKUPS,
@@ -81,6 +85,12 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
 
     fn get(&self, key: &K) -> Option<&V> {
         self.map.get(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        self.order.retain(|k| k != key);
+        Some(removed)
     }
 
     #[cfg(test)]
