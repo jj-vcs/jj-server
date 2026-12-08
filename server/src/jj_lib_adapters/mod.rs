@@ -48,7 +48,6 @@ mod op_store;
 pub(crate) mod tests;
 
 pub use backend::ServerBackend;
-pub(crate) use index::resolve_change_prefix_batched;
 pub use index::{
     CallerCacheKey, EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind,
     IndexWalkLimits, MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS,
@@ -58,6 +57,7 @@ pub use index::{
     SharedCommitGraphCache, SharedCommitGraphCacheStats, active_index_walk_budget,
     with_index_walk_budget,
 };
+pub(crate) use index::{CommitValidationInfo, resolve_change_prefix_batched};
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
 pub use op_store::{
     MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerOpStore, active_op_walk_budget,

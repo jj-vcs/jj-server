@@ -81,7 +81,8 @@ use self::engine::{
 };
 use self::query::ParsedQuery;
 use self::revset_eval::{
-    check_commit_id_refs_budget, evaluate_single_commit, parse_safe_repo_path, write_commit_dedup,
+    RevsetScanPolicy, check_commit_id_refs_budget, evaluate_single_commit_with_policy,
+    parse_safe_repo_path, write_commit_dedup,
 };
 use self::snapshot::{
     InlineChangeKind, MAX_DIFF_CHANGE_ENTRIES, PreparedInlineChange, apply_inline_changes_to_tree,
@@ -123,6 +124,9 @@ pub struct WorkspacesConfig {
     /// Optional pre-constructed [`SharedCommitGraphCache`] shared across services (overrides
     /// `shared_commit_graph_cache_entries` when `Some`).
     pub shared_commit_graph_cache: Option<Arc<SharedCommitGraphCache>>,
+    /// Opt-in policy rejecting unbounded user revset scans (`all()`, `~x`, unconstrained filter
+    /// predicates) with `RESOURCE_EXHAUSTED` before evaluation (default `false`).
+    pub reject_unbounded_scans: bool,
 }
 
 impl Default for WorkspacesConfig {
@@ -133,6 +137,7 @@ impl Default for WorkspacesConfig {
             repo_cache_entries: 0,
             shared_commit_graph_cache_entries: 0,
             shared_commit_graph_cache: None,
+            reject_unbounded_scans: false,
         }
     }
 }
@@ -551,6 +556,7 @@ struct Inner {
     repo_write_locks: RepoWriteLocks,
     kill_switch: ReconcileKillSwitch,
     max_message_bytes: usize,
+    reject_unbounded_scans: bool,
 }
 
 impl Inner {
@@ -1084,6 +1090,7 @@ impl JjServerWorkspacesService {
                 repo_write_locks: RepoWriteLocks::default(),
                 kill_switch: config.kill_switch,
                 max_message_bytes: config.max_message_bytes,
+                reject_unbounded_scans: config.reject_unbounded_scans,
             }),
         }
     }
@@ -1182,6 +1189,7 @@ async fn resolve_base_commit(
     repo: &ReadonlyRepo,
     workspace_name: &WorkspaceName,
     base: &str,
+    reject_unbounded_scans: bool,
 ) -> Result<Commit, tonic::Status> {
     let trimmed = base.trim();
     if trimmed.len() == jj_server_common::COMMIT_ID_LENGTH * 2
@@ -1198,19 +1206,29 @@ async fn resolve_base_commit(
                 other => backend_status("load base_commit_id", other),
             });
     }
-    evaluate_single_commit(repo, workspace_name, trimmed).await
+    evaluate_single_commit_with_policy(
+        repo,
+        workspace_name,
+        trimmed,
+        RevsetScanPolicy {
+            reject_unbounded_scans,
+            allow_streaming_unbounded: false,
+        },
+    )
+    .await
 }
 
 async fn open_workspace_once(
     ctx: &RepoContext,
     ws_name: &WorkspaceNameBuf,
     base: &str,
+    reject_unbounded_scans: bool,
 ) -> Result<Option<(Arc<ReadonlyRepo>, Commit)>, tonic::Status> {
     let repo = ctx.load_at_single_head().await?;
     let requested_base = if base.trim().is_empty() {
         None
     } else {
-        Some(resolve_base_commit(&repo, ws_name, base).await?)
+        Some(resolve_base_commit(&repo, ws_name, base, reject_unbounded_scans).await?)
     };
     let existing_wc = match repo.view().get_wc_commit_id(ws_name) {
         Some(id) => Some(
@@ -1697,6 +1715,7 @@ async fn validate_and_persist_inline_changes(
     Ok(prepared)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_actions_once(
     ctx: &RepoContext,
     metrics: &ServerMetrics,
@@ -1705,6 +1724,7 @@ async fn run_actions_once(
     max_diff_bytes: usize,
     inline_changes: &[PreparedInlineChange],
     expected_wc_commit_id: Option<&CommitId>,
+    reject_unbounded_scans: bool,
 ) -> Result<Option<RunActionsResult>, tonic::Status> {
     let cache_epoch = ctx.cache_epoch();
     let t_load = Instant::now();
@@ -1732,6 +1752,10 @@ async fn run_actions_once(
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(ws_name);
     let mut outcome = ActionBatchOutcome::default();
+    outcome.revset_scan_policy = RevsetScanPolicy {
+        reject_unbounded_scans,
+        allow_streaming_unbounded: false,
+    };
 
     let store = tx.repo().store().clone();
     let snapshotted_tree = if inline_changes.is_empty() {
@@ -2157,10 +2181,13 @@ impl Workspaces for JjServerWorkspacesService {
             .repo_write_locks
             .lock_repo_write(&ctx.repo_id)
             .await?;
+        let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let (op_hex, wc) = run_jj_blocking(move || async move {
             let _guard = guard;
             for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                if let Some((repo, wc)) = open_workspace_once(&ctx, &ws_name, &base).await? {
+                if let Some((repo, wc)) =
+                    open_workspace_once(&ctx, &ws_name, &base, reject_unbounded_scans).await?
+                {
                     return Ok((repo.op_id().hex(), wc));
                 }
                 if attempt + 1 < MAX_PUBLISH_ATTEMPTS {
@@ -2233,6 +2260,7 @@ impl Workspaces for JjServerWorkspacesService {
             .await?;
         let metrics = self.inner.metrics.clone();
         let max_diff_bytes = self.inner.max_message_bytes;
+        let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let result = run_jj_blocking(move || async move {
             let _guard = guard;
             let ws_name = WorkspaceNameBuf::from(name);
@@ -2245,6 +2273,7 @@ impl Workspaces for JjServerWorkspacesService {
                     max_diff_bytes,
                     &prepared_inline,
                     expected_wc_commit_id.as_ref(),
+                    reject_unbounded_scans,
                 )
                 .await?
                 {
@@ -2339,6 +2368,7 @@ impl Workspaces for JjServerWorkspacesService {
             )
         };
 
+        let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let resp = run_jj_blocking(move || async move {
             let ws_name = WorkspaceNameBuf::from(name);
             let (repo, wc) = if let Some(guard) = guard {
@@ -2365,7 +2395,15 @@ impl Workspaces for JjServerWorkspacesService {
                 load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?
             };
 
-            let qres = parsed.execute(repo.as_ref(), &ws_name, &wc).await?;
+            let qres = parsed
+                .execute_with_options(
+                    repo.as_ref(),
+                    &ws_name,
+                    &wc,
+                    query::DiffInputBudget::default(),
+                    reject_unbounded_scans,
+                )
+                .await?;
             Ok(QueryResponse {
                 output: qres.output,
                 exit_code: qres.exit_code,
@@ -2499,6 +2537,7 @@ impl Workspaces for JjServerWorkspacesService {
         drop(store);
 
         let max_diff_bytes = self.inner.max_message_bytes;
+        let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let resp = run_jj_blocking(move || async move {
             let commit = if is_full_hex {
                 let jj_store = ctx.standalone_store()?;
@@ -2517,7 +2556,16 @@ impl Workspaces for JjServerWorkspacesService {
                     })?
             } else {
                 let repo = ctx.load_single_head_readonly().await?;
-                evaluate_single_commit(repo.as_ref(), WorkspaceName::DEFAULT, &to_commit).await?
+                evaluate_single_commit_with_policy(
+                    repo.as_ref(),
+                    WorkspaceName::DEFAULT,
+                    &to_commit,
+                    RevsetScanPolicy {
+                        reject_unbounded_scans,
+                        allow_streaming_unbounded: false,
+                    },
+                )
+                .await?
             };
             let jj_store = commit.store().clone();
             let from_tree = if from_tree_hex.is_empty() {
