@@ -13,7 +13,8 @@
 # limitations under the License.
 
 # A shell with everything README.md needs: Rust to build the jj client, OpenTofu, gcloud and a
-# current bash to run up.sh and down.sh, openssl for the token, and git. From the repository root:
+# current bash to run up.sh and down.sh, openssl for the token, git, and kubectl with GKE's auth
+# plugin for --platform gke. From the repository root:
 #
 #   nix develop ./deploy/gcp/tofu
 {
@@ -34,7 +35,10 @@
             pkgs.cargo
             pkgs.rustc
             pkgs.git
-            pkgs.google-cloud-sdk
+            (pkgs.google-cloud-sdk.withExtraComponents [
+              pkgs.google-cloud-sdk.components.gke-gcloud-auth-plugin
+            ])
+            pkgs.kubectl
             pkgs.opentofu
             pkgs.openssl
           ];

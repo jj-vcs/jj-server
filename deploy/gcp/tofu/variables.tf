@@ -23,6 +23,17 @@ variable "region" {
   default     = "europe-west3"
 }
 
+variable "platform" {
+  description = "Where the server runs: \"vm\" (one Compute Engine VM) or \"gke\" (a GKE Autopilot cluster). up.sh keeps the platform of an existing setup."
+  type        = string
+  default     = "vm"
+
+  validation {
+    condition     = contains(["vm", "gke"], var.platform)
+    error_message = "platform: \"vm\" or \"gke\"."
+  }
+}
+
 variable "zone" {
   description = "Zone of the VM, in the region. up.sh picks one that exists and keeps it."
   type        = string

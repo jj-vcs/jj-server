@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Sets up jj-server on Compute Engine with Cloud Spanner and Cloud Storage. Safe to run again:
-# it changes only what differs, finishes a run that failed partway, and restarts a VM whose
-# server is not running. main() lists the steps; each step is a function below it.
+# Sets up jj-server on a Compute Engine VM or on GKE Autopilot (--platform), with Cloud Spanner
+# and Cloud Storage. Safe to run again: it changes only what differs, finishes a run that failed
+# partway, and restarts a server that is not running. main() lists the steps; each step is a
+# function below it.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -24,13 +25,15 @@ main() {
   check_tools
   prepare_state_bucket   # the APIs OpenTofu needs, the state bucket, the setup's region
   read_current_setup     # deployed image and zone, the VM's last start, the server's last report
+  choose_platform        # as given, or as deployed, or vm
   choose_zone            # as given, as deployed, or the region's first zone
   check_image_option     # --image must be in the setup's own repository
   apply_setup            # everything except a new VM
-  apply_schema           # server/sql/spanner_schema.sql
+  apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
   create_token_once      # openssl -> Secret Manager
+  connect_kubectl        # GKE only: kubectl for the cluster, and the image it runs
   deploy_image           # given, deployed, newest built, or built now
-  ensure_server_running  # wait for a new boot, or restart a VM left not running
+  ensure_server_running  # VM only: wait for a new boot, or restart a VM left not running
   print_next_steps
 }
 
@@ -41,15 +44,19 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
   --project ID          Google Cloud project (billing enabled)
   --prefix P            prefix of every resource name (default: jj-gcp)
   --region R            region of a new setup (default: europe-west3); later runs keep it
-  --zone Z              zone of the VM (default: the VM's zone, or the region's first zone)
+  --platform P          vm (one Compute Engine VM) or gke (GKE Autopilot), for a new setup
+                        (default: vm); later runs keep it
+  --zone Z              VM only: zone of the VM (default: the VM's zone, or the region's first zone)
   --image URI           run this image from the setup's own repository instead of building one
   --rebuild             build a new image from this checkout
-  --machine-type T      VM machine type (default: e2-standard-2)
+  --machine-type T      VM only: machine type (default: e2-standard-2)
   --token-reader M      also let M read the bearer token, e.g. user:alice@example.com (repeatable)
-  --stop                stop the VM, keeping everything else (start it again with up.sh)
+  --stop                stop the server, keeping everything else (start it again with up.sh):
+                        on a VM, stop the VM; on GKE, scale the server to 0 pods
   -y, --yes             apply without asking
 
-Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform.
+Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform;
+on GKE also kubectl and gke-gcloud-auth-plugin.
 USAGE
 }
 
@@ -65,6 +72,7 @@ read_options() {
       --project) PROJECT="$(value_of "$@")"; shift 2 ;;
       --prefix) PREFIX="$(value_of "$@")"; shift 2 ;;
       --region) REGION="$(value_of "$@")"; shift 2 ;;
+      --platform) PLATFORM="$(value_of "$@")"; shift 2 ;;
       --zone) ZONE="$(value_of "$@")"; shift 2 ;;
       --image) image="$(value_of "$@")"; shift 2 ;;
       --rebuild) rebuild=true; shift ;;
@@ -80,6 +88,10 @@ read_options() {
   if [ -n "$image" ] && [ "$rebuild" = true ]; then
     die "--image and --rebuild exclude each other"
   fi
+  case "$PLATFORM" in
+    "" | vm | gke) ;;
+    *) die "--platform must be vm or gke, not '$PLATFORM'" ;;
+  esac
 }
 
 # Enables the APIs OpenTofu needs before it can enable the others, and creates the state bucket.
@@ -120,7 +132,25 @@ read_current_setup() {
   fi
 }
 
+# A setup keeps its platform: switching would delete the server and build another one, so a
+# different platform needs another --prefix.
+choose_platform() {
+  local deployed
+  deployed="$(platform_in_state)"
+  if [ -n "$deployed" ] && [ -n "$PLATFORM" ] && [ "$PLATFORM" != "$deployed" ]; then
+    die "the '$PREFIX' setup runs on $deployed; for $PLATFORM, use another --prefix"
+  fi
+  PLATFORM="${PLATFORM:-${deployed:-vm}}"
+  if [ "$PLATFORM" = gke ]; then
+    command -v kubectl >/dev/null \
+      || die "GKE needs kubectl on PATH (e.g. 'gcloud components install kubectl')"
+    command -v gke-gcloud-auth-plugin >/dev/null \
+      || die "GKE needs gke-gcloud-auth-plugin on PATH (e.g. 'gcloud components install gke-gcloud-auth-plugin')"
+  fi
+}
+
 choose_zone() {
+  [ "$PLATFORM" = vm ] || return 0
   ZONE="${ZONE:-$deployed_zone}"
   if [ -z "$ZONE" ]; then
     ZONE="$(gcloud compute zones list --project="$PROJECT" --filter="region:$REGION AND status=UP" \
@@ -158,6 +188,7 @@ apply_setup() {
 
 # Creates the tables. Every statement is CREATE ... IF NOT EXISTS, so this is safe to repeat.
 apply_schema() {
+  [ "$PLATFORM" = vm ] || return 0
   local instance database
   instance="$(tofu_run output -raw spanner_instance)"
   database="$(tofu_run output -raw spanner_database)"
@@ -178,10 +209,24 @@ create_token_once() {
   fi
 }
 
-# Picks the image (given, deployed, the newest built earlier, or built now) and creates or
-# replaces the VM if it differs. Reusing an earlier build helps after a run that failed later.
+# GKE: points kubectl at the cluster, through a kubeconfig of this setup's own, so the user's
+# kubectl settings are left alone. Reads the image the cluster runs, if any.
+connect_kubectl() {
+  [ "$PLATFORM" = gke ] || return 0
+  export KUBECONFIG="$TF_DATA_DIR/kubeconfig"
+  step "Connecting kubectl to the GKE cluster $(tofu_run output -raw cluster_name)"
+  gcloud container clusters get-credentials "$(tofu_run output -raw cluster_name)" \
+    --region="$REGION" --project="$PROJECT"
+  deployed_image="$(kubectl --namespace="$(tofu_run output -raw k8s_namespace)" \
+    get deployment jj-server --ignore-not-found \
+    -o jsonpath='{.spec.template.spec.containers[0].image}')"
+}
+
+# Picks the image (given, deployed, the newest built earlier, or built now) and deploys it: on a
+# VM, creates or replaces the VM if the image differs; on GKE, applies the Kubernetes objects.
+# Reusing an earlier build helps after a run that failed later.
 deploy_image() {
-  # --stop before there is any VM: nothing to deploy.
+  # --stop before there is any server: nothing to deploy.
   if [ "$running" = false ] && [ -z "$deployed_image" ]; then
     return 0
   fi
@@ -196,16 +241,84 @@ deploy_image() {
     image="$("$TOFU_DIR/build-image.sh" --project "$PROJECT" --prefix "$PREFIX")"
   fi
 
-  if [ "$image" != "$deployed_image" ]; then
+  if [ "$PLATFORM" = gke ]; then
+    deploy_to_gke
+  elif [ "$image" != "$deployed_image" ]; then
     step "Deploying the server VM with $image"
     tofu_apply -var "image=$image"
   fi
+}
+
+# Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
+# migration Job for the image, then the server, and waits for the server pods to be ready. A
+# failed migration stops here, before the server changes. kubectl apply changes only what
+# differs, and a Job that already succeeded for this image stays done, so this is safe to repeat.
+deploy_to_gke() {
+  local namespace manifest replicas=2
+  namespace="$(tofu_run output -raw k8s_namespace)"
+  [ "$running" = true ] || replicas=0
+  manifest="$(gke_manifest "$replicas")"
+  step "Applying the namespace and its accounts"
+  kubectl apply -f - --selector=jj-server/step=setup <<<"$manifest"
+  if [ "$replicas" -gt 0 ]; then
+    migrate_schema "$namespace" "$manifest"
+  fi
+  step "Applying the server: $replicas pods with $image"
+  kubectl apply -f - --selector=jj-server/step=serve <<<"$manifest"
+  [ "$replicas" -gt 0 ] || return 0
+  step "Waiting for the server pods (up to 10 minutes; a new Autopilot cluster adds nodes first)"
+  if ! kubectl --namespace="$namespace" rollout status deployment/jj-server --timeout=10m; then
+    kubectl --namespace="$namespace" get pods -o wide >&2 || true
+    die "the server pods are not ready; see: kubectl --namespace=$namespace describe pods"
+  fi
+}
+
+# Runs the migration Job for the image (a new one, or again after one that failed) and waits for
+# it, then deletes the Jobs of earlier images. A Job that already succeeded for the image is left
+# as it is, and one that an interrupted run left running is waited for, not cut short.
+migrate_schema() {
+  local namespace="$1" manifest="$2" job state
+  job="$(migration_job)"
+  state="$(job_state "$namespace" "$job")"
+  if [ -z "$state" ] && kubectl --namespace="$namespace" get job "$job" -o name >/dev/null 2>&1; then
+    step "Waiting for the migration Job $job, which an earlier run started"
+    state="$(wait_for_job "$namespace" "$job")"
+    [ -n "$state" ] || die "the migration Job $job is still running; see:" \
+      "kubectl --namespace=$namespace describe job $job"
+  fi
+  # A failed Job starts over. It is deleted, not applied again: its pod template cannot change.
+  if [ "$state" = Failed ]; then
+    kubectl --namespace="$namespace" delete job "$job" --cascade=foreground --wait=true
+  fi
+  if [ -z "$state" ] || [ "$state" = Failed ]; then
+    step "Migrating the schema with the Job $job (up to 15 minutes)"
+    kubectl apply -f - --selector=jj-server/step=migrate <<<"$manifest"
+    state="$(wait_for_job "$namespace" "$job")"
+  fi
+  if [ "$state" != Complete ]; then
+    kubectl --namespace="$namespace" logs "job/$job" --all-containers --tail=50 >&2 || true
+    die "the schema migration did not succeed (${state:-still running}); the server was not" \
+      "changed. See: kubectl --namespace=$namespace describe job $job"
+  fi
+  kubectl --namespace="$namespace" delete job --selector=jj-server/step=migrate \
+    --field-selector="metadata.name!=$job" --ignore-not-found
+}
+
+# Waits until the Job is done and prints Complete or Failed, or "" if it is still running a
+# minute past its activeDeadlineSeconds (by then Kubernetes has failed it, unless it is stuck).
+wait_for_job() {
+  local deadline=$((SECONDS + 960)) state
+  while state="$(job_state "$1" "$2")"; [ -z "$state" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 5
+  done
+  echo "$state"
 }
 
 # If this run created, replaced, started or restarted the VM (any change to its id or last start
 # time), wait for the new boot's report. If it left the VM alone and its server is not running,
 # restart the VM so its startup script runs again.
 ensure_server_running() {
+  [ "$PLATFORM" = vm ] || return 0
   [ "$running" = true ] || return 0
   if [ "$(vm_start "$ZONE")" = "$vm_before" ]; then
     if [ "$(state_of "$report_before")" = running ]; then
@@ -219,8 +332,16 @@ ensure_server_running() {
 
 print_next_steps() {
   if [ "$running" = false ]; then
-    echo "The VM is stopped; Spanner and the buckets keep their data (and Spanner keeps billing)."
+    if [ "$PLATFORM" = gke ]; then
+      echo "The server has 0 pods; Spanner, the buckets and the cluster stay (and keep billing)."
+    else
+      echo "The VM is stopped; Spanner and the buckets keep their data (and Spanner keeps billing)."
+    fi
     echo "Start it again with: deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX"
+    return 0
+  fi
+  if [ "$PLATFORM" = gke ]; then
+    print_next_steps_gke
     return 0
   fi
   local instance database bucket tunnel token
@@ -242,6 +363,34 @@ jj-server runs on $(vm_name) ($ZONE), with Cloud Spanner $instance/$database and
 
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and zone:
   Stop the VM:      deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
+  Remove the setup: deploy/gcp/tofu/down.sh --project $PROJECT --prefix $PREFIX
+SUMMARY
+}
+
+print_next_steps_gke() {
+  local cluster instance database bucket credentials forward token
+  cluster="$(tofu_run output -raw cluster_name)"
+  instance="$(tofu_run output -raw spanner_instance)"
+  database="$(tofu_run output -raw spanner_database)"
+  bucket="$(tofu_run output -raw blob_bucket)"
+  credentials="$(tofu_run output -raw kube_credentials_command)"
+  forward="$(tofu_run output -raw port_forward_command)"
+  token="$(tofu_run output -raw token_command)"
+  cat <<SUMMARY
+
+jj-server runs on the GKE Autopilot cluster $cluster ($REGION), with Cloud Spanner
+$instance/$database and $bucket.
+
+1. Point kubectl at the cluster, then forward a local port to the server, and leave it running:
+     $credentials
+     $forward
+2. In another terminal, point the jj client at it and run the smoke test:
+     export SERVER=http://127.0.0.1:8080 JJ_SERVER_USE_DAEMON=0
+     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)"
+     cargo xtask smoke --server "\$SERVER" --jj-bin target/release/jj
+
+deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and platform:
+  Scale to 0 pods:  deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
   Remove the setup: deploy/gcp/tofu/down.sh --project $PROJECT --prefix $PREFIX
 SUMMARY
 }
@@ -291,6 +440,41 @@ wait_for_new_report() {
     sleep 15
   done
   die "jj-server did not start within 10 minutes; see the VM log: $vm_log"
+}
+
+# The migration Job's name: one per image reference. The images up.sh builds or finds are pinned
+# by digest; an --image given by tag migrates again only under a new tag.
+migration_job() {
+  echo "jj-server-migrate-$(printf '%s' "$image" | openssl dgst -sha256 -r | cut -c1-12)"
+}
+
+# Complete or Failed once the Job is done, and empty while it runs or does not exist.
+job_state() {
+  kubectl --namespace="$1" get job "$2" --ignore-not-found \
+    -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"\n"}{end}' \
+    | grep -m1 -x -E 'Complete|Failed' || true
+}
+
+# The Kubernetes objects for GKE, with $1 server pods: k8s.yaml.tmpl with its placeholders filled
+# in from the OpenTofu outputs. Plain string replacement, so no value is read as a pattern.
+gke_manifest() {
+  local text
+  shopt -u patsub_replacement 2>/dev/null || true # bash 5.2: '&' in a value stays literal
+  text="$(<"$TOFU_DIR/k8s.yaml.tmpl")"
+  text="${text//__NAMESPACE__/$(tofu_run output -raw k8s_namespace)}"
+  text="${text//__K8S_SERVICE_ACCOUNT__/$(tofu_run output -raw k8s_service_account)}"
+  text="${text//__GCP_SERVICE_ACCOUNT__/$(tofu_run output -raw server_service_account)}"
+  text="${text//__PROJECT__/$PROJECT}"
+  text="${text//__TOKEN_SECRET__/$(tofu_run output -raw auth_token_secret)}"
+  text="${text//__SPANNER_DATABASE__/$(tofu_run output -raw spanner_database_uri)}"
+  text="${text//__GCS_BUCKET__/$(tofu_run output -raw blob_bucket)}"
+  text="${text//__REPLICAS__/$1}"
+  text="${text//__IMAGE__/$image}"
+  text="${text//__MIGRATION_JOB__/$(migration_job)}"
+  if [[ "$text" =~ __[A-Z0-9_]+__ ]]; then
+    die "k8s.yaml.tmpl has a name up.sh does not fill in: ${BASH_REMATCH[0]}"
+  fi
+  printf '%s\n' "$text"
 }
 
 main "$@"

@@ -46,7 +46,8 @@ read_options() {
   [ -n "$PROJECT" ] || { usage >&2; die "--project is required"; }
 }
 
-# Reads the setup's region from its state bucket, and the VM's image and zone from its state.
+# Reads the setup's region from its state bucket, and its platform and the VM's image and zone
+# from its state.
 # They are passed back unchanged, so destroying needs no flags beyond --project and --prefix.
 read_current_setup() {
   check_state_bucket
@@ -55,6 +56,8 @@ read_current_setup() {
   REGION="$STATE_BUCKET_REGION"
   tofu_init
   read_state
+  PLATFORM="$(platform_in_state)"
+  PLATFORM="${PLATFORM:-vm}"
 
   local deployed_image=""
   if in_state 'google_compute_instance.server[0]'; then

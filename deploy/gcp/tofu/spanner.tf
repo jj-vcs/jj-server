@@ -28,8 +28,9 @@ resource "google_spanner_instance" "cc" {
   force_destroy = !var.protect_data
 }
 
-# The tables come from server/sql/spanner_schema.sql, which up.sh applies after every apply
-# (each statement is CREATE ... IF NOT EXISTS). OpenTofu therefore leaves ddl alone.
+# The tables come from server/sql/spanner_schema.sql (each statement is CREATE ... IF NOT
+# EXISTS): on a VM, up.sh applies it with gcloud after every apply; on GKE, a Job runs the
+# image's copy of it once per image (k8s.yaml.tmpl). OpenTofu therefore leaves ddl alone.
 #
 # Two protections while protect_data is true: deletion_protection stops OpenTofu, and
 # enable_drop_protection stops everyone else (gcloud, the console, the API).
