@@ -21,10 +21,11 @@
 # with FUSE (/dev/fuse is mode 0666 and fusermount3 is setuid root).
 set -euo pipefail
 
-# The server's internal DNS name, which stays the same when a new image replaces the server VM,
-# while its internal IP may not. The server VM may not exist yet when a client boots, so the
-# name is written without checking that it resolves.
-server_host='${server_name}.${zone}.c.${project}.internal'
+# Where the server is: on a VM, the server VM's internal DNS name, which stays the same when a
+# new image replaces the server VM, while its internal IP may not; on GKE, the internal load
+# balancer's reserved IP. The server may not exist yet when a client boots, so the value is
+# written without checking that it answers.
+server_host='${server_host}'
 
 install -d -m 0755 /etc/jj-demo /opt/jj-demo /opt/jj-demo/bin
 cat > /etc/jj-demo/env <<ENV
@@ -72,13 +73,18 @@ retry() {
   return 1
 }
 
-# Packages, once: later boots find them installed and skip apt.
+# Packages, once: later boots find them installed and skip apt. Ubuntu's
+# image already has fuse3, curl, jq and tmux, so asciinema is checked on its
+# own; it is optional, so an apt failure there doesn't fail the script.
+export DEBIAN_FRONTEND=noninteractive
+apt_get() { apt-get -o DPkg::Lock::Timeout=120 -q "$@"; }
 if ! dpkg -s fuse3 curl jq tmux >/dev/null 2>&1; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt_get() { apt-get -o DPkg::Lock::Timeout=120 -q "$@"; }
   retry apt_get update
   retry apt_get install -y fuse3 curl jq tmux
-  apt_get install -y asciinema || echo "asciinema is not available; skipping it"
+fi
+if ! dpkg -s asciinema >/dev/null 2>&1; then
+  { apt_get update && apt_get install -y asciinema; } \
+    || echo "asciinema is not available; skipping it"
 fi
 
 echo "jj-demo client is ready: server $server_host"

@@ -25,6 +25,7 @@ main() {
   read_current_setup          # the setup's region, VM image and zone, from its state
   confirm                     # type the prefix, unless --yes
   remove_deletion_protection  # on the database, its backups and the blob bucket
+  delete_internal_lb_or_warn  # GKE with client VMs: the load balancer, before its address goes
   destroy_setup
   print_what_is_left
 }
@@ -95,6 +96,25 @@ remove_deletion_protection() {
   [ ${#targets[@]} -gt 0 ] || return 0
   step "Removing deletion protection from the database, its backups and the blob bucket"
   tofu_run apply -input=false -auto-approve "${TOFU_VARS[@]}" "${targets[@]}"
+}
+
+# Best effort: a cluster that is gone or unreachable must not stop the removal. If the load
+# balancer outlives this, OpenTofu cannot release its address, and the warning says what to do.
+delete_internal_lb_or_warn() {
+  in_state 'google_compute_address.server_internal[0]' || return 0
+  local cluster ip
+  cluster="$(tofu_run output -raw cluster_name)"
+  ip="$(tofu_run output -raw server_internal_ip)"
+  if in_state 'google_container_cluster.cc[0]' \
+    && gcloud container clusters describe "$cluster" --region="$REGION" --project="$PROJECT" \
+      --format='value(name)' >/dev/null \
+    && (delete_internal_lb); then
+    return 0
+  fi
+  echo "warning: could not delete the client VMs' internal load balancer in the cluster" \
+    "'$cluster'. If releasing the address $ip fails below, delete the forwarding rule that uses" \
+    "it by hand (gcloud compute forwarding-rules list --project=$PROJECT" \
+    "--filter=IPAddress=$ip), then run down.sh again." >&2
 }
 
 destroy_setup() {

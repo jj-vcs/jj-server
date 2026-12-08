@@ -17,7 +17,8 @@
 # with kubectl in three steps, by the label jj-server/step: setup, then the schema migration Job,
 # whose success it waits for, then the server. It follows deploy/k8s/gcp/gke.yaml, except that the
 # token comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes
-# Secret, so it is never stored in the cluster.
+# Secret, so it is never stored in the cluster. With client VMs, a second Service at the end gives
+# them an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -209,3 +210,33 @@ spec:
     - name: grpc
       port: 8080
       targetPort: 8080
+# CLIENT VMS ONLY: up.sh drops everything from this line on unless the setup has client VMs.
+# The client VMs (clients.tf) are Compute Engine VMs outside the cluster, which cannot reach the
+# ClusterIP Service above. This Service gives them an internal passthrough Network Load Balancer
+# on the address OpenTofu reserved in the cluster's subnet. It has no external address, and GKE
+# creates its firewall rules (port 8080 from loadBalancerSourceRanges only, and the load
+# balancer's health checks). spec.loadBalancerIP works on every GKE version; the
+# networking.gke.io/load-balancer-ip-addresses annotation would need GKE subsetting.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server-internal
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  loadBalancerIP: "__INTERNAL_IP__"
+  loadBalancerSourceRanges:
+    - "__CLIENT_IP_RANGE__"
+  externalTrafficPolicy: Cluster
+  selector:
+    app: jj-server
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 8080
+      targetPort: grpc

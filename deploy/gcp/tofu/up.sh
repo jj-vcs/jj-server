@@ -26,9 +26,10 @@ main() {
   prepare_state_bucket   # the APIs OpenTofu needs, the state bucket, the setup's region
   read_current_setup     # deployed image and zone, the VM's last start, the server's last report
   choose_platform        # as given, or as deployed, or vm
-  choose_zone            # as given, as deployed, or the region's first zone
   choose_clients         # as given, or as deployed, or none
+  choose_zone            # as given, as deployed, or the region's first zone
   check_image_option     # --image must be in the setup's own repository
+  remove_internal_lb     # GKE, --clients 0: the load balancer, before its address goes
   apply_setup            # everything except a new VM
   apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
   create_token_once      # openssl -> Secret Manager
@@ -47,15 +48,18 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
   --region R            region of a new setup (default: europe-west3); later runs keep it
   --platform P          vm (one Compute Engine VM) or gke (GKE Autopilot), for a new setup
                         (default: vm); later runs keep it
-  --zone Z              VM only: zone of the VM (default: the VM's zone, or the region's first zone)
+  --zone Z              zone of the VM and the client VMs (default: as deployed, or the region's
+                        first zone)
   --image URI           run this image from the setup's own repository instead of building one
   --rebuild             build a new image from this checkout
   --machine-type T      VM only: machine type (default: e2-standard-2)
   --token-reader M      also let M read the bearer token, e.g. user:alice@example.com (repeatable)
-  --clients N           VM only: N client VMs next to the server, PREFIX-client-a, -b, ...
-                        (default: as deployed, else 0); 0 deletes them
+  --clients N           N client VMs in the server's VPC, PREFIX-client-a, -b, ... (default: as
+                        deployed, else 0); 0 deletes them. On GKE they reach the server through
+                        an internal load balancer
   --stop                stop the server, keeping everything else (start it again with up.sh):
-                        on a VM, stop the VM and the client VMs; on GKE, scale the server to 0 pods
+                        on a VM, stop the VM; on GKE, scale the server to 0 pods; and stop the
+                        client VMs
   -y, --yes             apply without asking
 
 Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform;
@@ -159,8 +163,11 @@ choose_platform() {
   fi
 }
 
+# The zone of the server VM and the client VMs. GKE without client VMs needs none.
 choose_zone() {
-  [ "$PLATFORM" = vm ] || return 0
+  if [ "$PLATFORM" = gke ] && [ "$clients" -eq 0 ]; then
+    return 0
+  fi
   ZONE="${ZONE:-$deployed_zone}"
   if [ -z "$ZONE" ]; then
     ZONE="$(gcloud compute zones list --project="$PROJECT" --filter="region:$REGION AND status=UP" \
@@ -169,13 +176,9 @@ choose_zone() {
   fi
 }
 
-# A setup keeps its client VMs unless --clients changes their number. They exist on a VM only:
-# on GKE the server has no address in the VPC for them to reach.
+# A setup keeps its client VMs unless --clients changes their number.
 choose_clients() {
   clients="${clients:-$(clients_in_state)}"
-  if [ "$PLATFORM" = gke ] && [ "$clients" -gt 0 ]; then
-    die "--clients needs --platform vm"
-  fi
 }
 
 # The server may pull only from the setup's own repository. Checked before anything is applied.
@@ -185,6 +188,23 @@ check_image_option() {
   if [ -n "$image" ] && [ "${image#"$repository/"}" = "$image" ]; then
     die "--image must be in this setup's repository, $repository (the only one the server may pull from)"
   fi
+}
+
+# GKE, --clients 0 on a setup that has client VMs: deletes the internal load balancer's Service
+# before OpenTofu releases its reserved address, which the load balancer would keep in use. This
+# happens before the OpenTofu plan, so it asks first unless --yes.
+remove_internal_lb() {
+  [ "$PLATFORM" = gke ] && [ "$clients" -eq 0 ] || return 0
+  in_state 'google_compute_address.server_internal[0]' || return 0
+  if [ "$ASSUME_YES" != true ]; then
+    [ -t 0 ] || die "no terminal to confirm in; run with --yes to delete the client VMs"
+    echo "--clients 0 deletes the client VMs. First, it deletes their internal load balancer,"
+    echo "so they lose the server from now on, also if you then decline the OpenTofu plan."
+    local answer
+    read -r -p "Delete the internal load balancer now? (yes/no): " answer
+    [ "$answer" = yes ] || die "not confirmed; nothing was deleted"
+  fi
+  delete_internal_lb
 }
 
 # Applies everything as it should be, with the VM's current image. On the first run there is no
@@ -233,10 +253,7 @@ create_token_once() {
 # kubectl settings are left alone. Reads the image the cluster runs, if any.
 connect_kubectl() {
   [ "$PLATFORM" = gke ] || return 0
-  export KUBECONFIG="$TF_DATA_DIR/kubeconfig"
-  step "Connecting kubectl to the GKE cluster $(tofu_run output -raw cluster_name)"
-  gcloud container clusters get-credentials "$(tofu_run output -raw cluster_name)" \
-    --region="$REGION" --project="$PROJECT"
+  connect_cluster
   deployed_image="$(kubectl --namespace="$(tofu_run output -raw k8s_namespace)" \
     get deployment jj-server --ignore-not-found \
     -o jsonpath='{.spec.template.spec.containers[0].image}')"
@@ -270,7 +287,8 @@ deploy_image() {
 }
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
-# migration Job for the image, then the server, and waits for the server pods to be ready. A
+# migration Job for the image, then the server (with client VMs, also its internal load
+# balancer), and waits for the server pods and the load balancer to be ready. A
 # failed migration stops here, before the server changes. kubectl apply changes only what
 # differs, and a Job that already succeeded for this image stays done, so this is safe to repeat.
 deploy_to_gke() {
@@ -285,6 +303,7 @@ deploy_to_gke() {
   fi
   step "Applying the server: $replicas pods with $image"
   kubectl apply -f - --selector=jj-server/step=serve <<<"$manifest"
+  wait_for_internal_lb "$namespace"
   [ "$replicas" -gt 0 ] || return 0
   step "Waiting for the server pods (up to 10 minutes; a new Autopilot cluster adds nodes first)"
   if ! kubectl --namespace="$namespace" rollout status deployment/jj-server --timeout=10m; then
@@ -324,6 +343,20 @@ migrate_schema() {
     --field-selector="metadata.name!=$job" --ignore-not-found
 }
 
+# With client VMs, waits until GKE has given the internal load balancer its reserved address.
+wait_for_internal_lb() {
+  [ "$clients" -gt 0 ] || return 0
+  local ip deadline=$((SECONDS + 600))
+  ip="$(tofu_run output -raw server_internal_ip)"
+  step "Waiting for the client VMs' internal load balancer on $ip (up to 10 minutes)"
+  until [ "$(kubectl --namespace="$1" get service jj-server-internal \
+    -o jsonpath='{.status.loadBalancer.ingress[0].ip}')" = "$ip" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || die "the internal load balancer did not get $ip; see:" \
+      "kubectl --namespace=$1 describe service jj-server-internal"
+    sleep 5
+  done
+}
+
 # Waits until the Job is done and prints Complete or Failed, or "" if it is still running a
 # minute past its activeDeadlineSeconds (by then Kubernetes has failed it, unless it is stuck).
 wait_for_job() {
@@ -353,7 +386,8 @@ ensure_server_running() {
 print_next_steps() {
   if [ "$running" = false ]; then
     if [ "$PLATFORM" = gke ]; then
-      echo "The server has 0 pods; Spanner, the buckets and the cluster stay (and keep billing)."
+      echo "The server has 0 pods and any client VMs are stopped; Spanner, the buckets and the"
+      echo "cluster stay (and keep billing)."
     else
       echo "The VM and any client VMs are stopped; Spanner and the buckets keep their data (and"
       echo "Spanner keeps billing)."
@@ -396,9 +430,10 @@ print_clients() {
   [ "$clients" -gt 1 ] || vms="client VM runs"
   cat <<SUMMARY
 
-$clients $vms next to the server. About a minute after boot, each has the server address in
-/etc/jj-demo/env and the jj-demo-token command, and takes the jj binaries in /opt/jj-demo/bin
-(deploy/gcp/tofu/README.md, Client VMs). Names, internal IPs and SSH commands:
+$clients $vms in the server's VPC. About a minute after boot, each has the server address,
+$(tofu_run output -raw client_server_url), in /etc/jj-demo/env and the jj-demo-token command,
+and takes the jj binaries in /opt/jj-demo/bin (deploy/gcp/tofu/README.md, Client VMs). Names,
+internal IPs and SSH commands:
 $(tofu_run output clients)
 SUMMARY
 }
@@ -429,6 +464,7 @@ deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the
   Scale to 0 pods:  deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
   Remove the setup: deploy/gcp/tofu/down.sh --project $PROJECT --prefix $PREFIX
 SUMMARY
+  print_clients
 }
 
 # --- Helpers for the steps above ---
@@ -493,10 +529,17 @@ job_state() {
 
 # The Kubernetes objects for GKE, with $1 server pods: k8s.yaml.tmpl with its placeholders filled
 # in from the OpenTofu outputs. Plain string replacement, so no value is read as a pattern.
+# Without client VMs, the part of the template that only they need is left out.
 gke_manifest() {
   local text
   shopt -u patsub_replacement 2>/dev/null || true # bash 5.2: '&' in a value stays literal
   text="$(<"$TOFU_DIR/k8s.yaml.tmpl")"
+  if [ "$clients" -gt 0 ]; then
+    text="${text//__INTERNAL_IP__/$(tofu_run output -raw server_internal_ip)}"
+    text="${text//__CLIENT_IP_RANGE__/$(tofu_run output -raw client_ip_range)}"
+  else
+    text="${text%%$'\n'"$CLIENT_VMS_ONLY"*}"
+  fi
   text="${text//__NAMESPACE__/$(tofu_run output -raw k8s_namespace)}"
   text="${text//__K8S_SERVICE_ACCOUNT__/$(tofu_run output -raw k8s_service_account)}"
   text="${text//__GCP_SERVICE_ACCOUNT__/$(tofu_run output -raw server_service_account)}"

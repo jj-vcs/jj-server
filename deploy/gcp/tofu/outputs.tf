@@ -113,3 +113,18 @@ output "clients" {
     }
   }
 }
+
+output "client_server_url" {
+  description = "The server URL the client VMs use (JJ_SERVER_URL), or empty without client VMs."
+  value       = var.client_count > 0 ? "http://${local.client_server_host}:8080" : ""
+}
+
+output "server_internal_ip" {
+  description = "GKE with client VMs: the internal load balancer's reserved address, or empty."
+  value       = try(google_compute_address.server_internal[0].address, "")
+}
+
+output "client_ip_range" {
+  description = "The client VMs' subnet, the only source the GKE internal load balancer admits, or empty."
+  value       = try(google_compute_subnetwork.client[0].ip_cidr_range, "")
+}
