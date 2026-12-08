@@ -11,17 +11,20 @@ deploy/gcp/tofu/down.sh --project YOUR_PROJECT
 
 The server, jj-server, runs on a Compute Engine VM with no public IP. Repository metadata (commits, trees, operations, views) lives in [Cloud Spanner](https://cloud.google.com/spanner) and file contents live in [Cloud Storage](https://cloud.google.com/storage). You reach the server through an Identity-Aware Proxy (IAP) tunnel with a bearer token, using a jj client you build from this repository.
 
+With `--platform gke` on the first run, the server runs on a private [GKE Autopilot](https://cloud.google.com/kubernetes-engine/docs/concepts/autopilot-overview) cluster instead, as two pods behind an internal Service, and you reach it with `kubectl port-forward` ([On GKE Autopilot](#on-gke-autopilot)). Everything else (Spanner, Cloud Storage, the token, the client, the smoke test) is the same.
+
 This page covers the setup, a smoke test that checks it end to end, hands-on scenarios, and what the setup can and cannot do today. You pay for the resources while they exist ([Costs](#costs)).
 
 ## Before You Start
 
 * A Google Cloud project with billing enabled, and an account that can create resources and grant IAM roles in it, such as a project Owner.
-* A free quota of 2 vCPUs in the region (default `europe-west3`; choose another with `--region` on the first run).
+* A free quota of 2 vCPUs in the region (default `europe-west3`; choose another with `--region` on the first run). With `--platform gke`, allow 8: Autopilot sizes the nodes itself, and in test runs it put the pods on one 8-vCPU node, which counts against the region's CPU quota (you pay only for what the pods request).
 * On your machine:
   * the [gcloud CLI](https://cloud.google.com/sdk/docs/install), signed in twice: `gcloud auth login` for gcloud, and `gcloud auth application-default login` for OpenTofu;
   * [OpenTofu](https://opentofu.org/docs/intro/install/) 1.6 or later, or Terraform 1.5 or later;
   * a stable Rust toolchain from [rustup](https://rustup.rs) (this repository's [rust-toolchain.toml](../../../rust-toolchain.toml) selects it) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu);
-  * bash 4.4 or later (macOS ships 3.2: `brew install bash`), `git` and `openssl`.
+  * bash 4.4 or later (macOS ships 3.2: `brew install bash`), `git` and `openssl`;
+  * for `--platform gke` only: `kubectl` and `gke-gcloud-auth-plugin` (`gcloud components install kubectl gke-gcloud-auth-plugin`; with gcloud from Google's apt or yum repository, the packages `kubectl` and `google-cloud-cli-gke-gcloud-auth-plugin`).
 
 With [Nix](https://nixos.org/download/), one command gives a shell with all of the tools above:
 
@@ -60,13 +63,29 @@ The first run takes 10 to 15 minutes, most of it building the server image (7 to
 | File | Contents |
 | --- | --- |
 | [apis.tf](apis.tf) | Google APIs the setup uses |
-| [network.tf](network.tf) | VPC, subnet with Private Google Access, IAP-only firewall rule |
+| [network.tf](network.tf) | VPC, subnet with Private Google Access (and the pod and service ranges on GKE), IAP-only firewall rule (`--platform vm`) |
 | [spanner.tf](spanner.tf) | Spanner instance and database |
 | [storage.tf](storage.tf) | Blob bucket, build bucket, image repository |
 | [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
-| [server.tf](server.tf) | The VM and its [startup script](startup.sh.tftpl) |
+| [vm.tf](vm.tf) | The VM and its [startup script](startup.sh.tftpl) (`--platform vm`) |
+| [gke.tf](gke.tf) | The Autopilot cluster, its node account, and the server's Workload Identity grant (`--platform gke`) |
+| [k8s.yaml.tmpl](k8s.yaml.tmpl) | The Kubernetes objects `up.sh` applies on GKE |
 
-All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
+All names start with `--prefix` (default `jj-gcp`), so several setups can share a project. A setup keeps the platform it was created with; for the other one, use another prefix. The commands on this page use the default names, such as `jj-gcp-server` (the VM) and `jj-gcp-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
+
+### On GKE Autopilot
+
+```bash
+deploy/gcp/tofu/up.sh --project YOUR_PROJECT --prefix jj-gke --platform gke --yes
+```
+
+The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for the image build, and a few more while Autopilot adds nodes for the first pods. Later runs need only `--project` and `--prefix`. Steps 1, 2, 4 and 5 are the same as on a VM; instead of steps 3 and 6, `up.sh`:
+
+* applies the Kubernetes objects in [k8s.yaml.tmpl](k8s.yaml.tmpl) with kubectl, using its own kubeconfig under `deploy/gcp/tofu/.terraform/`, so your `~/.kube/config` stays as it is;
+* runs a Job that applies the schema built into the image (the server with `MIGRATE_ONLY=true`) and waits for it before it changes the server. If the migration fails, `up.sh` prints the Job's logs and stops, and the running server stays as it was. Each image migrates once;
+* deploys the server as two pods and waits until they are ready.
+
+The pods reach Spanner and Cloud Storage as the server's service account through [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), with no service account keys. They read the token from Secret Manager through GKE's [Secret Manager add-on](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component), so it is never stored in a Kubernetes Secret or in the OpenTofu state. The cluster has private nodes and a public control plane endpoint that needs Google credentials and Kubernetes permissions.
 
 ## Connect
 
@@ -85,6 +104,15 @@ export JJ_SERVER_CLIENT_AUTH_TOKEN="$(gcloud secrets versions access latest --se
 export JJ_SERVER_USE_DAEMON=0
 ```
 
+On GKE, instead of the tunnel, point kubectl at the cluster once, then forward the port in the first terminal and leave it running (`up.sh` prints both commands):
+
+```bash
+gcloud container clusters get-credentials jj-gke --region=europe-west3 --project=YOUR_PROJECT
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke port-forward service/jj-server 8080:8080
+```
+
+Use the token secret of that prefix, `jj-gke-auth-token`. You need the Kubernetes Engine Developer role (or one with port-forward rights) in the project. That role is broader than what a teammate needs on a VM: it also allows running commands in the pods (`kubectl exec`), and so reading the token and acting as the server's service account. For a teammate who only connects, the Kubernetes Engine Cluster Viewer role (to fetch the cluster's credentials) and a Role in the setup's namespace that allows `get` on services, `get`, `list` and `watch` on pods, and `create` on `pods/portforward` are enough.
+
 `JJ_SERVER_USE_DAEMON=0` connects jj directly to the server; [Share a Local Cache](#share-a-local-cache-between-two-clients) turns the cache on.
 
 To let a teammate read the token, run `up.sh` once more with `--token-reader user:THEIR_EMAIL` (repeatable); earlier readers keep their access. To open the tunnel they also need, in the project, the IAP-secured Tunnel User role and permission to view the VM (such as Compute Viewer).
@@ -94,6 +122,12 @@ To replace the token, add a new version and restart the VM, which reads the toke
 ```bash
 openssl rand -hex 32 | gcloud secrets versions add jj-gcp-auth-token --project=YOUR_PROJECT --data-file=-
 gcloud compute instances reset jj-gcp-server --zone=ZONE --project=YOUR_PROJECT
+```
+
+On GKE, the pods read the token when they start, so restart them instead of the VM:
+
+```bash
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke rollout restart deployment/jj-server
 ```
 
 ## Check That It Works: the Smoke Test
@@ -195,7 +229,7 @@ Limits:
 
 * **No virtual file system yet:** every workspace is a full checkout. On-demand checkouts are the work of the companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs).
 * **One token for everyone:** anyone with the bearer token can read and write every repository on the server.
-* **Plaintext gRPC behind IAP:** the IAP tunnel encrypts traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does).
+* **Plaintext gRPC behind IAP or kubectl:** the IAP tunnel and `kubectl port-forward` encrypt traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does on a VM; on GKE the Service has no external address).
 * **Slow bulk transfer:** import and export send one object per request, and a second import uploads everything again.
 * **Git tags are not imported.**
 * **One region, files up to 512 MiB each.**
@@ -203,16 +237,16 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
-* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. Spanner keeps billing.
+* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. Spanner keeps billing. On GKE, `--stop` scales the server to 0 pods; the cluster stays, and its management fee and Spanner keep billing.
 * **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database (with the backups Spanner takes of it daily) and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
 
 While the setup exists, the database has drop protection (gcloud, the console and OpenTofu all refuse to delete it), the Spanner instance cannot be deleted while it has backups, the blob bucket cannot be deleted with objects in it, and deleted objects stay recoverable for 7 days. `down.sh` turns these off before it deletes, so nothing stays billed afterwards.
 
 ## Relation to cargo xtask up gce
 
-`cargo xtask up gce` ([docs/google-cloud.md](../../../docs/google-cloud.md)) deploys the same server shape: Container-Optimized OS, Spanner, Cloud Storage, token in Secret Manager, IAP tunnel. The two stay side by side:
+`cargo xtask up gce` ([docs/google-cloud.md](../../../docs/google-cloud.md)) deploys the same server shape as `--platform vm`: Container-Optimized OS, Spanner, Cloud Storage, token in Secret Manager, IAP tunnel. The two stay side by side:
 
 | | `up.sh` (OpenTofu) | `cargo xtask up gce` |
 | --- | --- | --- |
@@ -221,6 +255,6 @@ While the setup exists, the database has drop protection (gcloud, the console an
 | **Network** | Its own VPC | The project's `default` VPC |
 | **Image build** | Its own build account and bucket, `e2-highcpu-8` | The project's default Cloud Build account, which needs manual grants |
 | **Extras** | None | Second region (`--peer-region`), public IP (`--gce-public-ip`), opens the tunnel, records state for `cargo xtask smoke` and `cargo xtask down` |
-| **Other targets** | Compute Engine only | Also Cloud Run and GKE |
+| **Targets** | Compute Engine, or GKE Autopilot with `--platform gke` | Compute Engine, Cloud Run and GKE |
 
 xtask stays the developer tool for every target, including the multi-region and public-IP setups this directory does not cover. This directory is the shortest path to a working server in your own project.
