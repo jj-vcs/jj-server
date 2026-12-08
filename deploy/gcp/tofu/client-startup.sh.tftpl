@@ -1,0 +1,84 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Startup script of a client VM (Ubuntu), rendered by OpenTofu (clients.tf) and run on every
+# boot. It writes the server's address and the token's location to /etc/jj-demo/env, adds the
+# jj-demo-token command, creates /opt/jj-demo/bin for the jj binaries (copied in by hand), and
+# installs FUSE and a few tools. The token itself is never written to disk: jj-demo-token reads
+# it from Secret Manager as the VM's service account. Ubuntu already lets every user mount
+# with FUSE (/dev/fuse is mode 0666 and fusermount3 is setuid root).
+set -euo pipefail
+
+# The server's internal DNS name, which stays the same when a new image replaces the server VM,
+# while its internal IP may not. The server VM may not exist yet when a client boots, so the
+# name is written without checking that it resolves.
+server_host='${server_name}.${zone}.c.${project}.internal'
+
+install -d -m 0755 /etc/jj-demo /opt/jj-demo /opt/jj-demo/bin
+cat > /etc/jj-demo/env <<ENV
+JJ_SERVER_URL=http://$server_host:8080
+JJ_SERVER_TOKEN_SECRET=projects/${project}/secrets/${token_secret}
+# The bearer token: export JJ_SERVER_CLIENT_AUTH_TOKEN="\$(jj-demo-token)"
+ENV
+chmod 0644 /etc/jj-demo/env
+
+cat > /usr/local/bin/jj-demo-token <<'TOKEN'
+#!/bin/bash
+# Prints the jj-server bearer token, read from Secret Manager as the VM's service account.
+set -euo pipefail
+. /etc/jj-demo/env
+access_token="$(curl -fsS -H 'Metadata-Flavor: Google' \
+  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \
+  | jq -r .access_token)"
+curl -fsS -H "Authorization: Bearer $access_token" \
+  "https://secretmanager.googleapis.com/v1/$JJ_SERVER_TOKEN_SECRET/versions/latest:access" \
+  | jq -r .payload.data | base64 -d
+TOKEN
+chmod 0755 /usr/local/bin/jj-demo-token
+
+# Login shells get the binaries on PATH and the server address as SERVER and JJ_SERVER_URL.
+cat > /etc/profile.d/jj-demo.sh <<'PROFILE'
+export PATH="/opt/jj-demo/bin:$PATH"
+set -a
+. /etc/jj-demo/env
+set +a
+SERVER="$JJ_SERVER_URL"
+export SERVER
+PROFILE
+
+# Runs a command up to 6 times, 20 seconds apart: on a new setup, Cloud NAT can take a minute
+# or two to apply.
+retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    if "$@"; then
+      return 0
+    fi
+    echo "attempt $attempt of $1 failed; retrying in 20 seconds"
+    sleep 20
+  done
+  return 1
+}
+
+# Packages, once: later boots find them installed and skip apt.
+if ! dpkg -s fuse3 curl jq tmux >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt_get() { apt-get -o DPkg::Lock::Timeout=120 -q "$@"; }
+  retry apt_get update
+  retry apt_get install -y fuse3 curl jq tmux
+  apt_get install -y asciinema || echo "asciinema is not available; skipping it"
+fi
+
+echo "jj-demo client is ready: server $server_host"
