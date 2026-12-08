@@ -58,6 +58,8 @@ All names carry the `jj_server_` prefix. The `blob_*` metrics refer to the prima
 | `blob_read_repairs_total` | counter | `outcome` = `completed`, `deduplicated` | Read repairs of the primary blob store | `ReplicatedBlobStore` |
 | `blob_visibility_lag_retries_total` | counter | | Retry sleeps while a replicated write becomes visible | `ReplicatedBlobStore` |
 | `blob_singleflight_coalesced_total` | counter | | Concurrent fetches of one blob merged into one | `ReplicatedBlobStore` |
+| `commit_graph_cache_requests_total` | counter | `result` = `hit`, `miss` | Lookups in the opt-in shared commit-graph cache (`--shared-commit-graph-cache-entries`). `result="miss"` counts leader misses initiating a fetch and excludes coalesced singleflight waiters counted in `commit_graph_cache_singleflight_coalesced_total` | [server/src/jj_lib_adapters/index/shared_cache.rs](../server/src/jj_lib_adapters/index/shared_cache.rs) |
+| `commit_graph_cache_singleflight_coalesced_total` | counter | | Concurrent commit-graph lookups merged into one in-flight fetch | [server/src/jj_lib_adapters/index/shared_cache.rs](../server/src/jj_lib_adapters/index/shared_cache.rs) |
 | `panics_total` | counter | | Panics caught in request handlers and middleware | [server/src/resilience/mod.rs](../server/src/resilience/mod.rs) |
 | `cas_mirror_dropped_total` | counter | | Reserved, always 0 | |
 
@@ -66,6 +68,7 @@ All names carry the `jj_server_` prefix. The `blob_*` metrics refer to the prima
 * **Blob metrics:** every `blob_*` metric comes from `ReplicatedBlobStore`. jj-server creates it only when one of these is set: peer stores (`--gcs-peer-buckets`, `--s3-peer-buckets`, or `--local-peer-blob-dirs`), `--blob-cache-mb` or `--blob-cache-bytes` above 0, or `--gcs-replication-retry-ms` above 0. A deployment with one blob store and default flags reports 0 for all of them.
 * **Transaction retries:** SQLite and the in-memory store never increment `sql_tx_retries_total`.
 * **Kill switch:** the reconcile kill-switch metrics move only when an operator configures a repository override.
+* **Shared commit-graph cache:** `commit_graph_cache_requests_total` and `commit_graph_cache_singleflight_coalesced_total` stay at 0 unless `--shared-commit-graph-cache-entries` (`SHARED_COMMIT_GRAPH_CACHE_ENTRIES`) is set above 0.
 
 ## JSON endpoints
 
@@ -82,6 +85,7 @@ All names carry the `jj_server_` prefix. The `blob_*` metrics refer to the prima
 | `reconcile_op_heads_total`, `reconcile_client_fallback_total` | `jj_server_reconcile_op_heads_total{outcome}`, summed and `client_fallback` |
 | `reconcile_kill_switch_bypass_repos`, `reconcile_kill_switch_quarantine_repos` | `jj_server_reconcile_kill_switch_active_repos{mode}` |
 | `blob_read_repairs_completed_total`, `blob_read_repairs_deduplicated_total` | `jj_server_blob_read_repairs_total{outcome}` |
+| `commit_graph_cache_hits`, `commit_graph_cache_misses` | `jj_server_commit_graph_cache_requests_total{result}` |
 
 It adds two values that Prometheus computes from the raw series:
 

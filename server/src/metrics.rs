@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tower::{Layer, Service};
 
+use crate::jj_lib_adapters::SharedCommitGraphCacheStats;
 use crate::reconcile_op_heads::ReconcileKillSwitch;
 use crate::store::ReplicationStats;
 
@@ -216,7 +217,20 @@ pub struct StatzSnapshot {
     #[serde(default)]
     pub blob_singleflight_coalesced_total: u64,
     #[serde(default)]
+    pub commit_graph_cache_hits: u64,
+    #[serde(default)]
+    pub commit_graph_cache_misses: u64,
+    #[serde(default)]
+    pub commit_graph_cache_singleflight_coalesced_total: u64,
+    #[serde(default)]
     pub panics_total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CommitGraphCacheStatsSnapshot {
+    hits: u64,
+    misses: u64,
+    singleflight_coalesced: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -418,8 +432,9 @@ struct ServerMetricsInner {
 
 /// Counters that `/metrics` reads at scrape time, through [`ScrapeTimeMetrics`], rather than
 /// holding as `prometheus_client` metrics: values owned by other components (the metadata stores'
-/// retry counter, `ReplicationStats`, the kill switch) and reconcile outcomes that are reported
-/// as sums of disjoint counters. `/statz` reads the same values through [`Self::read`].
+/// retry counter, `ReplicationStats`, `SharedCommitGraphCacheStats`, the kill switch) and
+/// reconcile outcomes that are reported as sums of disjoint counters. `/statz` reads the same
+/// values through [`Self::read`].
 #[derive(Default)]
 struct ScrapeTimeState {
     db_tx_retries_total: Arc<AtomicU64>,
@@ -431,6 +446,7 @@ struct ScrapeTimeState {
     reconcile_kill_switch_quarantine_total: AtomicU64,
     reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
+    commit_graph_cache_stats: Mutex<Option<Arc<SharedCommitGraphCacheStats>>>,
 }
 
 /// One reading of [`ScrapeTimeState`].
@@ -443,6 +459,7 @@ struct ScrapeTimeReading {
     reconcile_kill_switch_bypass_repos: u64,
     reconcile_kill_switch_quarantine_repos: u64,
     repl: ReplicationStatsSnapshot,
+    cg_cache: CommitGraphCacheStatsSnapshot,
 }
 
 impl ScrapeTimeState {
@@ -467,6 +484,7 @@ impl ScrapeTimeState {
             reconcile_kill_switch_bypass_repos,
             reconcile_kill_switch_quarantine_repos,
             repl: self.replication_stats_snapshot(),
+            cg_cache: self.commit_graph_cache_stats_snapshot(),
         }
     }
 
@@ -490,6 +508,23 @@ impl ScrapeTimeState {
             }
         } else {
             ReplicationStatsSnapshot::default()
+        }
+    }
+
+    fn commit_graph_cache_stats_snapshot(&self) -> CommitGraphCacheStatsSnapshot {
+        if let Some(stats) = self
+            .commit_graph_cache_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            CommitGraphCacheStatsSnapshot {
+                hits: stats.hits(),
+                misses: stats.misses(),
+                singleflight_coalesced: stats.singleflight_coalesced(),
+            }
+        } else {
+            CommitGraphCacheStatsSnapshot::default()
         }
     }
 
@@ -611,6 +646,20 @@ impl Collector for ScrapeTimeMetrics {
             "jj_server_blob_singleflight_coalesced",
             "Total number of concurrent blob fetches coalesced via singleflight.",
             repl.singleflight_coalesced,
+        )?;
+        let cg_cache = &r.cg_cache;
+        encode_labeled_counter(
+            &mut encoder,
+            "jj_server_commit_graph_cache_requests",
+            "Total number of opt-in shared commit-graph cache lookups.",
+            "result",
+            &[("hit", cg_cache.hits), ("miss", cg_cache.misses)],
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_commit_graph_cache_singleflight_coalesced",
+            "Total number of concurrent commit-graph lookups coalesced via singleflight.",
+            cg_cache.singleflight_coalesced,
         )
     }
 }
@@ -856,6 +905,18 @@ impl ServerMetrics {
             .unwrap_or_else(|e| e.into_inner()) = Some(stats);
     }
 
+    /// Connects an opt-in [`SharedCommitGraphCache`](crate::jj_lib_adapters::SharedCommitGraphCache)'s
+    /// live counters so commit-graph cache hits, misses, and singleflight coalescing appear
+    /// automatically in `/statz` and `/metrics`.
+    pub fn attach_commit_graph_cache_stats(&self, stats: Arc<SharedCommitGraphCacheStats>) {
+        *self
+            .inner
+            .scrape_time
+            .commit_graph_cache_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+
     /// Connects the server's [`ReconcileKillSwitch`] so active bypass and quarantine repository
     /// counts appear automatically in `/statz` and `/metrics`.
     pub fn attach_reconcile_kill_switch(&self, kill_switch: ReconcileKillSwitch) {
@@ -1057,6 +1118,9 @@ impl ServerMetrics {
             blob_read_repairs_deduplicated_total: r.repl.read_repairs_deduplicated,
             blob_visibility_lag_retries_total: r.repl.visibility_lag_retries,
             blob_singleflight_coalesced_total: r.repl.singleflight_coalesced,
+            commit_graph_cache_hits: r.cg_cache.hits,
+            commit_graph_cache_misses: r.cg_cache.misses,
+            commit_graph_cache_singleflight_coalesced_total: r.cg_cache.singleflight_coalesced,
             panics_total: self.inner.panics.get(),
         }
     }
@@ -2933,6 +2997,13 @@ jj_server_blob_visibility_lag_retries_total 0
 # HELP jj_server_blob_singleflight_coalesced_total Total number of concurrent blob fetches coalesced via singleflight.
 # TYPE jj_server_blob_singleflight_coalesced_total counter
 jj_server_blob_singleflight_coalesced_total 0
+# HELP jj_server_commit_graph_cache_requests_total Total number of opt-in shared commit-graph cache lookups.
+# TYPE jj_server_commit_graph_cache_requests_total counter
+jj_server_commit_graph_cache_requests_total{result="hit"} 0
+jj_server_commit_graph_cache_requests_total{result="miss"} 0
+# HELP jj_server_commit_graph_cache_singleflight_coalesced_total Total number of concurrent commit-graph lookups coalesced via singleflight.
+# TYPE jj_server_commit_graph_cache_singleflight_coalesced_total counter
+jj_server_commit_graph_cache_singleflight_coalesced_total 0
 "#;
         let prom = ServerMetrics::new().render_prometheus();
         // The series of a `Family` come in no fixed order, so they are checked apart.
@@ -3946,5 +4017,43 @@ jj_server_auth_rejections_total{reason="verifier_unavailable"} 0
             .await
             .unwrap();
         assert_eq!(body2.as_ref(), b"ok\n");
+    }
+
+    #[test]
+    fn commit_graph_cache_metrics_appear_in_statz_and_prometheus() {
+        let metrics = ServerMetrics::new();
+        let initial = metrics.snapshot();
+        assert_eq!(initial.commit_graph_cache_hits, 0);
+        assert_eq!(initial.commit_graph_cache_misses, 0);
+        assert_eq!(initial.commit_graph_cache_singleflight_coalesced_total, 0);
+
+        let stats = Arc::new(SharedCommitGraphCacheStats::default());
+        stats.hits.store(17, Ordering::Relaxed);
+        stats.misses.store(5, Ordering::Relaxed);
+        stats.singleflight_coalesced.store(11, Ordering::Relaxed);
+        metrics.attach_commit_graph_cache_stats(stats);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.commit_graph_cache_hits, 17);
+        assert_eq!(snap.commit_graph_cache_misses, 5);
+        assert_eq!(snap.commit_graph_cache_singleflight_coalesced_total, 11);
+
+        let prom = metrics.render_prometheus();
+        assert!(
+            prom.contains("jj_server_commit_graph_cache_requests_total{result=\"hit\"} 17\n"),
+            "missing hit counter in:\n{prom}"
+        );
+        assert!(
+            prom.contains("jj_server_commit_graph_cache_requests_total{result=\"miss\"} 5\n"),
+            "missing miss counter in:\n{prom}"
+        );
+        assert!(
+            prom.contains("jj_server_commit_graph_cache_singleflight_coalesced_total 11\n"),
+            "missing coalesced counter in:\n{prom}"
+        );
+        assert!(
+            !prom.contains("\n\n"),
+            "Prometheus exposition must not contain blank lines"
+        );
     }
 }

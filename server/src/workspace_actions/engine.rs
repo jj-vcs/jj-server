@@ -53,8 +53,8 @@ use lru::LruCache;
 use crate::auth::{CallerIdentity, CallerKind};
 use crate::jj_lib_adapters::{
     IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, MAX_COMMIT_PREFIX_LOOKUPS,
-    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerBackend, ServerIndex,
-    ServerIndexStore, ServerOpHeadsStore, ServerOpHeadsStoreNoLock, ServerOpStore,
+    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ScopedCommitGraphCache, ServerBackend,
+    ServerIndex, ServerIndexStore, ServerOpHeadsStore, ServerOpHeadsStoreNoLock, ServerOpStore,
     ServerSubmoduleStore, ServerWorkspaceStore, active_index_walk_budget, active_op_walk_budget,
     with_index_walk_budget, with_op_walk_budget,
 };
@@ -980,6 +980,7 @@ pub(crate) struct RepoContext {
     pub repo_id: String,
     pub identity: Option<CallerIdentity>,
     pub repo_cache: Arc<RepoCache>,
+    pub shared_commit_graph_cache: Option<ScopedCommitGraphCache>,
     pub kill_switch: ReconcileKillSwitch,
     pub metrics: ServerMetrics,
 }
@@ -1080,13 +1081,17 @@ impl RepoContext {
         } else {
             PER_REQUEST_COMMIT_GRAPH_CACHE_CAPACITY
         };
-        ServerIndex::with_project_id_budget_and_cache_capacity(
+        let mut index = ServerIndex::with_project_id_budget_and_cache_capacity(
             self.store.clone(),
             self.repo_id.clone(),
             self.project_id.clone(),
             IndexWalkBudget::new(WORKSPACE_INDEX_WALK_LIMITS),
             commit_graph_cache_capacity,
-        )
+        );
+        if let Some(shared) = &self.shared_commit_graph_cache {
+            index = index.with_shared_commit_graph_cache(shared.clone());
+        }
+        index
     }
 
     fn loader(
