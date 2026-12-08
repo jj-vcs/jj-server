@@ -3732,6 +3732,7 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
                     ws_name,
                     &wc,
                     DiffInputBudget::new(256, 250),
+                    None,
                 )
                 .await?;
             assert!(
@@ -3763,6 +3764,7 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
                     ws_name,
                     &wc,
                     DiffInputBudget::new(256, 250),
+                    None,
                 )
                 .await?;
             assert!(
@@ -13745,6 +13747,7 @@ async fn repo_cache_repeat_calls_reset_index_walk_budget_per_rpc() {
                     cached_repo.as_ref(),
                     WorkspaceName::DEFAULT,
                     "ancestors(@, 12)",
+                    None,
                 ),
             )
             .await
@@ -14002,7 +14005,7 @@ async fn index_walk_budget_exceeded_maps_to_resource_exhausted() {
         });
         let _ = with_index_walk_budget(
             tiny_budget,
-            evaluate_commits(loaded.as_ref(), WorkspaceName::new("main"), "::@"),
+            evaluate_commits(loaded.as_ref(), WorkspaceName::new("main"), "::@", None),
         )
         .await?;
         Ok(())

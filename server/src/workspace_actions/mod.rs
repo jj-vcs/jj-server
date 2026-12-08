@@ -77,7 +77,8 @@ use jj_server_common::v1::{
 };
 
 use self::actions::{
-    ActionBatchOutcome, execute_action, get_or_create_wc_commit, run_commit_with_snapshotted_tree,
+    ActionBatchOutcome, edit_preserving_immutable_wc, execute_action, get_or_create_wc_commit,
+    run_commit_with_snapshotted_tree,
 };
 use self::engine::{
     MAX_PUBLISH_ATTEMPTS, RepoCache, RepoContext, RepoWriteLocks, backend_status, cas_backoff,
@@ -85,7 +86,8 @@ use self::engine::{
 };
 use self::query::ParsedQuery;
 use self::revset_eval::{
-    check_commit_id_refs_budget, evaluate_single_commit, parse_safe_repo_path, write_commit_dedup,
+    check_commit_id_refs_budget, evaluate_single_commit, parse_safe_repo_path,
+    reject_if_immutable_commit, write_commit_dedup,
 };
 use self::snapshot::{
     InlineChangeKind, MAX_DIFF_CHANGE_ENTRIES, PreparedInlineChange, apply_inline_changes_to_tree,
@@ -1153,10 +1155,35 @@ impl JjServerWorkspacesService {
     }
 }
 
+async fn load_project_trunk(
+    store: &crate::store::CompositeStore,
+    project_id: &str,
+) -> Result<Option<CommitId>, tonic::Status> {
+    let (_, record) = store
+        .get_project_default_bookmark_record(project_id)
+        .await
+        .map_err(tonic::Status::from)?;
+    match record {
+        Some(rec) => {
+            if rec.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
+                return Err(crate::store::StoreError::Corruption(format!(
+                    "project {project_id:?} default bookmark {:?} has malformed commit_id length {}",
+                    rec.name,
+                    rec.commit_id.len()
+                ))
+                .into());
+            }
+            Ok(Some(CommitId::from_bytes(&rec.commit_id)))
+        }
+        None => Ok(None),
+    }
+}
+
 async fn resolve_base_commit(
     repo: &ReadonlyRepo,
     workspace_name: &WorkspaceName,
     base: &str,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Commit, tonic::Status> {
     let trimmed = base.trim();
     if trimmed.len() == jj_server_common::COMMIT_ID_LENGTH * 2
@@ -1173,7 +1200,7 @@ async fn resolve_base_commit(
                 other => backend_status("load base_commit_id", other),
             });
     }
-    evaluate_single_commit(repo, workspace_name, trimmed).await
+    evaluate_single_commit(repo, workspace_name, trimmed, project_trunk).await
 }
 
 async fn open_workspace_once(
@@ -1182,11 +1209,6 @@ async fn open_workspace_once(
     base: &str,
 ) -> Result<Option<(Arc<ReadonlyRepo>, Commit)>, tonic::Status> {
     let repo = ctx.load_at_single_head().await?;
-    let requested_base = if base.trim().is_empty() {
-        None
-    } else {
-        Some(resolve_base_commit(&repo, ws_name, base).await?)
-    };
     let existing_wc = match repo.view().get_wc_commit_id(ws_name) {
         Some(id) => Some(
             repo.store()
@@ -1196,29 +1218,53 @@ async fn open_workspace_once(
         ),
         None => None,
     };
-    let reuse = match (&existing_wc, &requested_base) {
-        (Some(_), None) => true,
-        (Some(wc), Some(base)) => {
-            wc.parent_ids() == std::slice::from_ref(base.id())
-                && wc.tree_ids() == base.tree_ids()
-                && wc.description().is_empty()
-        }
-        (None, _) => false,
-    };
-    if reuse {
-        let wc = existing_wc.expect("reuse requires an existing @");
+    let base_trimmed = base.trim();
+    if base_trimmed.is_empty()
+        && let Some(wc) = existing_wc
+    {
         return Ok(Some((repo, wc)));
+    }
+    let project_trunk = load_project_trunk(&ctx.store, &ctx.project_id).await?;
+    let requested_base = if base_trimmed.is_empty() {
+        None
+    } else {
+        Some(resolve_base_commit(&repo, ws_name, base_trimmed, project_trunk.as_ref()).await?)
+    };
+    let mut existing_wc_is_immutable = false;
+    if let (Some(wc), Some(base)) = (&existing_wc, &requested_base)
+        && wc.parent_ids() == std::slice::from_ref(base.id())
+        && wc.tree_ids() == base.tree_ids()
+        && wc.description().is_empty()
+    {
+        existing_wc_is_immutable = match project_trunk.as_ref() {
+            Some(trunk_id) => repo
+                .index()
+                .is_ancestor(wc.id(), trunk_id)
+                .await
+                .map_err(|e| backend_status("check working-copy commit immutability", e))?,
+            None => false,
+        };
+        if !existing_wc_is_immutable {
+            return Ok(Some((repo, wc.clone())));
+        }
     }
 
     let base_commit = match requested_base {
         Some(b) => b,
-        None => {
-            let root_id = repo.store().root_commit_id().clone();
-            repo.store()
-                .get_commit_async(&root_id)
+        None => match project_trunk.as_ref() {
+            Some(trunk_id) => repo
+                .store()
+                .get_commit_async(trunk_id)
                 .await
-                .map_err(|e| backend_status("load root commit", e))?
-        }
+                .map_err(|e| backend_status("load project default bookmark commit", e))?,
+            None => {
+                let root_id = repo.store().root_commit_id().clone();
+                repo.store()
+                    .get_commit_async(&root_id)
+                    .await
+                    .map_err(|e| backend_status("load root commit", e))?
+            }
+        },
     };
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(ws_name);
@@ -1227,10 +1273,20 @@ async fn open_workspace_once(
         .new_commit(vec![base_commit.id().clone()], base_commit.tree())
         .detach();
     let new_wc = write_commit_dedup(tx.repo_mut(), builder).await?;
-    tx.repo_mut()
-        .edit(ws_name.clone(), &new_wc)
-        .await
-        .map_err(|e| backend_status("set workspace @", e))?;
+    if existing_wc_is_immutable {
+        tx.repo_mut()
+            .set_wc_commit(ws_name.clone(), new_wc.id().clone())
+            .map_err(|e| backend_status("set workspace @", e))?;
+    } else {
+        edit_preserving_immutable_wc(
+            tx.repo_mut(),
+            ws_name,
+            &new_wc,
+            project_trunk.as_ref(),
+            "set workspace @",
+        )
+        .await?;
+    }
     tx.repo_mut()
         .rebase_descendants()
         .await
@@ -1684,6 +1740,7 @@ async fn run_actions_once(
     let cache_epoch = ctx.cache_epoch();
     let t_load = Instant::now();
     let mut repo = ctx.load_at_single_head().await?;
+    let project_trunk = load_project_trunk(&ctx.store, &ctx.project_id).await?;
     metrics.record_phase("ra_load_repo", t_load.elapsed());
 
     let t_snap = Instant::now();
@@ -1732,6 +1789,7 @@ async fn run_actions_once(
     if direct_commit.is_none()
         && snapshotted_tree.tree_ids_and_labels() != view_wc.tree().tree_ids_and_labels()
     {
+        reject_if_immutable_commit(tx.repo(), view_wc.id(), project_trunk.as_ref()).await?;
         if req.actions.is_empty() {
             tx.set_is_snapshot(true);
             outcome.push_tx_desc("snapshot working copy");
@@ -1761,11 +1819,12 @@ async fn run_actions_once(
             snapshotted_tree,
             &c.message,
             &mut outcome,
+            project_trunk.as_ref(),
         )
         .await?;
     } else {
         for act in &req.actions {
-            execute_action(&mut tx, ws_name, act, &mut outcome).await?;
+            execute_action(&mut tx, ws_name, act, &mut outcome, project_trunk.as_ref()).await?;
         }
     }
     get_or_create_wc_commit(tx.repo_mut(), ws_name, &mut outcome).await?;
@@ -1907,21 +1966,27 @@ async fn run_actions_once(
     }))
 }
 
-/// Loads the repository and `@` commit for `Query`, optionally snapshotting `inline_changes`
-/// into `@` in one CAS-published transaction when the tree changes.
+/// Loads the repository, `@` commit, and current project trunk for `Query`, optionally
+/// snapshotting `inline_changes` into `@` in one CAS-published transaction when the tree changes.
 async fn snapshot_for_query(
     ctx: &RepoContext,
     ws_name: &WorkspaceNameBuf,
     inline_changes: &[PreparedInlineChange],
     expected_wc_commit_id: Option<&CommitId>,
-) -> Result<Option<(Arc<ReadonlyRepo>, Commit)>, tonic::Status> {
+    needs_project_trunk: bool,
+) -> Result<Option<(Arc<ReadonlyRepo>, Commit, Option<CommitId>)>, tonic::Status> {
     if inline_changes.is_empty() {
-        return load_for_query(ctx, ws_name, expected_wc_commit_id)
-            .await
-            .map(Some);
+        let (repo, wc) = load_for_query(ctx, ws_name, expected_wc_commit_id).await?;
+        let project_trunk = if needs_project_trunk {
+            load_project_trunk(&ctx.store, &ctx.project_id).await?
+        } else {
+            None
+        };
+        return Ok(Some((repo, wc, project_trunk)));
     }
     let cache_epoch = ctx.cache_epoch();
     let repo = ctx.load_at_single_head().await?;
+    let project_trunk = load_project_trunk(&ctx.store, &ctx.project_id).await?;
     let wc_id = repo
         .view()
         .get_wc_commit_id(ws_name)
@@ -1952,6 +2017,7 @@ async fn snapshot_for_query(
     .await?;
     let mut wc = view_wc.clone();
     if new_tree.tree_ids_and_labels() != view_wc.tree().tree_ids_and_labels() {
+        reject_if_immutable_commit(tx.repo(), view_wc.id(), project_trunk.as_ref()).await?;
         tx.set_is_snapshot(true);
         let builder = tx
             .repo_mut()
@@ -1968,7 +2034,7 @@ async fn snapshot_for_query(
             .map_err(|e| backend_status("query snapshot rebase", e))?;
     }
     if !tx.repo().has_changes() {
-        return Ok(Some((repo, wc)));
+        return Ok(Some((repo, wc, project_trunk)));
     }
     let pre_publish_ws_op =
         read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await;
@@ -1989,7 +2055,7 @@ async fn snapshot_for_query(
         )
         .await;
     }
-    Ok(Some((published, wc)))
+    Ok(Some((published, wc, project_trunk)))
 }
 
 /// Loads the repository and `@` commit read-only for `Query`.
@@ -2309,18 +2375,20 @@ impl Workspaces for JjServerWorkspacesService {
 
         let resp = run_jj_blocking(move || async move {
             let ws_name = WorkspaceNameBuf::from(name);
-            let (repo, wc) = if let Some(guard) = guard {
+            let needs_project_trunk = parsed.evaluates_revsets();
+            let (repo, wc, project_trunk) = if let Some(guard) = guard {
                 let mut loaded = None;
                 for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                    if let Some(pair) = snapshot_for_query(
+                    if let Some(triple) = snapshot_for_query(
                         &ctx,
                         &ws_name,
                         &prepared_inline,
                         expected_wc_commit_id.as_ref(),
+                        needs_project_trunk,
                     )
                     .await?
                     {
-                        loaded = Some(pair);
+                        loaded = Some(triple);
                         break;
                     }
                     if attempt + 1 < MAX_PUBLISH_ATTEMPTS {
@@ -2330,10 +2398,19 @@ impl Workspaces for JjServerWorkspacesService {
                 drop(guard);
                 loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?
             } else {
-                load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?
+                let (repo, wc) =
+                    load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?;
+                let project_trunk = if needs_project_trunk {
+                    load_project_trunk(&ctx.store, &ctx.project_id).await?
+                } else {
+                    None
+                };
+                (repo, wc, project_trunk)
             };
 
-            let qres = parsed.execute(repo.as_ref(), &ws_name, &wc).await?;
+            let qres = parsed
+                .execute(repo.as_ref(), &ws_name, &wc, project_trunk.as_ref())
+                .await?;
             Ok(QueryResponse {
                 output: qres.output,
                 exit_code: qres.exit_code,
@@ -2475,7 +2552,14 @@ impl Workspaces for JjServerWorkspacesService {
                     })?
             } else {
                 let repo = ctx.load_single_head_readonly().await?;
-                evaluate_single_commit(repo.as_ref(), WorkspaceName::DEFAULT, &to_commit).await?
+                let project_trunk = load_project_trunk(&ctx.store, &ctx.project_id).await?;
+                evaluate_single_commit(
+                    repo.as_ref(),
+                    WorkspaceName::DEFAULT,
+                    &to_commit,
+                    project_trunk.as_ref(),
+                )
+                .await?
             };
             let jj_store = commit.store().clone();
             let from_tree = if from_tree_hex.is_empty() {

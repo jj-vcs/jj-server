@@ -33,6 +33,7 @@ use jj_lib::rewrite::{
     RebasedCommit, RewriteRefsOptions, move_commits, restore_tree, squash_commits,
 };
 use jj_lib::transaction::Transaction;
+use jj_lib::view::View;
 use jj_server_common::v1::{
     AbandonAction, Action, BookmarkSetAction, CommitAction, DescribeAction, EditAction,
     MergeAction, NewAction, RebaseAction, RestoreAction, SquashAction, action,
@@ -41,7 +42,8 @@ use jj_server_common::v1::{
 use super::revset_eval::{
     ForeignCommitScanBudget, build_path_matcher, check_commit_id_refs_with_budget,
     evaluate_ordered_commits, evaluate_rewritable_commits, evaluate_single_commit,
-    evaluate_single_rewritable_commit, revset_evaluation_status, write_commit_dedup,
+    evaluate_single_rewritable_commit, reject_if_any_immutable_commit, reject_if_immutable_commit,
+    revset_evaluation_status, write_commit_dedup,
 };
 
 /// Accumulates output text and commit provenance across the ordered actions of one
@@ -142,6 +144,89 @@ pub(crate) async fn get_or_create_wc_commit(
     Ok(wc)
 }
 
+fn is_wc_commit_locally_referenced(
+    view: &View,
+    workspace_name: &WorkspaceName,
+    commit_id: &CommitId,
+) -> bool {
+    view.wc_commit_ids()
+        .iter()
+        .filter(|&(name, _)| name != workspace_name)
+        .any(|(_, wc_id)| wc_id == commit_id)
+        || view
+            .local_bookmarks()
+            .flat_map(|(_, target)| target.present_adds())
+            .any(|id| id == commit_id)
+        || view
+            .local_tags()
+            .flat_map(|(_, target)| target.present_adds())
+            .any(|id| id == commit_id)
+}
+
+/// Moves `workspace_name`'s `@` to `target` without abandoning an existing `@` in `::trunk()`.
+///
+/// Adds `target` as a head first when not already in `view.heads()`, so editing a hidden
+/// sibling-repo descendant of an empty `@` does not abandon `@` and rebase intermediate commits.
+/// Gates the `is_ancestor` check on the old `@` being a candidate for `MutableRepo::edit`'s
+/// automatic abandonment so normal edits do not spend extra `IndexWalkBudget`.
+pub(crate) async fn edit_preserving_immutable_wc(
+    mut_repo: &mut MutableRepo,
+    workspace_name: &WorkspaceName,
+    target: &Commit,
+    project_trunk: Option<&CommitId>,
+    context: &str,
+) -> Result<(), tonic::Status> {
+    if !mut_repo.view().heads().contains(target.id()) {
+        mut_repo
+            .add_head(target)
+            .await
+            .map_err(|e| super::engine::backend_status(context, e))?;
+    }
+    let old_wc_id = mut_repo.view().get_wc_commit_id(workspace_name).cloned();
+    if old_wc_id.as_ref() == Some(target.id()) {
+        return mut_repo
+            .set_wc_commit(workspace_name.to_owned(), target.id().clone())
+            .map_err(|e| super::engine::backend_status(context, e));
+    }
+    let skip_abandon = match (old_wc_id, project_trunk) {
+        (Some(old_id), Some(trunk_id))
+            if !target.parent_ids().contains(&old_id)
+                && mut_repo.view().heads().contains(&old_id)
+                && !is_wc_commit_locally_referenced(mut_repo.view(), workspace_name, &old_id) =>
+        {
+            let old_wc = mut_repo
+                .store()
+                .get_commit_async(&old_id)
+                .await
+                .map_err(|e| super::engine::backend_status(context, e))?;
+            // Once `is_discardable` is false, go straight to `set_wc_commit` so we do not
+            // re-run `is_discardable` (which merges parent trees on merge commits) in `edit`.
+            !old_wc
+                .is_discardable(mut_repo.index())
+                .await
+                .map_err(|e| super::engine::backend_status(context, e))?
+                || mut_repo
+                    .index()
+                    .is_ancestor(&old_id, trunk_id)
+                    .await
+                    .map_err(|e| {
+                        super::engine::backend_status("check working-copy commit immutability", e)
+                    })?
+        }
+        _ => false,
+    };
+    if skip_abandon {
+        mut_repo
+            .set_wc_commit(workspace_name.to_owned(), target.id().clone())
+            .map_err(|e| super::engine::backend_status(context, e))
+    } else {
+        mut_repo
+            .edit(workspace_name.to_owned(), target)
+            .await
+            .map_err(|e| super::engine::backend_status(context, e))
+    }
+}
+
 async fn rebase_descendants_tracking(
     mut_repo: &mut MutableRepo,
     options: &RebaseOptions,
@@ -221,22 +306,37 @@ pub(crate) async fn execute_action(
     workspace_name: &WorkspaceName,
     act: &Action,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let variant = act
         .action
         .as_ref()
         .ok_or_else(|| tonic::Status::invalid_argument("Action.action oneof must be set"))?;
     match variant {
-        action::Action::New(a) => run_new(tx, workspace_name, a, outcome).await,
-        action::Action::Commit(a) => run_commit(tx, workspace_name, a, outcome).await,
-        action::Action::Describe(a) => run_describe(tx, workspace_name, a, outcome).await,
-        action::Action::Edit(a) => run_edit(tx, workspace_name, a, outcome).await,
-        action::Action::Rebase(a) => run_rebase(tx, workspace_name, a, outcome).await,
-        action::Action::Squash(a) => run_squash(tx, workspace_name, a, outcome).await,
-        action::Action::Abandon(a) => run_abandon(tx, workspace_name, a, outcome).await,
-        action::Action::Restore(a) => run_restore(tx, workspace_name, a, outcome).await,
-        action::Action::BookmarkSet(a) => run_bookmark_set(tx, workspace_name, a, outcome).await,
-        action::Action::Merge(a) => run_merge(tx, workspace_name, a, outcome).await,
+        action::Action::New(a) => run_new(tx, workspace_name, a, outcome, project_trunk).await,
+        action::Action::Commit(a) => {
+            run_commit(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Describe(a) => {
+            run_describe(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Edit(a) => run_edit(tx, workspace_name, a, outcome, project_trunk).await,
+        action::Action::Rebase(a) => {
+            run_rebase(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Squash(a) => {
+            run_squash(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Abandon(a) => {
+            run_abandon(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Restore(a) => {
+            run_restore(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::BookmarkSet(a) => {
+            run_bookmark_set(tx, workspace_name, a, outcome, project_trunk).await
+        }
+        action::Action::Merge(a) => run_merge(tx, workspace_name, a, outcome, project_trunk).await,
     }
 }
 
@@ -245,6 +345,7 @@ async fn run_new(
     workspace_name: &WorkspaceName,
     act: &NewAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let parent_exprs: Vec<&str> = if act.parent_revisions.is_empty() {
         vec!["@"]
@@ -253,7 +354,8 @@ async fn run_new(
     };
     check_commit_id_refs_with_budget(&parent_exprs, &mut outcome.foreign_commit_scan_budget)?;
     let parent_commits =
-        evaluate_ordered_commits(tx.repo_mut(), workspace_name, &parent_exprs).await?;
+        evaluate_ordered_commits(tx.repo_mut(), workspace_name, &parent_exprs, project_trunk)
+            .await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;
     let parent_ids: Vec<CommitId> = parent_commits.iter().map(|c| c.id().clone()).collect();
 
@@ -272,10 +374,14 @@ async fn run_new(
             outcome.created_commit_id = Some(new_commit.id().clone());
         }
     } else {
-        tx.repo_mut()
-            .edit(workspace_name.to_owned(), &new_commit)
-            .await
-            .map_err(|e| super::engine::backend_status("edit new commit", e))?;
+        edit_preserving_immutable_wc(
+            tx.repo_mut(),
+            workspace_name,
+            &new_commit,
+            project_trunk,
+            "edit new commit",
+        )
+        .await?;
     }
     let rebased =
         rebase_descendants_tracking(tx.repo_mut(), &RebaseOptions::default(), outcome).await?;
@@ -302,8 +408,10 @@ async fn run_commit(
     workspace_name: &WorkspaceName,
     act: &CommitAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let wc_commit = get_or_create_wc_commit(tx.repo_mut(), workspace_name, outcome).await?;
+    reject_if_immutable_commit(tx.repo(), wc_commit.id(), project_trunk).await?;
     let matcher = build_path_matcher(&act.paths)?;
     let wc_tree = wc_commit.tree();
     let selected_tree = if act.paths.is_empty() {
@@ -345,7 +453,9 @@ pub(crate) async fn run_commit_with_snapshotted_tree(
     snapshotted_tree: MergedTree,
     message: &str,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
+    reject_if_immutable_commit(tx.repo(), wc_commit.id(), project_trunk).await?;
     finalize_commit_trees(
         tx,
         workspace_name,
@@ -415,6 +525,7 @@ async fn run_describe(
     workspace_name: &WorkspaceName,
     act: &DescribeAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let rev = if act.revision.is_empty() {
         "@"
@@ -422,7 +533,9 @@ async fn run_describe(
         act.revision.as_str()
     };
     check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
-    let target = evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, rev).await?;
+    let target =
+        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, rev, project_trunk)
+            .await?;
     if target.description() == act.message {
         let _ = writeln!(
             outcome.output,
@@ -459,6 +572,7 @@ async fn run_edit(
     workspace_name: &WorkspaceName,
     act: &EditAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     if act.revision.trim().is_empty() {
         return Err(tonic::Status::invalid_argument(
@@ -469,14 +583,23 @@ async fn run_edit(
         &[act.revision.as_str()],
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let commit =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, &act.revision).await?;
+    let commit = evaluate_single_rewritable_commit(
+        tx.repo_mut(),
+        workspace_name,
+        &act.revision,
+        project_trunk,
+    )
+    .await?;
     let current_wc_id = tx.repo().view().get_wc_commit_id(workspace_name).cloned();
     if current_wc_id.as_ref() != Some(commit.id()) {
-        tx.repo_mut()
-            .edit(workspace_name.to_owned(), &commit)
-            .await
-            .map_err(|e| super::engine::backend_status("edit commit", e))?;
+        edit_preserving_immutable_wc(
+            tx.repo_mut(),
+            workspace_name,
+            &commit,
+            project_trunk,
+            "edit commit",
+        )
+        .await?;
         rebase_descendants_tracking(tx.repo_mut(), &RebaseOptions::default(), outcome).await?;
         get_or_create_wc_commit(tx.repo_mut(), workspace_name, outcome).await?;
     }
@@ -494,6 +617,7 @@ async fn compute_rebase_destination(
     workspace_name: &WorkspaceName,
     act: &RebaseAction,
     scan_budget: &mut ForeignCommitScanBudget,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(Vec<Commit>, Vec<Commit>, bool), tonic::Status> {
     let has_dest = !act.destinations.is_empty();
     let has_insertion = !act.insert_after.is_empty() || !act.insert_before.is_empty();
@@ -509,8 +633,13 @@ async fn compute_rebase_destination(
     }
     let (new_parents, new_children, is_direct_dest) = if has_dest {
         check_commit_id_refs_with_budget(&act.destinations, scan_budget)?;
-        let dest_commits =
-            evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.destinations).await?;
+        let dest_commits = evaluate_ordered_commits(
+            tx.repo_mut(),
+            workspace_name,
+            &act.destinations,
+            project_trunk,
+        )
+        .await?;
         (dest_commits, Vec::new(), true)
     } else {
         check_commit_id_refs_with_budget(&act.insert_after, scan_budget)?;
@@ -518,14 +647,27 @@ async fn compute_rebase_destination(
         let after_opt = if act.insert_after.is_empty() {
             None
         } else {
-            Some(evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.insert_after).await?)
+            Some(
+                evaluate_ordered_commits(
+                    tx.repo_mut(),
+                    workspace_name,
+                    &act.insert_after,
+                    project_trunk,
+                )
+                .await?,
+            )
         };
         let before_opt = if act.insert_before.is_empty() {
             None
         } else {
             Some(
-                evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &act.insert_before)
-                    .await?,
+                evaluate_rewritable_commits(
+                    tx.repo_mut(),
+                    workspace_name,
+                    &act.insert_before,
+                    project_trunk,
+                )
+                .await?,
             )
         };
 
@@ -544,6 +686,7 @@ async fn compute_rebase_destination(
                     .try_collect()
                     .await
                     .map_err(|e| super::engine::backend_status("commit stream error", e))?;
+                reject_if_any_immutable_commit(tx.repo(), &new_children, project_trunk).await?;
                 (new_parents, new_children, false)
             }
             (None, Some(new_children)) => {
@@ -600,6 +743,7 @@ async fn run_rebase(
     workspace_name: &WorkspaceName,
     act: &RebaseAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     if !act.sources.is_empty() && !act.revisions.is_empty() {
         return Err(tonic::Status::invalid_argument(
@@ -616,12 +760,14 @@ async fn run_rebase(
     };
     check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
     let target_commits =
-        evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
+        evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs, project_trunk)
+            .await?;
     let (new_parents, new_children, is_direct_dest) = compute_rebase_destination(
         tx,
         workspace_name,
         act,
         &mut outcome.foreign_commit_scan_budget,
+        project_trunk,
     )
     .await?;
 
@@ -704,6 +850,7 @@ async fn run_squash(
     workspace_name: &WorkspaceName,
     act: &SquashAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let source_exprs: Vec<String> = if act.sources.is_empty() {
         vec!["@".to_string()]
@@ -717,9 +864,12 @@ async fn run_squash(
     };
     check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
     check_commit_id_refs_with_budget(&[dest_expr], &mut outcome.foreign_commit_scan_budget)?;
-    let sources = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
+    let sources =
+        evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs, project_trunk)
+            .await?;
     let destination =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, dest_expr).await?;
+        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, dest_expr, project_trunk)
+            .await?;
     if sources.iter().any(|s| s.id() == destination.id()) {
         return Err(tonic::Status::invalid_argument(
             "cannot squash a commit into itself",
@@ -802,6 +952,7 @@ async fn run_abandon(
     workspace_name: &WorkspaceName,
     act: &AbandonAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let rev_exprs: Vec<String> = if act.revisions.is_empty() {
         vec!["@".to_string()]
@@ -809,7 +960,9 @@ async fn run_abandon(
         act.revisions.clone()
     };
     check_commit_id_refs_with_budget(&rev_exprs, &mut outcome.foreign_commit_scan_budget)?;
-    let commits = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &rev_exprs).await?;
+    let commits =
+        evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &rev_exprs, project_trunk)
+            .await?;
     let total = commits.len();
     for commit in &commits {
         tx.repo_mut().record_abandoned_commit(commit);
@@ -836,6 +989,7 @@ async fn run_restore(
     workspace_name: &WorkspaceName,
     act: &RestoreAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let from_rev = if act.from_revision.is_empty() {
         "@-"
@@ -851,9 +1005,11 @@ async fn run_restore(
         &[from_rev, into_rev],
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let source_commit = evaluate_single_commit(tx.repo_mut(), workspace_name, from_rev).await?;
+    let source_commit =
+        evaluate_single_commit(tx.repo_mut(), workspace_name, from_rev, project_trunk).await?;
     let dest_commit =
-        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, into_rev).await?;
+        evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, into_rev, project_trunk)
+            .await?;
     let matcher = build_path_matcher(&act.paths)?;
     let new_tree = restore_tree(
         &source_commit.tree(),
@@ -935,6 +1091,7 @@ async fn run_bookmark_set(
     workspace_name: &WorkspaceName,
     act: &BookmarkSetAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let name = validate_bookmark_name(&act.name, "BookmarkSetAction.name")?;
     let rev = if act.revision.is_empty() {
@@ -943,7 +1100,7 @@ async fn run_bookmark_set(
         act.revision.as_str()
     };
     check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
-    let target = evaluate_single_commit(tx.repo_mut(), workspace_name, rev).await?;
+    let target = evaluate_single_commit(tx.repo_mut(), workspace_name, rev, project_trunk).await?;
     if target.id() == tx.repo().store().root_commit_id() {
         return Err(tonic::Status::invalid_argument(
             "cannot point bookmark to the root commit",
@@ -968,6 +1125,7 @@ async fn run_merge(
     workspace_name: &WorkspaceName,
     act: &MergeAction,
     outcome: &mut ActionBatchOutcome,
+    project_trunk: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     if act.parent_revisions.is_empty() {
         return Err(tonic::Status::invalid_argument(
@@ -986,8 +1144,13 @@ async fn run_merge(
         &act.parent_revisions,
         &mut outcome.foreign_commit_scan_budget,
     )?;
-    let parent_commits =
-        evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.parent_revisions).await?;
+    let parent_commits = evaluate_ordered_commits(
+        tx.repo_mut(),
+        workspace_name,
+        &act.parent_revisions,
+        project_trunk,
+    )
+    .await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;
     let parent_ids: Vec<CommitId> = parent_commits.iter().map(|c| c.id().clone()).collect();
     let merged_tree = merge_commit_trees(tx.repo().store(), tx.repo().index(), &parent_commits)
@@ -1021,10 +1184,14 @@ async fn run_merge(
         .detach();
     let new_wc = write_commit_dedup(tx.repo_mut(), new_wc_builder).await?;
     outcome.record_touched(new_wc.id());
-    tx.repo_mut()
-        .edit(workspace_name.to_owned(), &new_wc)
-        .await
-        .map_err(|e| super::engine::backend_status("edit merge child", e))?;
+    edit_preserving_immutable_wc(
+        tx.repo_mut(),
+        workspace_name,
+        &new_wc,
+        project_trunk,
+        "edit merge child",
+    )
+    .await?;
     rebase_descendants_tracking(tx.repo_mut(), &RebaseOptions::default(), outcome).await?;
 
     outcome.push_tx_desc(format!(
