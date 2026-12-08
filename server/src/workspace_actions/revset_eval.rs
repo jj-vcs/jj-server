@@ -224,11 +224,31 @@ fn parse_revset_expr(
         .map_err(|e| tonic::Status::invalid_argument(format!("invalid revset {revset_str:?}: {e}")))
 }
 
-/// Translates a `RevsetResolutionError`, routing backend/storage/index failures through
-/// `backend_status` before falling back to `INVALID_ARGUMENT` for user revset errors.
-pub(crate) fn revset_resolution_status(
+fn active_change_id_prefix_truncations() -> usize {
+    crate::jj_lib_adapters::active_index_walk_budget()
+        .map_or(0, |b| b.change_id_prefix_truncations())
+}
+
+fn looks_like_change_id_prefix(name: &str) -> bool {
+    let prefix = match name.split_once('/') {
+        Some((lhs, offset)) if !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit()) => {
+            lhs
+        }
+        _ => name,
+    };
+    !prefix.is_empty() && jj_lib::object_id::HexPrefix::try_from_reverse_hex(prefix).is_some()
+}
+
+fn append_change_id_truncation_hint(msg: &mut String) {
+    msg.push_str(
+        " (hint: the repo-scoped change-ID index window was truncated at 4,096 commits; use a full commit ID to reference older commits)",
+    );
+}
+
+fn revset_resolution_status_with_truncation(
     label: &str,
     err: jj_lib::revset::RevsetResolutionError,
+    prefix_truncated_during_resolution: bool,
 ) -> tonic::Status {
     match err {
         jj_lib::revset::RevsetResolutionError::Backend(be) => {
@@ -246,10 +266,29 @@ pub(crate) fn revset_resolution_status(
                 &format!("failed to resolve revset {label:?}: {other}"),
             ))
         }
+        ref other @ jj_lib::revset::RevsetResolutionError::NoSuchRevision { ref name, .. } => {
+            let should_hint =
+                prefix_truncated_during_resolution && looks_like_change_id_prefix(name);
+            let mut msg = format!("failed to resolve revset {label:?}: {other}");
+            if should_hint {
+                append_change_id_truncation_hint(&mut msg);
+            }
+            tonic::Status::invalid_argument(crate::resilience::sanitize_grpc_error_message(&msg))
+        }
         other => tonic::Status::invalid_argument(crate::resilience::sanitize_grpc_error_message(
             &format!("failed to resolve revset {label:?}: {other}"),
         )),
     }
+}
+
+/// Translates a `RevsetResolutionError`, routing backend/storage/index failures through
+/// `backend_status` before falling back to `INVALID_ARGUMENT` for user revset errors.
+#[cfg(test)]
+pub(crate) fn revset_resolution_status(
+    label: &str,
+    err: jj_lib::revset::RevsetResolutionError,
+) -> tonic::Status {
+    revset_resolution_status_with_truncation(label, err, active_change_id_prefix_truncations() > 0)
 }
 
 /// Translates a `RevsetEvaluationError`, routing backend/storage/index failures through
@@ -287,10 +326,14 @@ async fn evaluate_expression_bounded(
 
     let extensions = RevsetExtensions::default();
     let symbol_resolver = SymbolResolver::new(repo, extensions.symbol_resolvers());
+    let truncs_before = active_change_id_prefix_truncations();
     let resolved = expr
         .resolve_user_expression(repo, &symbol_resolver)
         .await
-        .map_err(|e| revset_resolution_status(label, e))?;
+        .map_err(|e| {
+            let truncated_now = active_change_id_prefix_truncations() > truncs_before;
+            revset_resolution_status_with_truncation(label, e, truncated_now)
+        })?;
     let revset = resolved
         .evaluate()
         .map_err(|e| revset_evaluation_status(label, e))?;
@@ -385,12 +428,16 @@ pub(crate) async fn evaluate_ordered_commits<S: AsRef<str>>(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for expr in exprs {
+        let truncs_before = active_change_id_prefix_truncations();
         let commits = evaluate_commits(repo, workspace_name, expr.as_ref()).await?;
         if commits.is_empty() {
-            return Err(tonic::Status::invalid_argument(format!(
-                "revset {:?} resolved to 0 commits",
-                expr.as_ref()
-            )));
+            let mut msg = format!("revset {:?} resolved to 0 commits", expr.as_ref());
+            if active_change_id_prefix_truncations() > truncs_before {
+                append_change_id_truncation_hint(&mut msg);
+            }
+            return Err(tonic::Status::invalid_argument(
+                crate::resilience::sanitize_grpc_error_message(&msg),
+            ));
         }
         for c in commits {
             if seen.insert(c.id().clone()) {
@@ -407,12 +454,19 @@ pub(crate) async fn evaluate_single_commit(
     workspace_name: &WorkspaceName,
     revset_str: &str,
 ) -> Result<Commit, tonic::Status> {
+    let truncs_before = active_change_id_prefix_truncations();
     let mut commits = evaluate_commits_bounded(repo, workspace_name, revset_str, 2).await?;
     match commits.len() {
         1 => Ok(commits.pop().expect("length checked")),
-        0 => Err(tonic::Status::invalid_argument(format!(
-            "revset {revset_str:?} resolved to 0 commits"
-        ))),
+        0 => {
+            let mut msg = format!("revset {revset_str:?} resolved to 0 commits");
+            if active_change_id_prefix_truncations() > truncs_before {
+                append_change_id_truncation_hint(&mut msg);
+            }
+            Err(tonic::Status::invalid_argument(
+                crate::resilience::sanitize_grpc_error_message(&msg),
+            ))
+        }
         _ => Err(tonic::Status::invalid_argument(format!(
             "revset {revset_str:?} resolved to more than 1 commit (expected 1)"
         ))),
@@ -440,10 +494,15 @@ pub(crate) async fn evaluate_rewritable_commits<S: AsRef<str>>(
     workspace_name: &WorkspaceName,
     exprs: &[S],
 ) -> Result<Vec<Commit>, tonic::Status> {
+    let truncs_before = active_change_id_prefix_truncations();
     let commits = evaluate_union_commits(repo, workspace_name, exprs).await?;
     if commits.is_empty() {
+        let mut msg = "revset resolved to 0 commits".to_string();
+        if active_change_id_prefix_truncations() > truncs_before {
+            append_change_id_truncation_hint(&mut msg);
+        }
         return Err(tonic::Status::invalid_argument(
-            "revset resolved to 0 commits",
+            crate::resilience::sanitize_grpc_error_message(&msg),
         ));
     }
     let root_id = repo.store().root_commit_id();

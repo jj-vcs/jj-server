@@ -35,7 +35,7 @@
 //! entries sorted in UTF-8 `RepoPathComponent` byte order with `File.size_bytes` populated
 //! from `MetadataStore` and optional cursor pagination.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ use jj_server_common::backend::*;
 
 use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
-use crate::jj_lib_adapters::MAX_ANCESTRY_WALK_COMMITS;
+use crate::jj_lib_adapters::{MAX_ANCESTRY_WALK_COMMITS, resolve_change_prefix_batched};
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
 use crate::store::{
@@ -697,126 +697,21 @@ impl JjServerBackendService {
             (req.max_results as usize).min(MAX_CHANGE_PREFIX_CAP)
         };
 
-        let mut queue = VecDeque::with_capacity(start_roots.len());
-        let mut seen = HashSet::with_capacity(start_roots.len());
-        for root in start_roots {
-            if seen.insert(root.clone()) {
-                queue.push_back(root);
-            }
-        }
-
-        let mut visited_count = 0usize;
-        let mut walk_truncated = false;
-        let mut results_truncated = false;
-        let mut matched_change_id: Option<Vec<u8>> = None;
-        let mut matched_commit_ids: Vec<Vec<u8>> = Vec::new();
-        let mut ambiguous = false;
-
-        while let Some(commit_id) = queue.pop_front() {
-            if visited_count >= max_walk_commits {
-                walk_truncated = true;
-                break;
-            }
-            visited_count += 1;
-
-            let (change_id, parent_ids) = if commit_id.as_slice()
-                == jj_server_common::ROOT_COMMIT_ID_BYTES
-            {
-                (jj_server_common::ROOT_CHANGE_ID_BYTES.to_vec(), Vec::new())
-            } else {
-                let commit = store
-                    .get_commit_in_project(&effective_project_id, &commit_id)
-                    .await?
-                    .ok_or_else(|| {
-                        tonic::Status::not_found(format!(
-                            "commit {} not found in project '{effective_project_id}'",
-                            hex::encode(&commit_id)
-                        ))
-                    })?;
-                if commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
-                    return Err(StoreError::Corruption(format!(
-                        "stored commit {} change_id must be {} bytes (got {} bytes)",
-                        hex::encode(&commit_id),
-                        jj_server_common::CHANGE_ID_LENGTH,
-                        commit.change_id.len()
-                    ))
-                    .into());
-                }
-                for pid in &commit.parent_commit_ids {
-                    if pid.len() != jj_server_common::COMMIT_ID_LENGTH {
-                        return Err(StoreError::Corruption(format!(
-                            "stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
-                            hex::encode(&commit_id),
-                            jj_server_common::COMMIT_ID_LENGTH,
-                            pid.len()
-                        ))
-                        .into());
-                    }
-                }
-                (commit.change_id, commit.parent_commit_ids)
-            };
-
-            if change_id.as_slice() >= min_id.as_slice()
-                && change_id.as_slice() <= max_id.as_slice()
-            {
-                match &matched_change_id {
-                    None => {
-                        matched_change_id = Some(change_id);
-                        if matched_commit_ids.len() < cap {
-                            matched_commit_ids.push(commit_id);
-                        } else {
-                            results_truncated = true;
-                        }
-                    }
-                    Some(existing) if existing == &change_id => {
-                        if matched_commit_ids.len() < cap {
-                            matched_commit_ids.push(commit_id);
-                        } else {
-                            results_truncated = true;
-                        }
-                    }
-                    Some(_) => {
-                        ambiguous = true;
-                        break;
-                    }
-                }
-            }
-
-            for parent_id in parent_ids {
-                if seen.insert(parent_id.clone()) {
-                    queue.push_back(parent_id);
-                }
-            }
-        }
-
-        let (status, matched_change_id, mut commit_ids, truncated) = if ambiguous {
-            (
-                ObjectPrefixStatus::ObjectPrefixAmbiguousMatch,
-                Vec::new(),
-                Vec::new(),
-                false,
-            )
-        } else if let Some(change_id) = matched_change_id {
-            (
-                ObjectPrefixStatus::ObjectPrefixSingleMatch,
-                change_id,
-                matched_commit_ids,
-                walk_truncated || results_truncated,
-            )
-        } else {
-            (
-                ObjectPrefixStatus::ObjectPrefixNoMatch,
-                Vec::new(),
-                Vec::new(),
-                walk_truncated,
-            )
-        };
-        commit_ids.sort();
+        let resolved = resolve_change_prefix_batched(
+            store,
+            &effective_project_id,
+            &start_roots,
+            &min_id,
+            &max_id,
+            cap,
+            max_walk_commits,
+        )
+        .await?;
         Ok(ResolveChangePrefixResponse {
-            status: status as i32,
-            matched_change_id,
-            commit_ids,
-            truncated,
+            status: resolved.status as i32,
+            matched_change_id: resolved.matched_change_id,
+            commit_ids: resolved.commit_ids,
+            truncated: resolved.truncated,
         })
     }
 }

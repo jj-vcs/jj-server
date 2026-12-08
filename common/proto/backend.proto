@@ -73,7 +73,9 @@ import "op_store.proto";
 //   (the in-memory store caps it at 256 MiB). `WriteFiles` and `BatchWrite`
 //   also fail when inline file and symlink payload bytes exceed the server's
 //   batch payload cap (16 MiB).
-// - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
+// - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes,
+//   or stored commit, operation, or view metadata is malformed (for example, an
+//   invalid stored `change_id` or `parent_commit_ids` digest length).
 // - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
 //   server's default RPC deadline. On mutating RPCs, the outcome is unknown
 //   (the write may still have committed); check state or safely retry
@@ -168,10 +170,21 @@ service BackendService {
   // `repo_id`'s current views (matching `jj_lib::index::Index` semantics).
   // Callers must set `repo_id` or `visible_head_ids`; unscoped project-wide
   // calls are rejected with `INVALID_ARGUMENT` (and mismatched `repo_id` /
-  // `project_id` bindings return `FAILED_PRECONDITION`). Returned `commit_ids`
-  // are bounded by `max_results` (clamped to a server maximum), and traversal
-  // is bounded by the server ancestry walk cap (`MAX_ANCESTRY_WALK_COMMITS`),
-  // setting `truncated = true` when either cap is reached.
+  // `project_id` bindings return `FAILED_PRECONDITION`). Missing repositories,
+  // operations, views, or walked commits return `NOT_FOUND`; malformed stored
+  // metadata returns `DATA_LOSS`.
+  //
+  // Traversal fetches commits in batches, prioritizing heads and recent draft
+  // branches first and then filling the remaining walk window in descending
+  // generation order up to `MAX_ANCESTRY_WALK_COMMITS`. Resolution stops early
+  // with `OBJECT_PREFIX_AMBIGUOUS_MATCH` (`truncated = false`) as soon as two
+  // distinct matching `change_id`s are observed. On
+  // `OBJECT_PREFIX_SINGLE_MATCH`, when more matching commits exist than
+  // `max_results` (clamped to a server maximum), the server deterministically
+  // selects the top `cap` commits ordered descending by
+  // `(generation, commit_id)` (preferring finite generations over legacy
+  // generation `0`), sorts the selected `commit_ids` in ascending byte order
+  // for wire stability, and sets `truncated = true`.
   rpc ResolveChangePrefix(ResolveChangePrefixRequest)
       returns (ResolveChangePrefixResponse);
 
@@ -485,17 +498,24 @@ message ResolveChangePrefixRequest {
   repeated bytes visible_head_ids = 4;
   // Maximum `commit_ids` entries to return on `OBJECT_PREFIX_SINGLE_MATCH`
   // (`0` uses the server default cap; servers always clamp to a configured
-  // maximum and set `truncated = true` when additional commits exist).
+  // maximum). When additional matching commits exist, the server selects the
+  // top `cap` commits by descending `(generation, commit_id)`, returns them
+  // sorted in ascending byte order, and sets `truncated = true`.
   uint32 max_results = 5;
 }
 
 message ResolveChangePrefixResponse {
   ObjectPrefixStatus status = 1;
   bytes matched_change_id = 2;
+  // Matching commit IDs on `OBJECT_PREFIX_SINGLE_MATCH`, sorted in ascending
+  // byte order after selecting the top `cap` commits by descending
+  // `(generation, commit_id)`.
   repeated bytes commit_ids = 3;
-  // True when `commit_ids` was capped at `max_results` (or the server's
-  // configured maximum) or when the traversal hit the server ancestry walk cap
-  // (`MAX_ANCESTRY_WALK_COMMITS`).
+  // True on `OBJECT_PREFIX_SINGLE_MATCH` or `OBJECT_PREFIX_NO_MATCH` when
+  // `commit_ids` was capped at `max_results` (or the server's configured
+  // maximum) or when the traversal hit the server ancestry walk cap
+  // (`MAX_ANCESTRY_WALK_COMMITS`). Always false on
+  // `OBJECT_PREFIX_AMBIGUOUS_MATCH`.
   bool truncated = 4;
 }
 

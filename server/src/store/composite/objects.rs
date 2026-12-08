@@ -1285,14 +1285,6 @@ impl CompositeStore {
             })
     }
 
-    pub(crate) async fn get_commit_in_project(
-        &self,
-        project_id: &str,
-        commit_id: &[u8],
-    ) -> StoreResult<Option<Commit>> {
-        self.metadata.get_commit(project_id, commit_id).await
-    }
-
     pub(crate) async fn get_commit_with_generation_in_project(
         &self,
         project_id: &str,
