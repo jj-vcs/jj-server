@@ -15,17 +15,21 @@
 # disable_on_destroy = false: down.sh never switches an API off, since other things in the
 # project may use it.
 resource "google_project_service" "this" {
-  for_each = toset([
+  for_each = toset(concat([
     "artifactregistry.googleapis.com",
     "cloudbuild.googleapis.com",
     "compute.googleapis.com",
     "iam.googleapis.com",
-    "iap.googleapis.com",
     "logging.googleapis.com",
     "secretmanager.googleapis.com",
     "spanner.googleapis.com",
     "storage.googleapis.com",
-  ])
+    ], local.vm ? [
+    "iap.googleapis.com",
+    ] : [
+    "container.googleapis.com",
+    "monitoring.googleapis.com",
+  ]))
 
   service            = each.value
   disable_on_destroy = false

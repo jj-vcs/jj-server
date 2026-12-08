@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The server VM: Container-Optimized OS running the jj-server image. It exists only once
-# there is an image. A new image replaces the VM, because the startup script is part of it;
-# nothing is lost, since all data is in Spanner and Cloud Storage.
+# The server VM (platform "vm"): Container-Optimized OS running the jj-server image. It exists
+# only once there is an image. A new image replaces the VM, because the startup script is part
+# of it; nothing is lost, since all data is in Spanner and Cloud Storage.
 
 locals {
   # Reads the bearer token at boot. Pinned by digest; the tag shows the gcloud version.
@@ -22,7 +22,7 @@ locals {
 }
 
 resource "google_compute_instance" "server" {
-  count = var.image == "" ? 0 : 1
+  count = local.vm && var.image != "" ? 1 : 0
 
   name                      = "${local.p}-server"
   machine_type              = var.machine_type

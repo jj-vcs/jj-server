@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Two service accounts, no keys (the VM and Cloud Build get tokens from Google). Every grant is
-# scoped to this setup's own resources, except writing logs.
+# Two service accounts, no keys (the VM, the GKE pods through Workload Identity, and Cloud Build
+# get tokens from Google). Every grant is scoped to this setup's own resources, except writing
+# logs. On GKE, gke.tf adds the nodes' account and the Workload Identity grant for the pods.
 #
 #   server: read and write its database and blob bucket, read its token, pull images
 #   build:  push images, read and write the build bucket
@@ -57,6 +58,9 @@ resource "google_storage_bucket_iam_member" "server_blobs" {
   member = google_service_account.server.member
 }
 
+# On a VM the server reads the token as this account. On GKE, the Secret Manager add-on reads
+# it for the pods as this account too, the one their Kubernetes service account is annotated
+# with (tested: without this grant new pods fail to mount the token).
 resource "google_secret_manager_secret_iam_member" "server_token" {
   secret_id = google_secret_manager_secret.auth_token.id
   role      = "roles/secretmanager.secretAccessor"

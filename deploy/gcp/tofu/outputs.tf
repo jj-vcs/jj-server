@@ -21,6 +21,11 @@ output "vm_name" {
   value = "${local.p}-server"
 }
 
+output "platform" {
+  description = "Where the server runs: vm or gke. up.sh and down.sh read it back."
+  value       = var.platform
+}
+
 output "region" {
   value = var.region
 }
@@ -59,8 +64,39 @@ output "auth_token_secret" {
 }
 
 output "tunnel_command" {
-  description = "Forwards 127.0.0.1:8080 to the server through IAP."
-  value       = "gcloud compute start-iap-tunnel ${local.p}-server 8080 --local-host-port=127.0.0.1:8080 --zone=${var.zone} --project=${var.project}"
+  description = "Forwards 127.0.0.1:8080 to the server through IAP (platform vm; empty on gke)."
+  value       = local.vm ? "gcloud compute start-iap-tunnel ${local.p}-server 8080 --local-host-port=127.0.0.1:8080 --zone=${var.zone} --project=${var.project}" : ""
+}
+
+output "spanner_database_uri" {
+  value = "projects/${var.project}/instances/${google_spanner_instance.cc.name}/databases/${google_spanner_database.cc.name}"
+}
+
+output "server_service_account" {
+  value = google_service_account.server.email
+}
+
+output "cluster_name" {
+  description = "The GKE cluster (platform gke), or empty."
+  value       = local.gke ? google_container_cluster.cc[0].name : ""
+}
+
+output "k8s_namespace" {
+  value = local.k8s_namespace
+}
+
+output "k8s_service_account" {
+  value = local.k8s_service_account
+}
+
+output "kube_credentials_command" {
+  description = "Points kubectl at the GKE cluster (platform gke)."
+  value       = local.gke ? "gcloud container clusters get-credentials ${local.p} --region=${var.region} --project=${var.project}" : ""
+}
+
+output "port_forward_command" {
+  description = "Forwards 127.0.0.1:8080 to the server on GKE (platform gke)."
+  value       = local.gke ? "kubectl --context=gke_${var.project}_${var.region}_${local.p} --namespace=${local.k8s_namespace} port-forward service/jj-server 8080:8080" : ""
 }
 
 output "token_command" {
