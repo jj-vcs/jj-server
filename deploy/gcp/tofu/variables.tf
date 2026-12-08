@@ -86,3 +86,26 @@ variable "token_readers" {
   type        = list(string)
   default     = []
 }
+
+variable "client_count" {
+  description = "Client VMs next to the server VM (platform \"vm\"): <prefix>-client-a, -b, ... 0 creates none. up.sh keeps the number of an existing setup."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.client_count >= 0 && var.client_count <= 26 && floor(var.client_count) == var.client_count
+    error_message = "client_count: a whole number from 0 to 26."
+  }
+}
+
+variable "client_machine_type" {
+  description = "Machine type of the client VMs."
+  type        = string
+  default     = "e2-standard-4"
+}
+
+variable "client_disk_size_gb" {
+  description = "Boot disk size of each client VM, in GB."
+  type        = number
+  default     = 30
+}
