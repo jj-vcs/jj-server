@@ -77,11 +77,12 @@ use jj_server::store::{
 };
 use jj_server::workspace::JjServerWorkspaceService;
 use jj_server::workspace_actions::{
-    JjServerAdminService, JjServerWorkspacesService, WorkspacesConfig,
+    JjServerAdminService, JjServerBookmarksService, JjServerWorkspacesService, WorkspacesConfig,
 };
 use jj_server_common::backend::backend_service_server::BackendServiceServer;
 use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
 use jj_server_common::v1::admin_server::AdminServer;
+use jj_server_common::v1::bookmarks_server::BookmarksServer;
 use jj_server_common::v1::workspaces_server::WorkspacesServer;
 use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
 
@@ -2036,6 +2037,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .set_serving::<WorkspacesServer<JjServerWorkspacesService>>()
         .await;
     health_reporter
+        .set_serving::<BookmarksServer<JjServerBookmarksService>>()
+        .await;
+    health_reporter
         .set_serving::<AdminServer<JjServerAdminService>>()
         .await;
 
@@ -2081,6 +2085,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     backend_service =
         backend_service.with_workspace_repo_cleanup(workspaces_service.repo_cleanup());
     let admin_service = workspaces_service.admin_service();
+    let bookmarks_service = workspaces_service.bookmarks_service();
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
@@ -2203,6 +2208,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .add_service(
             WorkspacesServer::new(workspaces_service)
+                .max_decoding_message_size(grpc_max_message_bytes)
+                .max_encoding_message_size(grpc_max_message_bytes),
+        )
+        .add_service(
+            BookmarksServer::new(bookmarks_service)
                 .max_decoding_message_size(grpc_max_message_bytes)
                 .max_encoding_message_size(grpc_max_message_bytes),
         )

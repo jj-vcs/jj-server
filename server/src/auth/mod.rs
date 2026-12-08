@@ -560,6 +560,10 @@ pub fn is_read_only_grpc_path(path: &str) -> bool {
             | "/jj_server.v1.Workspaces/Checkout"
             | "/jj_server.v1.Workspaces/ReadTree"
             | "/jj_server.v1.Workspaces/ReadBlob"
+            | "/jj_server.v1.Bookmarks/GetProjectMain"
+            | "/jj_server.v1.Bookmarks/GetGlobalBookmark"
+            | "/jj_server.v1.Bookmarks/ListGlobalBookmarks"
+            | "/jj_server.v1.Bookmarks/ListGlobalBookmarkHistory"
             | "/jj_server.v1.Admin/GetStats"
     )
 }

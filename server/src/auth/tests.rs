@@ -4464,3 +4464,41 @@ async fn authorized_store_enforces_global_bookmark_acls_and_readonly_credentials
     );
     assert_eq!(actor_created.bookmark.updated_by, oidc_actor.subject);
 }
+
+#[test]
+fn bookmarks_rpc_paths_enforce_read_only_and_deny_commit_scoped_tokens() {
+    let read_only_paths = [
+        "/jj_server.v1.Bookmarks/GetProjectMain",
+        "/jj_server.v1.Bookmarks/GetGlobalBookmark",
+        "/jj_server.v1.Bookmarks/ListGlobalBookmarks",
+        "/jj_server.v1.Bookmarks/ListGlobalBookmarkHistory",
+    ];
+    let mutating_paths = [
+        "/jj_server.v1.Bookmarks/SetProjectDefaultBookmark",
+        "/jj_server.v1.Bookmarks/SetGlobalBookmark",
+        "/jj_server.v1.Bookmarks/UpdateGlobalBookmarkPolicy",
+        "/jj_server.v1.Bookmarks/DeleteGlobalBookmark",
+        "/jj_server.v1.Bookmarks/LandCommit",
+        "/jj_server.v1.Bookmarks/SyncGlobalBookmarks",
+    ];
+    for path in read_only_paths {
+        assert!(
+            is_read_only_grpc_path(path),
+            "{path} must be allowed for worker-for-actor read-only callers"
+        );
+        assert!(
+            !is_commit_scoped_allowed_path(path),
+            "{path} must be denied for commit-scoped tokens"
+        );
+    }
+    for path in mutating_paths {
+        assert!(
+            !is_read_only_grpc_path(path),
+            "{path} must fail closed for worker-for-actor callers"
+        );
+        assert!(
+            !is_commit_scoped_allowed_path(path),
+            "{path} must be denied for commit-scoped tokens"
+        );
+    }
+}
