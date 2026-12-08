@@ -40,8 +40,9 @@ use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{
-    BlobRecord, StoreError, StoreResult, apply_op_heads_mutation, collect_non_root_op_parents,
-    op_heads_sets_equal, verify_optional_repo_project,
+    BlobRecord, GlobalBookmarkHistoryRecord, GlobalBookmarkRecord, StoreError, StoreResult,
+    apply_op_heads_mutation, collect_non_root_op_parents, op_heads_sets_equal,
+    verify_optional_repo_project,
 };
 
 mod blobs;
@@ -87,15 +88,22 @@ struct StoredOperation {
     published: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct ProjectMeta {
+    pub(super) name: Option<String>,
+    pub(super) default_bookmark: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryMetadataStore {
     next_commit_seq: AtomicU64,
     // Lock order across namespace and repo-scoped maps:
     // `projects` -> `repos` -> `project_names`
     // `projects` -> `repos` -> `views` -> `ops` -> `workspaces`
+    // `projects` -> `commits` -> `global_bookmarks` -> `global_bookmark_history`
     // Every method holding multiple locks acquires them strictly in this order so concurrent
     // registrations, deletions, and repo-scoped mutations cannot deadlock or resurrect rows.
-    projects: Mutex<HashMap<ProjectId, Option<String>>>,
+    projects: Mutex<HashMap<ProjectId, ProjectMeta>>,
     project_names: Mutex<HashMap<String, ProjectId>>,
     repos: Mutex<HashMap<RepoId, RepoMeta>>,
     commits: Mutex<HashMap<ProjectId, BTreeMap<CommitId, StoredCommit>>>,
@@ -108,6 +116,9 @@ pub struct MemoryMetadataStore {
     views: Mutex<HashMap<RepoId, HashMap<ViewId, View>>>,
     ops: Mutex<HashMap<RepoId, BTreeMap<OpId, StoredOperation>>>,
     workspaces: Mutex<HashMap<RepoId, BTreeMap<String, WorkspaceState>>>,
+    global_bookmarks: Mutex<HashMap<ProjectId, BTreeMap<String, GlobalBookmarkRecord>>>,
+    global_bookmark_history:
+        Mutex<HashMap<(ProjectId, String), BTreeMap<u64, GlobalBookmarkHistoryRecord>>>,
 }
 
 impl MemoryMetadataStore {

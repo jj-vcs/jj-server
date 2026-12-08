@@ -284,6 +284,36 @@ fn parse_ddl_statements_strips_comments_and_parses_schema() {
                 && s.contains("Published BOOL")),
         "Operations table must declare nullable Published BOOL"
     );
+    assert!(
+        schema_stmts
+            .iter()
+            .any(|s| s.contains("CREATE TABLE IF NOT EXISTS Projects")
+                && s.contains("DefaultBookmark STRING(256)")),
+        "Projects table must declare DefaultBookmark STRING(256)"
+    );
+    assert!(
+        schema_stmts
+            .iter()
+            .any(|s| s.contains("CREATE TABLE IF NOT EXISTS GlobalBookmarks")
+                && s.contains("UpdatedBy STRING(1024) NOT NULL")
+                && s.contains("PRIMARY KEY(ProjectId, Name)")),
+        "GlobalBookmarks table must exist with UpdatedBy STRING(1024) and PRIMARY KEY(ProjectId, Name)"
+    );
+    assert!(
+        schema_stmts.iter().any(
+            |s| s.contains("CREATE TABLE IF NOT EXISTS GlobalBookmarkHistory")
+                && s.contains("UpdatedBy STRING(1024) NOT NULL")
+                && s.contains("PRIMARY KEY(ProjectId, Name, EntryId)")
+        ),
+        "GlobalBookmarkHistory table must exist with UpdatedBy STRING(1024) and PRIMARY KEY(ProjectId, Name, EntryId)"
+    );
+    assert!(
+        schema_stmts.iter().any(|s| {
+            s.contains("CREATE UNIQUE INDEX IF NOT EXISTS GlobalBookmarkHistoryByVersion")
+                && s.contains("GlobalBookmarkHistory(ProjectId, Name, Version DESC)")
+        }),
+        "GlobalBookmarkHistoryByVersion unique descending index must exist"
+    );
     // Selective interleaving: only TreeEntries (in Trees) and Workspaces (in Repositories)
     // are interleaved; unbounded object/history tables and secondary indexes remain top-level.
     let interleaved: Vec<&str> = schema_stmts
@@ -732,16 +762,25 @@ fn validate_existing_spanner_ddl_accepts_current_and_rejects_pre_split_poc() {
     let current_stmts = parse_ddl_statements(SPANNER_SCHEMA);
     validate_existing_spanner_ddl(&current_stmts).unwrap();
 
-    // Spanner-normalized DDL (without IF NOT EXISTS, with backticks and ASC) also passes.
+    // Spanner-normalized DDL (without IF NOT EXISTS, with backticks and ASC/DESC) also passes.
     let normalized = [
-        "CREATE TABLE `Projects` (ProjectId STRING(128) NOT NULL, Name STRING(256)) PRIMARY KEY(ProjectId)".to_string(),
+        "CREATE TABLE `Projects` (ProjectId STRING(128) NOT NULL, Name STRING(256), DefaultBookmark STRING(256)) PRIMARY KEY(ProjectId)".to_string(),
         "CREATE TABLE Commits (ProjectId STRING(128) NOT NULL, CommitId BYTES(64) NOT NULL, ChangeId BYTES(64) NOT NULL, Generation INT64 NOT NULL, ProtoBytes BYTES(MAX) NOT NULL, InsertedAtShard INT64 NOT NULL, InsertedAt TIMESTAMP OPTIONS (allow_commit_timestamp=true)) PRIMARY KEY(ProjectId, CommitId)".to_string(),
         "CREATE INDEX `CommitsByInsertedAt` ON `Commits`(`ProjectId` ASC, `InsertedAtShard` ASC, `InsertedAt` ASC, `CommitId` ASC)".to_string(),
         "CREATE TABLE Trees (ProjectId STRING(128) NOT NULL, TreeId BYTES(64) NOT NULL, Ready BOOL NOT NULL) PRIMARY KEY(ProjectId, TreeId)".to_string(),
         "CREATE TABLE `Operations` (`RepoId` STRING(128) NOT NULL, `OperationId` BYTES(64) NOT NULL, `ProtoBytes` BYTES(MAX) NOT NULL, `Published` BOOL) PRIMARY KEY(`RepoId`, `OperationId`)".to_string(),
         "CREATE TABLE `Workspaces` (`RepoId` STRING(128) NOT NULL, `WorkspaceName` STRING(256) NOT NULL, `User` STRING(256) NOT NULL, CommitId BYTES(64) NOT NULL, OperationId BYTES(64) NOT NULL, TreeId BYTES(64) NOT NULL, TreeIds ARRAY<BYTES(64)> NOT NULL, ConflictLabels ARRAY<STRING(MAX)> NOT NULL, SparsePatterns ARRAY<STRING(MAX)> NOT NULL) PRIMARY KEY(`RepoId`, `WorkspaceName`), INTERLEAVE IN PARENT `Repositories` ON DELETE CASCADE".to_string(),
+        "CREATE TABLE `GlobalBookmarks` (`ProjectId` STRING(128) NOT NULL, `Name` STRING(256) NOT NULL, `CommitId` BYTES(64) NOT NULL, `Version` INT64 NOT NULL, `FastForwardOnly` BOOL NOT NULL, `DisallowDelete` BOOL NOT NULL, `RejectConflictedCommits` BOOL NOT NULL, `RequireLinearHistory` BOOL NOT NULL, `Description` STRING(MAX) NOT NULL, `UpdatedBy` STRING(1024) NOT NULL, `UpdatedAtMs` INT64 NOT NULL) PRIMARY KEY(`ProjectId`, `Name`)".to_string(),
+        "CREATE TABLE `GlobalBookmarkHistory` (`ProjectId` STRING(128) NOT NULL, `Name` STRING(256) NOT NULL, `EntryId` BYTES(16) NOT NULL, `Version` INT64 NOT NULL, `EventKind` INT64 NOT NULL, `OldCommitId` BYTES(64), `NewCommitId` BYTES(64), `UpdatedBy` STRING(1024) NOT NULL, `UpdatedAtMs` INT64 NOT NULL, `Reason` STRING(MAX) NOT NULL) PRIMARY KEY(`ProjectId`, `Name`, `EntryId`)".to_string(),
+        "CREATE UNIQUE INDEX `GlobalBookmarkHistoryByVersion` ON `GlobalBookmarkHistory`(`ProjectId` ASC, `Name` ASC, `Version` DESC)".to_string(),
     ];
     validate_existing_spanner_ddl(&normalized).unwrap();
+
+    // Pre-global-bookmark `Projects` lacking `DefaultBookmark` stays valid for additive migration.
+    let pre_bookmark_projects = [
+        "CREATE TABLE `Projects` (ProjectId STRING(128) NOT NULL, Name STRING(256)) PRIMARY KEY(ProjectId)".to_string(),
+    ];
+    validate_existing_spanner_ddl(&pre_bookmark_projects).unwrap();
 
     // Pre-split PoC and incompatible schemas must fail fast.
     let ws_cols = "RepoId STRING(128) NOT NULL, WorkspaceName STRING(256) NOT NULL, User STRING(256) NOT NULL, CommitId BYTES(64) NOT NULL, OperationId BYTES(64) NOT NULL, TreeId BYTES(64) NOT NULL, TreeIds ARRAY<BYTES(64)> NOT NULL, ConflictLabels ARRAY<STRING(MAX)> NOT NULL, SparsePatterns ARRAY<STRING(MAX)> NOT NULL";
@@ -880,6 +919,62 @@ fn validate_existing_spanner_ddl_accepts_current_and_rejects_pre_split_poc() {
         )
         .unwrap(),
         vec!["CREATE TABLE A (Id INT64) PRIMARY KEY(Id)".to_string()]
+    );
+}
+
+#[test]
+fn build_spanner_upgrade_ddl_adds_projects_default_bookmark_when_missing() {
+    let base_ddl = parse_ddl_statements(SPANNER_SCHEMA);
+
+    // Pre-existing `Projects` lacking `DefaultBookmark` (both unquoted and backticked Spanner
+    // normalized DDL) appends idempotent
+    // `ALTER TABLE Projects ADD COLUMN IF NOT EXISTS DefaultBookmark STRING(256)`.
+    assert_eq!(
+        ALTER_PROJECTS_ADD_DEFAULT_BOOKMARK_DDL,
+        "ALTER TABLE Projects ADD COLUMN IF NOT EXISTS DefaultBookmark STRING(256)"
+    );
+    for legacy_projects in [
+        vec![
+            "CREATE TABLE Projects (ProjectId STRING(128) NOT NULL, Name STRING(256)) PRIMARY KEY(ProjectId)".to_string(),
+        ],
+        vec![
+            "CREATE TABLE `Projects` (`ProjectId` STRING(128) NOT NULL, `Name` STRING(256)) PRIMARY KEY(`ProjectId`)".to_string(),
+        ],
+    ] {
+        let upgrade = build_spanner_upgrade_ddl(&legacy_projects, &base_ddl);
+        assert_eq!(upgrade.len(), base_ddl.len() + 1);
+        assert_eq!(
+            upgrade.last().map(String::as_str),
+            Some(ALTER_PROJECTS_ADD_DEFAULT_BOOKMARK_DDL)
+        );
+    }
+
+    // Empty database (no `Projects` yet) gets `DefaultBookmark` from `CREATE TABLE IF NOT EXISTS`
+    // and must not append a duplicate `ALTER TABLE`.
+    let from_empty = build_spanner_upgrade_ddl(&[], &base_ddl);
+    assert_eq!(from_empty, base_ddl);
+
+    // Up-to-date `Projects` (current schema or normalized backticked DDL) must not append `ALTER`.
+    assert_eq!(build_spanner_upgrade_ddl(&base_ddl, &base_ddl), base_ddl);
+    let normalized_current = [
+        "CREATE TABLE `Projects` (`ProjectId` STRING(128) NOT NULL, `Name` STRING(256), `DefaultBookmark` STRING(256)) PRIMARY KEY(`ProjectId`)".to_string(),
+    ];
+    assert_eq!(
+        build_spanner_upgrade_ddl(&normalized_current, &base_ddl),
+        base_ddl
+    );
+
+    // Custom test DDL batches that do not declare `Projects.DefaultBookmark` stay untouched.
+    let legacy_only = [
+        "CREATE TABLE Projects (ProjectId STRING(128) NOT NULL, Name STRING(256)) PRIMARY KEY(ProjectId)".to_string(),
+    ];
+    assert_eq!(
+        build_spanner_upgrade_ddl(&legacy_only, &[]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        build_spanner_upgrade_ddl(&legacy_only, &legacy_only),
+        legacy_only
     );
 }
 #[test]

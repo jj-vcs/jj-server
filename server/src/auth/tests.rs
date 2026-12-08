@@ -3938,3 +3938,529 @@ async fn k8s_tokenreview_http_201_rejection_with_omitted_authenticated_and_empty
 
     server.abort();
 }
+
+#[tokio::test]
+async fn authorized_store_enforces_global_bookmark_acls_and_readonly_credentials() {
+    use jj_server_common::backend::{Commit, Signature, Timestamp};
+
+    use crate::store::{
+        CompositeStore, DeleteGlobalBookmarkInput, GlobalBookmarkCasExpectation,
+        GlobalBookmarkPolicy, SetGlobalBookmarkInput, StoreError, UpdateGlobalBookmarkPolicyInput,
+    };
+
+    let composite = Arc::new(CompositeStore::in_memory());
+    composite.register_project("proj-a", None).await.unwrap();
+    composite.register_project("proj-b", None).await.unwrap();
+
+    let sig = || Signature {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp: Some(Timestamp {
+            millis_since_epoch: 1_700_000_000_000,
+            tz_offset: 0,
+        }),
+    };
+    let make_commit = |desc: &str| Commit {
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        predecessors: Vec::new(),
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![0x33; jj_server_common::CHANGE_ID_LENGTH],
+        description: desc.into(),
+        author: Some(sig()),
+        committer: Some(sig()),
+        ..Default::default()
+    };
+
+    let policy =
+        Arc::new(ProjectAccessPolicy::parse("*=jj-server-system/admin;proj-a=ns1/sa-a").unwrap());
+    let factory = AuthorizedStoreFactory::new(Arc::clone(&composite))
+        .with_project_access_policy(Some(policy));
+
+    let sa_a = CallerIdentity {
+        subject: "system:serviceaccount:ns1:sa-a".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+    let wildcard_sa = CallerIdentity {
+        subject: "system:serviceaccount:jj-server-system:admin".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+    let worker_for_actor = CallerIdentity {
+        subject: "actor-worker-sub".into(),
+        actor_uid: Some("uid-w".into()),
+        actor_name: Some("worker-1".into()),
+        atespace: Some("demo".into()),
+        is_worker_for_actor: true,
+        kind: CallerKind::OidcActor,
+    };
+    let commit_scoped = CallerIdentity {
+        subject: "jj-build".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: true,
+        kind: CallerKind::CommitScoped,
+    };
+
+    // Seed commits in both projects using authorized writers.
+    let write_a = factory.authorize_write_identity(Some(&sa_a)).unwrap();
+    let mut commit_a = make_commit("commit in proj-a");
+    let cid_a = write_a.put_commit("proj-a", &mut commit_a).await.unwrap();
+
+    let write_wild = factory
+        .authorize_write_identity(Some(&wildcard_sa))
+        .unwrap();
+    let mut commit_b = make_commit("commit in proj-b");
+    let cid_b = write_wild
+        .put_commit("proj-b", &mut commit_b)
+        .await
+        .unwrap();
+
+    // Allowed SA succeeds across all global bookmark write and read methods on proj-a, and
+    // `updated_by` is unconditionally server-stamped from verified `CallerIdentity.subject`.
+    let created_a = write_a
+        .set_global_bookmark_cas(&SetGlobalBookmarkInput {
+            project_id: "proj-a".into(),
+            name: "feat".into(),
+            commit_id: cid_a.clone(),
+            cas: GlobalBookmarkCasExpectation {
+                expected_version: Some(0),
+                expected_commit_id: None,
+            },
+            create_policy: Some(GlobalBookmarkPolicy::default()),
+            expected_is_default: Some(false),
+            description: Some("feature".into()),
+            updated_by: "spoofed-actor".into(),
+            updated_at_ms: 100,
+            reason: "create".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created_a.bookmark.version, 1);
+    assert_eq!(created_a.bookmark.updated_by, sa_a.subject);
+
+    let updated_pol = write_a
+        .update_global_bookmark_policy_cas(&UpdateGlobalBookmarkPolicyInput {
+            project_id: "proj-a".into(),
+            name: "feat".into(),
+            policy: GlobalBookmarkPolicy {
+                fast_forward_only: true,
+                ..Default::default()
+            },
+            description: None,
+            expected_version: Some(1),
+            updated_by: "spoofed-actor".into(),
+            updated_at_ms: 101,
+            reason: "harden".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated_pol.version, 2);
+    assert_eq!(updated_pol.updated_by, sa_a.subject);
+
+    let (prev_def, _) = write_a
+        .set_project_default_bookmark("proj-a", "trunk", Some("main"), false, 102)
+        .await
+        .unwrap();
+    assert_eq!(prev_def, "main");
+
+    let read_a = factory.authorize_read_identity(Some(&sa_a));
+    assert_eq!(
+        read_a
+            .get_project_default_bookmark("proj-a")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("trunk")
+    );
+    assert_eq!(
+        read_a
+            .get_project_default_bookmark_record("proj-a")
+            .await
+            .unwrap()
+            .0,
+        "trunk"
+    );
+    assert!(
+        read_a
+            .get_global_bookmark("proj-a", "feat")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        read_a
+            .list_global_bookmarks("proj-a", None, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_a
+            .list_global_bookmark_history("proj-a", "feat", None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        write_a
+            .delete_global_bookmark_cas(&DeleteGlobalBookmarkInput {
+                project_id: "proj-a".into(),
+                name: "feat".into(),
+                cas: GlobalBookmarkCasExpectation {
+                    expected_version: Some(2),
+                    expected_commit_id: None,
+                },
+                updated_by: "spoofed-actor".into(),
+                updated_at_ms: 103,
+                reason: "delete".into(),
+            })
+            .await
+            .unwrap(),
+        Some(3)
+    );
+    let hist_a = read_a
+        .list_global_bookmark_history("proj-a", "feat", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(hist_a.len(), 3);
+    assert!(hist_a.iter().all(|e| e.updated_by == sa_a.subject));
+
+    // Seed a bookmark on proj-b with wildcard SA, then confirm `sa_a` is denied on every
+    // bookmark read and write against proj-b without leaking `proj-b`.
+    let seeded_b = write_wild
+        .set_global_bookmark_cas(&SetGlobalBookmarkInput {
+            project_id: "proj-b".into(),
+            name: "main".into(),
+            commit_id: cid_b.clone(),
+            cas: GlobalBookmarkCasExpectation::default(),
+            create_policy: Some(GlobalBookmarkPolicy::default()),
+            expected_is_default: None,
+            description: None,
+            updated_by: "spoofed-admin".into(),
+            updated_at_ms: 200,
+            reason: "seed b".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(seeded_b.bookmark.updated_by, wildcard_sa.subject);
+
+    // Setting default bookmark with `apply_mainline_policy = true` stamps `updated_by` from
+    // `CallerIdentity.subject` on the hardened bookmark record and history entry.
+    let (_, hardened_b) = write_wild
+        .set_project_default_bookmark("proj-b", "main", Some("main"), true, 201)
+        .await
+        .unwrap();
+    let hardened_b = hardened_b.expect("main bookmark exists in proj-b");
+    assert_eq!(hardened_b.updated_by, wildcard_sa.subject);
+    assert!(hardened_b.policy.fast_forward_only);
+
+    let assert_denied = |err: StoreError, label: &str| {
+        assert!(
+            matches!(err, StoreError::AccessDenied(_)),
+            "{label}: expected AccessDenied, got {err:?}"
+        );
+        let status: tonic::Status = err.into();
+        assert_eq!(status.code(), Code::PermissionDenied, "{label}");
+        assert!(
+            !status.message().contains("proj-b"),
+            "{label}: error leaked foreign project_id: {}",
+            status.message()
+        );
+    };
+
+    assert_denied(
+        read_a
+            .get_project_default_bookmark("proj-b")
+            .await
+            .unwrap_err(),
+        "get_project_default_bookmark",
+    );
+    assert_denied(
+        read_a
+            .get_project_default_bookmark_record("proj-b")
+            .await
+            .unwrap_err(),
+        "get_project_default_bookmark_record",
+    );
+    assert_denied(
+        read_a
+            .get_global_bookmark("proj-b", "main")
+            .await
+            .unwrap_err(),
+        "get_global_bookmark",
+    );
+    assert_denied(
+        read_a
+            .list_global_bookmarks("proj-b", None, None, 10)
+            .await
+            .unwrap_err(),
+        "list_global_bookmarks",
+    );
+    assert_denied(
+        read_a
+            .list_global_bookmark_history("proj-b", "main", None, 10)
+            .await
+            .unwrap_err(),
+        "list_global_bookmark_history",
+    );
+
+    assert_denied(
+        write_a
+            .set_project_default_bookmark("proj-b", "trunk", None, false, 201)
+            .await
+            .unwrap_err(),
+        "set_project_default_bookmark",
+    );
+    assert_denied(
+        write_a
+            .set_global_bookmark_cas(&SetGlobalBookmarkInput {
+                project_id: "proj-b".into(),
+                name: "other".into(),
+                commit_id: cid_b.clone(),
+                cas: GlobalBookmarkCasExpectation::default(),
+                create_policy: None,
+                expected_is_default: None,
+                description: None,
+                updated_by: "sa-a".into(),
+                updated_at_ms: 201,
+                reason: "denied".into(),
+            })
+            .await
+            .unwrap_err(),
+        "set_global_bookmark_cas",
+    );
+    assert_denied(
+        write_a
+            .update_global_bookmark_policy_cas(&UpdateGlobalBookmarkPolicyInput {
+                project_id: "proj-b".into(),
+                name: "main".into(),
+                policy: GlobalBookmarkPolicy::default(),
+                description: None,
+                expected_version: None,
+                updated_by: "sa-a".into(),
+                updated_at_ms: 201,
+                reason: "denied".into(),
+            })
+            .await
+            .unwrap_err(),
+        "update_global_bookmark_policy_cas",
+    );
+    assert_denied(
+        write_a
+            .delete_global_bookmark_cas(&DeleteGlobalBookmarkInput {
+                project_id: "proj-b".into(),
+                name: "main".into(),
+                cas: GlobalBookmarkCasExpectation::default(),
+                updated_by: "sa-a".into(),
+                updated_at_ms: 201,
+                reason: "denied".into(),
+            })
+            .await
+            .unwrap_err(),
+        "delete_global_bookmark_cas",
+    );
+
+    // `worker-for-actor` may read global bookmarks through `ReadAccess` but cannot mint
+    // `WriteAccess`; `CommitScoped` tokens cannot mint `WriteAccess` and are denied on all 5
+    // global bookmark read methods.
+    let worker_write_err = factory
+        .authorize_write_identity(Some(&worker_for_actor))
+        .err()
+        .expect("worker-for-actor must be denied WriteAccess");
+    assert_eq!(worker_write_err.code(), Code::PermissionDenied);
+    assert!(worker_write_err.message().contains("worker-for-actor"));
+
+    let worker_ro = factory.authorize_read_identity(Some(&worker_for_actor));
+    assert!(
+        worker_ro
+            .get_project_default_bookmark("proj-b")
+            .await
+            .is_ok()
+    );
+    assert!(
+        worker_ro
+            .get_project_default_bookmark_record("proj-b")
+            .await
+            .is_ok()
+    );
+    assert!(
+        worker_ro
+            .get_global_bookmark("proj-b", "main")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        worker_ro
+            .list_global_bookmarks("proj-b", None, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        worker_ro
+            .list_global_bookmark_history("proj-b", "main", None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let commit_write_err = factory
+        .authorize_write_identity(Some(&commit_scoped))
+        .err()
+        .expect("commit-scoped must be denied WriteAccess");
+    assert_eq!(commit_write_err.code(), Code::PermissionDenied);
+    assert!(commit_write_err.message().contains("commit-scoped tokens"));
+
+    let commit_ro = factory.authorize_read_identity(Some(&commit_scoped));
+    let assert_commit_scoped_denied = |err: StoreError, label: &str| {
+        assert!(
+            matches!(err, StoreError::AccessDenied(ref msg) if msg.contains("single-commit reads")),
+            "{label}: expected CommitScoped AccessDenied, got {err:?}"
+        );
+    };
+    assert_commit_scoped_denied(
+        commit_ro
+            .get_project_default_bookmark("proj-b")
+            .await
+            .unwrap_err(),
+        "commit_scoped get_project_default_bookmark",
+    );
+    assert_commit_scoped_denied(
+        commit_ro
+            .get_project_default_bookmark_record("proj-b")
+            .await
+            .unwrap_err(),
+        "commit_scoped get_project_default_bookmark_record",
+    );
+    assert_commit_scoped_denied(
+        commit_ro
+            .get_global_bookmark("proj-b", "main")
+            .await
+            .unwrap_err(),
+        "commit_scoped get_global_bookmark",
+    );
+    assert_commit_scoped_denied(
+        commit_ro
+            .list_global_bookmarks("proj-b", None, None, 10)
+            .await
+            .unwrap_err(),
+        "commit_scoped list_global_bookmarks",
+    );
+    assert_commit_scoped_denied(
+        commit_ro
+            .list_global_bookmark_history("proj-b", "main", None, 10)
+            .await
+            .unwrap_err(),
+        "commit_scoped list_global_bookmark_history",
+    );
+
+    // Under `with_actor_repo_suffix_enforcement(true)`, `OidcActor` tokens are denied project
+    // bookmark administration (`set_project_default_bookmark`, `update_global_bookmark_policy_cas`,
+    // `delete_global_bookmark_cas`, and `set_global_bookmark_cas` with explicit `create_policy`),
+    // while `set_global_bookmark_cas` with `create_policy: None` succeeds and server-stamps
+    // `updated_by` from `CallerIdentity.subject`.
+    let enforced_factory = AuthorizedStoreFactory::new(Arc::clone(&composite))
+        .with_actor_repo_suffix_enforcement(true);
+    let oidc_actor = CallerIdentity {
+        subject: "oidc-actor-sub-42".into(),
+        actor_uid: Some("uid-42".into()),
+        actor_name: Some("agent-42".into()),
+        atespace: Some("demo".into()),
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcActor,
+    };
+    let actor_write = enforced_factory
+        .authorize_write_identity(Some(&oidc_actor))
+        .unwrap();
+
+    assert!(matches!(
+        actor_write
+            .set_project_default_bookmark("proj-a", "other", None, false, 300)
+            .await,
+        Err(StoreError::AccessDenied(_))
+    ));
+    assert!(matches!(
+        actor_write
+            .update_global_bookmark_policy_cas(&UpdateGlobalBookmarkPolicyInput {
+                project_id: "proj-b".into(),
+                name: "main".into(),
+                policy: GlobalBookmarkPolicy::default(),
+                description: None,
+                expected_version: None,
+                updated_by: "spoof".into(),
+                updated_at_ms: 300,
+                reason: "actor policy edit".into(),
+            })
+            .await,
+        Err(StoreError::AccessDenied(_))
+    ));
+    assert!(matches!(
+        actor_write
+            .delete_global_bookmark_cas(&DeleteGlobalBookmarkInput {
+                project_id: "proj-b".into(),
+                name: "main".into(),
+                cas: GlobalBookmarkCasExpectation::default(),
+                updated_by: "spoof".into(),
+                updated_at_ms: 300,
+                reason: "actor delete".into(),
+            })
+            .await,
+        Err(StoreError::AccessDenied(_))
+    ));
+    assert!(matches!(
+        actor_write
+            .set_global_bookmark_cas(&SetGlobalBookmarkInput {
+                project_id: "proj-a".into(),
+                name: "actor-custom-policy".into(),
+                commit_id: cid_a.clone(),
+                cas: GlobalBookmarkCasExpectation::default(),
+                create_policy: Some(GlobalBookmarkPolicy::default()),
+                expected_is_default: None,
+                description: None,
+                updated_by: "spoof".into(),
+                updated_at_ms: 300,
+                reason: "custom policy override".into(),
+            })
+            .await,
+        Err(StoreError::AccessDenied(_))
+    ));
+
+    let actor_created = actor_write
+        .set_global_bookmark_cas(&SetGlobalBookmarkInput {
+            project_id: "proj-a".into(),
+            name: "actor-branch".into(),
+            commit_id: cid_a.clone(),
+            cas: GlobalBookmarkCasExpectation {
+                expected_version: Some(0),
+                expected_commit_id: None,
+            },
+            create_policy: None,
+            expected_is_default: Some(false),
+            description: Some("agent feature".into()),
+            updated_by: "spoofed-by-actor".into(),
+            updated_at_ms: 301,
+            reason: "actor create".into(),
+        })
+        .await
+        .unwrap();
+    assert!(actor_created.changed);
+    assert!(!actor_created.is_default);
+    assert_eq!(
+        actor_created.bookmark.policy,
+        GlobalBookmarkPolicy::default()
+    );
+    assert_eq!(actor_created.bookmark.updated_by, oidc_actor.subject);
+}

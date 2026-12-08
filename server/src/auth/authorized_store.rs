@@ -54,7 +54,11 @@ use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
     ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_access_policy,
 };
-use crate::store::{CommitId, CompositeStore, IdPrefixResolution, OpId, StoreError, StoreResult};
+use crate::store::{
+    CommitId, CompositeStore, DeleteGlobalBookmarkInput, GlobalBookmarkHistoryRecord,
+    GlobalBookmarkRecord, IdPrefixResolution, OpId, SetGlobalBookmarkInput,
+    SetGlobalBookmarkOutcome, StoreError, StoreResult, UpdateGlobalBookmarkPolicyInput,
+};
 
 /// Compile-time capability marker permitting only read-only store operations.
 #[derive(Clone, Copy, Debug)]
@@ -752,6 +756,72 @@ impl<M> AuthorizedStore<'_, M> {
             .list_workspaces_page(repo_id, after_workspace_name, limit, max_bytes)
             .await
     }
+
+    fn check_bookmark_read_access(&self, project_id: &str) -> StoreResult<()> {
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|caller| caller.kind == CallerKind::CommitScoped)
+        {
+            return Err(StoreError::AccessDenied(
+                "commit-scoped tokens are restricted to single-commit reads".into(),
+            ));
+        }
+        self.check_project_access_store(project_id)
+    }
+
+    pub async fn get_project_default_bookmark(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<Option<String>> {
+        self.check_bookmark_read_access(project_id)?;
+        self.store.get_project_default_bookmark(project_id).await
+    }
+
+    pub async fn get_project_default_bookmark_record(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        self.check_bookmark_read_access(project_id)?;
+        self.store
+            .get_project_default_bookmark_record(project_id)
+            .await
+    }
+
+    pub async fn get_global_bookmark(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<GlobalBookmarkRecord>> {
+        self.check_bookmark_read_access(project_id)?;
+        self.store.get_global_bookmark(project_id, name).await
+    }
+
+    pub async fn list_global_bookmarks(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+        after_name: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkRecord>> {
+        self.check_bookmark_read_access(project_id)?;
+        self.store
+            .list_global_bookmarks(project_id, prefix, after_name, limit)
+            .await
+    }
+
+    pub async fn list_global_bookmark_history(
+        &self,
+        project_id: &str,
+        name: &str,
+        before_version: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkHistoryRecord>> {
+        self.check_bookmark_read_access(project_id)?;
+        self.store
+            .list_global_bookmark_history(project_id, name, before_version, limit)
+            .await
+    }
 }
 
 impl AuthorizedStore<'_, WriteAccess> {
@@ -1362,6 +1432,99 @@ impl AuthorizedStore<'_, WriteAccess> {
         }
         let existed = self.store.delete_workspace(repo_id, workspace_name).await?;
         Ok(existed)
+    }
+
+    /// Rejects project-level global bookmark administration from OIDC actor tokens when
+    /// `enforce_actor_repo_suffix` is enabled.
+    pub fn ensure_project_bookmark_admin_authorized(&self, action: &str) -> StoreResult<()> {
+        if self.enforce_actor_repo_suffix
+            && self
+                .identity
+                .as_ref()
+                .is_some_and(|caller| caller.kind == CallerKind::OidcActor)
+        {
+            return Err(StoreError::AccessDenied(format!(
+                "OIDC actor tokens are not permitted to perform {action} when actor repository suffix enforcement is enabled"
+            )));
+        }
+        Ok(())
+    }
+
+    fn stamped_updated_by(&self) -> String {
+        self.identity
+            .as_ref()
+            .map(|caller| caller.subject.clone())
+            .unwrap_or_default()
+    }
+
+    /// Atomically updates the project's default bookmark, unconditionally stamping `updated_by`
+    /// from the verified [`CallerIdentity`] (or `""` when unauthenticated).
+    pub async fn set_project_default_bookmark(
+        &self,
+        project_id: &str,
+        default_bookmark: &str,
+        expected: Option<&str>,
+        apply_mainline_policy: bool,
+        updated_at_ms: i64,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        self.ensure_project_bookmark_admin_authorized("setting the project default bookmark")?;
+        self.check_project_access_store(project_id)?;
+        let updated_by = self.stamped_updated_by();
+        self.store
+            .set_project_default_bookmark(
+                project_id,
+                default_bookmark,
+                expected,
+                apply_mainline_policy,
+                &updated_by,
+                updated_at_ms,
+            )
+            .await
+    }
+
+    /// Atomically creates or updates a global bookmark, unconditionally stamping `updated_by`
+    /// from the verified [`CallerIdentity`] (or `""` when unauthenticated) and rejecting explicit
+    /// `create_policy` overrides from OIDC actors when actor repository suffix enforcement is
+    /// enabled.
+    pub async fn set_global_bookmark_cas(
+        &self,
+        input: &SetGlobalBookmarkInput,
+    ) -> StoreResult<SetGlobalBookmarkOutcome> {
+        if input.create_policy.is_some() {
+            self.ensure_project_bookmark_admin_authorized(
+                "setting custom global bookmark create policy",
+            )?;
+        }
+        self.check_project_access_store(&input.project_id)?;
+        let mut stamped = input.clone();
+        stamped.updated_by = self.stamped_updated_by();
+        self.store.set_global_bookmark_cas(&stamped).await
+    }
+
+    /// Atomically updates a global bookmark's policy, unconditionally stamping `updated_by` from
+    /// the verified [`CallerIdentity`] (or `""` when unauthenticated).
+    pub async fn update_global_bookmark_policy_cas(
+        &self,
+        input: &UpdateGlobalBookmarkPolicyInput,
+    ) -> StoreResult<GlobalBookmarkRecord> {
+        self.ensure_project_bookmark_admin_authorized("updating global bookmark policy")?;
+        self.check_project_access_store(&input.project_id)?;
+        let mut stamped = input.clone();
+        stamped.updated_by = self.stamped_updated_by();
+        self.store.update_global_bookmark_policy_cas(&stamped).await
+    }
+
+    /// Atomically deletes a global bookmark, unconditionally stamping `updated_by` from the
+    /// verified [`CallerIdentity`] (or `""` when unauthenticated).
+    pub async fn delete_global_bookmark_cas(
+        &self,
+        input: &DeleteGlobalBookmarkInput,
+    ) -> StoreResult<Option<u64>> {
+        self.ensure_project_bookmark_admin_authorized("deleting global bookmarks")?;
+        self.check_project_access_store(&input.project_id)?;
+        let mut stamped = input.clone();
+        stamped.updated_by = self.stamped_updated_by();
+        self.store.delete_global_bookmark_cas(&stamped).await
     }
 }
 

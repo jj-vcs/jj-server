@@ -21,7 +21,8 @@
 
 CREATE TABLE IF NOT EXISTS Projects(
   ProjectId STRING(128) NOT NULL,
-  Name STRING(256))
+  Name STRING(256),
+  DefaultBookmark STRING(256))
   PRIMARY KEY(ProjectId);
 
 CREATE UNIQUE NULL_FILTERED INDEX IF NOT EXISTS ProjectsByName
@@ -117,3 +118,34 @@ CREATE TABLE IF NOT EXISTS Blobs(
   PrimaryLocation STRING(1024),
   ReplicatedLocations ARRAY < STRING(1024) > NOT NULL)
   PRIMARY KEY(BlobId);
+
+CREATE TABLE IF NOT EXISTS GlobalBookmarks(
+  ProjectId STRING(128) NOT NULL,
+  Name STRING(256) NOT NULL,
+  CommitId BYTES(64) NOT NULL,
+  Version INT64 NOT NULL,
+  FastForwardOnly BOOL NOT NULL,
+  DisallowDelete BOOL NOT NULL,
+  RejectConflictedCommits BOOL NOT NULL,
+  RequireLinearHistory BOOL NOT NULL,
+  Description STRING(MAX) NOT NULL,
+  UpdatedBy STRING(1024) NOT NULL,
+  UpdatedAtMs INT64 NOT NULL)
+  PRIMARY KEY(ProjectId, Name);
+
+CREATE TABLE IF NOT EXISTS GlobalBookmarkHistory(
+  ProjectId STRING(128) NOT NULL,
+  Name STRING(256) NOT NULL,
+  EntryId BYTES(16) NOT NULL,
+  Version INT64 NOT NULL,
+  EventKind INT64 NOT NULL,
+  OldCommitId BYTES(64),
+  NewCommitId BYTES(64),
+  UpdatedBy STRING(1024) NOT NULL,
+  UpdatedAtMs INT64 NOT NULL,
+  Reason STRING(MAX) NOT NULL)
+  PRIMARY KEY(ProjectId, Name, EntryId);
+
+CREATE UNIQUE INDEX IF NOT EXISTS GlobalBookmarkHistoryByVersion
+ON
+  GlobalBookmarkHistory(ProjectId, Name, Version DESC);

@@ -298,6 +298,25 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
     tx.execute_batch(SQLITE_SCHEMA)
         .map_err(|e| StoreError::Backend(format!("failed to initialize SQLite schema: {e}")))?;
 
+    // Migrate pre-existing SQLite databases whose `projects` table predates `default_bookmark`.
+    let has_default_bookmark: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE LOWER(name) = 'default_bookmark')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            StoreError::Backend(format!("failed to inspect SQLite projects columns: {e}"))
+        })?;
+    if !has_default_bookmark {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN default_bookmark TEXT;")
+            .map_err(|e| {
+                StoreError::Backend(format!(
+                    "failed to migrate SQLite projects.default_bookmark column: {e}"
+                ))
+            })?;
+    }
+
     // Drop the removed project-wide ChangeId secondary index idempotently on existing DBs;
     // ResolveChangePrefix scopes resolution to reachable repository/visible-head commits.
     tx.execute_batch("DROP INDEX IF EXISTS idx_commits_change_id;")

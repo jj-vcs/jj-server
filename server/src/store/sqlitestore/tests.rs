@@ -1484,3 +1484,101 @@ async fn test_sqlite_ping_uses_wal_reader_and_honors_rpc_deadline() {
         "expected DeadlineExceeded on expired deadline, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn test_sqlite_open_migrates_legacy_projects_table_without_default_bookmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_no_bookmarks.db");
+
+    // Seed an on-disk SQLite database using the pre-bookmarks schema (no `default_bookmark`
+    // column on `projects`, no `global_bookmarks` or `global_bookmark_history` tables).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                 project_id TEXT PRIMARY KEY,
+                 name TEXT UNIQUE
+             );
+             CREATE TABLE repositories (
+                 repo_id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(project_id),
+                 name TEXT,
+                 op_heads_json TEXT NOT NULL
+             );
+             CREATE TABLE commits (
+                 project_id TEXT NOT NULL,
+                 commit_id BLOB NOT NULL,
+                 change_id BLOB NOT NULL,
+                 generation INTEGER NOT NULL,
+                 proto_bytes BLOB NOT NULL,
+                 seq INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (project_id, commit_id)
+             );
+             INSERT INTO projects (project_id, name) VALUES ('legacy-proj', 'Legacy Project');",
+        )
+        .unwrap();
+    }
+
+    let meta = SqliteMetadataStore::open(&db_path).expect(
+        "opening legacy SQLite DB must migrate projects.default_bookmark and bookmark tables",
+    );
+
+    assert_eq!(
+        meta.get_project_default_bookmark("legacy-proj")
+            .await
+            .unwrap(),
+        None
+    );
+    let (prev, current) = meta
+        .set_project_default_bookmark("legacy-proj", "trunk", Some("main"), false, "migrator", 42)
+        .await
+        .unwrap();
+    assert_eq!(prev, "main");
+    assert_eq!(current, None);
+    assert_eq!(
+        meta.get_project_default_bookmark("legacy-proj")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("trunk")
+    );
+
+    let cid = vec![0xab; jj_server_common::COMMIT_ID_LENGTH];
+    meta.put_commit(
+        "legacy-proj",
+        &cid,
+        &Commit {
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0xcd; jj_server_common::CHANGE_ID_LENGTH],
+            description: "migrated commit".to_string(),
+            ..Default::default()
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let out = meta
+        .set_global_bookmark_cas(&crate::store::SetGlobalBookmarkInput {
+            project_id: "legacy-proj".to_string(),
+            name: "trunk".to_string(),
+            commit_id: cid.clone(),
+            cas: crate::store::GlobalBookmarkCasExpectation::default(),
+            create_policy: None,
+            expected_is_default: Some(true),
+            description: Some("migrated trunk".to_string()),
+            updated_by: "migrator".to_string(),
+            updated_at_ms: 43,
+            reason: "init after migration".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(out.changed);
+    assert!(out.is_default);
+    assert_eq!(
+        out.bookmark.policy,
+        crate::store::GlobalBookmarkPolicy::mainline_defaults()
+    );
+    assert_eq!(out.bookmark.version, 1);
+    assert_eq!(out.bookmark.commit_id, cid);
+}

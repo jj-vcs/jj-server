@@ -596,6 +596,37 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
     Ok(())
 }
 
+pub(super) const ALTER_PROJECTS_ADD_DEFAULT_BOOKMARK_DDL: &str =
+    "ALTER TABLE Projects ADD COLUMN IF NOT EXISTS DefaultBookmark STRING(256)";
+
+/// Builds the DDL update batch for an existing Spanner database after
+/// [`validate_existing_spanner_ddl`] has verified compatibility.
+///
+/// Cloud Spanner treats `CREATE TABLE IF NOT EXISTS` as a no-op on existing tables, so additive
+/// columns introduced on pre-existing tables (currently `Projects.DefaultBookmark`) are appended
+/// explicitly as idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` statements when absent
+/// from `existing_statements`.
+pub(super) fn build_spanner_upgrade_ddl(
+    existing_statements: &[String],
+    base_ddl_statements: &[String],
+) -> Vec<String> {
+    let mut out = base_ddl_statements.to_vec();
+    let existing_projects_missing_default_bookmark = existing_statements.iter().any(|stmt| {
+        parse_create_table_ddl(stmt).is_some_and(|(table_name, cols, _)| {
+            table_name == "projects" && !cols.contains_key("defaultbookmark")
+        })
+    });
+    let target_projects_has_default_bookmark = base_ddl_statements.iter().any(|stmt| {
+        parse_create_table_ddl(stmt).is_some_and(|(table_name, cols, _)| {
+            table_name == "projects" && cols.contains_key("defaultbookmark")
+        })
+    });
+    if existing_projects_missing_default_bookmark && target_projects_has_default_bookmark {
+        out.push(ALTER_PROJECTS_ADD_DEFAULT_BOOKMARK_DDL.to_string());
+    }
+    out
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SpannerColumnInfo {
     pub(super) name: String,
@@ -899,12 +930,13 @@ pub(super) async fn ensure_database_and_schema(
                 .await
                 .map_err(map_spanner_admin_err)?;
             validate_existing_spanner_ddl(&existing_ddl.statements)?;
-            if !ddl_statements.is_empty() {
+            let update_ddl = build_spanner_upgrade_ddl(&existing_ddl.statements, &ddl_statements);
+            if !update_ddl.is_empty() {
                 info!("Applying idempotent Spanner DDL to {}", config.database);
                 let op = admin_client
                     .update_database_ddl()
                     .set_database(&config.database)
-                    .set_statements(ddl_statements)
+                    .set_statements(update_ddl)
                     .send()
                     .await
                     .map_err(map_spanner_admin_err)?;
@@ -941,15 +973,19 @@ pub(super) async fn ensure_database_and_schema(
                         .await
                         .map_err(map_spanner_admin_err)?;
                     validate_existing_spanner_ddl(&existing_ddl.statements)?;
-                    let op = admin_client
-                        .update_database_ddl()
-                        .set_database(&config.database)
-                        .set_statements(ddl_statements)
-                        .send()
-                        .await
-                        .map_err(map_spanner_admin_err)?;
-                    let op_error = op.error().map(|s| RpcStatus::from(&**s));
-                    wait_admin_op(&admin_client, op.name, op.done, op_error).await?;
+                    let update_ddl =
+                        build_spanner_upgrade_ddl(&existing_ddl.statements, &ddl_statements);
+                    if !update_ddl.is_empty() {
+                        let op = admin_client
+                            .update_database_ddl()
+                            .set_database(&config.database)
+                            .set_statements(update_ddl)
+                            .send()
+                            .await
+                            .map_err(map_spanner_admin_err)?;
+                        let op_error = op.error().map(|s| RpcStatus::from(&**s));
+                        wait_admin_op(&admin_client, op.name, op.done, op_error).await?;
+                    }
                 }
                 Err(e) => return Err(map_spanner_admin_err(e)),
             }
@@ -1107,10 +1143,11 @@ async fn ensure_database_and_schema_emulator_http10(
         }
         let existing_ddl = parse_emulator_ddl_statements(&get_resp)?;
         validate_existing_spanner_ddl(&existing_ddl)?;
-        if ddl_statements.is_empty() {
+        let update_ddl = build_spanner_upgrade_ddl(&existing_ddl, ddl_statements);
+        if update_ddl.is_empty() {
             return Ok(());
         }
-        let patch_payload = serde_json::json!({ "statements": ddl_statements }).to_string();
+        let patch_payload = serde_json::json!({ "statements": update_ddl }).to_string();
         let (ddl_status, ddl_resp) =
             http10_json(host_port, "PATCH", &ddl_path, &patch_payload).await?;
         if ddl_status == 200 {

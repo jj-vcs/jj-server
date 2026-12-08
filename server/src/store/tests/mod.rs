@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod bookmarks;
 mod objects;
 mod ops;
 mod ranges;
@@ -24,6 +25,7 @@ use super::{
     ReplicatedBlobStoreConfig, SqliteMetadataStore,
 };
 
+pub(crate) use bookmarks::run_global_bookmark_metadata_contract_tests;
 pub(crate) use objects::{
     run_batch_write_metadata_contract_tests, run_blob_store_contract_tests,
     run_first_writer_wins_contract_tests, run_object_metadata_contract_tests,
@@ -43,6 +45,7 @@ pub(crate) async fn run_metadata_store_contract_tests(meta: Arc<dyn MetadataStor
     run_batch_write_metadata_contract_tests(meta.as_ref()).await;
     run_op_and_workspace_metadata_contract_tests(meta.as_ref()).await;
     run_first_writer_wins_contract_tests(meta.as_ref()).await;
+    run_global_bookmark_metadata_contract_tests(meta.as_ref()).await;
 }
 
 #[tokio::test]

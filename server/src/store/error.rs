@@ -36,7 +36,7 @@ pub enum StoreError {
     #[error("project already exists: {0}")]
     ProjectAlreadyExists(String),
 
-    #[error("operation heads compare-and-swap conflict: {0}")]
+    #[error("compare-and-swap conflict: {0}")]
     CasConflict(String),
 
     #[error("{message}")]

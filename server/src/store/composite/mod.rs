@@ -34,6 +34,7 @@ use super::{
     MetadataStore, StoreError, StoreResult,
 };
 
+mod bookmarks;
 mod objects;
 mod ops;
 mod workspace;

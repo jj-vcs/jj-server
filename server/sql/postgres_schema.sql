@@ -16,7 +16,8 @@
 -- Shared immutable DAG objects (commits, trees, tree_entries, symlinks, project_blobs)
 -- scope under projects(project_id), while per-repository mutable coordination
 -- (op_heads, views, operations, workspaces) cascades on repository deletion.
--- Ordered text columns (tree_entries.name, workspaces.workspace_name)
+-- Ordered text columns (projects.default_bookmark, tree_entries.name,
+-- workspaces.workspace_name, global_bookmarks.name, global_bookmark_history.name)
 -- declare COLLATE "C" so B-tree indexes and keyset pagination match Rust UTF-8 byte order
 -- regardless of database locale.
 -- Incremental commit sync tracks commits.commit_xid against cluster-wide
@@ -31,6 +32,7 @@
 CREATE TABLE IF NOT EXISTS projects (
   project_id TEXT PRIMARY KEY,
   name TEXT,
+  default_bookmark TEXT COLLATE "C",
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -141,3 +143,35 @@ CREATE TABLE IF NOT EXISTS workspaces (
   updated_at BIGINT NOT NULL,
   PRIMARY KEY (repo_id, workspace_name)
 );
+
+CREATE TABLE IF NOT EXISTS global_bookmarks (
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  name TEXT COLLATE "C" NOT NULL,
+  commit_id BYTEA NOT NULL,
+  version BIGINT NOT NULL,
+  fast_forward_only BOOLEAN NOT NULL DEFAULT FALSE,
+  disallow_delete BOOLEAN NOT NULL DEFAULT FALSE,
+  reject_conflicted_commits BOOLEAN NOT NULL DEFAULT FALSE,
+  require_linear_history BOOLEAN NOT NULL DEFAULT FALSE,
+  description TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at_ms BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (project_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS global_bookmark_history (
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  name TEXT COLLATE "C" NOT NULL,
+  entry_id BYTEA NOT NULL,
+  version BIGINT NOT NULL,
+  event_kind SMALLINT NOT NULL,
+  old_commit_id BYTEA,
+  new_commit_id BYTEA,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at_ms BIGINT NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (project_id, name, entry_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS global_bookmark_history_by_version
+  ON global_bookmark_history (project_id, name, version DESC);

@@ -48,6 +48,9 @@ pub(super) const EXPECTED_SCHEMA_RELATIONS: &[&str] = &[
     "views",
     "operations",
     "workspaces",
+    "global_bookmarks",
+    "global_bookmark_history",
+    "global_bookmark_history_by_version",
 ];
 
 pub(super) async fn apply_schema(client: &mut Object) -> StoreResult<()> {
@@ -80,7 +83,16 @@ pub(super) async fn apply_schema(client: &mut Object) -> StoreResult<()> {
             "SELECT
                (SELECT count(*)::BIGINT FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = current_schema() AND c.relname = ANY($1)) = $2",
+                WHERE n.nspname = current_schema() AND c.relname = ANY($1)) = $2
+               AND EXISTS (
+                 SELECT 1 FROM pg_attribute a
+                 JOIN pg_class c ON c.oid = a.attrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = 'projects'
+                   AND a.attname = 'default_bookmark'
+                   AND NOT a.attisdropped
+               )",
             &[&EXPECTED_SCHEMA_RELATIONS, &expected_count],
         )
         .await
@@ -91,6 +103,16 @@ pub(super) async fn apply_schema(client: &mut Object) -> StoreResult<()> {
         tx.batch_execute(POSTGRES_SCHEMA)
             .await
             .map_err(|e| map_pg_err_with_context(e, "applying PostgreSQL schema DDL"))?;
+        // Backfill `projects.default_bookmark` on databases initialized before global bookmarks
+        // were added, keeping `postgres_schema.sql` strictly canonical `CREATE` DDL.
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_bookmark TEXT COLLATE \"C\"",
+            &[],
+        )
+        .await
+        .map_err(|e| {
+            map_pg_err_with_context(e, "migrating PostgreSQL projects.default_bookmark column")
+        })?;
     }
     tx.commit()
         .await
