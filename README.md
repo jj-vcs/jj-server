@@ -232,6 +232,7 @@ Guides for running the server:
 * **[Running on Google Cloud](docs/google-cloud.md):** Deploy to Cloud Run, Compute Engine, or GKE with Cloud Spanner and Cloud Storage.
 * **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
 * **[Developer and Deployment Guide](docs/development-and-deployment.md):** Workspace crate layout, building and running tests, local Docker/Podman and Kubernetes topologies, and cloud deployment workflows.
+* **[Observability](docs/observability.md):** The `/metrics`, `/statz`, and `/perfz` endpoints, every Prometheus metric with its labels, and what the server does not measure yet.
 
 Design and internals:
 
