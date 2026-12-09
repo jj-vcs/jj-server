@@ -18,13 +18,15 @@
 //! `/metrics`, with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
 //!
 //! # Concurrency and Merge Invariants
-//! Counters, sliding-window commit-rate buckets, and Prometheus latency histogram buckets
-//! update via lock-free atomics (non-cumulative per-bucket counts prevent torn cumulative
-//! inversions at scrape time). Percentile sampling uses a fixed 4,096-entry ring buffer and
-//! active workspace tracking uses a bounded key set so memory stays O(1) under load; `/perfz`
-//! snapshots drop the phase lock before sorting and swap the map in O(1) on reset. `/readyz`
-//! coalesces concurrent probes behind a singleflight gate with a brief result TTL so unauth
-//! bursts execute at most one bounded backend ping at a time without exhausting DB pools.
+//! Counters and sliding-window commit-rate buckets update via lock-free atomics; the
+//! `prometheus_client` latency histogram takes a short mutex per observation, so a scrape never
+//! sees its buckets, sum, and count out of step. `/metrics` reads values that other components own,
+//! and sums of disjoint counters, at scrape time (`ScrapeTimeMetrics`), the same way as `/statz`.
+//! Percentile sampling uses a fixed 4,096-entry ring buffer and active workspace tracking a bounded
+//! key set, so memory stays O(1) under load; `/perfz` snapshots drop the phase lock before sorting
+//! and swap the map in O(1) on reset. `/readyz` coalesces concurrent probes behind a singleflight
+//! gate with a brief result TTL, so unauthenticated bursts run at most one bounded backend ping at
+//! a time without exhausting DB pools.
 //!
 //! # Cross-Process and RPC Boundaries
 //! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
@@ -37,11 +39,10 @@
 //! and serve HTTP/1.1 + h2c with bounded streams and [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -51,6 +52,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Either};
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric, prometheus_text};
+use prometheus_client::metrics::MetricType;
+use prometheus_client::metrics::counter::{ConstCounter, Counter};
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tower::{Layer, Service};
@@ -79,10 +87,6 @@ const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 5] = [
 const HISTOGRAM_BOUNDS_SECS: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
-const HISTOGRAM_BOUND_LABELS: [&str; 12] = [
-    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
-];
-const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_BOUNDS_SECS.len() + 1;
 
 /// JSON payload returned by `GET /statz`.
 ///
@@ -321,12 +325,27 @@ impl ActiveWorkspaceTracker {
 
 struct ServerMetricsInner {
     start_instant: Instant,
-    total_commits: AtomicI64,
     // Each bucket packs `(elapsed_sec_1based << 24) | (count & 0x00FF_FFFF)` so a single
     // CAS updates both timestamp epoch and count without tearing across second boundaries.
     commit_buckets: [AtomicU64; COMMIT_RATE_WINDOW_SECS],
-    active_workspaces: AtomicI64,
     workspace_tracker: Mutex<ActiveWorkspaceTracker>,
+    latency_ring: Mutex<LatencyRing>,
+    phases: Mutex<HashMap<&'static str, PhaseWindow>>,
+    commits: Counter,
+    active_workspaces: Gauge,
+    rpc_duration: Histogram,
+    panics: Counter,
+    scrape_time: Arc<ScrapeTimeState>,
+    /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
+    registry: Registry,
+}
+
+/// Counters that `/metrics` reads at scrape time, through [`ScrapeTimeMetrics`], rather than
+/// holding as `prometheus_client` metrics: values owned by other components (the metadata stores'
+/// retry counter, `ReplicationStats`, the kill switch) and reconcile outcomes that are reported
+/// as sums of disjoint counters. `/statz` reads the same values through [`Self::read`].
+#[derive(Default)]
+struct ScrapeTimeState {
     db_tx_retries_total: Arc<AtomicU64>,
     reconcile_merged_total: AtomicU64,
     // Disjoint from `reconcile_kill_switch_bypass_total` so snapshots and Prometheus scrapes
@@ -336,11 +355,229 @@ struct ServerMetricsInner {
     reconcile_kill_switch_quarantine_total: AtomicU64,
     reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
-    latency_ring: Mutex<LatencyRing>,
-    phases: Mutex<HashMap<&'static str, PhaseWindow>>,
-    histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
-    histogram_sum_micros: AtomicU64,
-    panics_total: AtomicU64,
+}
+
+/// One reading of [`ScrapeTimeState`].
+struct ScrapeTimeReading {
+    db_tx_retries_total: u64,
+    reconcile_merged_total: u64,
+    reconcile_client_fallback_total: u64,
+    reconcile_kill_switch_bypass_total: u64,
+    reconcile_kill_switch_quarantine_total: u64,
+    reconcile_kill_switch_bypass_repos: u64,
+    reconcile_kill_switch_quarantine_repos: u64,
+    repl: ReplicationStatsSnapshot,
+}
+
+impl ScrapeTimeState {
+    fn read(&self) -> ScrapeTimeReading {
+        let reconcile_organic_fallback = self
+            .reconcile_organic_client_fallback_total
+            .load(Ordering::Relaxed);
+        let reconcile_kill_switch_bypass_total = self
+            .reconcile_kill_switch_bypass_total
+            .load(Ordering::Relaxed);
+        let (reconcile_kill_switch_bypass_repos, reconcile_kill_switch_quarantine_repos) =
+            self.reconcile_kill_switch_counts();
+        ScrapeTimeReading {
+            db_tx_retries_total: self.db_tx_retries_total.load(Ordering::Relaxed),
+            reconcile_merged_total: self.reconcile_merged_total.load(Ordering::Relaxed),
+            reconcile_client_fallback_total: reconcile_organic_fallback
+                .saturating_add(reconcile_kill_switch_bypass_total),
+            reconcile_kill_switch_bypass_total,
+            reconcile_kill_switch_quarantine_total: self
+                .reconcile_kill_switch_quarantine_total
+                .load(Ordering::Relaxed),
+            reconcile_kill_switch_bypass_repos,
+            reconcile_kill_switch_quarantine_repos,
+            repl: self.replication_stats_snapshot(),
+        }
+    }
+
+    fn replication_stats_snapshot(&self) -> ReplicationStatsSnapshot {
+        if let Some(stats) = self
+            .replication_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            ReplicationStatsSnapshot {
+                cache_hits: stats.cache_hits.load(Ordering::Relaxed),
+                cache_misses: stats.cache_misses.load(Ordering::Relaxed),
+                local_hits: stats.local_hits.load(Ordering::Relaxed),
+                local_corruption: stats.local_corruption.load(Ordering::Relaxed),
+                origin_fallbacks: stats.origin_fallbacks.load(Ordering::Relaxed),
+                read_repairs_completed: stats.read_repairs_completed.load(Ordering::Relaxed),
+                read_repairs_deduplicated: stats.read_repairs_deduplicated.load(Ordering::Relaxed),
+                visibility_lag_retries: stats.visibility_lag_retries.load(Ordering::Relaxed),
+                singleflight_coalesced: stats.singleflight_coalesced.load(Ordering::Relaxed),
+            }
+        } else {
+            ReplicationStatsSnapshot::default()
+        }
+    }
+
+    fn reconcile_kill_switch_counts(&self) -> (u64, u64) {
+        let kill_switch = self
+            .reconcile_kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ks) = kill_switch {
+            let (bypass, quarantine) = ks.counts();
+            (bypass as u64, quarantine as u64)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Encodes [`ScrapeTimeState`] into `/metrics` on each scrape.
+struct ScrapeTimeMetrics(Arc<ScrapeTimeState>);
+
+impl std::fmt::Debug for ScrapeTimeMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScrapeTimeMetrics")
+    }
+}
+
+impl Collector for ScrapeTimeMetrics {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> std::fmt::Result {
+        let r = self.0.read();
+        encode_counter(
+            &mut encoder,
+            "jj_server_cas_mirror_dropped",
+            "Reserved counter for dropped async CAS mirror operations (currently always 0).",
+            0,
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_sql_tx_retries",
+            "Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).",
+            r.db_tx_retries_total,
+        )?;
+        encode_labeled_counter(
+            &mut encoder,
+            "jj_server_reconcile_op_heads",
+            "Total number of ReconcileOpHeads outcomes.",
+            "outcome",
+            &[
+                ("merged", r.reconcile_merged_total),
+                ("client_fallback", r.reconcile_client_fallback_total),
+            ],
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_reconcile_kill_switch_bypass",
+            "Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback).",
+            r.reconcile_kill_switch_bypass_total,
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_reconcile_kill_switch_quarantine",
+            "Total number of ReconcileOpHeads, UpdateOpHeads, and PublishOperation calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch.",
+            r.reconcile_kill_switch_quarantine_total,
+        )?;
+        encode_labeled_gauge(
+            &mut encoder,
+            "jj_server_reconcile_kill_switch_active_repos",
+            "Current number of repositories overridden by the per-repo reconciliation kill switch.",
+            "mode",
+            &[
+                ("bypass", r.reconcile_kill_switch_bypass_repos),
+                ("quarantine", r.reconcile_kill_switch_quarantine_repos),
+            ],
+        )?;
+        let repl = &r.repl;
+        encode_labeled_counter(
+            &mut encoder,
+            "jj_server_blob_cache_requests",
+            "Total number of cacheable server blob cache lookups.",
+            "result",
+            &[("hit", repl.cache_hits), ("miss", repl.cache_misses)],
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_blob_local_hits",
+            "Total number of replicated blob reads served from the local blob store.",
+            repl.local_hits,
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_blob_local_corruption",
+            "Total number of corrupted or size-mismatched local blob payloads detected during replicated reads.",
+            repl.local_corruption,
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_blob_origin_fallbacks",
+            "Total number of replicated blob reads served via peer/origin fallback.",
+            repl.origin_fallbacks,
+        )?;
+        encode_labeled_counter(
+            &mut encoder,
+            "jj_server_blob_read_repairs",
+            "Total number of replicated blob read-repair outcomes.",
+            "outcome",
+            &[
+                ("completed", repl.read_repairs_completed),
+                ("deduplicated", repl.read_repairs_deduplicated),
+            ],
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_blob_visibility_lag_retries",
+            "Total number of replication visibility-lag retry sleeps.",
+            repl.visibility_lag_retries,
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_blob_singleflight_coalesced",
+            "Total number of concurrent blob fetches coalesced via singleflight.",
+            repl.singleflight_coalesced,
+        )
+    }
+}
+
+/// Encodes a counter without labels. `prometheus_client` appends `_total` to `name`.
+fn encode_counter(
+    encoder: &mut DescriptorEncoder,
+    name: &str,
+    help: &str,
+    value: u64,
+) -> std::fmt::Result {
+    let counter = ConstCounter::new(value);
+    counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)
+}
+
+/// Encodes a counter family with one series per `(label value, count)` of `label`.
+fn encode_labeled_counter(
+    encoder: &mut DescriptorEncoder,
+    name: &str,
+    help: &str,
+    label: &str,
+    series: &[(&str, u64)],
+) -> std::fmt::Result {
+    let mut family = encoder.encode_descriptor(name, help, None, MetricType::Counter)?;
+    for &(value, count) in series {
+        ConstCounter::new(count).encode(family.encode_family(&[(label, value)])?)?;
+    }
+    Ok(())
+}
+
+/// Like [`encode_labeled_counter`], for a gauge.
+fn encode_labeled_gauge(
+    encoder: &mut DescriptorEncoder,
+    name: &str,
+    help: &str,
+    label: &str,
+    series: &[(&str, u64)],
+) -> std::fmt::Result {
+    let mut family = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+    for &(value, current) in series {
+        ConstGauge::new(current).encode(family.encode_family(&[(label, value)])?)?;
+    }
+    Ok(())
 }
 
 /// Shared, cheaply clonable telemetry sink attached to gRPC services, stores, and the
@@ -358,25 +595,47 @@ impl Default for ServerMetrics {
 
 impl ServerMetrics {
     pub fn new() -> Self {
+        let commits = Counter::default();
+        let active_workspaces = Gauge::default();
+        let rpc_duration = Histogram::new(HISTOGRAM_BOUNDS_SECS);
+        let panics = Counter::default();
+        let scrape_time = Arc::new(ScrapeTimeState::default());
+        // The registry adds `_total` to counter names and a period to each help text.
+        let mut registry = Registry::default();
+        registry.register(
+            "jj_server_commits",
+            "Total number of commits written via WriteCommit",
+            commits.clone(),
+        );
+        registry.register(
+            "jj_server_active_workspaces",
+            "Best-effort count of active workspaces observed by this server instance since startup",
+            active_workspaces.clone(),
+        );
+        registry.register(
+            "jj_server_rpc_duration_seconds",
+            "Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections)",
+            rpc_duration.clone(),
+        );
+        registry.register(
+            "jj_server_panics",
+            "Total number of caught panics in gRPC request handlers",
+            panics.clone(),
+        );
+        registry.register_collector(Box::new(ScrapeTimeMetrics(Arc::clone(&scrape_time))));
         Self {
             inner: Arc::new(ServerMetricsInner {
                 start_instant: Instant::now(),
-                total_commits: AtomicI64::new(0),
                 commit_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-                active_workspaces: AtomicI64::new(0),
                 workspace_tracker: Mutex::new(ActiveWorkspaceTracker::default()),
-                db_tx_retries_total: Arc::new(AtomicU64::new(0)),
-                reconcile_merged_total: AtomicU64::new(0),
-                reconcile_organic_client_fallback_total: AtomicU64::new(0),
-                reconcile_kill_switch_bypass_total: AtomicU64::new(0),
-                reconcile_kill_switch_quarantine_total: AtomicU64::new(0),
-                reconcile_kill_switch: Mutex::new(None),
-                replication_stats: Mutex::new(None),
                 latency_ring: Mutex::new(LatencyRing::default()),
                 phases: Mutex::new(HashMap::new()),
-                histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-                histogram_sum_micros: AtomicU64::new(0),
-                panics_total: AtomicU64::new(0),
+                commits,
+                active_workspaces,
+                rpc_duration,
+                panics,
+                scrape_time,
+                registry,
             }),
         }
     }
@@ -432,7 +691,7 @@ impl ServerMetrics {
     /// and PostgreSQL metadata stores can increment it directly (SQLite relies on
     /// `PRAGMA busy_timeout` internally and reports `0`).
     pub fn db_tx_retries_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.inner.db_tx_retries_total)
+        Arc::clone(&self.inner.scrape_time.db_tx_retries_total)
     }
 
     /// Connects a `ReplicatedBlobStore`'s live `ReplicationStats` so blob cache and
@@ -440,6 +699,7 @@ impl ServerMetrics {
     pub fn attach_replication_stats(&self, stats: Arc<ReplicationStats>) {
         *self
             .inner
+            .scrape_time
             .replication_stats
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(stats);
@@ -450,6 +710,7 @@ impl ServerMetrics {
     pub fn attach_reconcile_kill_switch(&self, kill_switch: ReconcileKillSwitch) {
         *self
             .inner
+            .scrape_time
             .reconcile_kill_switch
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(kill_switch);
@@ -460,7 +721,7 @@ impl ServerMetrics {
     }
 
     fn record_commit_at(&self, elapsed_secs: u64) {
-        self.inner.total_commits.fetch_add(1, Ordering::Relaxed);
+        self.inner.commits.inc();
         let stamp = elapsed_secs.saturating_add(1);
         let slot = &self.inner.commit_buckets[(stamp % (COMMIT_RATE_WINDOW_SECS as u64)) as usize];
         let mut cur = slot.load(Ordering::Relaxed);
@@ -503,10 +764,9 @@ impl ServerMetrics {
             .workspace_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let active = tracker.upsert(repo_id, workspace_name);
         self.inner
             .active_workspaces
-            .store(active, Ordering::Relaxed);
+            .set(tracker.upsert(repo_id, workspace_name));
     }
 
     pub fn record_workspace_deleted(&self, repo_id: &str, workspace_name: &str) {
@@ -515,10 +775,9 @@ impl ServerMetrics {
             .workspace_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let active = tracker.remove_workspace(repo_id, workspace_name);
         self.inner
             .active_workspaces
-            .store(active, Ordering::Relaxed);
+            .set(tracker.remove_workspace(repo_id, workspace_name));
     }
 
     pub fn record_repository_deleted(&self, repo_id: &str) {
@@ -527,24 +786,22 @@ impl ServerMetrics {
             .workspace_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let active = tracker.remove_repo(repo_id);
         self.inner
             .active_workspaces
-            .store(active, Ordering::Relaxed);
+            .set(tracker.remove_repo(repo_id));
     }
 
     /// Records a normal `ReconcileOpHeads` outcome (merged when `client_resolution_required` is
     /// `false`, or organic client fallback when `true`). For kill-switch bypass outcomes, call
     /// [`ServerMetrics::record_reconcile_kill_switch_bypass`] instead.
     pub fn record_reconcile_op_heads(&self, client_resolution_required: bool) {
+        let state = &self.inner.scrape_time;
         if client_resolution_required {
-            self.inner
+            state
                 .reconcile_organic_client_fallback_total
                 .fetch_add(1, Ordering::Relaxed);
         } else {
-            self.inner
-                .reconcile_merged_total
-                .fetch_add(1, Ordering::Relaxed);
+            state.reconcile_merged_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -555,84 +812,30 @@ impl ServerMetrics {
     /// [`ServerMetrics::record_reconcile_op_heads`] call.
     pub fn record_reconcile_kill_switch_bypass(&self) {
         self.inner
+            .scrape_time
             .reconcile_kill_switch_bypass_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_reconcile_kill_switch_quarantine(&self) {
         self.inner
+            .scrape_time
             .reconcile_kill_switch_quarantine_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_panic(&self) {
-        self.inner.panics_total.fetch_add(1, Ordering::Relaxed);
+        self.inner.panics.inc();
     }
 
     pub fn record_rpc_duration(&self, duration: Duration) {
         let secs = duration.as_secs_f64();
-        let ms = secs * 1000.0;
-        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-
-        let bucket_idx = HISTOGRAM_BOUNDS_SECS
-            .iter()
-            .position(|&bound| secs <= bound)
-            .unwrap_or(HISTOGRAM_BOUNDS_SECS.len());
-        self.inner.histogram_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
-        let mut cur = self.inner.histogram_sum_micros.load(Ordering::Relaxed);
-        while let Err(actual) = self.inner.histogram_sum_micros.compare_exchange_weak(
-            cur,
-            cur.saturating_add(micros),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            cur = actual;
-        }
-
+        self.inner.rpc_duration.observe(secs);
         self.inner
             .latency_ring
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(ms);
-    }
-
-    fn replication_stats_snapshot(&self) -> ReplicationStatsSnapshot {
-        if let Some(stats) = self
-            .inner
-            .replication_stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            ReplicationStatsSnapshot {
-                cache_hits: stats.cache_hits.load(Ordering::Relaxed),
-                cache_misses: stats.cache_misses.load(Ordering::Relaxed),
-                local_hits: stats.local_hits.load(Ordering::Relaxed),
-                local_corruption: stats.local_corruption.load(Ordering::Relaxed),
-                origin_fallbacks: stats.origin_fallbacks.load(Ordering::Relaxed),
-                read_repairs_completed: stats.read_repairs_completed.load(Ordering::Relaxed),
-                read_repairs_deduplicated: stats.read_repairs_deduplicated.load(Ordering::Relaxed),
-                visibility_lag_retries: stats.visibility_lag_retries.load(Ordering::Relaxed),
-                singleflight_coalesced: stats.singleflight_coalesced.load(Ordering::Relaxed),
-            }
-        } else {
-            ReplicationStatsSnapshot::default()
-        }
-    }
-
-    fn reconcile_kill_switch_counts(&self) -> (u64, u64) {
-        let kill_switch = self
-            .inner
-            .reconcile_kill_switch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(ks) = kill_switch {
-            let (bypass, quarantine) = ks.counts();
-            (bypass as u64, quarantine as u64)
-        } else {
-            (0, 0)
-        }
+            .record(secs * 1000.0);
     }
 
     pub fn snapshot(&self) -> StatzSnapshot {
@@ -644,48 +847,33 @@ impl ServerMetrics {
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_samples();
         let (rpc_p50_ms, rpc_p95_ms) = compute_percentiles(samples);
-        let repl = self.replication_stats_snapshot();
-        let reconcile_merged = self.inner.reconcile_merged_total.load(Ordering::Relaxed);
-        let reconcile_organic_fallback = self
-            .inner
-            .reconcile_organic_client_fallback_total
-            .load(Ordering::Relaxed);
-        let reconcile_kill_switch_bypass_total = self
-            .inner
-            .reconcile_kill_switch_bypass_total
-            .load(Ordering::Relaxed);
-        let reconcile_fallback =
-            reconcile_organic_fallback.saturating_add(reconcile_kill_switch_bypass_total);
-        let reconcile_kill_switch_quarantine_total = self
-            .inner
-            .reconcile_kill_switch_quarantine_total
-            .load(Ordering::Relaxed);
-        let (reconcile_kill_switch_bypass_repos, reconcile_kill_switch_quarantine_repos) =
-            self.reconcile_kill_switch_counts();
+        let r = self.inner.scrape_time.read();
         StatzSnapshot {
-            total_commits: self.inner.total_commits.load(Ordering::Relaxed),
+            total_commits: i64::try_from(self.inner.commits.get()).unwrap_or(i64::MAX),
             commits_per_second: self.commits_per_second_at(elapsed_secs),
-            active_workspaces: self.inner.active_workspaces.load(Ordering::Relaxed),
+            active_workspaces: self.inner.active_workspaces.get(),
             rpc_p50_ms,
             rpc_p95_ms,
             cas_mirror_dropped_total: 0,
-            db_tx_retries_total: self.inner.db_tx_retries_total.load(Ordering::Relaxed),
-            reconcile_op_heads_total: reconcile_merged.saturating_add(reconcile_fallback),
-            reconcile_client_fallback_total: reconcile_fallback,
-            reconcile_kill_switch_bypass_total,
-            reconcile_kill_switch_quarantine_total,
-            reconcile_kill_switch_bypass_repos,
-            reconcile_kill_switch_quarantine_repos,
-            blob_cache_hits: repl.cache_hits,
-            blob_cache_misses: repl.cache_misses,
-            blob_local_hits: repl.local_hits,
-            blob_local_corruption_total: repl.local_corruption,
-            blob_origin_fallbacks_total: repl.origin_fallbacks,
-            blob_read_repairs_completed_total: repl.read_repairs_completed,
-            blob_read_repairs_deduplicated_total: repl.read_repairs_deduplicated,
-            blob_visibility_lag_retries_total: repl.visibility_lag_retries,
-            blob_singleflight_coalesced_total: repl.singleflight_coalesced,
-            panics_total: self.inner.panics_total.load(Ordering::Relaxed),
+            db_tx_retries_total: r.db_tx_retries_total,
+            reconcile_op_heads_total: r
+                .reconcile_merged_total
+                .saturating_add(r.reconcile_client_fallback_total),
+            reconcile_client_fallback_total: r.reconcile_client_fallback_total,
+            reconcile_kill_switch_bypass_total: r.reconcile_kill_switch_bypass_total,
+            reconcile_kill_switch_quarantine_total: r.reconcile_kill_switch_quarantine_total,
+            reconcile_kill_switch_bypass_repos: r.reconcile_kill_switch_bypass_repos,
+            reconcile_kill_switch_quarantine_repos: r.reconcile_kill_switch_quarantine_repos,
+            blob_cache_hits: r.repl.cache_hits,
+            blob_cache_misses: r.repl.cache_misses,
+            blob_local_hits: r.repl.local_hits,
+            blob_local_corruption_total: r.repl.local_corruption,
+            blob_origin_fallbacks_total: r.repl.origin_fallbacks,
+            blob_read_repairs_completed_total: r.repl.read_repairs_completed,
+            blob_read_repairs_deduplicated_total: r.repl.read_repairs_deduplicated,
+            blob_visibility_lag_retries_total: r.repl.visibility_lag_retries,
+            blob_singleflight_coalesced_total: r.repl.singleflight_coalesced,
+            panics_total: self.inner.panics.get(),
         }
     }
 
@@ -698,237 +886,9 @@ impl ServerMetrics {
     /// `PRAGMA busy_timeout` internally and reports `0`). Streaming RPC durations in
     /// `jj_server_rpc_duration_seconds` measure time-to-response-headers.
     pub fn render_prometheus(&self) -> String {
-        let total_commits = self.inner.total_commits.load(Ordering::Relaxed).max(0);
-        let active_workspaces = self.inner.active_workspaces.load(Ordering::Relaxed);
-        let cas_mirror_dropped = 0i64;
-        let db_tx_retries = self.inner.db_tx_retries_total.load(Ordering::Relaxed);
-        let reconcile_merged = self.inner.reconcile_merged_total.load(Ordering::Relaxed);
-        let reconcile_organic_fallback = self
-            .inner
-            .reconcile_organic_client_fallback_total
-            .load(Ordering::Relaxed);
-        let reconcile_kill_switch_bypass = self
-            .inner
-            .reconcile_kill_switch_bypass_total
-            .load(Ordering::Relaxed);
-        let reconcile_fallback =
-            reconcile_organic_fallback.saturating_add(reconcile_kill_switch_bypass);
-        let reconcile_kill_switch_quarantine = self
-            .inner
-            .reconcile_kill_switch_quarantine_total
-            .load(Ordering::Relaxed);
-        let (kill_switch_bypass_repos, kill_switch_quarantine_repos) =
-            self.reconcile_kill_switch_counts();
-        let repl = self.replication_stats_snapshot();
-        let panics_total = self.inner.panics_total.load(Ordering::Relaxed);
-
-        let sum_secs = self.inner.histogram_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-        let raw_buckets: [u64; HISTOGRAM_BUCKET_COUNT] =
-            std::array::from_fn(|i| self.inner.histogram_buckets[i].load(Ordering::Relaxed));
-
-        let mut out = String::with_capacity(3072);
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_commits_total Total number of commits written via WriteCommit."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_commits_total counter");
-        let _ = writeln!(out, "jj_server_commits_total {total_commits}");
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_active_workspaces Best-effort count of active workspaces observed by this server instance since startup."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_active_workspaces gauge");
-        let _ = writeln!(out, "jj_server_active_workspaces {active_workspaces}");
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0)."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_cas_mirror_dropped_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_cas_mirror_dropped_total {cas_mirror_dropped}"
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_rpc_duration_seconds Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections)."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_rpc_duration_seconds histogram");
-        let mut cumulative = 0u64;
-        for (idx, label) in HISTOGRAM_BOUND_LABELS.iter().enumerate() {
-            cumulative = cumulative.saturating_add(raw_buckets[idx]);
-            let _ = writeln!(
-                out,
-                "jj_server_rpc_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}"
-            );
-        }
-        cumulative = cumulative.saturating_add(raw_buckets[HISTOGRAM_BOUNDS_SECS.len()]);
-        let _ = writeln!(
-            out,
-            "jj_server_rpc_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
-        );
-        let _ = writeln!(out, "jj_server_rpc_duration_seconds_sum {sum_secs:.6}");
-        let _ = writeln!(out, "jj_server_rpc_duration_seconds_count {cumulative}");
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility)."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_sql_tx_retries_total counter");
-        let _ = writeln!(out, "jj_server_sql_tx_retries_total {db_tx_retries}");
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_reconcile_op_heads_total Total number of ReconcileOpHeads outcomes."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_reconcile_op_heads_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_op_heads_total{{outcome=\"merged\"}} {reconcile_merged}"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_op_heads_total{{outcome=\"client_fallback\"}} {reconcile_fallback}"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_reconcile_kill_switch_bypass_total Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback)."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE jj_server_reconcile_kill_switch_bypass_total counter"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_kill_switch_bypass_total {reconcile_kill_switch_bypass}"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_reconcile_kill_switch_quarantine_total Total number of ReconcileOpHeads, UpdateOpHeads, and PublishOperation calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE jj_server_reconcile_kill_switch_quarantine_total counter"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_kill_switch_quarantine_total {reconcile_kill_switch_quarantine}"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_reconcile_kill_switch_active_repos Current number of repositories overridden by the per-repo reconciliation kill switch."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE jj_server_reconcile_kill_switch_active_repos gauge"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_kill_switch_active_repos{{mode=\"bypass\"}} {kill_switch_bypass_repos}"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_reconcile_kill_switch_active_repos{{mode=\"quarantine\"}} {kill_switch_quarantine_repos}"
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_cache_requests_total Total number of cacheable server blob cache lookups."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_blob_cache_requests_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_blob_cache_requests_total{{result=\"hit\"}} {}",
-            repl.cache_hits
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_blob_cache_requests_total{{result=\"miss\"}} {}",
-            repl.cache_misses
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_local_hits_total Total number of replicated blob reads served from the local blob store."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_blob_local_hits_total counter");
-        let _ = writeln!(out, "jj_server_blob_local_hits_total {}", repl.local_hits);
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_local_corruption_total Total number of corrupted or size-mismatched local blob payloads detected during replicated reads."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_blob_local_corruption_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_blob_local_corruption_total {}",
-            repl.local_corruption
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_origin_fallbacks_total Total number of replicated blob reads served via peer/origin fallback."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_blob_origin_fallbacks_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_blob_origin_fallbacks_total {}",
-            repl.origin_fallbacks
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_read_repairs_total Total number of replicated blob read-repair outcomes."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_blob_read_repairs_total counter");
-        let _ = writeln!(
-            out,
-            "jj_server_blob_read_repairs_total{{outcome=\"completed\"}} {}",
-            repl.read_repairs_completed
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_blob_read_repairs_total{{outcome=\"deduplicated\"}} {}",
-            repl.read_repairs_deduplicated
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_visibility_lag_retries_total Total number of replication visibility-lag retry sleeps."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE jj_server_blob_visibility_lag_retries_total counter"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_blob_visibility_lag_retries_total {}",
-            repl.visibility_lag_retries
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_blob_singleflight_coalesced_total Total number of concurrent blob fetches coalesced via singleflight."
-        );
-        let _ = writeln!(
-            out,
-            "# TYPE jj_server_blob_singleflight_coalesced_total counter"
-        );
-        let _ = writeln!(
-            out,
-            "jj_server_blob_singleflight_coalesced_total {}",
-            repl.singleflight_coalesced
-        );
-
-        let _ = writeln!(
-            out,
-            "# HELP jj_server_panics_total Total number of caught panics in gRPC request handlers."
-        );
-        let _ = writeln!(out, "# TYPE jj_server_panics_total counter");
-        let _ = writeln!(out, "jj_server_panics_total {panics_total}");
-
+        let mut out = String::with_capacity(4096);
+        prometheus_text::encode(&mut out, &self.inner.registry)
+            .expect("encoding metrics into a String does not fail");
         out
     }
 }
@@ -1428,10 +1388,7 @@ async fn metrics_handler(
     State(state): State<ObservabilityState>,
 ) -> ([(http::header::HeaderName, &'static str); 1], String) {
     (
-        [(
-            http::header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
+        [(http::header::CONTENT_TYPE, prometheus_text::CONTENT_TYPE)],
         state.metrics.render_prometheus(),
     )
 }
@@ -1612,6 +1569,13 @@ mod tests {
         assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"+Inf\"} 100\n"));
         assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.05\"} 50\n"));
         assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.1\"} 100\n"));
+        let sum: f64 = prom
+            .lines()
+            .find_map(|line| line.strip_prefix("jj_server_rpc_duration_seconds_sum "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((sum - 5.05).abs() < 1e-9, "sum {sum}");
     }
 
     #[test]
@@ -1842,6 +1806,85 @@ mod tests {
         assert_eq!(decoded.reconcile_kill_switch_quarantine_total, 0);
         assert_eq!(decoded.reconcile_kill_switch_bypass_repos, 0);
         assert_eq!(decoded.reconcile_kill_switch_quarantine_repos, 0);
+    }
+
+    /// The whole `/metrics` body of a fresh server, so a `prometheus_client` upgrade cannot change
+    /// names, help texts, label or bucket formatting unnoticed. Before the move to
+    /// `prometheus_client` the body had the same lines in another family order, with the
+    /// histogram sum in whole microseconds and six decimals (a zero sum was `0.000000`).
+    #[test]
+    fn fresh_server_prometheus_body_is_stable() {
+        let expected = r#"# HELP jj_server_commits_total Total number of commits written via WriteCommit.
+# TYPE jj_server_commits_total counter
+jj_server_commits_total 0
+# HELP jj_server_active_workspaces Best-effort count of active workspaces observed by this server instance since startup.
+# TYPE jj_server_active_workspaces gauge
+jj_server_active_workspaces 0
+# HELP jj_server_rpc_duration_seconds Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections).
+# TYPE jj_server_rpc_duration_seconds histogram
+jj_server_rpc_duration_seconds_bucket{le="0.001"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.005"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.01"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.025"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.05"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.1"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.25"} 0
+jj_server_rpc_duration_seconds_bucket{le="0.5"} 0
+jj_server_rpc_duration_seconds_bucket{le="1"} 0
+jj_server_rpc_duration_seconds_bucket{le="2.5"} 0
+jj_server_rpc_duration_seconds_bucket{le="5"} 0
+jj_server_rpc_duration_seconds_bucket{le="10"} 0
+jj_server_rpc_duration_seconds_bucket{le="+Inf"} 0
+jj_server_rpc_duration_seconds_sum 0.0
+jj_server_rpc_duration_seconds_count 0
+# HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
+# TYPE jj_server_panics_total counter
+jj_server_panics_total 0
+# HELP jj_server_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0).
+# TYPE jj_server_cas_mirror_dropped_total counter
+jj_server_cas_mirror_dropped_total 0
+# HELP jj_server_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).
+# TYPE jj_server_sql_tx_retries_total counter
+jj_server_sql_tx_retries_total 0
+# HELP jj_server_reconcile_op_heads_total Total number of ReconcileOpHeads outcomes.
+# TYPE jj_server_reconcile_op_heads_total counter
+jj_server_reconcile_op_heads_total{outcome="merged"} 0
+jj_server_reconcile_op_heads_total{outcome="client_fallback"} 0
+# HELP jj_server_reconcile_kill_switch_bypass_total Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback).
+# TYPE jj_server_reconcile_kill_switch_bypass_total counter
+jj_server_reconcile_kill_switch_bypass_total 0
+# HELP jj_server_reconcile_kill_switch_quarantine_total Total number of ReconcileOpHeads, UpdateOpHeads, and PublishOperation calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch.
+# TYPE jj_server_reconcile_kill_switch_quarantine_total counter
+jj_server_reconcile_kill_switch_quarantine_total 0
+# HELP jj_server_reconcile_kill_switch_active_repos Current number of repositories overridden by the per-repo reconciliation kill switch.
+# TYPE jj_server_reconcile_kill_switch_active_repos gauge
+jj_server_reconcile_kill_switch_active_repos{mode="bypass"} 0
+jj_server_reconcile_kill_switch_active_repos{mode="quarantine"} 0
+# HELP jj_server_blob_cache_requests_total Total number of cacheable server blob cache lookups.
+# TYPE jj_server_blob_cache_requests_total counter
+jj_server_blob_cache_requests_total{result="hit"} 0
+jj_server_blob_cache_requests_total{result="miss"} 0
+# HELP jj_server_blob_local_hits_total Total number of replicated blob reads served from the local blob store.
+# TYPE jj_server_blob_local_hits_total counter
+jj_server_blob_local_hits_total 0
+# HELP jj_server_blob_local_corruption_total Total number of corrupted or size-mismatched local blob payloads detected during replicated reads.
+# TYPE jj_server_blob_local_corruption_total counter
+jj_server_blob_local_corruption_total 0
+# HELP jj_server_blob_origin_fallbacks_total Total number of replicated blob reads served via peer/origin fallback.
+# TYPE jj_server_blob_origin_fallbacks_total counter
+jj_server_blob_origin_fallbacks_total 0
+# HELP jj_server_blob_read_repairs_total Total number of replicated blob read-repair outcomes.
+# TYPE jj_server_blob_read_repairs_total counter
+jj_server_blob_read_repairs_total{outcome="completed"} 0
+jj_server_blob_read_repairs_total{outcome="deduplicated"} 0
+# HELP jj_server_blob_visibility_lag_retries_total Total number of replication visibility-lag retry sleeps.
+# TYPE jj_server_blob_visibility_lag_retries_total counter
+jj_server_blob_visibility_lag_retries_total 0
+# HELP jj_server_blob_singleflight_coalesced_total Total number of concurrent blob fetches coalesced via singleflight.
+# TYPE jj_server_blob_singleflight_coalesced_total counter
+jj_server_blob_singleflight_coalesced_total 0
+"#;
+        assert_eq!(ServerMetrics::new().render_prometheus(), expected);
     }
 
     #[test]
