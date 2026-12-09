@@ -355,9 +355,20 @@ fn read_range(
     offset: u64,
     length: Option<u64>,
 ) -> Result<Vec<u8>, BackendError> {
+    read_sized_range(backend, id, offset, length, None)
+}
+
+/// [`read_range`], passing the file's `size`.
+fn read_sized_range(
+    backend: &JjServerBackend,
+    id: &FileId,
+    offset: u64,
+    length: Option<u64>,
+    size: Option<u64>,
+) -> Result<Vec<u8>, BackendError> {
     block_on(async {
         let mut chunks = backend
-            .read_file_range(RepoPath::root(), id, offset, length)
+            .read_file_range(RepoPath::root(), id, offset, length, size)
             .await?;
         let mut content = vec![];
         while let Some(chunk) = chunks.next().await {
@@ -543,7 +554,7 @@ fn test_a_range_streams_before_the_server_finishes() {
     let read = within_10_s(move || {
         block_on(async {
             let mut chunks = backend
-                .read_file_range(RepoPath::root(), &id, 0, None)
+                .read_file_range(RepoPath::root(), &id, 0, None, None)
                 .await
                 .unwrap();
             let first = chunks.next().await.unwrap().unwrap();
@@ -612,6 +623,7 @@ fn test_a_range_of_a_missing_file_is_not_found() {
         RepoPath::root(),
         &FileId::new(git_blob_id(b"missing")),
         0,
+        None,
         None,
     ))
     .err()
@@ -742,7 +754,7 @@ fn test_empty_chunks_are_not_passed_on() {
     for (offset, length) in [(0, None), (10, Some(CHUNK as u64 * 2))] {
         let chunks: Vec<Vec<u8>> = block_on(async {
             backend
-                .read_file_range(RepoPath::root(), &id, offset, length)
+                .read_file_range(RepoPath::root(), &id, offset, length, None)
                 .await
                 .unwrap()
                 .map(Result::unwrap)
@@ -772,7 +784,7 @@ fn test_dropping_the_stream_ends_a_stalled_read() {
     let id = FileId::new(id);
     block_on(async {
         let mut chunks = backend
-            .read_file_range(RepoPath::root(), &id, 0, None)
+            .read_file_range(RepoPath::root(), &id, 0, None, None)
             .await
             .unwrap();
         chunks.next().await.unwrap().unwrap();
@@ -882,6 +894,89 @@ fn test_a_range_from_the_start_to_the_end_of_the_right_bytes_succeeds() {
     assert_eq!(
         read_range(&backend, &id, 0, Some(1 << 20)).unwrap(),
         content
+    );
+}
+
+/// Serves `served` as the file whose content is `real`.
+fn wrong_file_server(real: &[u8], served: Vec<u8>) -> (JjServerBackend, FileId) {
+    let id = git_blob_id(real);
+    let (backend, _fake) = backend_on(FakeServer {
+        files: HashMap::from([(id.clone(), served)]),
+        ..FakeServer::default()
+    });
+    (backend, FileId::new(id))
+}
+
+/// With the size known, every read from 0 that covers it is checked: also one
+/// whose length is exactly the size, or far over 512 MiB, which can't be
+/// checked without it.
+#[test]
+fn test_a_sized_read_from_the_start_is_checked_whatever_its_length() {
+    let real = content_of(300 << 10);
+    let mut served = real.clone();
+    served[1000] ^= 0xff;
+    let (backend, id) = wrong_file_server(&real, served);
+    let size = real.len() as u64;
+    for length in [None, Some(size), Some(size + 1), Some(u64::MAX)] {
+        let err = read_sized_range(&backend, &id, 0, length, Some(size)).unwrap_err();
+        assert!(
+            err.to_string().contains("digest mismatch"),
+            "length {length:?}: {err}"
+        );
+    }
+    // Without the size, these two are not checked.
+    for length in [Some(size), Some(u64::MAX)] {
+        assert!(read_range(&backend, &id, 0, length).is_ok(), "{length:?}");
+    }
+}
+
+#[test]
+fn test_a_sized_read_of_the_right_bytes_succeeds() {
+    let content = content_of(300 << 10);
+    let (backend, _fake, id) = file_server(&content);
+    let size = content.len() as u64;
+    for length in [None, Some(size), Some(u64::MAX)] {
+        assert_eq!(
+            read_sized_range(&backend, &id, 0, length, Some(size)).unwrap(),
+            content,
+            "{length:?}"
+        );
+    }
+}
+
+/// A server that sends fewer or more bytes than the size is caught, even when
+/// the bytes it sends start out right.
+#[test]
+fn test_a_sized_read_of_another_length_is_an_error() {
+    let real = content_of(300 << 10);
+    let size = real.len() as u64;
+    for served in [
+        real[..real.len() - 10].to_vec(),
+        [&real[..], b"extra"].concat(),
+    ] {
+        let served_len = served.len();
+        let (backend, id) = wrong_file_server(&real, served);
+        let err = read_sized_range(&backend, &id, 0, None, Some(size)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("sent {served_len} bytes")),
+            "{err}"
+        );
+    }
+}
+
+/// A read from 0 shorter than the size is partial, so it can't be checked.
+#[test]
+fn test_a_sized_read_shorter_than_the_file_is_not_checked() {
+    let (backend, id) = wrong_file_server(b"the real content", b"other content!!!".to_vec());
+    assert_eq!(
+        read_sized_range(&backend, &id, 0, Some(5), Some(16)).unwrap(),
+        b"other"
+    );
+    // Nor is one that doesn't start at 0.
+    assert_eq!(
+        read_sized_range(&backend, &id, 6, None, Some(16)).unwrap(),
+        b"content!!!"
     );
 }
 

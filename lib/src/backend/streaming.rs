@@ -22,6 +22,7 @@
 //! returning bytes or `Tree` values to `jj_lib`. `read_file_range`, for clients
 //! outside `jj_lib`, passes chunks on as they arrive: a read of a whole file ends
 //! in an error after its bytes on a mismatch, and a partial read isn't checked.
+//! Given the file's size, it hashes a whole read as it streams, with no buffer.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Caps buffered `ReadFile` and `WriteFile` streams at `MAX_STREAM_FILE_BYTES` (512 MiB),
@@ -197,8 +198,21 @@ fn verify_git_blob_digest(
     expected_id: &[u8],
     operation: &str,
 ) -> BackendResult<()> {
-    let computed = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
-        .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?;
+    check_git_blob_digest(
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content),
+        expected_id,
+        operation,
+    )
+}
+
+/// Compares a computed Git blob id (all of it, or as a hasher finished it) with `expected_id`.
+fn check_git_blob_digest(
+    computed: Result<gix::ObjectId, gix::hash::hasher::Error>,
+    expected_id: &[u8],
+    operation: &str,
+) -> BackendResult<()> {
+    let computed =
+        computed.map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?;
     if computed.as_bytes() != expected_id {
         return Err(BackendError::Other(
             format!(
@@ -323,7 +337,7 @@ impl JjServerBackend {
         max_bytes: usize,
     ) -> BackendResult<Vec<u8>> {
         // Not checked as it streams: checked below, from this one buffer.
-        let mut chunks = self.file_chunks(path, id, 0, None, false).await?;
+        let mut chunks = self.file_chunks(path, id, 0, None, None, false).await?;
         let mut content = Vec::new();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
@@ -821,24 +835,32 @@ impl JjServerBackend {
     /// the server. An error the server sends after the range's last byte still
     /// ends the stream with that error.
     ///
-    /// A read of the whole file is checked against `id` once it has been read:
-    /// on a mismatch, the stream ends with an error after the bytes. A read is
-    /// of the whole file if it starts at 0 and has no `length`, or ends before
-    /// its `length` (it reached the end of the file). The check holds the read
-    /// in memory, up to the same 512 MiB as [`Backend::read_file`]: a read from
-    /// 0 with no `length` of a larger file ends with an error at 512 MiB, so
-    /// such a file has to be read in ranges. Any other read is not checked,
-    /// since a Git blob id covers the whole file only. That includes one from 0
-    /// whose `length` is exactly the file's, and one from 0 whose `length` is
-    /// over 512 MiB, even when it reaches the end of the file.
+    /// A read of the whole file is checked against `id`: on a mismatch, the
+    /// stream ends with an error after the bytes. `size` is the file's size if
+    /// the caller knows it (from [`Self::read_tree_file_sizes`]):
+    ///
+    /// - With `size`, a read from 0 whose `length` is absent or at least `size`
+    ///   is of the whole file. It is hashed as it streams, with no buffer and
+    ///   no limit, and one that doesn't send exactly `size` bytes is an error.
+    ///   A shorter read is not checked.
+    /// - Without it, a read is of the whole file if it starts at 0 and has no
+    ///   `length`, or ends before its `length` (it reached the end of the
+    ///   file). The check holds the read in memory, up to the same 512 MiB as
+    ///   [`Backend::read_file`]: a read from 0 with no `length` of a larger
+    ///   file ends with an error at 512 MiB. A read from 0 whose `length` is
+    ///   exactly the file's, or over 512 MiB, is not checked.
+    ///
+    /// Any other read is not checked, since a Git blob id covers the whole file
+    /// only.
     pub async fn read_file_range(
         &self,
         path: &RepoPath,
         id: &FileId,
         offset: u64,
         length: Option<u64>,
+        size: Option<u64>,
     ) -> BackendResult<FileChunks> {
-        self.file_chunks(path, id, offset, length, true).await
+        self.file_chunks(path, id, offset, length, size, true).await
     }
 
     /// [`Self::read_file_range`], with the check of a whole read against `id`
@@ -850,21 +872,32 @@ impl JjServerBackend {
         id: &FileId,
         offset: u64,
         length: Option<u64>,
+        size: Option<u64>,
         check_whole: bool,
     ) -> BackendResult<FileChunks> {
         if length == Some(0) {
             return Ok(stream::empty().boxed());
         }
-        // A read from 0 may turn out to be of the whole file: keep it (up to
-        // the cap) to check it if it does.
+        // With the size known, a read from 0 that covers it is of the whole
+        // file: hash it as it streams.
+        let hashed_size = size.filter(|&size| {
+            check_whole && offset == 0 && length.is_none_or(|length| length >= size)
+        });
+        // Without it, a read from 0 may turn out to be of the whole file: keep
+        // it (up to the cap) to check it if it does.
         let check = check_whole
+            && size.is_none()
             && offset == 0
             && length.is_none_or(|length| length <= MAX_STREAM_FILE_BYTES as u64);
 
         if let Some(batcher) = &self.batcher
             && let Some(staged) = batcher.get_staged_file(id.as_bytes())
         {
-            if check && length.is_none_or(|length| length > staged.len() as u64) {
+            // A staged file's length is known, whatever `size` says.
+            if check_whole
+                && offset == 0
+                && length.is_none_or(|length| length >= staged.len() as u64)
+            {
                 verify_git_blob_digest(&staged, id.as_bytes(), "ReadFile")?;
             }
             let len = staged.len() as u64;
@@ -914,7 +947,7 @@ impl JjServerBackend {
                 // blob store's out-of-range after that as corruption, so this
                 // comes only as the call's status.
                 Err(status) if status.code() == tonic::Code::OutOfRange => {
-                    if check {
+                    if check || hashed_size.is_some() {
                         verify_git_blob_digest(b"", &file_id_bytes, "ReadFile").map_err(|err| {
                             Box::new(err) as Box<dyn std::error::Error + Send + Sync>
                         })?;
@@ -944,6 +977,15 @@ impl JjServerBackend {
                     }
                 };
                 let mut content = check.then(Vec::new);
+                // (hasher, the size it was started with, bytes hashed)
+                let mut hashed = hashed_size.map(|size| {
+                    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+                    hasher.update(&gix::objs::encode::loose_header(
+                        gix::objs::Kind::Blob,
+                        size,
+                    ));
+                    (hasher, size, 0u64)
+                });
                 let mut remaining = length.unwrap_or(u64::MAX);
                 while remaining > 0 {
                     let chunk = tokio::select! {
@@ -973,6 +1015,10 @@ impl JjServerBackend {
                         chunk.truncate(remaining as usize);
                     }
                     remaining -= chunk.len() as u64;
+                    if let Some((hasher, _, read)) = &mut hashed {
+                        hasher.update(&chunk);
+                        *read += chunk.len() as u64;
+                    }
                     if let Some(content) = &mut content {
                         if content
                             .len()
@@ -1016,6 +1062,21 @@ impl JjServerBackend {
                                 return;
                             }
                         }
+                    }
+                }
+                if let Some((hasher, size, read)) = hashed {
+                    let checked = if read == size {
+                        check_git_blob_digest(hasher.try_finalize(), &file_id_bytes, "ReadFile")
+                    } else {
+                        Err(BackendError::Other(
+                            format!(
+                                "ReadFile sent {read} bytes of file {file_id_hex} of size {size}"
+                            )
+                            .into(),
+                        ))
+                    };
+                    if let Err(err) = checked {
+                        tx.send(Err(err)).await.ok();
                     }
                 }
                 // The read is of the whole file if it ended before its length.
