@@ -1,0 +1,49 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+image:
+  # Build it from this repository with `docker build --target server -t localhost/jj-server:local .`
+  # and load it into the cluster, or push it to a registry and set repository and tag.
+  repository: localhost/jj-server
+  tag: local
+  pullPolicy: IfNotPresent
+
+auth:
+  # Name of an existing Secret whose `tokens` key holds the accepted bearer tokens, one per line.
+  # Create it before installing. When empty, the chart creates a Secret named after the release
+  # (jj-server-auth for release jj-server) with a random token and keeps it across upgrades.
+  # jj-server reads its tokens at startup, so restart the deployment after changing them.
+  # Tools that render with `helm template`, such as Argo CD, generate a new token on every
+  # render, so set existingSecret there.
+  existingSecret: ""
+
+persistence:
+  # The claim holds the SQLite database and file contents. `helm uninstall` keeps it, so a later
+  # install with the same release name finds the same repositories.
+  size: 1Gi
+  # Empty uses the cluster's default StorageClass. Pick block storage: SQLite in WAL mode does not
+  # support network filesystems such as NFS.
+  storageClass: ""
+
+service:
+  port: 8080
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+    ephemeral-storage: 1Gi
+  limits:
+    memory: 2Gi
+    ephemeral-storage: 1280Mi
