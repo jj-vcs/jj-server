@@ -59,6 +59,7 @@ google-cloud-spanner = "0.35.0"
 google-cloud-storage = "1.22.0"
 google-cloud-auth = "1.19.0"
 google-cloud-gax = "1.15.0"
+prometheus-client = "0.26"
 
 [dev-dependencies]
 assert_cmd = "2.0"
