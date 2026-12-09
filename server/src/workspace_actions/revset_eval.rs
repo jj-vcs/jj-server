@@ -12,8 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Revset parsing, commit-ID reference budgeting, path matchers, and collision-free commit
-//! writing for the thin-client services.
+//! Revset parsing, Project `trunk()` alias injection, `::trunk()` immutability checks,
+//! commit-ID reference budgeting, path matchers, and collision-free commit writing.
+//!
+//! # Authority and Immutability Boundary
+//! `parse_revset_expr` injects `trunk()` (bound to the Project default global bookmark via
+//! `commit_id("<hex>")` so local bookmarks or tags cannot shadow it, or `root()` when
+//! uninitialized), `builtin_immutable_heads()`, `immutable_heads()`,
+//! `immutable()` (`::(immutable_heads() | root())`), and `mutable()` (`~immutable()`).
+//! `reject_if_immutable_commit` and `reject_if_any_immutable_commit` block rewriting,
+//! abandoning, or snapshotting onto commits reachable from `project_trunk` with
+//! `FAILED_PRECONDITION`, relying on `ServerIndex`'s generation-pruned, budget-bounded walks
+//! (`WORKSPACE_INDEX_WALK_LIMITS`, which fail closed with `RESOURCE_EXHAUSTED` for branches
+//! far behind `trunk()`).
+//!
+//! # Concurrency and RPC Boundaries
+//! Callers load `project_trunk` inside each CAS retry attempt so immutability checks see
+//! concurrent `main` advances. `check_commit_id_refs_with_budget` caps scanned hex tokens
+//! before storage reads; `write_commit_dedup` bumps committer timestamps to avoid 1-second
+//! Git SHA-1 collisions; storage/index errors map via `backend_status` rather than
+//! `INVALID_ARGUMENT`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,6 +43,7 @@ use jj_lib::commit::Commit;
 use jj_lib::commit_builder::DetachedCommitBuilder;
 use jj_lib::fileset::FilesetAliasesMap;
 use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::repo::{MutableRepo, Repo};
 use jj_lib::repo_path::RepoPathBuf;
@@ -191,6 +210,7 @@ fn parse_revset_expr(
     revset_str: &str,
     workspace_name: &WorkspaceName,
     user_email: &str,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Arc<UserRevsetExpression>, tonic::Status> {
     let trimmed = revset_str.trim();
     if trimmed.is_empty() {
@@ -206,7 +226,22 @@ fn parse_revset_expr(
         path_converter: &path_converter,
         workspace_name,
     };
-    let aliases_map = RevsetAliasesMap::new();
+    let mut aliases_map = RevsetAliasesMap::new();
+    let trunk_expr = match project_trunk {
+        Some(id) => format!("commit_id(\"{}\")", id.hex()),
+        None => "root()".to_string(),
+    };
+    for (decl, defn) in [
+        ("trunk()", trunk_expr.as_str()),
+        ("builtin_immutable_heads()", "trunk()"),
+        ("immutable_heads()", "builtin_immutable_heads()"),
+        ("immutable()", "::(immutable_heads() | root())"),
+        ("mutable()", "~immutable()"),
+    ] {
+        aliases_map.insert(decl, defn, None).map_err(|e| {
+            tonic::Status::internal(format!("failed to register revset alias {decl}: {e}"))
+        })?;
+    }
     let fileset_aliases_map = FilesetAliasesMap::new();
     let extensions = RevsetExtensions::default();
     let context = RevsetParseContext {
@@ -323,9 +358,10 @@ pub(crate) async fn evaluate_commits(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     revset_str: &str,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
     let user_email = repo.base_repo().settings().user_email().to_owned();
-    let expr = parse_revset_expr(revset_str, workspace_name, &user_email)?;
+    let expr = parse_revset_expr(revset_str, workspace_name, &user_email, project_trunk)?;
     evaluate_expression(repo, expr, revset_str).await
 }
 
@@ -335,9 +371,10 @@ pub(crate) async fn evaluate_commits_bounded(
     workspace_name: &WorkspaceName,
     revset_str: &str,
     max_items: usize,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
     let user_email = repo.base_repo().settings().user_email().to_owned();
-    let expr = parse_revset_expr(revset_str, workspace_name, &user_email)?;
+    let expr = parse_revset_expr(revset_str, workspace_name, &user_email, project_trunk)?;
     evaluate_expression_bounded(repo, expr, revset_str, Some(max_items)).await
 }
 
@@ -347,8 +384,9 @@ pub(crate) async fn evaluate_union_commits<S: AsRef<str>>(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     exprs: &[S],
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
-    evaluate_union_commits_bounded(repo, workspace_name, exprs, None).await
+    evaluate_union_commits_bounded(repo, workspace_name, exprs, None, project_trunk).await
 }
 
 /// Like [`evaluate_union_commits`], stopping stream collection after `max_items` commits.
@@ -357,6 +395,7 @@ pub(crate) async fn evaluate_union_commits_bounded<S: AsRef<str>>(
     workspace_name: &WorkspaceName,
     exprs: &[S],
     max_items: Option<usize>,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
     if exprs.is_empty() {
         return Ok(Vec::new());
@@ -368,6 +407,7 @@ pub(crate) async fn evaluate_union_commits_bounded<S: AsRef<str>>(
             expr.as_ref(),
             workspace_name,
             &user_email,
+            project_trunk,
         )?);
     }
     let union_expr = RevsetExpression::union_all(&parsed);
@@ -380,11 +420,12 @@ pub(crate) async fn evaluate_ordered_commits<S: AsRef<str>>(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     exprs: &[S],
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for expr in exprs {
-        let commits = evaluate_commits(repo, workspace_name, expr.as_ref()).await?;
+        let commits = evaluate_commits(repo, workspace_name, expr.as_ref(), project_trunk).await?;
         if commits.is_empty() {
             return Err(tonic::Status::invalid_argument(format!(
                 "revset {:?} resolved to 0 commits",
@@ -405,8 +446,10 @@ pub(crate) async fn evaluate_single_commit(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     revset_str: &str,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Commit, tonic::Status> {
-    let mut commits = evaluate_commits_bounded(repo, workspace_name, revset_str, 2).await?;
+    let mut commits =
+        evaluate_commits_bounded(repo, workspace_name, revset_str, 2, project_trunk).await?;
     match commits.len() {
         1 => Ok(commits.pop().expect("length checked")),
         0 => Err(tonic::Status::invalid_argument(format!(
@@ -418,28 +461,115 @@ pub(crate) async fn evaluate_single_commit(
     }
 }
 
-/// Evaluates a revset expression expecting a single non-root commit.
+fn immutable_commit_error(commit_id: &CommitId) -> tonic::Status {
+    let hex = commit_id.hex();
+    let short = &hex[..hex.len().min(12)];
+    tonic::Status::failed_precondition(format!(
+        "cannot rewrite or abandon immutable commit {short} (on project default bookmark)"
+    ))
+}
+
+/// Rejects rewriting or abandoning any commit reachable from `project_trunk` (`::trunk()`).
+pub(crate) async fn reject_if_immutable_commit(
+    repo: &dyn Repo,
+    commit_id: &CommitId,
+    project_trunk: Option<&CommitId>,
+) -> Result<(), tonic::Status> {
+    let Some(trunk_id) = project_trunk else {
+        return Ok(());
+    };
+    if repo
+        .index()
+        .is_ancestor(commit_id, trunk_id)
+        .await
+        .map_err(|e| super::engine::backend_status("check commit immutability", e))?
+    {
+        return Err(immutable_commit_error(commit_id));
+    }
+    Ok(())
+}
+
+/// Rejects rewriting or abandoning if any commit in `commits` is reachable from `project_trunk`
+/// (`::trunk()`).
+///
+/// Because `::trunk()` is ancestor-closed, filtering `commits` in-memory to in-set roots
+/// (commits with no parent in `commits`) collapses contiguous stacks to a single root with zero
+/// index calls. Multiple disconnected roots are checked in one `roots & ::trunk()` revset
+/// intersection (stopping at the first hit), walking `::trunk()` at most once in `O(N + D)`.
+pub(crate) async fn reject_if_any_immutable_commit(
+    repo: &dyn Repo,
+    commits: &[Commit],
+    project_trunk: Option<&CommitId>,
+) -> Result<(), tonic::Status> {
+    let Some(trunk_id) = project_trunk else {
+        return Ok(());
+    };
+    if commits.is_empty() {
+        return Ok(());
+    }
+    if let [only] = commits {
+        return reject_if_immutable_commit(repo, only.id(), Some(trunk_id)).await;
+    }
+
+    let commit_ids: HashSet<&CommitId> = commits.iter().map(Commit::id).collect();
+    let mut seen_roots = HashSet::new();
+    let mut root_ids = Vec::new();
+    for commit in commits {
+        if commit.parent_ids().iter().all(|p| !commit_ids.contains(p))
+            && seen_roots.insert(commit.id())
+        {
+            root_ids.push(commit.id().clone());
+        }
+    }
+    if root_ids.is_empty() {
+        // Defensive fallback for cyclic/corrupt inputs: never fail open.
+        root_ids = commit_ids.into_iter().cloned().collect();
+    }
+
+    if let [only_root] = root_ids.as_slice() {
+        return reject_if_immutable_commit(repo, only_root, Some(trunk_id)).await;
+    }
+
+    if let Some(immutable_id) = RevsetExpression::commits(root_ids)
+        .intersection(&RevsetExpression::commit(trunk_id.clone()).ancestors())
+        .evaluate(repo)
+        .map_err(|e| super::engine::backend_status("check commit immutability", e))?
+        .stream()
+        .try_next()
+        .await
+        .map_err(|e| super::engine::backend_status("check commit immutability", e))?
+    {
+        return Err(immutable_commit_error(&immutable_id));
+    }
+    Ok(())
+}
+
+/// Evaluates a revset expression expecting a single non-root, non-immutable commit.
 pub(crate) async fn evaluate_single_rewritable_commit(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     revset_str: &str,
+    project_trunk: Option<&CommitId>,
 ) -> Result<Commit, tonic::Status> {
-    let commit = evaluate_single_commit(repo, workspace_name, revset_str).await?;
+    let commit = evaluate_single_commit(repo, workspace_name, revset_str, project_trunk).await?;
     if commit.id() == repo.store().root_commit_id() {
         return Err(tonic::Status::invalid_argument(
             "cannot rewrite or edit the root commit",
         ));
     }
+    reject_if_immutable_commit(repo, commit.id(), project_trunk).await?;
     Ok(commit)
 }
 
-/// Evaluates revset expressions in reverse topological order and rejects the root commit.
+/// Evaluates revset expressions in reverse topological order and rejects the root commit and
+/// any commit reachable from `project_trunk`.
 pub(crate) async fn evaluate_rewritable_commits<S: AsRef<str>>(
     repo: &dyn Repo,
     workspace_name: &WorkspaceName,
     exprs: &[S],
+    project_trunk: Option<&CommitId>,
 ) -> Result<Vec<Commit>, tonic::Status> {
-    let commits = evaluate_union_commits(repo, workspace_name, exprs).await?;
+    let commits = evaluate_union_commits(repo, workspace_name, exprs, project_trunk).await?;
     if commits.is_empty() {
         return Err(tonic::Status::invalid_argument(
             "revset resolved to 0 commits",
@@ -451,6 +581,7 @@ pub(crate) async fn evaluate_rewritable_commits<S: AsRef<str>>(
             "cannot rewrite or abandon the root commit",
         ));
     }
+    reject_if_any_immutable_commit(repo, &commits, project_trunk).await?;
     Ok(commits)
 }
 

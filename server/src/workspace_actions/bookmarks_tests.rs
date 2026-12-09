@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! End-to-end tests for `jj_server.v1.Bookmarks`, `LandCommit` concurrent rebase
+//! End-to-end tests for `jj_server.v1.Bookmarks`, Project Main (`default_bookmark`) integration
+//! with `Workspaces` (`OpenWorkspace`, `Query`, `RunActions`), `LandCommit` concurrent rebase
 //! convergence, `SyncGlobalBookmarks`, and caller auth/provenance enforcement.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Exercises the full gRPC handler stack against both `MemoryMetadataStore` and on-disk
-//! `SqliteMetadataStore` to confirm policy validation, CAS pinning, and actor attribution
-//! hold across single-repo and sibling-repo workflows.
+//! `SqliteMetadataStore` to confirm policy validation, CAS pinning, immutability guards, and
+//! actor attribution hold across single-repo and sibling-repo workflows.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -30,12 +31,13 @@ use jj_lib::repo::Repo as _;
 use jj_server_common::v1::bookmarks_server::Bookmarks as _;
 use jj_server_common::v1::workspaces_server::Workspaces as _;
 use jj_server_common::v1::{
-    Action, ChangeEntry, ChangeKind, CheckoutRequest, CommitAction, DeleteGlobalBookmarkRequest,
+    AbandonAction, Action, BookmarkSetAction, ChangeEntry, ChangeKind, CheckoutRequest,
+    CommitAction, DeleteGlobalBookmarkRequest, DescribeAction, EditAction,
     GetGlobalBookmarkRequest, GetProjectMainRequest, GlobalBookmarkEventKind, GlobalBookmarkPolicy,
     LandCommitRequest, ListGlobalBookmarkHistoryRequest, ListGlobalBookmarksRequest, MergeAction,
-    OpenWorkspaceRequest, QueryRequest, RunActionsRequest, SetGlobalBookmarkRequest,
-    SetProjectDefaultBookmarkRequest, SyncGlobalBookmarksRequest,
-    UpdateGlobalBookmarkPolicyRequest, action,
+    NewAction, OpenWorkspaceRequest, QueryRequest, RebaseAction, RestoreAction, RunActionsRequest,
+    SetGlobalBookmarkRequest, SetProjectDefaultBookmarkRequest, SquashAction,
+    SyncGlobalBookmarksRequest, UpdateGlobalBookmarkPolicyRequest, action,
 };
 use tonic::{Code, Request};
 
@@ -905,6 +907,1245 @@ async fn land_commit_and_concurrent_race_on_sqlite_store() {
     ));
     let h = new_harness(store);
     exercise_land_commit_and_concurrency(&h).await;
+}
+
+async fn exercise_project_main_workspace_integration(h: &BookmarkHarness) {
+    let project = unique("trunk-proj");
+    let root_hex = "0".repeat(40);
+    let repo_a = unique("repo-a");
+    let repo_b = unique("repo-b");
+
+    // Before main is initialized, OpenWorkspace starts on root and trunk() resolves to root.
+    let ws_a = h.open(&project, &repo_a, "").await;
+    let show_pre = h.query(&ws_a, "show", &["@", "--no-patch"]).await;
+    assert_eq!(show_field(&show_pre, "Parents:"), root_hex);
+    let pre_trunk =
+        h.ws.query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "revset".into(),
+            args: vec!["trunk()".into()],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pre_trunk.resolved_commit_ids, vec![root_hex.clone()]);
+
+    // Create c1 -> c2 in repo A and land c2 as project main.
+    let c1 = h
+        .commit_files(&ws_a, "c1", vec![file_entry("base.txt", "1\n")])
+        .await;
+    let c2 = h
+        .commit_files(&ws_a, "c2", vec![file_entry("main.txt", "2\n")])
+        .await;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: c2.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: None,
+        reason: "init main".into(),
+    }))
+    .await
+    .unwrap();
+
+    // Opening a brand-new workspace in sibling repo B with empty base_commit_id starts on main.
+    let ws_b = h.open(&project, &repo_b, "").await;
+    let show_b_parent = h.query(&ws_b, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(
+        show_field(&show_b_parent, "Commit ID:"),
+        c2,
+        "sibling workspace must open on project main ({c2}), got:\n{show_b_parent}"
+    );
+
+    // Create a local commit in repo B on top of main.
+    let local_b = h
+        .commit_files(&ws_b, "local work", vec![file_entry("b.txt", "work\n")])
+        .await;
+
+    // Query evaluates trunk(), trunk()..@, immutable(), and mutable() accurately across repos.
+    let trunk_log = h
+        .query(&ws_b, "log", &["--no-graph", "-r", "trunk()"])
+        .await;
+    assert!(
+        trunk_log.contains(&c2[..8]),
+        "trunk() must resolve to project main {c2}: {trunk_log}"
+    );
+
+    let pending_log = h
+        .query(&ws_b, "log", &["--no-graph", "-r", "trunk()..@"])
+        .await;
+    assert!(pending_log.contains(&local_b[..8]), "{pending_log}");
+    assert!(!pending_log.contains(&c2[..8]), "{pending_log}");
+
+    let immut_log = h
+        .query(&ws_b, "log", &["--no-graph", "-r", "immutable()"])
+        .await;
+    assert!(immut_log.contains(&c2[..8]), "{immut_log}");
+    assert!(immut_log.contains(&c1[..8]), "{immut_log}");
+    assert!(!immut_log.contains(&local_b[..8]), "{immut_log}");
+
+    let mut_log = h
+        .query(&ws_b, "log", &["--no-graph", "-r", "mutable()"])
+        .await;
+    assert!(mut_log.contains(&local_b[..8]), "{mut_log}");
+    assert!(!mut_log.contains(&c2[..8]), "{mut_log}");
+    assert!(!mut_log.contains(&c1[..8]), "{mut_log}");
+
+    // Even when repo A advances project main to c3 outside repo B's local heads,
+    // repo B's trunk() immediately resolves to c3 via GlobalBookmarks + ServerIndex.
+    let c3 = h
+        .commit_files(&ws_a, "c3 on main", vec![file_entry("c3.txt", "3\n")])
+        .await;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: c3.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(c2.clone()),
+        reason: "advance main to c3".into(),
+    }))
+    .await
+    .unwrap();
+    let trunk_after_c3 = h
+        .query(&ws_b, "log", &["--no-graph", "-r", "trunk()"])
+        .await;
+    assert!(
+        trunk_after_c3.contains(&c3[..8]),
+        "trunk() in sibling repo B must immediately track new project main {c3}: {trunk_after_c3}"
+    );
+
+    // Explicit OpenWorkspace(base_commit_id = "trunk()") boots on c3.
+    let ws_c = h.open(&project, &unique("repo-c"), "trunk()").await;
+    let show_c_parent = h.query(&ws_c, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_c_parent, "Commit ID:"), c3);
+
+    // Checkout(to_commit_id = "trunk()") resolves c3 via revset evaluation with repo_id.
+    let co_trunk =
+        h.ws.checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo_b.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: "trunk()".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(co_trunk.commit_id, c3);
+    assert!(
+        co_trunk
+            .changes
+            .iter()
+            .any(|e| e.path == "c3.txt" && e.content == b"3\n"),
+        "Checkout(trunk()) must materialize c3.txt, got {:?}",
+        co_trunk.changes
+    );
+
+    // A local bookmark named `<trunk_hex>` must NOT shadow trunk(), immutable_heads(),
+    // immutable(), or mutable().
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_b.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::BookmarkSet(BookmarkSetAction {
+            name: c3.clone(),
+            revision: local_b.clone(),
+            allow_backwards: true,
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    let eval_revset = |ws_id: &str, expr: &str| {
+        let ws_id = ws_id.to_string();
+        let expr = expr.to_string();
+        async move {
+            h.ws.query(Request::new(QueryRequest {
+                workspace_id: ws_id,
+                min_seq: 0,
+                command: "revset".into(),
+                args: vec![expr],
+                max_bytes: 0,
+                inline_changes: vec![],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .resolved_commit_ids
+        }
+    };
+
+    assert_eq!(eval_revset(&ws_b, "trunk()").await, vec![c3.clone()]);
+    assert_eq!(
+        eval_revset(&ws_b, "immutable_heads()").await,
+        vec![c3.clone()]
+    );
+    let immut_ids = eval_revset(&ws_b, "immutable()").await;
+    assert!(immut_ids.contains(&c3), "{immut_ids:?}");
+    assert!(immut_ids.contains(&c2), "{immut_ids:?}");
+    assert!(immut_ids.contains(&c1), "{immut_ids:?}");
+    assert!(immut_ids.contains(&root_hex), "{immut_ids:?}");
+    assert!(!immut_ids.contains(&local_b), "{immut_ids:?}");
+    let mut_ids = eval_revset(&ws_b, "mutable()").await;
+    assert!(mut_ids.contains(&local_b), "{mut_ids:?}");
+    assert!(!mut_ids.contains(&c3), "{mut_ids:?}");
+    assert!(!mut_ids.contains(&c2), "{mut_ids:?}");
+
+    // Helper asserting that an action on ws_b fails with FAILED_PRECONDITION.
+    let assert_rejected = |ws_id: &str, a: action::Action, label: &'static str| {
+        let ws_id = ws_id.to_string();
+        async move {
+            let err =
+                h.ws.run_actions(Request::new(RunActionsRequest {
+                    workspace_id: ws_id,
+                    min_seq: 0,
+                    actions: vec![act(a)],
+                    inline_changes: vec![],
+                    expected_wc_commit_id: String::new(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                Code::FailedPrecondition,
+                "{label} must reject immutable ::trunk() mutation: {err}"
+            );
+        }
+    };
+
+    // RunActions refuses to describe, abandon, edit, rebase, squash, or restore into ::trunk().
+    assert_rejected(
+        &ws_b,
+        action::Action::Describe(DescribeAction {
+            revision: "trunk()".into(),
+            message: "tamper trunk".into(),
+        }),
+        "Describe(trunk())",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Abandon(AbandonAction {
+            revisions: vec![c1.clone()],
+        }),
+        "Abandon(c1)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Edit(EditAction {
+            revision: "trunk()".into(),
+        }),
+        "Edit(trunk())",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Edit(EditAction {
+            revision: c1.clone(),
+        }),
+        "Edit(c1)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Rebase(RebaseAction {
+            revisions: vec![c2.clone()],
+            destinations: vec!["root()".into()],
+            ..Default::default()
+        }),
+        "Rebase(revisions=c2)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Rebase(RebaseAction {
+            sources: vec![c2.clone()],
+            destinations: vec!["root()".into()],
+            ..Default::default()
+        }),
+        "Rebase(sources=c2)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Rebase(RebaseAction {
+            revisions: vec![local_b.clone()],
+            insert_before: vec![c2.clone()],
+            ..Default::default()
+        }),
+        "Rebase(insert_before=c2)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Rebase(RebaseAction {
+            revisions: vec![local_b.clone()],
+            insert_after: vec![c1.clone()],
+            ..Default::default()
+        }),
+        "Rebase(insert_after=c1 with immutable child c2)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Squash(SquashAction {
+            sources: vec!["trunk()".into()],
+            destination: local_b.clone(),
+            ..Default::default()
+        }),
+        "Squash(sources=trunk())",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Squash(SquashAction {
+            sources: vec![local_b.clone()],
+            destination: "trunk()".into(),
+            ..Default::default()
+        }),
+        "Squash(destination=trunk())",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Restore(RestoreAction {
+            from_revision: local_b.clone(),
+            into_revision: "trunk()".into(),
+            paths: vec![],
+        }),
+        "Restore(into_revision=trunk())",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Abandon(AbandonAction {
+            revisions: vec![local_b.clone(), c1.clone()],
+        }),
+        "Abandon(disconnected roots: mutable local_b + immutable c1)",
+    )
+    .await;
+    assert_rejected(
+        &ws_b,
+        action::Action::Abandon(AbandonAction {
+            revisions: vec![c1.clone(), c2.clone()],
+        }),
+        "Abandon(contiguous immutable stack c1..c2)",
+    )
+    .await;
+
+    // RestoreAction reading FROM trunk() into mutable `@` is allowed and copies c3.txt.
+    let restore_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_b.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Restore(RestoreAction {
+                from_revision: "trunk()".into(),
+                into_revision: "@".into(),
+                paths: vec!["c3.txt".into()],
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let restored_files = h.checkout_files(&project, &restore_resp.wc_commit_id).await;
+    assert!(
+        restored_files.contains(&("c3.txt".into(), "3\n".into())),
+        "Restore(from=trunk()) must copy c3.txt into @, got {restored_files:?}"
+    );
+
+    // Rebase(revisions=[local_b], destinations=["trunk()"]) succeeds even though c3 was landed
+    // in sibling repo A outside repo B's local View.head_ids.
+    let rebase_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_b.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Rebase(RebaseAction {
+                revisions: vec![local_b.clone()],
+                destinations: vec!["trunk()".into()],
+                ..Default::default()
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        rebase_resp.conflicted_paths.is_empty(),
+        "Rebase onto sibling trunk() must succeed cleanly, got conflicts {:?}",
+        rebase_resp.conflicted_paths
+    );
+    let rebased_ids = eval_revset(&ws_b, "children(trunk()) & mutable()").await;
+    assert_eq!(
+        rebased_ids.len(),
+        1,
+        "expected exactly one rebased local_b child of trunk(), got {rebased_ids:?}"
+    );
+    let rebased_local_b = rebased_ids[0].clone();
+    assert_ne!(rebased_local_b, local_b);
+    let show_rebased = h
+        .query(&ws_b, "show", &[&rebased_local_b, "--no-patch"])
+        .await;
+    assert_eq!(
+        show_field(&show_rebased, "Parents:"),
+        c3,
+        "rebased local_b must parent on trunk() ({c3}), got:\n{show_rebased}"
+    );
+    let rebased_files = h.checkout_files(&project, &rebased_local_b).await;
+    assert!(rebased_files.contains(&("b.txt".into(), "work\n".into())));
+    assert!(rebased_files.contains(&("c3.txt".into(), "3\n".into())));
+
+    // When `@` itself lands onto project main, inline_changes snapshotting on RunActions/Query
+    // and both direct and path-filtered CommitAction must refuse to mutate `@`.
+    let c4_wc =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file_entry("landed_wc.txt", "v1\n")],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .wc_commit_id;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: c4_wc.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(c3.clone()),
+        reason: "land active @ onto main".into(),
+    }))
+    .await
+    .unwrap();
+
+    // Open a workspace while main is at c4_wc so we can verify empty vs explicit "trunk()"
+    // reopen behavior once main advances again below.
+    let repo_reopen = unique("repo-reopen");
+    let reopen_initial =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_reopen.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let ws_reopen = reopen_initial.workspace_id;
+    let reopen_wc_before = reopen_initial.wc_commit_id;
+    let show_reopen_parent = h.query(&ws_reopen, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_reopen_parent, "Commit ID:"), c4_wc);
+
+    // Merge(parent_revisions=["@", "trunk()"]) in repo B succeeds when trunk() was advanced to
+    // c4_wc in sibling repo A outside repo B's local View.head_ids.
+    let ws_b_before_merge =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_b.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file_entry("ws_b_side.txt", "side-b\n")],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .wc_commit_id;
+    let merge_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_b.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec!["@".into(), "trunk()".into()],
+                message: "merge sibling trunk".into(),
+                bookmark_name: String::new(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        merge_resp.conflicted_paths.is_empty(),
+        "Merge([@, trunk()]) must succeed cleanly, got conflicts {:?}",
+        merge_resp.conflicted_paths
+    );
+    let merge_commit = merge_resp.created_commit_id;
+    let show_merge = h.query(&ws_b, "show", &[&merge_commit, "--no-patch"]).await;
+    assert_eq!(
+        show_field(&show_merge, "Parents:"),
+        format!("{ws_b_before_merge} {c4_wc}"),
+        "Merge([@, trunk()]) must parent on [@, trunk()], got:\n{show_merge}"
+    );
+    let merged_files = h.checkout_files(&project, &merge_commit).await;
+    assert!(merged_files.contains(&("ws_b_side.txt".into(), "side-b\n".into())));
+    assert!(merged_files.contains(&("landed_wc.txt".into(), "v1\n".into())));
+
+    // While ws_a's `@` is immutable (c4_wc == trunk()), read-only Query (both non-revset
+    // status/op log and revset log) and empty RunActions still succeed.
+    let status_immut =
+        h.ws.query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status_immut.wc_commit_id, c4_wc);
+    let oplog_immut = h.query(&ws_a, "op log", &["-n", "2"]).await;
+    assert!(!oplog_immut.is_empty());
+    let log_immut = h
+        .query(&ws_a, "log", &["--no-graph", "-r", "trunk()"])
+        .await;
+    assert!(log_immut.contains(&c4_wc[..8]), "{log_immut}");
+    let noop_ra =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(noop_ra.wc_commit_id, c4_wc);
+
+    let snap_ra_err =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file_entry("landed_wc.txt", "tamper\n")],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        snap_ra_err.code(),
+        Code::FailedPrecondition,
+        "RunActions inline_changes snapshot onto immutable @ must fail: {snap_ra_err}"
+    );
+
+    let snap_q_err =
+        h.ws.query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file_entry("landed_wc.txt", "tamper\n")],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        snap_q_err.code(),
+        Code::FailedPrecondition,
+        "Query inline_changes snapshot onto immutable @ must fail: {snap_q_err}"
+    );
+
+    assert_rejected(
+        &ws_a,
+        action::Action::Commit(CommitAction {
+            message: "direct commit without inline on trunk".into(),
+            paths: vec![],
+        }),
+        "direct CommitAction (no inline_changes) on immutable @",
+    )
+    .await;
+
+    let direct_commit_err =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "direct commit on trunk".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file_entry("landed_wc.txt", "tamper\n")],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        direct_commit_err.code(),
+        Code::FailedPrecondition,
+        "direct CommitAction on immutable @ must fail: {direct_commit_err}"
+    );
+
+    assert_rejected(
+        &ws_a,
+        action::Action::Commit(CommitAction {
+            message: "path commit on trunk".into(),
+            paths: vec!["landed_wc.txt".into()],
+        }),
+        "path-filtered CommitAction on immutable @",
+    )
+    .await;
+
+    // Recover ws_a from its landed immutable `@` via New(parent_revisions=["@"]), then verify
+    // the new `@` is mutable by committing and landing c5 onto main.
+    let recover_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec!["@".into()],
+                message: String::new(),
+                no_edit: false,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(recover_resp.wc_commit_id, c4_wc);
+    let show_recovered_parent = h.query(&ws_a, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_recovered_parent, "Commit ID:"), c4_wc);
+    let c5 = h
+        .commit_files(
+            &ws_a,
+            "c5 after recovery",
+            vec![file_entry("recovered.txt", "ok\n")],
+        )
+        .await;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: c5.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(c4_wc.clone()),
+        reason: "advance main to c5".into(),
+    }))
+    .await
+    .unwrap();
+
+    // After main advances to c5, reopening an existing workspace with base_commit_id="" keeps
+    // its existing `@`, whereas base_commit_id="trunk()" creates a new `@` on updated trunk()
+    // (and a subsequent "trunk()" reopen reuses that fresh mutable empty `@`).
+    let reopen_empty =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_reopen.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        reopen_empty.wc_commit_id, reopen_wc_before,
+        "empty-base OpenWorkspace must keep existing @"
+    );
+    let show_reopen_still_c4 = h.query(&ws_reopen, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_reopen_still_c4, "Commit ID:"), c4_wc);
+
+    let reopen_trunk =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_reopen.clone(),
+            name: "default".into(),
+            base_commit_id: "trunk()".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(
+        reopen_trunk.wc_commit_id, reopen_wc_before,
+        "OpenWorkspace(trunk()) must create a new @ on updated trunk()"
+    );
+    let show_reopen_c5 = h.query(&ws_reopen, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_reopen_c5, "Commit ID:"), c5);
+    let reopen_files = h.checkout_files(&project, &reopen_trunk.wc_commit_id).await;
+    assert!(reopen_files.contains(&("recovered.txt".into(), "ok\n".into())));
+
+    let reopen_trunk_again =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_reopen.clone(),
+            name: "default".into(),
+            base_commit_id: "trunk()".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        reopen_trunk_again.wc_commit_id, reopen_trunk.wc_commit_id,
+        "OpenWorkspace(trunk()) must reuse an already-mutable empty @ on trunk()"
+    );
+
+    // Abandoning two disconnected mutable roots succeeds (exercises the multi-root intersection
+    // check in reject_if_any_immutable_commit returning no immutable hit).
+    let m1 = h
+        .commit_files(&ws_reopen, "m1", vec![file_entry("m1.txt", "1\n")])
+        .await;
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_reopen.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::New(NewAction {
+            parent_revisions: vec!["trunk()".into()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    let m2 = h
+        .commit_files(&ws_reopen, "m2", vec![file_entry("m2.txt", "2\n")])
+        .await;
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_reopen.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Abandon(AbandonAction {
+            revisions: vec![m1, m2],
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    // OpenWorkspace(base_commit_id = ...) must NOT reuse an empty `@` that was landed onto main.
+    let repo_empty_land = unique("repo-empty-land");
+    let opened_empty =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_empty_land.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let ws_empty_land = opened_empty.workspace_id;
+    let empty_wc_id = opened_empty.wc_commit_id;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: empty_wc_id.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(c5.clone()),
+        reason: "land empty @ onto main".into(),
+    }))
+    .await
+    .unwrap();
+    let reopen_not_immut =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo_empty_land.clone(),
+            name: "default".into(),
+            base_commit_id: c5.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(
+        reopen_not_immut.wc_commit_id, empty_wc_id,
+        "OpenWorkspace(base_commit_id) must not reuse an immutable empty @"
+    );
+    let show_new_empty_parent = h.query(&ws_empty_land, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_new_empty_parent, "Commit ID:"), c5);
+    assert_eq!(
+        eval_revset(&ws_empty_land, "trunk()").await,
+        vec![empty_wc_id]
+    );
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_empty_land,
+        min_seq: 0,
+        actions: vec![],
+        inline_changes: vec![file_entry("fresh_mutable.txt", "ok\n")],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    // Switching the project default bookmark via SetProjectDefaultBookmark retargets
+    // OpenWorkspace bootstrapping, trunk() resolution, and ::trunk() immutability guards.
+    let rel1 = h
+        .commit_files(
+            &ws_c,
+            "release branch commit",
+            vec![file_entry("rel.txt", "r1\n")],
+        )
+        .await;
+    h.bm.set_global_bookmark(Request::new(SetGlobalBookmarkRequest {
+        project_id: project.clone(),
+        name: "release".into(),
+        commit_id: rel1.clone(),
+        expected_version: Some(0),
+        expected_commit_id: None,
+        allow_non_fast_forward: false,
+        initial_policy: None,
+        description: Some("custom default".into()),
+        reason: "init release".into(),
+    }))
+    .await
+    .unwrap();
+    h.bm.set_project_default_bookmark(Request::new(SetProjectDefaultBookmarkRequest {
+        project_id: project.clone(),
+        default_bookmark: "release".into(),
+        expected_default_bookmark: Some("main".into()),
+        apply_mainline_policy: true,
+    }))
+    .await
+    .unwrap();
+
+    let ws_d = h.open(&project, &unique("repo-d"), "").await;
+    let show_d_parent = h.query(&ws_d, "show", &["@-", "--no-patch"]).await;
+    assert_eq!(show_field(&show_d_parent, "Commit ID:"), rel1);
+    assert_eq!(eval_revset(&ws_b, "trunk()").await, vec![rel1.clone()]);
+    assert_rejected(
+        &ws_c,
+        action::Action::Describe(DescribeAction {
+            revision: rel1.clone(),
+            message: "tamper release trunk".into(),
+        }),
+        "Describe(custom default bookmark)",
+    )
+    .await;
+    // c4_wc (on old "main", not an ancestor of rel1) is now mutable again.
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_a,
+        min_seq: 0,
+        actions: vec![act(action::Action::Describe(DescribeAction {
+            revision: c4_wc,
+            message: "re-described after default switch".into(),
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    // Rewriting mutable commit `rebased_local_b` still succeeds cleanly.
+    h.ws.run_actions(Request::new(RunActionsRequest {
+        workspace_id: ws_b,
+        min_seq: 0,
+        actions: vec![act(action::Action::Describe(DescribeAction {
+            revision: rebased_local_b,
+            message: "updated local work".into(),
+        }))],
+        inline_changes: vec![],
+        expected_wc_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_main_open_workspace_trunk_revsets_and_immutability_guards() {
+    let h = new_harness(Arc::new(CompositeStore::in_memory()));
+    exercise_project_main_workspace_integration(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_main_open_workspace_trunk_revsets_and_immutability_guards_on_sqlite_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = SqliteMetadataStore::open(&dir.path().join("trunk.db")).unwrap();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(meta),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let h = new_harness(store);
+    exercise_project_main_workspace_integration(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_sibling_descendant_of_landed_empty_wc_does_not_rewrite_trunk() {
+    let h = new_harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("edit-landed-empty-proj");
+    let ws_seed = h.open(&project, &unique("repo-seed"), "").await;
+    let c5 = h
+        .commit_files(&ws_seed, "c5", vec![file_entry("base.txt", "base\n")])
+        .await;
+    h.bm.set_global_bookmark(Request::new(SetGlobalBookmarkRequest {
+        project_id: project.clone(),
+        name: "main".into(),
+        commit_id: c5.clone(),
+        expected_version: Some(0),
+        expected_commit_id: None,
+        allow_non_fast_forward: false,
+        initial_policy: None,
+        description: None,
+        reason: "init main".into(),
+    }))
+    .await
+    .unwrap();
+
+    // repo_a has an empty, descriptionless @ on c5, which is then landed onto main.
+    let opened_a =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: unique("repo-a"),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let ws_a = opened_a.workspace_id;
+    let empty_wc = opened_a.wc_commit_id;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: empty_wc.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(c5.clone()),
+        reason: "land empty_wc".into(),
+    }))
+    .await
+    .unwrap();
+
+    // Sibling repo_b lands c6 on top of empty_wc and creates a mutable child m.
+    let ws_b = h.open(&project, &unique("repo-b"), "").await;
+    let c6 = h
+        .commit_files(&ws_b, "c6", vec![file_entry("c6.txt", "c6\n")])
+        .await;
+    h.bm.land_commit(Request::new(LandCommitRequest {
+        project_id: project.clone(),
+        commit_id: c6.clone(),
+        target_bookmark: String::new(),
+        rebase: false,
+        expected_base_commit_id: Some(empty_wc.clone()),
+        reason: "land c6".into(),
+    }))
+    .await
+    .unwrap();
+    let m = h
+        .commit_files(&ws_b, "m", vec![file_entry("m.txt", "m\n")])
+        .await;
+
+    // Editing m from repo_a must not abandon empty_wc or rewrite c6 and m.
+    let edit_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Edit(EditAction {
+                revision: m.clone(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(edit_resp.wc_commit_id, m);
+    assert!(
+        edit_resp.touched_commit_ids.is_empty(),
+        "expected no rewritten commits, got {:?}",
+        edit_resp.touched_commit_ids
+    );
+
+    let chain =
+        h.ws.query(Request::new(QueryRequest {
+            workspace_id: ws_a,
+            min_seq: 0,
+            command: "revset".into(),
+            args: vec![format!("{c5}::@")],
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .resolved_commit_ids;
+    assert_eq!(chain, vec![m, c6, empty_wc, c5]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_off_landed_empty_wc_to_non_descendant_preserves_head() {
+    let h = new_harness(Arc::new(CompositeStore::in_memory()));
+
+    struct Case {
+        project: String,
+        repo_a: String,
+        ws_a: String,
+        c4: String,
+        c5: String,
+        sib1: String,
+        sib2: String,
+        empty_wc: String,
+    }
+
+    let setup = |label: &str, advance_trunk: bool| {
+        let h = &h;
+        let label = label.to_string();
+        async move {
+            let project = unique(&format!("landed-empty-{label}"));
+            let ws_seed = h.open(&project, &unique("repo-seed"), "").await;
+            let c4 = h
+                .commit_files(&ws_seed, "c4", vec![file_entry("base.txt", "c4\n")])
+                .await;
+            let c5 = h
+                .commit_files(&ws_seed, "c5", vec![file_entry("c5.txt", "c5\n")])
+                .await;
+            let ws_sib1 = h.open(&project, &unique("repo-sib1"), &c4).await;
+            let sib1 = h
+                .commit_files(&ws_sib1, "sib1", vec![file_entry("sib1.txt", "s1\n")])
+                .await;
+            let ws_sib2 = h.open(&project, &unique("repo-sib2"), &c4).await;
+            let sib2 = h
+                .commit_files(&ws_sib2, "sib2", vec![file_entry("sib2.txt", "s2\n")])
+                .await;
+            h.bm.set_global_bookmark(Request::new(SetGlobalBookmarkRequest {
+                project_id: project.clone(),
+                name: "main".into(),
+                commit_id: c5.clone(),
+                expected_version: Some(0),
+                expected_commit_id: None,
+                allow_non_fast_forward: false,
+                initial_policy: None,
+                description: None,
+                reason: "init main".into(),
+            }))
+            .await
+            .unwrap();
+
+            let repo_a = unique("repo-a");
+            let opened =
+                h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+                    project_id: project.clone(),
+                    repo_id: repo_a.clone(),
+                    name: "default".into(),
+                    base_commit_id: String::new(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let ws_a = opened.workspace_id;
+            let empty_wc = opened.wc_commit_id;
+            h.bm.land_commit(Request::new(LandCommitRequest {
+                project_id: project.clone(),
+                commit_id: empty_wc.clone(),
+                target_bookmark: String::new(),
+                rebase: false,
+                expected_base_commit_id: Some(c5.clone()),
+                reason: "land empty_wc".into(),
+            }))
+            .await
+            .unwrap();
+
+            if advance_trunk {
+                // Advance main from a sibling repo so empty_wc is a strict ancestor of trunk()
+                // while remaining a head in repo_a's local view.
+                let ws_adv = h.open(&project, &unique("repo-adv"), "").await;
+                let c6 = h
+                    .commit_files(&ws_adv, "c6", vec![file_entry("c6.txt", "c6\n")])
+                    .await;
+                h.bm.land_commit(Request::new(LandCommitRequest {
+                    project_id: project.clone(),
+                    commit_id: c6,
+                    target_bookmark: String::new(),
+                    rebase: false,
+                    expected_base_commit_id: Some(empty_wc.clone()),
+                    reason: "land c6".into(),
+                }))
+                .await
+                .unwrap();
+            }
+
+            Case {
+                project,
+                repo_a,
+                ws_a,
+                c4,
+                c5,
+                sib1,
+                sib2,
+                empty_wc,
+            }
+        }
+    };
+
+    let check_head = |label: &str, case: &Case, new_wc: &str, expect_retained: bool| {
+        let h = &h;
+        let label = label.to_string();
+        let project = case.project.clone();
+        let repo_a = case.repo_a.clone();
+        let ws_a = case.ws_a.clone();
+        let empty_wc = case.empty_wc.clone();
+        let new_wc = new_wc.to_string();
+        async move {
+            assert_ne!(new_wc, empty_wc, "{label}: expected @ to move off empty_wc");
+            let visible_heads =
+                h.ws.query(Request::new(QueryRequest {
+                    workspace_id: ws_a,
+                    min_seq: 0,
+                    command: "revset".into(),
+                    args: vec!["visible_heads()".into()],
+                    max_bytes: 0,
+                    inline_changes: vec![],
+                    expected_wc_commit_id: String::new(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .resolved_commit_ids;
+            let empty_wc_id = CommitId::from_bytes(&hex::decode(&empty_wc).unwrap());
+            let ctx = RepoContext {
+                store: Arc::clone(&h.store),
+                project_id: project,
+                repo_id: repo_a,
+                identity: None,
+                repo_cache: Arc::clone(&h.ws.inner.repo_cache),
+                kill_switch: h.ws.inner.kill_switch.clone(),
+                metrics: h.ws.inner.metrics.clone(),
+            };
+            let in_view_heads = run_jj_blocking(move || async move {
+                let repo = ctx.load_at_single_head().await?;
+                Ok(repo.view().store_view().head_ids.contains(&empty_wc_id))
+            })
+            .await
+            .unwrap();
+            let in_visible_heads = visible_heads.iter().any(|id| id == &empty_wc);
+            let mut errs = Vec::new();
+            if in_visible_heads != expect_retained {
+                errs.push(format!(
+                    "{label}: visible_heads() contains empty_wc={in_visible_heads} (expected {expect_retained}); heads={visible_heads:?}"
+                ));
+            }
+            if in_view_heads != expect_retained {
+                errs.push(format!(
+                    "{label}: View.head_ids contains empty_wc={in_view_heads} (expected {expect_retained})"
+                ));
+            }
+            errs
+        }
+    };
+
+    let mut failures = Vec::new();
+
+    // 1. OpenWorkspace(base_commit_id = c4) where c4 != empty_wc's parent c5.
+    let c = setup("open", false).await;
+    let reopened =
+        h.ws.open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: c.project.clone(),
+            repo_id: c.repo_a.clone(),
+            name: "default".into(),
+            base_commit_id: c.c4.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    failures.extend(
+        check_head(
+            "OpenWorkspace(other_base)",
+            &c,
+            &reopened.wc_commit_id,
+            true,
+        )
+        .await,
+    );
+
+    // 2. Edit(sibling) with empty_wc as a strict ancestor of trunk().
+    let c = setup("edit", true).await;
+    let edited =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: c.ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Edit(EditAction {
+                revision: c.sib1.clone(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(edited.wc_commit_id, c.sib1);
+    failures.extend(check_head("Edit(sibling)", &c, &edited.wc_commit_id, true).await);
+
+    // 3. New(parent_revisions = [c5]) creating a sibling of empty_wc.
+    let c = setup("new", false).await;
+    let new_resp =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: c.ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec![c.c5.clone()],
+                message: String::new(),
+                no_edit: false,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    failures.extend(check_head("New(other_parent)", &c, &new_resp.wc_commit_id, true).await);
+
+    // Moving off that new mutable empty @ must still auto-abandon it.
+    let mutable_case = Case {
+        empty_wc: new_resp.wc_commit_id,
+        ..c
+    };
+    let moved_off_mutable =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: mutable_case.ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Edit(EditAction {
+                revision: mutable_case.sib1.clone(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    failures.extend(
+        check_head(
+            "Edit(sibling) from mutable empty @",
+            &mutable_case,
+            &moved_off_mutable.wc_commit_id,
+            false,
+        )
+        .await,
+    );
+
+    // 4. Merge over non-descendant parents with empty_wc as a strict ancestor of trunk().
+    let c = setup("merge", true).await;
+    let merged =
+        h.ws.run_actions(Request::new(RunActionsRequest {
+            workspace_id: c.ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![c.sib1.clone(), c.sib2.clone()],
+                message: "merge siblings".into(),
+                bookmark_name: String::new(),
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    failures.extend(check_head("Merge(non_descendants)", &c, &merged.wc_commit_id, true).await);
+
+    assert!(
+        failures.is_empty(),
+        "landed empty @ retention failures:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

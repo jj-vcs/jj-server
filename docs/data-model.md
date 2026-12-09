@@ -140,7 +140,8 @@ flowchart TD
     Workspaces("Workspaces (Interleaved)<br/>PK: (RepoId, WorkspaceName)<br/>Non-Key: User"):::oplog
     OpsViews("Operations & Views<br/>(Top-Level)<br/>PK: (RepoId, Id)"):::oplog
 
-    Projects("Projects (Top-Level)<br/>PK: (ProjectId)"):::project
+    Projects("Projects (Top-Level)<br/>PK: (ProjectId)<br/>DefaultBookmark"):::project
+    GlobalBookmarks("GlobalBookmarks & History<br/>(Top-Level)<br/>PK: (ProjectId, Name[, EntryId])"):::cas
     CommitsSym("Commits, Symlinks &<br/>ProjectBlobs (Top-Level)<br/>PK: (ProjectId, Id)"):::cas
     Trees("Trees (Top-Level)<br/>PK: (ProjectId, TreeId)<br/>Ready Flag"):::cas
     TreeEntries("TreeEntries (Interleaved)<br/>PK: (ProjectId,<br/>TreeId, Name)"):::cas
@@ -150,6 +151,7 @@ flowchart TD
     Repos -->|"INTERLEAVE"| Workspaces
     OpsViews -.->|"RepoId"| Repos
     Repos -.->|"ProjectId"| Projects
+    GlobalBookmarks -.->|"ProjectId"| Projects
     CommitsSym -.->|"ProjectId"| Projects
     Trees -.->|"ProjectId"| Projects
     Trees -->|"INTERLEAVE"| TreeEntries
@@ -157,6 +159,8 @@ flowchart TD
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
+
+* **Project Global Bookmarks (`GlobalBookmarks` and `GlobalBookmarkHistory`):** Top-level project-scoped bookmark pointers keyed by `(ProjectId, Name)` and append-only audit rows keyed by `(ProjectId, Name, EntryId)` (random 16-byte UUIDv4 `EntryId`, uniquely indexed by `(ProjectId, Name, Version DESC)`) sit outside every repository's operation log. `Projects.DefaultBookmark` designates the project's default branch (resolving to `main` when unset); see [Global Bookmarks](decisions/global-bookmarks.md).
 
 * **Staged Wide-Directory Writes (`Trees.Ready`):** Cloud Spanner caps a single transaction at 80,000 cell mutations. Directories up to 4,000 entries write `Trees` (`Ready = TRUE`) and all `TreeEntries` in one atomic batch; larger directories stage `Ready = FALSE`, stream 4,000-entry batches, and flip `Ready = TRUE` on the final batch so readers never see partial directories.
 * **Prefix Scans, Secondary Indexes, and Publish Tracking:** Short commit and operation hex prefixes convert to binary primary-key bounds $[a, b]$ ($a \le \mathit{Id} \le b$). Change-ID prefix resolution (`ResolveChangePrefix`) is scoped to a repository (`repo_id`) or explicit `visible_head_ids` via a bounded ancestry walk with no project-wide `ChangeId` secondary index. The 16-way hash-sharded `CommitsByInsertedAt(ProjectId, InsertedAtShard, InsertedAt, CommitId)` index spreads commit timestamps across Cloud Spanner splits while serving index-only `ListCommits` cursors and watermarks. `Operations` tracks a `Published` flag so retried `PublishOperation` RPCs stay idempotent without resurrecting superseded heads.
