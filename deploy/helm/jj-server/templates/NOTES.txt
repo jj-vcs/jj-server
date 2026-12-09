@@ -1,0 +1,12 @@
+jj-server is starting in namespace {{ .Release.Namespace }}.
+
+Get the client token:
+
+  export JJ_SERVER_CLIENT_AUTH_TOKEN="$(kubectl get secret {{ include "jj-server.authSecretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.tokens}' | base64 --decode | head -n 1)"
+
+Reach the server from this machine on a free local port (rerun the port-forward after the pod restarts):
+
+  kubectl port-forward --address 127.0.0.1 -n {{ .Release.Namespace }} service/{{ include "jj-server.fullname" . }} 18080:{{ .Values.service.port }} >/dev/null &
+  export SERVER=http://127.0.0.1:18080
+
+Clients inside the cluster use http://{{ include "jj-server.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}.
