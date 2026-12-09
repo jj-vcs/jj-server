@@ -15,7 +15,7 @@
 # The VM or the GKE nodes have no public IP. They reach Google APIs (Spanner, Cloud Storage,
 # Artifact Registry, Secret Manager, gcr.io) through Private Google Access and have no other
 # internet access. Clients reach the VM through an IAP TCP tunnel, and the GKE service through
-# kubectl port-forward.
+# kubectl port-forward. The optional client VMs (clients.tf) reach the server inside the VPC.
 
 resource "google_compute_network" "cc" {
   name                    = "${local.p}-vpc"

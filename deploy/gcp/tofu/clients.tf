@@ -12,16 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Optional client VMs next to the server VM (platform "vm"), for running jj clients inside the
-# VPC: <prefix>-client-a, -b, ... With client_count = 0 (the default) none of this exists. Each
-# client has no public IP and is reached by SSH through IAP. It sits in a subnet of its own in
-# the server's VPC, talks to the server's gRPC port, reads the bearer token from Secret Manager
-# as its own service account, and installs its packages through Cloud NAT, which serves the
-# client subnet only. Its startup script (client-startup.sh.tftpl) prepares the VM; the jj
-# binaries are copied onto it by hand.
+# Optional client VMs in the server's VPC, for running jj clients inside it: <prefix>-client-a,
+# -b, ... With client_count = 0 (the default) none of this exists. Each client has no public IP
+# and is reached by SSH through IAP. It sits in a subnet of its own in the server's VPC, talks to
+# the server's gRPC port, reads the bearer token from Secret Manager as its own service account,
+# and installs its packages through Cloud NAT, which serves the client subnet only. Its startup
+# script (client-startup.sh.tftpl) prepares the VM; the jj binaries are copied onto it by hand.
+#
+# Where the clients reach the server:
+#   vm:  the server VM's internal DNS name, port 8080, through the firewall rule below.
+#   gke: an internal passthrough Network Load Balancer on a reserved address in the cluster's
+#        subnet. up.sh creates it as a second Kubernetes Service (k8s.yaml.tmpl) that admits the
+#        client subnet only; GKE creates that Service's firewall rules itself.
 
 locals {
   clients = var.client_count > 0 ? 1 : 0
+  # What the clients put in JJ_SERVER_URL: the server VM's internal DNS name, or on GKE the
+  # internal load balancer's address.
+  client_server_host = (local.gke
+    ? try(google_compute_address.server_internal[0].address, "")
+    : "${local.p}-server.${var.zone}.c.${var.project}.internal"
+  )
 }
 
 resource "google_service_account" "client" {
@@ -48,10 +59,11 @@ resource "google_project_iam_member" "client_log_writer" {
   member  = google_service_account.client[0].member
 }
 
-# The clients may reach the server's gRPC port, and nothing else on it. Both ends are matched by
-# service account, which only someone allowed to act as that account can attach to a VM.
+# VM: the clients may reach the server's gRPC port, and nothing else on it. Both ends are matched
+# by service account, which only someone allowed to act as that account can attach to a VM. On
+# GKE, GKE creates the internal load balancer's rules from the Service (see below).
 resource "google_compute_firewall" "client_to_server" {
-  count = local.clients
+  count = local.vm ? local.clients : 0
 
   name                    = "${local.p}-allow-client-grpc"
   network                 = google_compute_network.cc.id
@@ -91,6 +103,26 @@ resource "google_compute_subnetwork" "client" {
   region                   = var.region
   ip_cidr_range            = "10.20.1.0/24"
   private_ip_google_access = true
+}
+
+# GKE: the internal load balancer's address, reserved so that it stays the same while the
+# Kubernetes Service is deleted and created again, and so that OpenTofu can write it into the
+# clients' startup script. GKE requires an address in the primary range of the cluster's subnet.
+# The Service names it in spec.loadBalancerIP, which every GKE version supports (the
+# networking.gke.io/load-balancer-ip-addresses annotation needs GKE subsetting). The address
+# is released only while no load balancer uses it: up.sh --clients 0 and down.sh delete the
+# Service first, and since the cluster depends on the address (gke.tf), a destroy releases it
+# only after the cluster is gone.
+resource "google_compute_address" "server_internal" {
+  count = local.gke ? local.clients : 0
+
+  name         = "${local.p}-server-internal"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.cc.id
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+  labels       = local.labels
+  description  = "jj-server internal load balancer for the client VMs (${local.p})"
 }
 
 # Outbound internet for apt, for the client subnet only: Private Google Access covers Google
@@ -156,8 +188,7 @@ resource "google_compute_instance" "client" {
     startup-script = templatefile("${path.module}/client-startup.sh.tftpl", {
       project      = var.project
       token_secret = google_secret_manager_secret.auth_token.secret_id
-      server_name  = "${local.p}-server"
-      zone         = var.zone
+      server_host  = local.client_server_host
     })
   }
 
@@ -166,8 +197,8 @@ resource "google_compute_instance" "client" {
     ignore_changes = [boot_disk[0].initialize_params[0].image]
 
     precondition {
-      condition     = local.vm && var.zone != ""
-      error_message = "client VMs need platform \"vm\" and a zone (up.sh sets it)."
+      condition     = var.zone != ""
+      error_message = "client VMs need a zone (up.sh sets it)."
     }
   }
 
