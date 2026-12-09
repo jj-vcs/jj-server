@@ -5,7 +5,7 @@
 jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LISTEN`) HTTP/h2c listener, implemented in [server/src/metrics.rs](../server/src/metrics.rs). [Prometheus](https://prometheus.io/) scrapes `/metrics`. `/statz` and `/perfz` are JSON views for people and scripts.
 
 * **Per instance:** every replica keeps its own counters in memory, starting from zero at process start. Aggregate replicas in queries (`sum by`, `rate`, `increase`).
-* **RPC latency:** one histogram covers every RPC on the five JJ Server services, successful or not, except `UNAUTHENTICATED` rejections and health probes. It has no method or status label.
+* **RPC latency:** one histogram covers every RPC on the five JJ Server services, successful or not, except `UNAUTHENTICATED` rejections. Health probes and requests to unknown paths outside these services stay out of it as well. It has no method or status label.
 * **Not measured:** RPC error counts (failed RPCs land in the latency histogram), storage backend latency, connection pools, and process resources. The `/perfz` phase timings have no Prometheus counterpart.
 * **jj-server-daemon:** exposes no metrics endpoint. It writes cache counters to `daemon.stats.json` for local debugging.
 
@@ -62,6 +62,7 @@ All names carry the `jj_server_` prefix. Blob metrics refer to the primary blob 
 |---|---|
 | `total_commits` | `jj_server_commits_total` |
 | `db_tx_retries_total` | `jj_server_sql_tx_retries_total` |
+| `blob_local_hits` | `jj_server_blob_local_hits_total` |
 | `blob_cache_hits`, `blob_cache_misses` | `jj_server_blob_cache_requests_total{result}` |
 | `reconcile_op_heads_total`, `reconcile_client_fallback_total` | `jj_server_reconcile_op_heads_total{outcome}`, summed and `client_fallback` |
 | `reconcile_kill_switch_bypass_repos`, `reconcile_kill_switch_quarantine_repos` | `jj_server_reconcile_kill_switch_active_repos{mode}` |
