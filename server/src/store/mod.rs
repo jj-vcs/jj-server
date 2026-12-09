@@ -49,6 +49,7 @@ use prost::Message as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Semaphore, mpsc};
 
+pub mod bookmarks;
 mod composite;
 pub mod error;
 pub mod gcsblob;
@@ -62,6 +63,18 @@ pub mod sqlitestore;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub use bookmarks::{
+    DEFAULT_PROJECT_BOOKMARK, DeleteGlobalBookmarkInput, GlobalBookmarkCasExpectation,
+    GlobalBookmarkEventKind, GlobalBookmarkHistoryRecord, GlobalBookmarkPolicy,
+    GlobalBookmarkRecord, MAX_GLOBAL_BOOKMARK_NAME_BYTES, SetGlobalBookmarkInput,
+    SetGlobalBookmarkOutcome, UpdateGlobalBookmarkPolicyInput, effective_default_bookmark,
+};
+pub(crate) use bookmarks::{
+    check_expected_is_default, check_global_bookmark_cas, decode_history_entry_id,
+    decode_sql_u64_version, encode_sql_u64_version, is_global_bookmark_set_noop,
+    new_history_entry_id, next_bookmark_version, resolve_create_policy, utf8_prefix_upper_bound,
+    validate_bookmark_commit_id, validate_bookmark_name, validate_global_bookmark_cas,
+};
 #[cfg(test)]
 use composite::BoundedNamespaceCache;
 pub use composite::*;
@@ -680,6 +693,90 @@ pub trait MetadataStore: Send + Sync {
         expected_project_id: &str,
         workspace_name: &str,
     ) -> StoreResult<bool>;
+
+    /// Returns the stored `default_bookmark` column for `project_id` (`Ok(None)` when `NULL`),
+    /// or [`StoreError::ObjectNotFound`] if `project_id` is not registered.
+    async fn get_project_default_bookmark(&self, project_id: &str) -> StoreResult<Option<String>>;
+
+    /// Atomically returns `(effective_default_bookmark_name, optional_current_bookmark_record)`
+    /// for `project_id` within a single lock, statement snapshot, or single-use query, failing
+    /// with [`StoreError::ObjectNotFound`] if `project_id` is not registered.
+    async fn get_project_default_bookmark_record(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        let raw_default = self.get_project_default_bookmark(project_id).await?;
+        let effective = effective_default_bookmark(raw_default.as_deref()).to_string();
+        let record = self.get_global_bookmark(project_id, &effective).await?;
+        Ok((effective, record))
+    }
+
+    /// Atomically updates `Projects.default_bookmark` for `project_id` (optionally verifying
+    /// `expected` against the previous effective default bookmark) and, when
+    /// `apply_mainline_policy` is `true` and the target bookmark already exists, hardens its
+    /// policy to mainline defaults with a `POLICY_UPDATE` history entry. Returns
+    /// `(previous_effective_default_bookmark, current_target_bookmark)`.
+    async fn set_project_default_bookmark(
+        &self,
+        project_id: &str,
+        default_bookmark: &str,
+        expected: Option<&str>,
+        apply_mainline_policy: bool,
+        updated_by: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)>;
+
+    /// Reads a single project-scoped global bookmark, returning `Ok(None)` when absent.
+    async fn get_global_bookmark(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<GlobalBookmarkRecord>>;
+
+    /// Lists up to `limit` project-scoped global bookmarks ordered by UTF-8 byte order of `name`,
+    /// optionally filtered to names starting with `prefix` and strictly greater than `after_name`.
+    async fn list_global_bookmarks(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+        after_name: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkRecord>>;
+
+    /// Atomically verifies project and commit existence, checks CAS preconditions (returning
+    /// [`StoreError::CasConflict`] on mismatch), skips writes on idempotent no-ops, upserts
+    /// `GlobalBookmarks`, and inserts a UUIDv4-keyed `GlobalBookmarkHistory` entry with a
+    /// strictly monotonic version.
+    async fn set_global_bookmark_cas(
+        &self,
+        input: &SetGlobalBookmarkInput,
+    ) -> StoreResult<SetGlobalBookmarkOutcome>;
+
+    /// Atomically updates the policy (and optional description) of an existing global bookmark
+    /// under optional `expected_version` CAS, appending a `POLICY_UPDATE` history entry.
+    async fn update_global_bookmark_policy_cas(
+        &self,
+        input: &UpdateGlobalBookmarkPolicyInput,
+    ) -> StoreResult<GlobalBookmarkRecord>;
+
+    /// Atomically deletes a global bookmark and appends a `DELETE` tombstone history entry.
+    /// Refuses with [`StoreError::FailedPrecondition`] if `name` is the project's effective
+    /// default bookmark or has `disallow_delete = true`. Returns `Ok(Some(tombstone_version))`
+    /// when deleted, or `Ok(None)` when absent and no CAS precondition is violated.
+    async fn delete_global_bookmark_cas(
+        &self,
+        input: &DeleteGlobalBookmarkInput,
+    ) -> StoreResult<Option<u64>>;
+
+    /// Lists up to `limit` history entries for `(project_id, name)` ordered by `version DESC`,
+    /// strictly below `before_version` when set.
+    async fn list_global_bookmark_history(
+        &self,
+        project_id: &str,
+        name: &str,
+        before_version: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkHistoryRecord>>;
 }
 
 /// Bounded read window (4 MiB) used by the default [`BlobStore::get_blob_range_stream`]

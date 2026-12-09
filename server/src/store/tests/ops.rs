@@ -816,6 +816,79 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
             self.inner.is_project_registered(project_id).await
         }
+        async fn get_project_default_bookmark(
+            &self,
+            project_id: &str,
+        ) -> StoreResult<Option<String>> {
+            self.inner.get_project_default_bookmark(project_id).await
+        }
+        async fn set_project_default_bookmark(
+            &self,
+            project_id: &str,
+            default_bookmark: &str,
+            expected: Option<&str>,
+            apply_mainline_policy: bool,
+            updated_by: &str,
+            updated_at_ms: i64,
+        ) -> StoreResult<(String, Option<crate::store::GlobalBookmarkRecord>)> {
+            self.inner
+                .set_project_default_bookmark(
+                    project_id,
+                    default_bookmark,
+                    expected,
+                    apply_mainline_policy,
+                    updated_by,
+                    updated_at_ms,
+                )
+                .await
+        }
+        async fn get_global_bookmark(
+            &self,
+            project_id: &str,
+            name: &str,
+        ) -> StoreResult<Option<crate::store::GlobalBookmarkRecord>> {
+            self.inner.get_global_bookmark(project_id, name).await
+        }
+        async fn list_global_bookmarks(
+            &self,
+            project_id: &str,
+            prefix: Option<&str>,
+            after_name: Option<&str>,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::store::GlobalBookmarkRecord>> {
+            self.inner
+                .list_global_bookmarks(project_id, prefix, after_name, limit)
+                .await
+        }
+        async fn set_global_bookmark_cas(
+            &self,
+            input: &crate::store::SetGlobalBookmarkInput,
+        ) -> StoreResult<crate::store::SetGlobalBookmarkOutcome> {
+            self.inner.set_global_bookmark_cas(input).await
+        }
+        async fn update_global_bookmark_policy_cas(
+            &self,
+            input: &crate::store::UpdateGlobalBookmarkPolicyInput,
+        ) -> StoreResult<crate::store::GlobalBookmarkRecord> {
+            self.inner.update_global_bookmark_policy_cas(input).await
+        }
+        async fn delete_global_bookmark_cas(
+            &self,
+            input: &crate::store::DeleteGlobalBookmarkInput,
+        ) -> StoreResult<Option<u64>> {
+            self.inner.delete_global_bookmark_cas(input).await
+        }
+        async fn list_global_bookmark_history(
+            &self,
+            project_id: &str,
+            name: &str,
+            before_version: Option<u64>,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::store::GlobalBookmarkHistoryRecord>> {
+            self.inner
+                .list_global_bookmark_history(project_id, name, before_version, limit)
+                .await
+        }
         async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>> {
             self.inner.get_repo_project_id(repo_id).await
         }

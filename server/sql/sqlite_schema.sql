@@ -15,7 +15,8 @@
 CREATE TABLE IF NOT EXISTS projects(
   project_id TEXT
   PRIMARY KEY,
-  name TEXT UNIQUE);
+  name TEXT UNIQUE,
+  default_bookmark TEXT);
 
 CREATE TABLE IF NOT EXISTS repositories(
   repo_id TEXT
@@ -101,3 +102,36 @@ CREATE TABLE IF NOT EXISTS workspaces(
     '[]',
     sparse_patterns_json TEXT NOT NULL,
   PRIMARY KEY(repo_id, workspace_name));
+
+CREATE TABLE IF NOT EXISTS global_bookmarks(
+  project_id TEXT NOT NULL
+  REFERENCES projects(project_id),
+  name TEXT NOT NULL,
+  commit_id BLOB NOT NULL,
+  version INTEGER NOT NULL,
+  fast_forward_only INTEGER NOT NULL DEFAULT 0,
+  disallow_delete INTEGER NOT NULL DEFAULT 0,
+  reject_conflicted_commits INTEGER NOT NULL DEFAULT 0,
+  require_linear_history INTEGER NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(project_id, name));
+
+CREATE TABLE IF NOT EXISTS global_bookmark_history(
+  project_id TEXT NOT NULL
+  REFERENCES projects(project_id),
+  name TEXT NOT NULL,
+  entry_id BLOB NOT NULL,
+  version INTEGER NOT NULL,
+  event_kind INTEGER NOT NULL,
+  old_commit_id BLOB,
+  new_commit_id BLOB,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at_ms INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(project_id, name, entry_id));
+
+CREATE UNIQUE INDEX IF NOT EXISTS global_bookmark_history_by_version
+ON
+  global_bookmark_history(project_id, name, version DESC);

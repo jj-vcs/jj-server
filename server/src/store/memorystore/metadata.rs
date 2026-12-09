@@ -34,8 +34,14 @@ use jj_server_common::workspace::WorkspaceState;
 
 use super::{CommitId, MemoryMetadataStore, OpId, RepoMeta, StoredCommit};
 use crate::store::{
-    BlobRecord, MetadataStore, StoreError, StoreResult, merge_blob_records_by_id,
-    merge_replicated_locations, verify_optional_repo_project,
+    BlobRecord, DeleteGlobalBookmarkInput, GlobalBookmarkEventKind, GlobalBookmarkHistoryRecord,
+    GlobalBookmarkRecord, MetadataStore, SetGlobalBookmarkInput, SetGlobalBookmarkOutcome,
+    StoreError, StoreResult, UpdateGlobalBookmarkPolicyInput, check_expected_is_default,
+    check_global_bookmark_cas, effective_default_bookmark, encode_sql_u64_version,
+    is_global_bookmark_set_noop, merge_blob_records_by_id, merge_replicated_locations,
+    new_history_entry_id, next_bookmark_version, resolve_create_policy,
+    validate_bookmark_commit_id, validate_bookmark_name, validate_global_bookmark_cas,
+    verify_optional_repo_project,
 };
 
 #[cfg(test)]
@@ -94,16 +100,18 @@ impl MetadataStore for MemoryMetadataStore {
             {
                 return Err(StoreError::ProjectAlreadyExists(alias.to_string()));
             }
-            if let Some(Some(prev_alias)) = projects.get(project_id)
+            if let Some(prev_alias) = projects
+                .get(project_id)
+                .and_then(|meta| meta.name.as_deref())
                 && prev_alias != alias
             {
                 project_names.remove(prev_alias);
             }
             project_names.insert(alias.to_string(), project_id.to_string());
         }
-        let entry = projects.entry(project_id.to_string()).or_insert(None);
+        let entry = projects.entry(project_id.to_string()).or_default();
         if clean_name.is_some() {
-            *entry = clean_name.map(ToOwned::to_owned);
+            entry.name = clean_name.map(ToOwned::to_owned);
         }
         Ok(())
     }
@@ -164,7 +172,7 @@ impl MetadataStore for MemoryMetadataStore {
             )));
         }
 
-        projects.entry(project_id.to_string()).or_insert(None);
+        projects.entry(project_id.to_string()).or_default();
         let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
         let existing = repos.get(repo_id);
         let effective_name = clean_name
@@ -1123,5 +1131,389 @@ impl MetadataStore for MemoryMetadataStore {
             .get_mut(repo_id)
             .and_then(|m| m.remove(workspace_name))
             .is_some())
+    }
+
+    async fn get_project_default_bookmark(&self, project_id: &str) -> StoreResult<Option<String>> {
+        let projects = self.projects.lock().unwrap();
+        let meta = projects
+            .get(project_id)
+            .ok_or_else(|| StoreError::ObjectNotFound {
+                message: format!("project '{project_id}' not found"),
+            })?;
+        Ok(meta.default_bookmark.clone())
+    }
+
+    async fn get_project_default_bookmark_record(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        let projects = self.projects.lock().unwrap();
+        let meta = projects
+            .get(project_id)
+            .ok_or_else(|| StoreError::ObjectNotFound {
+                message: format!("project '{project_id}' not found"),
+            })?;
+        let effective = effective_default_bookmark(meta.default_bookmark.as_deref()).to_string();
+        let bookmarks = self.global_bookmarks.lock().unwrap();
+        let record = bookmarks
+            .get(project_id)
+            .and_then(|m| m.get(&effective))
+            .cloned();
+        Ok((effective, record))
+    }
+
+    async fn set_project_default_bookmark(
+        &self,
+        project_id: &str,
+        default_bookmark: &str,
+        expected: Option<&str>,
+        apply_mainline_policy: bool,
+        updated_by: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        validate_bookmark_name(default_bookmark, "default_bookmark")?;
+        if let Some(exp) = expected {
+            validate_bookmark_name(exp, "expected default_bookmark")?;
+        }
+        let mut projects = self.projects.lock().unwrap();
+        let meta = projects
+            .get_mut(project_id)
+            .ok_or_else(|| StoreError::ObjectNotFound {
+                message: format!("project '{project_id}' not found"),
+            })?;
+        let previous = effective_default_bookmark(meta.default_bookmark.as_deref()).to_string();
+        if let Some(exp) = expected
+            && previous != exp
+        {
+            return Err(StoreError::CasConflict(format!(
+                "project '{project_id}' default bookmark is '{previous}', expected '{exp}'"
+            )));
+        }
+
+        let mut bookmarks = self.global_bookmarks.lock().unwrap();
+        let mut history = self.global_bookmark_history.lock().unwrap();
+        let record = if let Some(existing) = bookmarks
+            .get_mut(project_id)
+            .and_then(|m| m.get_mut(default_bookmark))
+        {
+            if apply_mainline_policy {
+                let hardened = existing.policy.with_mainline_defaults();
+                if hardened != existing.policy {
+                    let hist_key = (project_id.to_string(), default_bookmark.to_string());
+                    let max_hist = history
+                        .get(&hist_key)
+                        .and_then(|m| m.keys().next_back().copied());
+                    let next_ver = next_bookmark_version(Some(existing.version), max_hist)?;
+                    existing.policy = hardened;
+                    existing.version = next_ver;
+                    existing.updated_by = updated_by.to_string();
+                    existing.updated_at_ms = updated_at_ms;
+                    history.entry(hist_key).or_default().insert(
+                        next_ver,
+                        GlobalBookmarkHistoryRecord {
+                            entry_id: new_history_entry_id(),
+                            version: next_ver,
+                            event_kind: GlobalBookmarkEventKind::PolicyUpdate,
+                            old_commit_id: Some(existing.commit_id.clone()),
+                            new_commit_id: Some(existing.commit_id.clone()),
+                            updated_by: updated_by.to_string(),
+                            updated_at_ms,
+                            reason: "applied mainline policy on default bookmark change"
+                                .to_string(),
+                        },
+                    );
+                }
+            }
+            Some(existing.clone())
+        } else {
+            None
+        };
+        meta.default_bookmark = Some(default_bookmark.to_string());
+        Ok((previous, record))
+    }
+
+    async fn get_global_bookmark(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<GlobalBookmarkRecord>> {
+        let bookmarks = self.global_bookmarks.lock().unwrap();
+        Ok(bookmarks.get(project_id).and_then(|m| m.get(name)).cloned())
+    }
+
+    async fn list_global_bookmarks(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+        after_name: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let bookmarks = self.global_bookmarks.lock().unwrap();
+        let Some(proj_map) = bookmarks.get(project_id) else {
+            return Ok(Vec::new());
+        };
+        let prefix = prefix.filter(|p| !p.is_empty());
+        let after = after_name.filter(|a| !a.is_empty());
+        let out = proj_map
+            .iter()
+            .filter(|(name, _)| prefix.is_none_or(|p| name.starts_with(p)))
+            .filter(|(name, _)| after.is_none_or(|a| name.as_str() > a))
+            .take(limit)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        Ok(out)
+    }
+
+    async fn set_global_bookmark_cas(
+        &self,
+        input: &SetGlobalBookmarkInput,
+    ) -> StoreResult<SetGlobalBookmarkOutcome> {
+        validate_bookmark_name(&input.name, "global bookmark name")?;
+        validate_bookmark_commit_id(&input.commit_id)?;
+        validate_global_bookmark_cas(&input.cas)?;
+        let projects = self.projects.lock().unwrap();
+        let proj_meta =
+            projects
+                .get(&input.project_id)
+                .ok_or_else(|| StoreError::ObjectNotFound {
+                    message: format!("project '{}' not found", input.project_id),
+                })?;
+        let is_default =
+            input.name == effective_default_bookmark(proj_meta.default_bookmark.as_deref());
+        let commits = self.commits.lock().unwrap();
+        let commit_exists = commits
+            .get(&input.project_id)
+            .is_some_and(|m| m.contains_key(&input.commit_id));
+        if !commit_exists {
+            return Err(StoreError::MissingDependency {
+                parent_kind: "global_bookmark",
+                missing_kind: "commit",
+                id_hex: hex::encode(&input.commit_id),
+            });
+        }
+        let mut bookmarks = self.global_bookmarks.lock().unwrap();
+        let mut history = self.global_bookmark_history.lock().unwrap();
+        let existing = bookmarks
+            .get(&input.project_id)
+            .and_then(|m| m.get(&input.name));
+        check_global_bookmark_cas(existing, &input.cas, &input.project_id, &input.name)?;
+        check_expected_is_default(
+            is_default,
+            input.expected_is_default,
+            &input.project_id,
+            &input.name,
+        )?;
+
+        if let Some(cur) = existing
+            && is_global_bookmark_set_noop(cur, input)
+        {
+            return Ok(SetGlobalBookmarkOutcome {
+                bookmark: cur.clone(),
+                changed: false,
+                is_default,
+            });
+        }
+
+        let hist_map = history
+            .entry((input.project_id.clone(), input.name.clone()))
+            .or_default();
+        let max_hist = hist_map.keys().next_back().copied();
+        let next_ver = next_bookmark_version(existing.map(|e| e.version), max_hist)?;
+        let (event_kind, old_commit_id, policy, description) = match existing {
+            Some(cur) => (
+                GlobalBookmarkEventKind::Update,
+                Some(cur.commit_id.clone()),
+                cur.policy,
+                input
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| cur.description.clone()),
+            ),
+            None => (
+                GlobalBookmarkEventKind::Create,
+                None,
+                resolve_create_policy(input.create_policy, is_default),
+                input.description.clone().unwrap_or_default(),
+            ),
+        };
+        let record = GlobalBookmarkRecord {
+            project_id: input.project_id.clone(),
+            name: input.name.clone(),
+            commit_id: input.commit_id.clone(),
+            version: next_ver,
+            policy,
+            description,
+            updated_by: input.updated_by.clone(),
+            updated_at_ms: input.updated_at_ms,
+        };
+        bookmarks
+            .entry(input.project_id.clone())
+            .or_default()
+            .insert(input.name.clone(), record.clone());
+        hist_map.insert(
+            next_ver,
+            GlobalBookmarkHistoryRecord {
+                entry_id: new_history_entry_id(),
+                version: next_ver,
+                event_kind,
+                old_commit_id,
+                new_commit_id: Some(input.commit_id.clone()),
+                updated_by: input.updated_by.clone(),
+                updated_at_ms: input.updated_at_ms,
+                reason: input.reason.clone(),
+            },
+        );
+        Ok(SetGlobalBookmarkOutcome {
+            bookmark: record,
+            changed: true,
+            is_default,
+        })
+    }
+
+    async fn update_global_bookmark_policy_cas(
+        &self,
+        input: &UpdateGlobalBookmarkPolicyInput,
+    ) -> StoreResult<GlobalBookmarkRecord> {
+        validate_bookmark_name(&input.name, "global bookmark name")?;
+        let projects = self.projects.lock().unwrap();
+        if !projects.contains_key(&input.project_id) {
+            return Err(StoreError::ObjectNotFound {
+                message: format!("project '{}' not found", input.project_id),
+            });
+        }
+        let mut bookmarks = self.global_bookmarks.lock().unwrap();
+        let mut history = self.global_bookmark_history.lock().unwrap();
+        let existing = bookmarks
+            .get_mut(&input.project_id)
+            .and_then(|m| m.get_mut(&input.name))
+            .ok_or_else(|| StoreError::ObjectNotFound {
+                message: format!(
+                    "global bookmark '{}' not found in project '{}'",
+                    input.name, input.project_id
+                ),
+            })?;
+        if let Some(exp_ver) = input.expected_version
+            && existing.version != exp_ver
+        {
+            return Err(StoreError::CasConflict(format!(
+                "global bookmark '{}' in project '{}' is at version {}, expected {exp_ver}",
+                input.name, input.project_id, existing.version
+            )));
+        }
+        let hist_map = history
+            .entry((input.project_id.clone(), input.name.clone()))
+            .or_default();
+        let max_hist = hist_map.keys().next_back().copied();
+        let next_ver = next_bookmark_version(Some(existing.version), max_hist)?;
+        existing.policy = input.policy;
+        if let Some(desc) = &input.description {
+            existing.description = desc.clone();
+        }
+        existing.version = next_ver;
+        existing.updated_by = input.updated_by.clone();
+        existing.updated_at_ms = input.updated_at_ms;
+        hist_map.insert(
+            next_ver,
+            GlobalBookmarkHistoryRecord {
+                entry_id: new_history_entry_id(),
+                version: next_ver,
+                event_kind: GlobalBookmarkEventKind::PolicyUpdate,
+                old_commit_id: Some(existing.commit_id.clone()),
+                new_commit_id: Some(existing.commit_id.clone()),
+                updated_by: input.updated_by.clone(),
+                updated_at_ms: input.updated_at_ms,
+                reason: input.reason.clone(),
+            },
+        );
+        Ok(existing.clone())
+    }
+
+    async fn delete_global_bookmark_cas(
+        &self,
+        input: &DeleteGlobalBookmarkInput,
+    ) -> StoreResult<Option<u64>> {
+        validate_bookmark_name(&input.name, "global bookmark name")?;
+        validate_global_bookmark_cas(&input.cas)?;
+        let projects = self.projects.lock().unwrap();
+        let proj_meta =
+            projects
+                .get(&input.project_id)
+                .ok_or_else(|| StoreError::ObjectNotFound {
+                    message: format!("project '{}' not found", input.project_id),
+                })?;
+        let default_bm = effective_default_bookmark(proj_meta.default_bookmark.as_deref());
+        if input.name == default_bm {
+            return Err(StoreError::FailedPrecondition(format!(
+                "cannot delete project default bookmark '{}' in project '{}'",
+                input.name, input.project_id
+            )));
+        }
+        let mut bookmarks = self.global_bookmarks.lock().unwrap();
+        let mut history = self.global_bookmark_history.lock().unwrap();
+        let existing = bookmarks
+            .get(&input.project_id)
+            .and_then(|m| m.get(&input.name));
+        check_global_bookmark_cas(existing, &input.cas, &input.project_id, &input.name)?;
+        let Some(cur) = existing else {
+            return Ok(None);
+        };
+        if cur.policy.disallow_delete {
+            return Err(StoreError::FailedPrecondition(format!(
+                "global bookmark '{}' in project '{}' has disallow_delete policy enabled",
+                input.name, input.project_id
+            )));
+        }
+        let old_commit_id = cur.commit_id.clone();
+        let old_ver = cur.version;
+        let hist_map = history
+            .entry((input.project_id.clone(), input.name.clone()))
+            .or_default();
+        let max_hist = hist_map.keys().next_back().copied();
+        let tombstone_ver = next_bookmark_version(Some(old_ver), max_hist)?;
+        if let Some(proj_map) = bookmarks.get_mut(&input.project_id) {
+            proj_map.remove(&input.name);
+        }
+        hist_map.insert(
+            tombstone_ver,
+            GlobalBookmarkHistoryRecord {
+                entry_id: new_history_entry_id(),
+                version: tombstone_ver,
+                event_kind: GlobalBookmarkEventKind::Delete,
+                old_commit_id: Some(old_commit_id),
+                new_commit_id: None,
+                updated_by: input.updated_by.clone(),
+                updated_at_ms: input.updated_at_ms,
+                reason: input.reason.clone(),
+            },
+        );
+        Ok(Some(tombstone_ver))
+    }
+
+    async fn list_global_bookmark_history(
+        &self,
+        project_id: &str,
+        name: &str,
+        before_version: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkHistoryRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let _ = before_version.map(encode_sql_u64_version).transpose()?;
+        let history = self.global_bookmark_history.lock().unwrap();
+        let Some(entries) = history.get(&(project_id.to_string(), name.to_string())) else {
+            return Ok(Vec::new());
+        };
+        let out = entries
+            .iter()
+            .rev()
+            .filter(|(ver, _)| before_version.is_none_or(|bv| **ver < bv))
+            .take(limit)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        Ok(out)
     }
 }
