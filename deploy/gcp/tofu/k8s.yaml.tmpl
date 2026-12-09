@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The Kubernetes objects of the server on GKE (platform "gke"). up.sh fills in the placeholders
-# (the capitalized names between double underscores) from the OpenTofu outputs and applies this
-# with kubectl in three steps, by the label jj-server/step: setup, then the schema migration Job,
-# whose success it waits for, then the server. It follows deploy/k8s/gcp/gke.yaml, except that the
-# token comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes
-# Secret, so it is never stored in the cluster. With client VMs, a second Service at the end gives
-# them an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward stay.
+# The Kubernetes objects of the server on GKE (platform "gke"). up.sh fills in the placeholders (the
+# capitalized names between double underscores) from the OpenTofu outputs and applies this with
+# kubectl in three steps, by the label jj-server/step: setup, then the schema migration Job, whose
+# success it waits for, then the server. It follows deploy/k8s/gcp/gke.yaml, except that the token
+# comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes Secret, so
+# it is never stored in the cluster, and that the server pods also listen on port 50052 for
+# /metrics, which Google Cloud Managed Service for Prometheus collects through the PodMonitoring
+# below. With client VMs, a second Service at the end gives them an internal load balancer; the
+# jj-server ClusterIP Service and kubectl port-forward stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -142,6 +144,10 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "8080"
+            # /healthz, /readyz, /statz, /perfz and /metrics without the token, and
+            # jj_server.v1.Admin with it (docs/observability.md). No Service exposes this port.
+            - name: METRICS_LISTEN
+              value: "0.0.0.0:50052"
             - name: JJ_SERVER_AUTH_TOKEN_FILE
               value: "/etc/jj-server/auth/tokens"
             - name: STORE_TYPE
@@ -165,6 +171,8 @@ spec:
           ports:
             - name: grpc
               containerPort: 8080
+            - name: metrics
+              containerPort: 50052
           readinessProbe:
             grpc:
               port: 8080
@@ -210,6 +218,24 @@ spec:
     - name: grpc
       port: 8080
       targetPort: 8080
+---
+# Managed Service for Prometheus, on by default on Autopilot, scrapes /metrics on every server
+# pod. Each pod keeps its own counters from zero, so queries sum over pods (sum by, rate).
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: jj-server
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+spec:
+  selector:
+    matchLabels:
+      app: jj-server
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
 # CLIENT VMS ONLY: up.sh drops everything from this line on unless the setup has client VMs.
 # The client VMs (clients.tf) are Compute Engine VMs outside the cluster, which cannot reach the
 # ClusterIP Service above. This Service gives them an internal passthrough Network Load Balancer

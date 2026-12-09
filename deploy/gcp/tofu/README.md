@@ -87,6 +87,7 @@ The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for
 * applies the Kubernetes objects in [k8s.yaml.tmpl](k8s.yaml.tmpl) with kubectl, using its own kubeconfig under `deploy/gcp/tofu/.terraform/`, so your `~/.kube/config` stays as it is;
 * runs a Job that applies the schema built into the image (the server with `MIGRATE_ONLY=true`) and waits for it before it changes the server. If the migration fails, `up.sh` prints the Job's logs and stops, and the running server stays as it was. Each image migrates once;
 * deploys the server as two pods behind the ClusterIP Service `jj-server` and waits until they are ready;
+* has [Managed Service for Prometheus](https://cloud.google.com/stackdriver/docs/managed-prometheus) collect each pod's `/metrics` every 30 seconds, through the `PodMonitoring` object `jj-server` ([See the Metrics](#see-the-metrics));
 * with client VMs (`--clients`), also creates the Service `jj-server-internal`, an internal load balancer for them, and waits until it has its address ([Client VMs](#client-vms)).
 
 The pods reach Spanner and Cloud Storage as the server's service account through [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), with no service account keys. They read the token from Secret Manager through GKE's [Secret Manager add-on](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component), so it is never stored in a Kubernetes Secret or in the OpenTofu state. The cluster has private nodes and a public control plane endpoint that needs Google credentials and Kubernetes permissions.
@@ -254,6 +255,22 @@ gcloud storage ls gs://YOUR_PROJECT-jj-gcp-blobs/blobs/ | head
 
 Spanner has one row per distinct file content, with its size and location; the bytes are objects in the bucket, named `blobs/<first 2 hex>/<next 2 hex>/<Git blob id>`. The only file content kept in Spanner is the empty file.
 
+### See the Metrics
+
+On GKE, each server pod serves [its metrics](../../../docs/observability.md) on port 50052, and Managed Service for Prometheus stores the `jj_server_*` series in Cloud Monitoring. Query them in the console under Monitoring, Metrics Explorer, with PromQL, for example `sum(rate(jj_server_commits_total[5m]))`. The series appear a minute or two after the pods start. Each pod counts from zero, so sum over pods.
+
+To read one pod's JSON views:
+
+```bash
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke port-forward \
+  "$(kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke get pods -l app=jj-server -o name | head -1)" 50052:50052
+curl -s http://127.0.0.1:50052/statz
+```
+
+The port-forward goes to a pod, since the `jj-server` Service does not expose port 50052. It needs the same rights as the one in [Connect](#connect).
+
+The VM setup starts the server without a metrics port.
+
 ## What Works Today, and Its Limits
 
 The setup runs jj-server as it is on `main`; the [project status](../../../README.md#project-status) applies.
@@ -277,7 +294,7 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Managed Service for Prometheus bills per sample it ingests: about 35 series per pod every 30 seconds, some 6 million samples a month with two pods, and none while `--stop` keeps the server at 0 pods. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
 * **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server to 0 pods and stops the client VMs; the cluster and the clients' internal load balancer stay, and they and Spanner keep billing.
 * **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database (with the backups Spanner takes of it daily) and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.

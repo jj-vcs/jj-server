@@ -287,8 +287,8 @@ deploy_image() {
 }
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
-# migration Job for the image, then the server (with client VMs, also its internal load
-# balancer), and waits for the server pods and the load balancer to be ready. A
+# migration Job for the image, then the server and its PodMonitoring (with client VMs, also its
+# internal load balancer), and waits for the server pods and the load balancer to be ready. A
 # failed migration stops here, before the server changes. kubectl apply changes only what
 # differs, and a Job that already succeeded for this image stays done, so this is safe to repeat.
 deploy_to_gke() {
