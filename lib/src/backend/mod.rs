@@ -28,7 +28,8 @@
 //! execution. Conflicted `Merge<TreeId>` root trees, `conflict_labels`, and `SecureSig`
 //! payloads round-trip without loss, and `ReadCommit`, `ReadTree`, `ReadFile`, and
 //! `ReadSymlink` validate sizes, NUL invariants, and canonical Git SHA-1 digests before
-//! returning data to `jj_lib`.
+//! returning data to `jj_lib`. `read_file_range` streams unchecked partial reads to
+//! clients outside `jj_lib` (see `streaming`).
 //!
 //! # Cross-Process and RPC Boundaries
 //! Translates gRPC `Code::NotFound` responses into `BackendError::ObjectNotFound`, caps
@@ -59,7 +60,7 @@ pub(crate) mod codec;
 mod streaming;
 
 pub use codec::{apply_commit_signing, commit_from_proto, commit_to_proto};
-pub use streaming::{tree_entry_from_proto, tree_entry_to_proto};
+pub use streaming::{FileChunks, tree_entry_from_proto, tree_entry_to_proto};
 
 /// Default client concurrency reported to `jj_lib` so tree and file hydration
 /// pipelines up to 16 concurrent RPCs over the pooled HTTP/2 channel.
@@ -469,3 +470,6 @@ impl Backend for JjServerBackend {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sizes_and_ranges_tests;
