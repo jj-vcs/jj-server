@@ -1741,3 +1741,22 @@ fn delete_batch_helpers_clamp_limits_evaluate_project_binding_and_build_key_sets
         .build();
     assert_eq!(view_mut, Mutation::delete("Views", expected_view_keys));
 }
+
+/// A publish with a workspace whose transaction keeps aborting, or keeps losing an insert race,
+/// failed because of contention, not because the record moved (a moved record is found by the
+/// transaction's own read): it is retryable, as for a plain publish.
+#[test]
+fn publish_with_workspace_contention_is_retryable() {
+    for code in [RpcCode::Aborted, RpcCode::AlreadyExists] {
+        let err = super::ops::publish_with_workspace_error(service_error(code));
+        assert!(
+            !matches!(err, StoreError::CasConflict(_)),
+            "{code:?}: {err:?}"
+        );
+        assert_eq!(
+            tonic::Status::from(err).code(),
+            tonic::Code::Unavailable,
+            "{code:?}"
+        );
+    }
+}

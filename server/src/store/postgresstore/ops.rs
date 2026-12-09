@@ -23,6 +23,7 @@
 use std::collections::HashSet;
 
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message as _;
 use tokio_postgres::Transaction;
 use tokio_postgres::error::SqlState;
@@ -31,6 +32,113 @@ use super::codec::map_pg_err;
 use super::pool::run_pg_bounded;
 use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
 use crate::store::{OpId, StoreError, StoreResult, apply_op_heads_mutation, op_heads_sets_equal};
+
+/// The body of `publish_operation_atomic_inner`, in the caller's transaction: locks the
+/// repository row, checks its project binding and the operation's dependencies, persists the
+/// view and operation, and moves the operation heads. An already published operation changes
+/// nothing. Also returns whether the operation was published before.
+#[allow(clippy::too_many_arguments)]
+async fn publish_operation_in_tx(
+    tx: &Transaction<'_>,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+    view_id: &[u8],
+    view_bytes: &[u8],
+    op_id: &[u8],
+    op_bytes: &[u8],
+    old_ids: &[Vec<u8>],
+    external_view_id: Option<&[u8]>,
+    required_parents: &[Vec<u8>],
+) -> Result<StoreResult<(Vec<OpId>, bool)>, tokio_postgres::Error> {
+    let locked = tx
+        .query_opt(
+            "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
+            &[&repo_id],
+        )
+        .await?;
+    let actual: Option<String> = locked.map(|r| r.get(0));
+    if let Err(e) = crate::store::verify_optional_repo_project(
+        repo_id,
+        actual.as_deref(),
+        expected_project_id,
+        "publishing operation",
+    ) {
+        return Ok(Err(e));
+    }
+
+    let mut current_heads = load_op_heads_in_tx(tx, repo_id).await?;
+    let published_row = tx
+        .query_opt(
+            "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
+            &[&repo_id, &op_id],
+        )
+        .await?;
+    if published_row.is_some_and(|r| r.get::<_, bool>(0)) {
+        return Ok(Ok((current_heads, true)));
+    }
+
+    if let Some(ext_view_id) = external_view_id {
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM views WHERE repo_id = $1 AND view_id = $2",
+                &[&repo_id, &ext_view_id],
+            )
+            .await?;
+        if exists.is_none() {
+            return Ok(Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "view",
+                id_hex: hex::encode(ext_view_id),
+            }));
+        }
+    }
+
+    if !required_parents.is_empty() {
+        let mut existing_parents: HashSet<Vec<u8>> = HashSet::with_capacity(required_parents.len());
+        for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
+            let rows = tx
+                .query(
+                    "SELECT op_id FROM operations
+                     WHERE repo_id = $1 AND op_id = ANY($2)",
+                    &[&repo_id, &chunk],
+                )
+                .await?;
+            for row in rows {
+                existing_parents.insert(row.get::<_, Vec<u8>>(0));
+            }
+        }
+        for parent_id in required_parents {
+            if !existing_parents.contains(parent_id) {
+                return Ok(Err(StoreError::MissingDependency {
+                    parent_kind: "operation",
+                    missing_kind: "parent operation",
+                    id_hex: hex::encode(parent_id),
+                }));
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO views (repo_id, view_id, proto_bytes)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (repo_id, view_id) DO NOTHING",
+        &[&repo_id, &view_id, &view_bytes],
+    )
+    .await?;
+
+    tx.execute(
+        "INSERT INTO operations (repo_id, op_id, published, proto_bytes)
+         VALUES ($1, $2, TRUE, $3)
+         ON CONFLICT (repo_id, op_id) DO UPDATE SET published = TRUE",
+        &[&repo_id, &op_id, &op_bytes],
+    )
+    .await?;
+
+    apply_op_heads_mutation(&mut current_heads, old_ids, op_id);
+    apply_op_heads_tables_in_tx(tx, repo_id, old_ids, op_id).await?;
+
+    Ok(Ok((current_heads, false)))
+}
 
 async fn load_op_heads_in_tx(
     tx: &Transaction<'_>,
@@ -457,95 +565,110 @@ impl PostgresMetadataStore {
             let external_view_id = external_view_id.clone();
             let required_parents = required_parents.clone();
             Box::pin(async move {
-                let locked = tx
-                    .query_opt(
-                        "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
-                        &[&repo_id],
-                    )
-                    .await?;
-                let actual: Option<String> = locked.map(|r| r.get(0));
-                if let Err(e) = crate::store::verify_optional_repo_project(
+                publish_operation_in_tx(
+                    tx,
                     &repo_id,
-                    actual.as_deref(),
                     expected_project_id.as_deref(),
-                    "publishing operation",
-                ) {
-                    return Ok(Err(e));
-                }
-
-                let mut current_heads = load_op_heads_in_tx(tx, &repo_id).await?;
-                let published_row = tx
-                    .query_opt(
-                        "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
-                        &[&repo_id, &op_id],
-                    )
-                    .await?;
-                if published_row.is_some_and(|r| r.get::<_, bool>(0)) {
-                    return Ok(Ok(current_heads));
-                }
-
-                if let Some(ext_view_id) = &external_view_id {
-                    let exists = tx
-                        .query_opt(
-                            "SELECT 1 FROM views WHERE repo_id = $1 AND view_id = $2",
-                            &[&repo_id, ext_view_id],
-                        )
-                        .await?;
-                    if exists.is_none() {
-                        return Ok(Err(StoreError::MissingDependency {
-                            parent_kind: "operation",
-                            missing_kind: "view",
-                            id_hex: hex::encode(ext_view_id),
-                        }));
-                    }
-                }
-
-                if !required_parents.is_empty() {
-                    let mut existing_parents: HashSet<Vec<u8>> =
-                        HashSet::with_capacity(required_parents.len());
-                    for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
-                        let rows = tx
-                            .query(
-                                "SELECT op_id FROM operations
-                                 WHERE repo_id = $1 AND op_id = ANY($2)",
-                                &[&repo_id, &chunk],
-                            )
-                            .await?;
-                        for row in rows {
-                            existing_parents.insert(row.get::<_, Vec<u8>>(0));
-                        }
-                    }
-                    for parent_id in &required_parents {
-                        if !existing_parents.contains(parent_id) {
-                            return Ok(Err(StoreError::MissingDependency {
-                                parent_kind: "operation",
-                                missing_kind: "parent operation",
-                                id_hex: hex::encode(parent_id),
-                            }));
-                        }
-                    }
-                }
-
-                tx.execute(
-                    "INSERT INTO views (repo_id, view_id, proto_bytes)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (repo_id, view_id) DO NOTHING",
-                    &[&repo_id, &view_id, &view_bytes],
+                    &view_id,
+                    &view_bytes,
+                    &op_id,
+                    &op_bytes,
+                    &old_ids,
+                    external_view_id.as_deref(),
+                    &required_parents,
                 )
-                .await?;
+                .await
+                .map(|res| res.map(|(heads, _)| heads))
+            })
+        })
+        .await
+    }
 
-                tx.execute(
-                    "INSERT INTO operations (repo_id, op_id, published, proto_bytes)
-                     VALUES ($1, $2, TRUE, $3)
-                     ON CONFLICT (repo_id, op_id) DO UPDATE SET published = TRUE",
-                    &[&repo_id, &op_id, &op_bytes],
+    /// Publishes an operation and moves `workspace`'s record (normalized by the caller) in one
+    /// transaction: the repository row is locked `FOR NO KEY UPDATE` by the publish, which
+    /// covers the workspace path's `FOR KEY SHARE`, and a failed compare-and-swap rolls the
+    /// publish back.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_operation_with_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let view_id = view_id.to_vec();
+        let view_bytes = view.encode_to_vec();
+        let op_id = op_id.to_vec();
+        let op_bytes = op.encode_to_vec();
+        let old_ids = old_ids.to_vec();
+        let external_view_id = (require_dependencies_exist
+            && op.view_id.as_slice() != view_id.as_slice()
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
+            .then(|| op.view_id.clone());
+        let required_parents = if require_dependencies_exist {
+            crate::store::collect_non_root_op_parents(op)
+        } else {
+            Vec::new()
+        };
+        let ws = workspace.clone();
+        let expected_op = expected_operation_id.to_vec();
+        let updated_at = super::codec::current_unix_millis();
+
+        self.run_tx_with_retry(|tx| {
+            let repo_id = repo_id.clone();
+            let expected_project_id = expected_project_id.clone();
+            let view_id = view_id.clone();
+            let view_bytes = view_bytes.clone();
+            let op_id = op_id.clone();
+            let op_bytes = op_bytes.clone();
+            let old_ids = old_ids.clone();
+            let external_view_id = external_view_id.clone();
+            let required_parents = required_parents.clone();
+            let ws = ws.clone();
+            let expected_op = expected_op.clone();
+            Box::pin(async move {
+                let (heads, already_published) = match publish_operation_in_tx(
+                    tx,
+                    &repo_id,
+                    Some(&expected_project_id),
+                    &view_id,
+                    &view_bytes,
+                    &op_id,
+                    &op_bytes,
+                    &old_ids,
+                    external_view_id.as_deref(),
+                    &required_parents,
                 )
-                .await?;
-
-                apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
-                apply_op_heads_tables_in_tx(tx, &repo_id, &old_ids, &op_id).await?;
-
-                Ok(Ok(current_heads))
+                .await?
+                {
+                    Ok(published) => published,
+                    Err(err) => return Ok(Err(err)),
+                };
+                // The operation is in this transaction now: no separate existence check.
+                if let Err(err) = super::workspaces::put_workspace_cas_in_tx(
+                    tx,
+                    Some(&expected_project_id),
+                    &ws,
+                    Some(&expected_op),
+                    None,
+                    updated_at,
+                )
+                .await?
+                {
+                    return Ok(Err(crate::store::publish_with_workspace_conflict(
+                        err,
+                        already_published,
+                    )));
+                }
+                Ok(Ok(heads))
             })
         })
         .await

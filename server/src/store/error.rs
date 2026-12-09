@@ -36,8 +36,15 @@ pub enum StoreError {
     #[error("project already exists: {0}")]
     ProjectAlreadyExists(String),
 
-    #[error("operation heads compare-and-swap conflict: {0}")]
+    /// A compare-and-swap precondition failed: operation heads, or a workspace record.
+    #[error("compare-and-swap conflict: {0}")]
     CasConflict(String),
+
+    /// `PublishOperation` with a workspace found the operation already published (by any
+    /// client, typically an earlier attempt whose outcome the caller didn't see) and the
+    /// workspace record check failed: the call changed nothing, but the operation is in the log.
+    #[error("operation already published, but the workspace record moved since: {0}")]
+    PublishedWorkspaceMoved(String),
 
     #[error("{message}")]
     ObjectNotFound { message: String },
@@ -98,6 +105,9 @@ impl From<StoreError> for tonic::Status {
                 ))
             }
             err @ StoreError::CasConflict(_) => tonic::Status::aborted(
+                crate::resilience::sanitize_grpc_error_message(&err.to_string()),
+            ),
+            err @ StoreError::PublishedWorkspaceMoved(_) => tonic::Status::already_exists(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             err @ (StoreError::MissingDependency { .. } | StoreError::FailedPrecondition(_)) => {

@@ -1158,6 +1158,43 @@ impl AuthorizedStore<'_, WriteAccess> {
         .await
     }
 
+    /// Publishes an operation and moves `workspace`'s record in one transaction, for the
+    /// project `expected_project_id` that `repo_id` must still be bound to.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_operation_with_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> Result<Vec<OpId>, Status> {
+        self.ensure_repo_write_authorized(repo_id)?;
+        self.check_project_access(expected_project_id)?;
+        let res = self
+            .store
+            .publish_operation_with_workspace_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_ids,
+                workspace,
+                expected_operation_id,
+            )
+            .await;
+        let heads = self
+            .sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+            .await?;
+        Ok(heads)
+    }
+
     pub async fn put_workspace_cas_for_project(
         &self,
         expected_project_id: &str,

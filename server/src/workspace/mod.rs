@@ -47,7 +47,7 @@ use jj_server_common::workspace::*;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
-use crate::auth::AuthorizedStoreFactory;
+use crate::auth::{AuthorizedStore, AuthorizedStoreFactory};
 use crate::metrics::ServerMetrics;
 use crate::store::CompositeStore;
 
@@ -113,6 +113,194 @@ fn validate_sparse_pattern(pat: &str) -> Result<(), Status> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Validates `UpdateWorkspaceRequest.expected_operation_id` (or the same field of a
+/// `PublishOperation` workspace update): 0 or 16 bytes.
+pub(crate) fn validate_expected_operation_id(exp: &[u8], message: &str) -> Result<(), Status> {
+    if !exp.is_empty() && exp.len() != jj_server_common::OPERATION_ID_LENGTH {
+        return Err(Status::invalid_argument(format!(
+            "{message} expected_operation_id must be 0 or {} bytes (got {} bytes)",
+            jj_server_common::OPERATION_ID_LENGTH,
+            exp.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and normalizes the fields of a `WorkspaceState` that don't depend on stored
+/// state, as `UpdateWorkspace` and `PublishOperation` with a workspace accept them: `repo_id`,
+/// `user`, `workspace_name`, trees, conflict labels and sparse patterns; an empty
+/// `operation_id` becomes `ROOT_OPERATION_ID`. `commit_id` may stay empty, for the caller to
+/// derive.
+pub(crate) fn normalize_workspace_fields(ws: &mut WorkspaceState) -> Result<(), Status> {
+    validate_repo_id(&ws.repo_id)?;
+    validate_workspace_field(&ws.user, "user", true)?;
+    validate_workspace_field(&ws.workspace_name, "workspace_name", false)?;
+
+    if ws.tree_id.is_empty() && ws.tree_ids.is_empty() {
+        return Err(Status::invalid_argument(
+            "at least one of workspace tree_id or tree_ids must be populated",
+        ));
+    }
+    if !ws.tree_ids.is_empty() {
+        if ws.tree_ids.len() > MAX_WORKSPACE_TREE_TERMS {
+            return Err(Status::invalid_argument(format!(
+                "workspace tree_ids count ({}) exceeds maximum ({MAX_WORKSPACE_TREE_TERMS})",
+                ws.tree_ids.len()
+            )));
+        }
+        if ws.tree_ids.len().is_multiple_of(2) {
+            return Err(Status::invalid_argument(format!(
+                "workspace tree_ids must have odd length (got {})",
+                ws.tree_ids.len()
+            )));
+        }
+        for tid in &ws.tree_ids {
+            if tid.len() != jj_server_common::TREE_ID_LENGTH {
+                return Err(Status::invalid_argument(format!(
+                    "workspace tree_ids entry must be {} bytes (got {} bytes)",
+                    jj_server_common::TREE_ID_LENGTH,
+                    tid.len()
+                )));
+            }
+        }
+        if !ws.tree_id.is_empty() && ws.tree_id != ws.tree_ids[0] {
+            return Err(Status::invalid_argument(
+                "workspace tree_id does not match tree_ids[0]",
+            ));
+        }
+        ws.tree_id = ws.tree_ids[0].clone();
+    } else {
+        if ws.tree_id.len() != jj_server_common::TREE_ID_LENGTH {
+            return Err(Status::invalid_argument(format!(
+                "workspace tree_id must be {} bytes (got {} bytes)",
+                jj_server_common::TREE_ID_LENGTH,
+                ws.tree_id.len()
+            )));
+        }
+        ws.tree_ids = vec![ws.tree_id.clone()];
+    }
+
+    let valid_label_len =
+        ws.conflict_labels.is_empty() || ws.conflict_labels.len() == ws.tree_ids.len();
+    if !valid_label_len {
+        return Err(Status::invalid_argument(format!(
+            "workspace conflict_labels count ({}) must be empty or match tree_ids count ({})",
+            ws.conflict_labels.len(),
+            ws.tree_ids.len()
+        )));
+    }
+    let mut total_label_bytes = 0usize;
+    for label in &ws.conflict_labels {
+        if label.contains('\n') {
+            return Err(Status::invalid_argument(
+                "workspace conflict_labels must not contain newline characters",
+            ));
+        }
+        total_label_bytes = total_label_bytes.saturating_add(label.len());
+        if total_label_bytes > MAX_CONFLICT_LABELS_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "workspace conflict_labels total bytes exceed maximum ({MAX_CONFLICT_LABELS_BYTES})"
+            )));
+        }
+    }
+    if ws.conflict_labels.iter().all(|l| l.is_empty()) {
+        ws.conflict_labels.clear();
+    } else if ws.tree_ids.len() == 1 {
+        return Err(Status::invalid_argument(
+            "workspace conflict_labels must be empty for a resolved single-tree workspace",
+        ));
+    }
+
+    if ws.sparse_patterns.len() > MAX_SPARSE_PATTERNS {
+        return Err(Status::invalid_argument(format!(
+            "workspace sparse_patterns count ({}) exceeds maximum ({MAX_SPARSE_PATTERNS})",
+            ws.sparse_patterns.len()
+        )));
+    }
+    let mut total_sparse_bytes = 0usize;
+    for pat in &ws.sparse_patterns {
+        total_sparse_bytes = total_sparse_bytes.saturating_add(pat.len());
+        if total_sparse_bytes > MAX_SPARSE_PATTERNS_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "workspace sparse_patterns total bytes exceed maximum ({MAX_SPARSE_PATTERNS_BYTES})"
+            )));
+        }
+        validate_sparse_pattern(pat)?;
+    }
+    if ws.sparse_patterns.is_empty() && !ws.sparse_patterns_set {
+        ws.sparse_patterns.push(String::new());
+    }
+    ws.sparse_patterns_set = true;
+
+    if ws.operation_id.is_empty() {
+        ws.operation_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    } else if ws.operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
+        return Err(Status::invalid_argument(format!(
+            "workspace operation_id must be {} bytes (got {} bytes)",
+            jj_server_common::OPERATION_ID_LENGTH,
+            ws.operation_id.len()
+        )));
+    }
+    if !ws.commit_id.is_empty() && ws.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
+        return Err(Status::invalid_argument(format!(
+            "workspace commit_id must be {} bytes (got {} bytes)",
+            jj_server_common::COMMIT_ID_LENGTH,
+            ws.commit_id.len()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Checks that the commit and trees a normalized `WorkspaceState` names exist in
+/// `project_id`, so that a record never points at objects that were not written.
+pub(crate) async fn check_workspace_objects<M>(
+    store: &AuthorizedStore<'_, M>,
+    project_id: &str,
+    ws: &WorkspaceState,
+    action: &str,
+) -> Result<(), Status> {
+    if ws.commit_id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES
+        && !store.has_commit(project_id, &ws.commit_id).await?
+    {
+        store
+            .verify_repo_project(&ws.repo_id, project_id, action)
+            .await?;
+        return Err(Status::failed_precondition(format!(
+            "workspace commit {} does not exist in project '{}'; write commit before updating workspace",
+            hex::encode(&ws.commit_id),
+            project_id
+        )));
+    }
+    let mut seen_trees: HashSet<&[u8]> = HashSet::with_capacity(ws.tree_ids.len());
+    let unique_trees: Vec<Vec<u8>> = ws
+        .tree_ids
+        .iter()
+        .filter(|tid| {
+            tid.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
+                && seen_trees.insert(tid.as_slice())
+        })
+        .cloned()
+        .collect();
+    if !unique_trees.is_empty() {
+        let existing_trees = store.find_existing_trees(project_id, &unique_trees).await?;
+        for tid in &unique_trees {
+            if !existing_trees.contains(tid.as_slice()) {
+                store
+                    .verify_repo_project(&ws.repo_id, project_id, action)
+                    .await?;
+                return Err(Status::failed_precondition(format!(
+                    "workspace tree {} does not exist in project '{}'; write tree before updating workspace",
+                    hex::encode(tid),
+                    project_id
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -202,136 +390,15 @@ impl WorkspaceService for JjServerWorkspaceService {
         let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         let expected_operation_id = req.expected_operation_id;
-        if let Some(ref exp) = expected_operation_id
-            && !exp.is_empty()
-            && exp.len() != jj_server_common::OPERATION_ID_LENGTH
-        {
-            return Err(Status::invalid_argument(format!(
-                "UpdateWorkspaceRequest expected_operation_id must be 0 or {} bytes (got {} bytes)",
-                jj_server_common::OPERATION_ID_LENGTH,
-                exp.len()
-            )));
+        if let Some(ref exp) = expected_operation_id {
+            validate_expected_operation_id(exp, "UpdateWorkspaceRequest")?;
         }
         let mut ws = req
             .workspace
             .ok_or_else(|| Status::invalid_argument("WorkspaceState payload is required"))?;
         validate_repo_id(&ws.repo_id)?;
         store.ensure_repo_write_authorized(&ws.repo_id)?;
-        validate_workspace_field(&ws.user, "user", true)?;
-        validate_workspace_field(&ws.workspace_name, "workspace_name", false)?;
-
-        if ws.tree_id.is_empty() && ws.tree_ids.is_empty() {
-            return Err(Status::invalid_argument(
-                "at least one of workspace tree_id or tree_ids must be populated",
-            ));
-        }
-        if !ws.tree_ids.is_empty() {
-            if ws.tree_ids.len() > MAX_WORKSPACE_TREE_TERMS {
-                return Err(Status::invalid_argument(format!(
-                    "workspace tree_ids count ({}) exceeds maximum ({MAX_WORKSPACE_TREE_TERMS})",
-                    ws.tree_ids.len()
-                )));
-            }
-            if ws.tree_ids.len().is_multiple_of(2) {
-                return Err(Status::invalid_argument(format!(
-                    "workspace tree_ids must have odd length (got {})",
-                    ws.tree_ids.len()
-                )));
-            }
-            for tid in &ws.tree_ids {
-                if tid.len() != jj_server_common::TREE_ID_LENGTH {
-                    return Err(Status::invalid_argument(format!(
-                        "workspace tree_ids entry must be {} bytes (got {} bytes)",
-                        jj_server_common::TREE_ID_LENGTH,
-                        tid.len()
-                    )));
-                }
-            }
-            if !ws.tree_id.is_empty() && ws.tree_id != ws.tree_ids[0] {
-                return Err(Status::invalid_argument(
-                    "workspace tree_id does not match tree_ids[0]",
-                ));
-            }
-            ws.tree_id = ws.tree_ids[0].clone();
-        } else {
-            if ws.tree_id.len() != jj_server_common::TREE_ID_LENGTH {
-                return Err(Status::invalid_argument(format!(
-                    "workspace tree_id must be {} bytes (got {} bytes)",
-                    jj_server_common::TREE_ID_LENGTH,
-                    ws.tree_id.len()
-                )));
-            }
-            ws.tree_ids = vec![ws.tree_id.clone()];
-        }
-
-        let valid_label_len =
-            ws.conflict_labels.is_empty() || ws.conflict_labels.len() == ws.tree_ids.len();
-        if !valid_label_len {
-            return Err(Status::invalid_argument(format!(
-                "workspace conflict_labels count ({}) must be empty or match tree_ids count ({})",
-                ws.conflict_labels.len(),
-                ws.tree_ids.len()
-            )));
-        }
-        let mut total_label_bytes = 0usize;
-        for label in &ws.conflict_labels {
-            if label.contains('\n') {
-                return Err(Status::invalid_argument(
-                    "workspace conflict_labels must not contain newline characters",
-                ));
-            }
-            total_label_bytes = total_label_bytes.saturating_add(label.len());
-            if total_label_bytes > MAX_CONFLICT_LABELS_BYTES {
-                return Err(Status::invalid_argument(format!(
-                    "workspace conflict_labels total bytes exceed maximum ({MAX_CONFLICT_LABELS_BYTES})"
-                )));
-            }
-        }
-        if ws.conflict_labels.iter().all(|l| l.is_empty()) {
-            ws.conflict_labels.clear();
-        } else if ws.tree_ids.len() == 1 {
-            return Err(Status::invalid_argument(
-                "workspace conflict_labels must be empty for a resolved single-tree workspace",
-            ));
-        }
-
-        if ws.sparse_patterns.len() > MAX_SPARSE_PATTERNS {
-            return Err(Status::invalid_argument(format!(
-                "workspace sparse_patterns count ({}) exceeds maximum ({MAX_SPARSE_PATTERNS})",
-                ws.sparse_patterns.len()
-            )));
-        }
-        let mut total_sparse_bytes = 0usize;
-        for pat in &ws.sparse_patterns {
-            total_sparse_bytes = total_sparse_bytes.saturating_add(pat.len());
-            if total_sparse_bytes > MAX_SPARSE_PATTERNS_BYTES {
-                return Err(Status::invalid_argument(format!(
-                    "workspace sparse_patterns total bytes exceed maximum ({MAX_SPARSE_PATTERNS_BYTES})"
-                )));
-            }
-            validate_sparse_pattern(pat)?;
-        }
-        if ws.sparse_patterns.is_empty() && !ws.sparse_patterns_set {
-            ws.sparse_patterns.push(String::new());
-        }
-        ws.sparse_patterns_set = true;
-
-        if ws.operation_id.is_empty() {
-            ws.operation_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        } else if ws.operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
-            return Err(Status::invalid_argument(format!(
-                "workspace operation_id must be {} bytes (got {} bytes)",
-                jj_server_common::OPERATION_ID_LENGTH,
-                ws.operation_id.len()
-            )));
-        }
-        if !ws.commit_id.is_empty() && ws.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
-            return Err(Status::invalid_argument(format!(
-                "workspace commit_id must be {} bytes (got {} bytes)",
-                jj_server_common::COMMIT_ID_LENGTH,
-                ws.commit_id.len()
-            )));
-        }
+        normalize_workspace_fields(&mut ws)?;
 
         // Pin `project_id` before validating operation/view state so a concurrent delete and
         // re-register under a different project is rejected atomically at commit time.
@@ -419,45 +486,7 @@ impl WorkspaceService for JjServerWorkspaceService {
             )));
         }
 
-        if ws.commit_id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES
-            && !store.has_commit(&project_id, &ws.commit_id).await?
-        {
-            store
-                .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
-                .await?;
-            return Err(Status::failed_precondition(format!(
-                "workspace commit {} does not exist in project '{}'; write commit before updating workspace",
-                hex::encode(&ws.commit_id),
-                project_id
-            )));
-        }
-        let mut seen_trees: HashSet<&[u8]> = HashSet::with_capacity(ws.tree_ids.len());
-        let unique_trees: Vec<Vec<u8>> = ws
-            .tree_ids
-            .iter()
-            .filter(|tid| {
-                tid.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
-                    && seen_trees.insert(tid.as_slice())
-            })
-            .cloned()
-            .collect();
-        if !unique_trees.is_empty() {
-            let existing_trees = store
-                .find_existing_trees(&project_id, &unique_trees)
-                .await?;
-            for tid in &unique_trees {
-                if !existing_trees.contains(tid.as_slice()) {
-                    store
-                        .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
-                        .await?;
-                    return Err(Status::failed_precondition(format!(
-                        "workspace tree {} does not exist in project '{}'; write tree before updating workspace",
-                        hex::encode(tid),
-                        project_id
-                    )));
-                }
-            }
-        }
+        check_workspace_objects(&store, &project_id, &ws, "updating workspace").await?;
 
         info!(
             "Update workspace '{}' for user '{}' in repo '{}'",

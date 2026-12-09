@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement;
 use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message;
 
 use super::codec::{drain_first_row, is_already_exists, map_spanner_err};
@@ -35,6 +36,217 @@ use crate::store::{
 };
 
 const MAX_INSERT_RACE_RETRIES: usize = 3;
+
+/// What publishing an operation writes, planned in the caller's read-write transaction.
+pub(super) enum PublishPlan {
+    /// The operation is published already: nothing to write; the current heads.
+    AlreadyPublished(Vec<OpId>),
+    /// The mutations to buffer, and the heads after them.
+    Apply {
+        heads: Vec<OpId>,
+        mutations: Vec<Mutation>,
+    },
+}
+
+/// Reads what publishing an operation depends on in `tx` (the repository row, its project
+/// binding, the operation's state, its view and parents) and plans the mutations that publish
+/// it. Mutations are buffered, so they are invisible to later reads in `tx`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn plan_publish_in_tx(
+    tx: &google_cloud_spanner::transaction::ReadWriteTransaction,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+    view_id: &[u8],
+    view_bytes: &[u8],
+    op_id: &[u8],
+    op_bytes: &[u8],
+    old_ids: &[Vec<u8>],
+    external_view_id: Option<&[u8]>,
+    required_parents: &[Vec<u8>],
+) -> google_cloud_spanner::Result<StoreResult<PublishPlan>> {
+    let repo_id = repo_id.to_string();
+    let expected_project_id = expected_project_id.map(ToOwned::to_owned);
+    let view_id = view_id.to_vec();
+    let view_bytes = view_bytes.to_vec();
+    let op_id = op_id.to_vec();
+    let op_bytes = op_bytes.to_vec();
+    let old_ids = old_ids.to_vec();
+    let external_view_id = external_view_id.map(<[u8]>::to_vec);
+    let required_parents = required_parents.to_vec();
+    let stmt =
+        Statement::builder("SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id")
+            .add_param("repo_id", &repo_id)
+            .build();
+    let rs = tx.execute_query(stmt).await?;
+    let Some(row) = drain_first_row(rs).await? else {
+        return Ok(Err(StoreError::RepoNotFound {
+            repo_id: repo_id.clone(),
+            action: "publishing operation".to_string(),
+        }));
+    };
+    let mut current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
+    if current_heads.is_empty() {
+        return Ok(Err(StoreError::RepoNotFound {
+            repo_id: repo_id.clone(),
+            action: "publishing operation".to_string(),
+        }));
+    }
+    let actual_project_id: String = row.get("ProjectId")?;
+    if let Err(err) = verify_optional_repo_project(
+        &repo_id,
+        Some(actual_project_id.as_str()),
+        expected_project_id.as_deref(),
+        "publishing operation",
+    ) {
+        return Ok(Err(err));
+    }
+
+    let op_check_stmt = Statement::builder(
+        "SELECT Published FROM Operations
+             WHERE RepoId = @repo_id AND OperationId = @op_id",
+    )
+    .add_param("repo_id", &repo_id)
+    .add_param("op_id", &op_id)
+    .build();
+    let op_rs = tx.execute_query(op_check_stmt).await?;
+    let op_row = drain_first_row(op_rs).await?;
+    let op_exists = op_row.is_some();
+    let already_published = match op_row {
+        Some(op_row) => {
+            let published: Option<bool> = op_row.get("Published")?;
+            published.unwrap_or(false)
+        }
+        None => false,
+    };
+
+    if already_published {
+        return Ok(Ok(PublishPlan::AlreadyPublished(current_heads)));
+    }
+
+    if let Some(ext_view_id) = &external_view_id {
+        let view_stmt = Statement::builder(
+            "SELECT 1 FROM Views
+                 WHERE RepoId = @repo_id AND ViewId = @view_id",
+        )
+        .add_param("repo_id", &repo_id)
+        .add_param("view_id", ext_view_id)
+        .build();
+        let view_rs = tx.execute_query(view_stmt).await?;
+        if drain_first_row(view_rs).await?.is_none() {
+            return Ok(Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "view",
+                id_hex: hex::encode(ext_view_id),
+            }));
+        }
+    }
+
+    if !required_parents.is_empty() {
+        let mut existing_parents: HashSet<Vec<u8>> = HashSet::with_capacity(required_parents.len());
+        for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
+            let ids_vec = chunk.to_vec();
+            let parent_stmt = Statement::builder(
+                "SELECT OperationId FROM Operations
+                     WHERE RepoId = @repo_id AND OperationId IN UNNEST(@ids)",
+            )
+            .add_param("repo_id", &repo_id)
+            .add_param("ids", ids_vec)
+            .build();
+            let mut parent_rs = tx.execute_query(parent_stmt).await?;
+            while let Some(parent_row) = parent_rs.next().await.transpose()? {
+                let pid: Vec<u8> = parent_row.get("OperationId")?;
+                existing_parents.insert(pid);
+            }
+        }
+        for parent_id in &required_parents {
+            if !existing_parents.contains(parent_id) {
+                return Ok(Err(StoreError::MissingDependency {
+                    parent_kind: "operation",
+                    missing_kind: "parent operation",
+                    id_hex: hex::encode(parent_id),
+                }));
+            }
+        }
+    }
+
+    let view_check_stmt = Statement::builder(
+        "SELECT 1 FROM Views
+             WHERE RepoId = @repo_id AND ViewId = @view_id",
+    )
+    .add_param("repo_id", &repo_id)
+    .add_param("view_id", &view_id)
+    .build();
+    let view_rs = tx.execute_query(view_check_stmt).await?;
+    let view_exists = drain_first_row(view_rs).await?.is_some();
+
+    apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
+
+    // Preserve first-writer bytes for existing Views and Operations rows while
+    // still marking an existing unpublished operation `Published = true`.
+    let mut mutations = Vec::with_capacity(3);
+    if !view_exists {
+        mutations.push(
+            Mutation::new_insert_builder("Views")
+                .set("RepoId")
+                .to(&repo_id)
+                .set("ViewId")
+                .to(&view_id)
+                .set("ProtoBytes")
+                .to(&view_bytes)
+                .build(),
+        );
+    }
+    if op_exists {
+        mutations.push(
+            Mutation::new_update_builder("Operations")
+                .set("RepoId")
+                .to(&repo_id)
+                .set("OperationId")
+                .to(&op_id)
+                .set("Published")
+                .to(true)
+                .build(),
+        );
+    } else {
+        mutations.push(
+            Mutation::new_insert_builder("Operations")
+                .set("RepoId")
+                .to(&repo_id)
+                .set("OperationId")
+                .to(&op_id)
+                .set("ProtoBytes")
+                .to(&op_bytes)
+                .set("Published")
+                .to(true)
+                .build(),
+        );
+    }
+    mutations.push(
+        Mutation::new_update_builder("Repositories")
+            .set("RepoId")
+            .to(&repo_id)
+            .set("OpHeads")
+            .to(&current_heads)
+            .build(),
+    );
+    Ok(Ok(PublishPlan::Apply {
+        heads: current_heads,
+        mutations,
+    }))
+}
+
+/// The error of a publish with a workspace whose read-write transaction failed for good (after
+/// its retries): contention (`ABORTED`, or an insert race on a view, operation or record row),
+/// retryable as for a plain publish. A moved record is not reported here: the transaction's own
+/// read of the record finds it, and returns [`StoreError::CasConflict`].
+pub(super) fn publish_with_workspace_error(err: google_cloud_spanner::Error) -> StoreError {
+    if is_already_exists(&err) {
+        return StoreError::Unavailable(format!(
+            "insert race retries exhausted publishing an operation with a workspace: {err}"
+        ));
+    }
+    map_spanner_err(err)
+}
 
 impl SpannerMetadataStore {
     pub(super) async fn put_operation_inner(
@@ -404,168 +616,29 @@ impl SpannerMetadataStore {
 
             let res = self
                 .run_rw_tx(async move |tx| {
-                    let stmt = Statement::builder(
-                        "SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id",
-                    )
-                    .add_param("repo_id", &repo_id)
-                    .build();
-                    let rs = tx.execute_query(stmt).await?;
-                    let Some(row) = drain_first_row(rs).await? else {
-                        return Ok(TxAction::Rollback(Err(StoreError::RepoNotFound {
-                            repo_id: repo_id.clone(),
-                            action: "publishing operation".to_string(),
-                        })));
-                    };
-                    let mut current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
-                    if current_heads.is_empty() {
-                        return Ok(TxAction::Rollback(Err(StoreError::RepoNotFound {
-                            repo_id: repo_id.clone(),
-                            action: "publishing operation".to_string(),
-                        })));
-                    }
-                    let actual_project_id: String = row.get("ProjectId")?;
-                    if let Err(err) = verify_optional_repo_project(
+                    match plan_publish_in_tx(
+                        &tx,
                         &repo_id,
-                        Some(actual_project_id.as_str()),
                         expected_project_id.as_deref(),
-                        "publishing operation",
-                    ) {
-                        return Ok(TxAction::Rollback(Err(err)));
-                    }
-
-                    let op_check_stmt = Statement::builder(
-                        "SELECT Published FROM Operations
-                         WHERE RepoId = @repo_id AND OperationId = @op_id",
+                        &view_id,
+                        &view_bytes,
+                        &op_id,
+                        &op_bytes,
+                        &old_ids,
+                        external_view_id.as_deref(),
+                        &required_parents,
                     )
-                    .add_param("repo_id", &repo_id)
-                    .add_param("op_id", &op_id)
-                    .build();
-                    let op_rs = tx.execute_query(op_check_stmt).await?;
-                    let op_row = drain_first_row(op_rs).await?;
-                    let op_exists = op_row.is_some();
-                    let already_published = match op_row {
-                        Some(op_row) => {
-                            let published: Option<bool> = op_row.get("Published")?;
-                            published.unwrap_or(false)
+                    .await?
+                    {
+                        Err(err) => Ok(TxAction::Rollback(Err(err))),
+                        Ok(PublishPlan::AlreadyPublished(heads)) => {
+                            Ok(TxAction::Rollback(Ok(heads)))
                         }
-                        None => false,
-                    };
-
-                    if already_published {
-                        return Ok(TxAction::Rollback(Ok(current_heads)));
-                    }
-
-                    if let Some(ext_view_id) = &external_view_id {
-                        let view_stmt = Statement::builder(
-                            "SELECT 1 FROM Views
-                             WHERE RepoId = @repo_id AND ViewId = @view_id",
-                        )
-                        .add_param("repo_id", &repo_id)
-                        .add_param("view_id", ext_view_id)
-                        .build();
-                        let view_rs = tx.execute_query(view_stmt).await?;
-                        if drain_first_row(view_rs).await?.is_none() {
-                            return Ok(TxAction::Rollback(Err(StoreError::MissingDependency {
-                                parent_kind: "operation",
-                                missing_kind: "view",
-                                id_hex: hex::encode(ext_view_id),
-                            })));
+                        Ok(PublishPlan::Apply { heads, mutations }) => {
+                            tx.buffer(mutations)?;
+                            Ok(TxAction::Commit(heads))
                         }
                     }
-
-                    if !required_parents.is_empty() {
-                        let mut existing_parents: HashSet<Vec<u8>> =
-                            HashSet::with_capacity(required_parents.len());
-                        for chunk in required_parents.chunks(UNNEST_BATCH_SIZE) {
-                            let ids_vec = chunk.to_vec();
-                            let parent_stmt = Statement::builder(
-                                "SELECT OperationId FROM Operations
-                                 WHERE RepoId = @repo_id AND OperationId IN UNNEST(@ids)",
-                            )
-                            .add_param("repo_id", &repo_id)
-                            .add_param("ids", ids_vec)
-                            .build();
-                            let mut parent_rs = tx.execute_query(parent_stmt).await?;
-                            while let Some(parent_row) = parent_rs.next().await.transpose()? {
-                                let pid: Vec<u8> = parent_row.get("OperationId")?;
-                                existing_parents.insert(pid);
-                            }
-                        }
-                        for parent_id in &required_parents {
-                            if !existing_parents.contains(parent_id) {
-                                return Ok(TxAction::Rollback(Err(
-                                    StoreError::MissingDependency {
-                                        parent_kind: "operation",
-                                        missing_kind: "parent operation",
-                                        id_hex: hex::encode(parent_id),
-                                    },
-                                )));
-                            }
-                        }
-                    }
-
-                    let view_check_stmt = Statement::builder(
-                        "SELECT 1 FROM Views
-                         WHERE RepoId = @repo_id AND ViewId = @view_id",
-                    )
-                    .add_param("repo_id", &repo_id)
-                    .add_param("view_id", &view_id)
-                    .build();
-                    let view_rs = tx.execute_query(view_check_stmt).await?;
-                    let view_exists = drain_first_row(view_rs).await?.is_some();
-
-                    apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
-
-                    // Preserve first-writer bytes for existing Views and Operations rows while
-                    // still marking an existing unpublished operation `Published = true`.
-                    let mut mutations = Vec::with_capacity(3);
-                    if !view_exists {
-                        mutations.push(
-                            Mutation::new_insert_builder("Views")
-                                .set("RepoId")
-                                .to(&repo_id)
-                                .set("ViewId")
-                                .to(&view_id)
-                                .set("ProtoBytes")
-                                .to(&view_bytes)
-                                .build(),
-                        );
-                    }
-                    if op_exists {
-                        mutations.push(
-                            Mutation::new_update_builder("Operations")
-                                .set("RepoId")
-                                .to(&repo_id)
-                                .set("OperationId")
-                                .to(&op_id)
-                                .set("Published")
-                                .to(true)
-                                .build(),
-                        );
-                    } else {
-                        mutations.push(
-                            Mutation::new_insert_builder("Operations")
-                                .set("RepoId")
-                                .to(&repo_id)
-                                .set("OperationId")
-                                .to(&op_id)
-                                .set("ProtoBytes")
-                                .to(&op_bytes)
-                                .set("Published")
-                                .to(true)
-                                .build(),
-                        );
-                    }
-                    mutations.push(
-                        Mutation::new_update_builder("Repositories")
-                            .set("RepoId")
-                            .to(&repo_id)
-                            .set("OpHeads")
-                            .to(&current_heads)
-                            .build(),
-                    );
-                    tx.buffer(mutations)?;
-                    Ok(TxAction::Commit(current_heads))
                 })
                 .await;
 
@@ -577,6 +650,114 @@ impl SpannerMetadataStore {
                     continue;
                 }
                 Err(err) => return Err(map_spanner_err(err)),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    /// Publishes an operation and moves `workspace`'s record (normalized by the caller) in one
+    /// `Serializable` read-write transaction: both are planned from reads first, and their
+    /// mutations are buffered together, so a failed compare-and-swap writes nothing. An insert
+    /// race (a concurrent writer created a view, operation or record row) retries the whole
+    /// transaction, which then sees that row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn publish_operation_with_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+        workspace: &WorkspaceState,
+        expected_operation_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let view_bytes = view.encode_to_vec();
+        let op_bytes = op.encode_to_vec();
+        let external_view_id = (require_dependencies_exist
+            && op.view_id.as_slice() != view_id
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
+            .then(|| op.view_id.clone());
+        let required_parents = if require_dependencies_exist {
+            collect_non_root_op_parents(op)
+        } else {
+            Vec::new()
+        };
+        for attempt in 0..MAX_INSERT_RACE_RETRIES {
+            let repo_id = repo_id.to_string();
+            let expected_project_id = expected_project_id.to_string();
+            let view_id = view_id.to_vec();
+            let view_bytes = view_bytes.clone();
+            let op_id = op_id.to_vec();
+            let op_bytes = op_bytes.clone();
+            let old_ids = old_ids.to_vec();
+            let external_view_id = external_view_id.clone();
+            let required_parents = required_parents.clone();
+            let ws = workspace.clone();
+            let expected_op = expected_operation_id.to_vec();
+
+            let res = self
+                .run_rw_tx(async move |tx| {
+                    let publish = match plan_publish_in_tx(
+                        &tx,
+                        &repo_id,
+                        Some(&expected_project_id),
+                        &view_id,
+                        &view_bytes,
+                        &op_id,
+                        &op_bytes,
+                        &old_ids,
+                        external_view_id.as_deref(),
+                        &required_parents,
+                    )
+                    .await?
+                    {
+                        Ok(plan) => plan,
+                        Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                    };
+                    let already_published = matches!(publish, PublishPlan::AlreadyPublished(_));
+                    // The operation's mutations are buffered in this transaction: no separate
+                    // existence check.
+                    let workspace_mutation = match super::workspaces::plan_workspace_in_tx(
+                        &tx,
+                        &ws,
+                        Some(&expected_project_id),
+                        Some(&expected_op),
+                        None,
+                    )
+                    .await?
+                    {
+                        Ok(mutation) => mutation,
+                        Err(err) => {
+                            return Ok(TxAction::Rollback(Err(
+                                crate::store::publish_with_workspace_conflict(
+                                    err,
+                                    already_published,
+                                ),
+                            )));
+                        }
+                    };
+                    let (heads, mut mutations) = match publish {
+                        PublishPlan::AlreadyPublished(heads) => (heads, Vec::new()),
+                        PublishPlan::Apply { heads, mutations } => (heads, mutations),
+                    };
+                    mutations.extend(workspace_mutation);
+                    if mutations.is_empty() {
+                        return Ok(TxAction::Rollback(Ok(heads)));
+                    }
+                    tx.buffer(mutations)?;
+                    Ok(TxAction::Commit(heads))
+                })
+                .await;
+
+            match res {
+                Ok(outcome) => return outcome,
+                Err(err) if is_already_exists(&err) && attempt + 1 < MAX_INSERT_RACE_RETRIES => {
+                    continue;
+                }
+                Err(err) => return Err(publish_with_workspace_error(err)),
             }
         }
         unreachable!("loop returns on final attempt")

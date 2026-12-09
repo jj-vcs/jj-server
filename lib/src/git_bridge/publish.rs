@@ -622,6 +622,7 @@ pub(super) async fn publish_imported_refs(
 
     match op_client
         .publish_operation(PublishOperationRequest {
+            workspace: None,
             repo_id: repo_id.to_string(),
             view: Some(view.clone()),
             operation: Some(operation.clone()),

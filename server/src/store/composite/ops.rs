@@ -515,39 +515,8 @@ impl CompositeStore {
             ));
         }
         if self.config.validate_dependencies {
-            if op.view_id.as_slice() != view_id
-                && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
-                && self
-                    .metadata
-                    .get_view(repo_id, &op.view_id)
-                    .await?
-                    .is_none()
-            {
-                self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
-                    .await?;
-                return Err(StoreError::MissingDependency {
-                    parent_kind: "operation",
-                    missing_kind: "view",
-                    id_hex: hex::encode(&op.view_id),
-                });
-            }
-            if let Err(err) = self.validate_operation_parents(repo_id, op).await {
-                if matches!(err, StoreError::MissingDependency { .. }) {
-                    self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
-                        .await?;
-                }
-                return Err(err);
-            }
-            if let Err(err) = self
-                .validate_view_and_op_commits(expected_project_id, Some(view), Some(op))
-                .await
-            {
-                if matches!(err, StoreError::MissingDependency { .. }) {
-                    self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
-                        .await?;
-                }
-                return Err(err);
-            }
+            self.validate_publish_dependencies(repo_id, expected_project_id, view_id, view, op)
+                .await?;
         }
         let res = self
             .metadata
@@ -564,6 +533,53 @@ impl CompositeStore {
             .await;
         self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
         res
+    }
+
+    /// Checks, before the transaction, that what publishing `op` refers to exists: its view
+    /// (unless `view` is it), its parent operations, and the commits that the view and `op`
+    /// name.
+    pub(super) async fn validate_publish_dependencies(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op: &Operation,
+    ) -> StoreResult<()> {
+        if op.view_id.as_slice() != view_id
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
+            && self
+                .metadata
+                .get_view(repo_id, &op.view_id)
+                .await?
+                .is_none()
+        {
+            self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
+                .await?;
+            return Err(StoreError::MissingDependency {
+                parent_kind: "operation",
+                missing_kind: "view",
+                id_hex: hex::encode(&op.view_id),
+            });
+        }
+        if let Err(err) = self.validate_operation_parents(repo_id, op).await {
+            if matches!(err, StoreError::MissingDependency { .. }) {
+                self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
+                    .await?;
+            }
+            return Err(err);
+        }
+        if let Err(err) = self
+            .validate_view_and_op_commits(expected_project_id, Some(view), Some(op))
+            .await
+        {
+            if matches!(err, StoreError::MissingDependency { .. }) {
+                self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
+                    .await?;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub async fn compare_and_swap_op_heads(

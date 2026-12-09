@@ -517,6 +517,7 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
     // PublishOperation enforces both view commits and operation parents/predecessors.
     let err = svc
         .publish_operation(Request::new(PublishOperationRequest {
+            workspace: None,
             repo_id: "dep-repo".to_string(),
             view: Some(View {
                 head_ids: vec![missing_commit.clone()],
@@ -539,6 +540,7 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
 
     let err = svc
         .publish_operation(Request::new(PublishOperationRequest {
+            workspace: None,
             repo_id: "dep-repo".to_string(),
             view: Some(valid_view),
             operation: Some(Operation {
@@ -579,6 +581,7 @@ async fn test_publish_operation_superseded_retry_does_not_resurrect_old_head() {
         };
 
         let req1 = PublishOperationRequest {
+            workspace: None,
             repo_id: "pub-repo".to_string(),
             view: Some(root_view.clone()),
             operation: Some(Operation {
@@ -602,6 +605,7 @@ async fn test_publish_operation_superseded_retry_does_not_resurrect_old_head() {
 
         // Advance op1 -> op2.
         let req2 = PublishOperationRequest {
+            workspace: None,
             repo_id: "pub-repo".to_string(),
             view: Some(root_view),
             operation: Some(Operation {
@@ -883,6 +887,7 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
 
         let op_a = svc
             .publish_operation(Request::new(PublishOperationRequest {
+                workspace: None,
                 repo_id: repo_id.to_string(),
                 view: Some(View {
                     head_ids: vec![c1.clone()],
@@ -912,6 +917,7 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
 
         let op_b = svc
             .publish_operation(Request::new(PublishOperationRequest {
+                workspace: None,
                 repo_id: repo_id.to_string(),
                 view: Some(View {
                     head_ids: vec![c2.clone()],
@@ -1153,6 +1159,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
 
     let make_publish_req = |repo_id: &str, commit_id: Vec<u8>, parent_op: Vec<u8>, desc: &str| {
         PublishOperationRequest {
+            workspace: None,
             repo_id: repo_id.to_string(),
             view: Some(View {
                 head_ids: vec![commit_id.clone()],
@@ -1445,5 +1452,344 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
             .snapshot()
             .reconcile_kill_switch_quarantine_total,
         2
+    );
+}
+
+/// `PublishOperation` with `workspace`: the record moves with the operation, a stale
+/// precondition is `ABORTED` and publishes nothing, a retry is idempotent, and the workspace is
+/// validated as `UpdateWorkspace` validates it.
+#[tokio::test]
+async fn test_publish_operation_with_workspace() {
+    let mem_store = Arc::new(CompositeStore::in_memory());
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::SqliteMetadataStore::open(&dir.path().join("pubws.db")).unwrap()),
+        Arc::new(crate::store::MemoryBlobStore::new()),
+    ));
+    for store in [mem_store, sqlite_store] {
+        store
+            .register_repo_in_project("pubws-repo", Some("pubws-proj"), None)
+            .await
+            .unwrap();
+        let svc = JjServerOpStoreService::new(store.clone());
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let view = View {
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            wc_commit_ids: HashMap::from([(
+                "ws".to_string(),
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            )]),
+            local_bookmarks: HashMap::new(),
+            remote_bookmarks: HashMap::new(),
+        };
+        let view_id = hash_view(&view).unwrap();
+        let make_op = |parent: &[u8], description: &str| {
+            let op = Operation {
+                view_id: view_id.clone(),
+                parents: vec![parent.to_vec()],
+                metadata: Some(OperationMetadata {
+                    description: description.to_string(),
+                    ..Default::default()
+                }),
+                commit_predecessors: Vec::new(),
+                commit_predecessors_set: true,
+            };
+            let id = hash_operation(&op).unwrap();
+            (op, id)
+        };
+        #[allow(deprecated)]
+        let make_ws = |op_id: &[u8]| jj_server_common::workspace::WorkspaceState {
+            repo_id: "pubws-repo".to_string(),
+            user: "alice".to_string(),
+            workspace_name: "ws".to_string(),
+            // Derived from `view.wc_commit_ids`.
+            commit_id: Vec::new(),
+            operation_id: op_id.to_vec(),
+            tree_id: Vec::new(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: Vec::new(),
+            sparse_patterns_set: false,
+        };
+        let request = |op: &Operation,
+                       old: &[u8],
+                       ws: jj_server_common::workspace::WorkspaceState,
+                       expected: &[u8]| PublishOperationRequest {
+            repo_id: "pubws-repo".to_string(),
+            view: Some(view.clone()),
+            operation: Some(op.clone()),
+            old_op_head_ids: vec![old.to_vec()],
+            workspace: Some(WorkspaceUpdate {
+                workspace: Some(ws),
+                expected_operation_id: expected.to_vec(),
+            }),
+        };
+
+        // Create-only: the record moves with the operation, and comes back normalized.
+        let (op1, op1_id) = make_op(&root_op, "op1");
+        let resp = svc
+            .publish_operation(Request::new(request(&op1, &root_op, make_ws(&op1_id), &[])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.current_op_head_ids, vec![op1_id.clone()]);
+        let record = resp.workspace.expect("the record is echoed");
+        assert_eq!(
+            record.commit_id,
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        );
+        assert_eq!(record.sparse_patterns, vec![String::new()]);
+        assert_eq!(
+            store.get_workspace("pubws-repo", "ws").await.unwrap(),
+            Some(record.clone())
+        );
+        // A retry is idempotent.
+        let retry = svc
+            .publish_operation(Request::new(request(&op1, &root_op, make_ws(&op1_id), &[])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(retry.current_op_head_ids, vec![op1_id.clone()]);
+        assert_eq!(retry.workspace, Some(record.clone()));
+
+        // A stale precondition is ABORTED and publishes nothing.
+        let (op2, op2_id) = make_op(&op1_id, "op2");
+        let err = svc
+            .publish_operation(Request::new(request(
+                &op2,
+                &op1_id,
+                make_ws(&op2_id),
+                &root_op,
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Aborted, "{err:?}");
+        assert_eq!(
+            store.get_op_heads("pubws-repo").await.unwrap(),
+            vec![op1_id.clone()]
+        );
+        assert_eq!(
+            store.get_operation("pubws-repo", &op2_id).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_workspace("pubws-repo", "ws").await.unwrap(),
+            Some(record)
+        );
+
+        // A matching precondition moves both.
+        let resp = svc
+            .publish_operation(Request::new(request(
+                &op2,
+                &op1_id,
+                make_ws(&op2_id),
+                &op1_id,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.current_op_head_ids, vec![op2_id.clone()]);
+        assert_eq!(
+            store
+                .get_workspace("pubws-repo", "ws")
+                .await
+                .unwrap()
+                .map(|ws| ws.operation_id),
+            Some(op2_id.clone())
+        );
+
+        // Invalid workspace updates are refused before anything is written.
+        let (op3, op3_id) = make_op(&op2_id, "op3");
+        let mut wrong_op = make_ws(&op2_id);
+        wrong_op.operation_id = op1_id.clone();
+        let mut wrong_repo = make_ws(&op3_id);
+        wrong_repo.repo_id = "other-repo".to_string();
+        let mut unknown_ws = make_ws(&op3_id);
+        unknown_ws.workspace_name = "unknown".to_string();
+        for (ws, expected) in [
+            (wrong_op, op2_id.clone()),
+            (wrong_repo, op2_id.clone()),
+            (unknown_ws, Vec::new()),
+            (make_ws(&op3_id), vec![0x01; 3]),
+        ] {
+            let err = svc
+                .publish_operation(Request::new(request(&op3, &op2_id, ws, &expected)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        }
+        assert_eq!(
+            store.get_operation("pubws-repo", &op3_id).await.unwrap(),
+            None
+        );
+    }
+}
+
+/// Review findings on `PublishOperation` with `workspace`, over gRPC.
+#[tokio::test]
+async fn test_publish_operation_with_workspace_after_an_unknown_outcome() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("unk-repo", Some("unk-proj"), None)
+        .await
+        .unwrap();
+    store
+        .register_repo_in_project("quarantined", Some("unk-proj"), None)
+        .await
+        .unwrap();
+    let svc = JjServerOpStoreService::new(store.clone()).with_reconcile_kill_switch(
+        ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), ["quarantined"]).unwrap(),
+    );
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::from([(
+            "ws".to_string(),
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        )]),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let view_id = hash_view(&view).unwrap();
+    let make_op = |parent: &[u8], description: &str| {
+        let op = Operation {
+            view_id: view_id.clone(),
+            parents: vec![parent.to_vec()],
+            metadata: Some(OperationMetadata {
+                description: description.to_string(),
+                ..Default::default()
+            }),
+            commit_predecessors: Vec::new(),
+            commit_predecessors_set: true,
+        };
+        let id = hash_operation(&op).unwrap();
+        (op, id)
+    };
+    #[allow(deprecated)]
+    let make_ws =
+        |repo: &str, name: &str, op_id: &[u8]| jj_server_common::workspace::WorkspaceState {
+            repo_id: repo.to_string(),
+            user: "alice".to_string(),
+            workspace_name: name.to_string(),
+            commit_id: Vec::new(),
+            operation_id: op_id.to_vec(),
+            tree_id: Vec::new(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: Vec::new(),
+            sparse_patterns_set: false,
+        };
+    let request = |repo: &str,
+                   op: &Operation,
+                   old: &[u8],
+                   ws: jj_server_common::workspace::WorkspaceState,
+                   expected: &[u8]| PublishOperationRequest {
+        repo_id: repo.to_string(),
+        view: Some(view.clone()),
+        operation: Some(op.clone()),
+        old_op_head_ids: vec![old.to_vec()],
+        workspace: Some(WorkspaceUpdate {
+            workspace: Some(ws),
+            expected_operation_id: expected.to_vec(),
+        }),
+    };
+
+    // Machine A publishes op1; its answer is lost. Machine B builds on op1 and moves the record.
+    let (op1, op1_id) = make_op(&root_op, "A");
+    let first = request(
+        "unk-repo",
+        &op1,
+        &root_op,
+        make_ws("unk-repo", "ws", &op1_id),
+        &[],
+    );
+    svc.publish_operation(Request::new(first.clone()))
+        .await
+        .unwrap();
+    let (op2, op2_id) = make_op(&op1_id, "B");
+    svc.publish_operation(Request::new(request(
+        "unk-repo",
+        &op2,
+        &op1_id,
+        make_ws("unk-repo", "ws", &op2_id),
+        &op1_id,
+    )))
+    .await
+    .unwrap();
+    // A retries: its operation is published, so the answer must not be ABORTED ("nothing was
+    // published").
+    let err = svc
+        .publish_operation(Request::new(first))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
+    assert_eq!(
+        store.get_op_heads("unk-repo").await.unwrap(),
+        vec![op2_id.clone()]
+    );
+
+    // A real conflict is ABORTED, and says so without blaming the operation heads.
+    let (op3, op3_id) = make_op(&op2_id, "C");
+    let err = svc
+        .publish_operation(Request::new(request(
+            "unk-repo",
+            &op3,
+            &op2_id,
+            make_ws("unk-repo", "ws", &op3_id),
+            &op1_id,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Aborted, "{err:?}");
+    assert!(!err.message().contains("operation heads"), "{err:?}");
+
+    // Error messages are one line.
+    let err = svc
+        .publish_operation(Request::new(request(
+            "unk-repo",
+            &op3,
+            &op2_id,
+            make_ws("unk-repo", "unknown", &op3_id),
+            &[],
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(!err.message().contains('\n'), "{err:?}");
+
+    // A commit that wasn't written: refused, nothing published.
+    let mut missing_commit = make_ws("unk-repo", "ws", &op3_id);
+    missing_commit.commit_id = vec![0x5a; jj_server_common::COMMIT_ID_LENGTH];
+    let err = svc
+        .publish_operation(Request::new(request(
+            "unk-repo",
+            &op3,
+            &op2_id,
+            missing_commit,
+            &op2_id,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(
+        store.get_operation("unk-repo", &op3_id).await.unwrap(),
+        None
+    );
+
+    // A quarantined repository refuses it, as any publish.
+    let err = svc
+        .publish_operation(Request::new(request(
+            "quarantined",
+            &op1,
+            &root_op,
+            make_ws("quarantined", "ws", &op1_id),
+            &[],
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(
+        store.get_operation("quarantined", &op1_id).await.unwrap(),
+        None
     );
 }
