@@ -30,6 +30,15 @@ use super::pool::run_pg_bounded;
 use crate::store::{StoreError, StoreResult};
 
 impl PostgresMetadataStore {
+    pub(super) async fn ping_impl(&self) -> StoreResult<()> {
+        let mut conn = self.checkout_guarded_client().await?;
+        conn.arm_for_query("PostgreSQL ping")?;
+        let res =
+            run_pg_bounded("PostgreSQL ping", conn.client().batch_execute("SELECT 1")).await?;
+        conn.mark_clean_if_healthy(&res);
+        res.map_err(map_pg_err)
+    }
+
     /// Atomically deletes `repo_id` and its repository-scoped state (`op_heads`, `views`,
     /// `operations`, `workspaces`) via `ON DELETE CASCADE`, while preserving shared project
     /// objects (`projects`, `commits`, `trees`, `symlinks`, `blobs`, `project_blobs`).

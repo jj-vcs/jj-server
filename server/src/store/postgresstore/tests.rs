@@ -1019,7 +1019,7 @@ fn resolve_tls_policy_fails_closed_when_cli_ca_cert_flag_is_set() {
 }
 
 #[test]
-fn pool_timeouts_are_bounded_and_map_to_unavailable() {
+fn pool_timeouts_are_bounded_and_map_wait_vs_connect_errors() {
     let timeouts = default_pool_timeouts();
     assert_eq!(timeouts.wait, Some(POOL_WAIT_TIMEOUT));
     assert_eq!(timeouts.create, Some(POOL_CREATE_TIMEOUT));
@@ -1050,8 +1050,23 @@ fn pool_timeouts_are_bounded_and_map_to_unavailable() {
         "pool builder with post_create hook must succeed"
     );
 
+    let wait_err = map_pool_err(PoolError::Timeout(deadpool_postgres::TimeoutType::Wait));
+    assert!(
+        matches!(wait_err, StoreError::ResourceExhausted(_)),
+        "expected PoolError::Timeout(Wait) -> ResourceExhausted, got {wait_err:?}"
+    );
+    let wait_ctx_err = map_pool_err_with_context(
+        PoolError::Timeout(deadpool_postgres::TimeoutType::Wait),
+        "reading trees",
+    );
+    assert!(
+        matches!(
+            wait_ctx_err,
+            StoreError::ResourceExhausted(ref msg) if msg.contains("reading trees")
+        ),
+        "expected PoolError::Timeout(Wait) with context -> ResourceExhausted, got {wait_ctx_err:?}"
+    );
     for kind in [
-        deadpool_postgres::TimeoutType::Wait,
         deadpool_postgres::TimeoutType::Create,
         deadpool_postgres::TimeoutType::Recycle,
     ] {
@@ -3326,5 +3341,778 @@ async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
     assert_ne!(
         replacement_pid, initial_pid,
         "run_tx_with_retry must evict the connection on SQLSTATE 26000 instead of returning it"
+    );
+}
+
+#[tokio::test]
+async fn list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 4,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!(
+                "skipping list_commit_ids_since_sorts_by_numeric_xid8_across_digit_boundaries: {err}"
+            );
+            return;
+        }
+    };
+
+    let proj_id = format!("pg-xid-order-{}", uuid::Uuid::new_v4().simple());
+    store.register_project(&proj_id, None).await.unwrap();
+
+    // Seed commits whose `commit_xid` values cross 1->2 and 2->3 decimal-digit boundaries
+    // (all well below PostgreSQL's initial post-initdb xmax, so every row is visible and every
+    // seeded xid passes snapshot validation). Insert rows out of order so an accidental heap scan
+    // cannot pass; lexicographical `TEXT` sorting puts `"10"` and `"100"` ahead of `"9"` and
+    // `"99"`, dropping `"9"` and `"99"` on the next page.
+    let expected: Vec<(u64, Vec<u8>)> = vec![
+        (9, vec![0x01; jj_server_common::COMMIT_ID_LENGTH]),
+        (9, vec![0x02; jj_server_common::COMMIT_ID_LENGTH]),
+        (10, vec![0x03; jj_server_common::COMMIT_ID_LENGTH]),
+        (99, vec![0x04; jj_server_common::COMMIT_ID_LENGTH]),
+        (100, vec![0x05; jj_server_common::COMMIT_ID_LENGTH]),
+    ];
+    let insert_order = [
+        &expected[4],
+        &expected[1],
+        &expected[3],
+        &expected[2],
+        &expected[0],
+    ];
+    let cluster_id: u64 = {
+        let client = store.pool.get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT system_identifier::TEXT, pg_snapshot_xmax(pg_current_snapshot())::TEXT
+                 FROM pg_control_system()",
+                &[],
+            )
+            .await
+            .unwrap();
+        let cluster_id = parse_pg_system_identifier(&row.get::<_, String>(0)).unwrap();
+        let xmax = parse_pg_xid8(&row.get::<_, String>(1), "pg_snapshot_xmax").unwrap();
+        assert!(
+            xmax > 100,
+            "expected live PostgreSQL snapshot xmax > 100, got {xmax}"
+        );
+
+        for (xid, cid) in insert_order {
+            let xid_text = xid.to_string();
+            let change_id = vec![0xaau8; jj_server_common::CHANGE_ID_LENGTH];
+            let proto_bytes: &[u8] = &[];
+            client
+                .execute(
+                    "INSERT INTO commits
+                       (project_id, commit_id, change_id, generation, proto_bytes, commit_xid)
+                     VALUES ($1, $2, $3, 1, $4, $5::TEXT::xid8)",
+                    &[&proj_id, cid, &change_id, &proto_bytes, &xid_text],
+                )
+                .await
+                .unwrap();
+        }
+        cluster_id
+    };
+
+    let expected_ids: Vec<Vec<u8>> = expected.iter().map(|(_, cid)| cid.clone()).collect();
+
+    // Paginate with `limit = 1` starting from watermark `8` so both the initial `Watermark` query
+    // and every subsequent `Page` continuation query must sort numerically by `xid8`.
+    let mut cursor = encode_commit_watermark(cluster_id, 8);
+    let mut seen_limit_1 = Vec::new();
+    let mut pages_limit_1 = 0usize;
+    loop {
+        let (ids, next_token, has_more) = store
+            .list_commit_ids_since(&proj_id, &cursor, 1)
+            .await
+            .unwrap();
+        pages_limit_1 += 1;
+        seen_limit_1.extend(ids);
+        cursor = next_token;
+        if has_more {
+            assert!(
+                matches!(
+                    decode_commit_sync_cursor(&cursor, cluster_id).unwrap(),
+                    CommitSyncCursor::Page { .. }
+                ),
+                "intermediate limit=1 cursor must be a Page token"
+            );
+            assert!(
+                pages_limit_1 < 10,
+                "pagination did not terminate within 10 pages"
+            );
+        } else {
+            break;
+        }
+    }
+    assert_eq!(pages_limit_1, 5, "limit=1 over 5 commits must take 5 pages");
+    assert_eq!(
+        seen_limit_1, expected_ids,
+        "limit=1 pagination must return every commit in ascending numeric xid8 order"
+    );
+    match decode_commit_sync_cursor(&cursor, cluster_id).unwrap() {
+        CommitSyncCursor::Watermark(final_xid) => {
+            assert!(
+                final_xid > 100,
+                "terminal watermark must advance past seeded xids, got {final_xid}"
+            );
+        }
+        other => panic!("expected terminal Watermark cursor after limit=1 sync, got {other:?}"),
+    }
+    let (tail_ids, _, tail_has_more) = store
+        .list_commit_ids_since(&proj_id, &cursor, 10)
+        .await
+        .unwrap();
+    assert!(tail_ids.is_empty() && !tail_has_more);
+
+    // Also verify full-sync pagination from watermark `0` with `limit = 2`.
+    let mut cursor = encode_commit_watermark(cluster_id, 0);
+    let mut seen_limit_2 = Vec::new();
+    let mut pages_limit_2 = 0usize;
+    loop {
+        let (ids, next_token, has_more) = store
+            .list_commit_ids_since(&proj_id, &cursor, 2)
+            .await
+            .unwrap();
+        pages_limit_2 += 1;
+        seen_limit_2.extend(ids);
+        cursor = next_token;
+        if has_more {
+            assert!(
+                matches!(
+                    decode_commit_sync_cursor(&cursor, cluster_id).unwrap(),
+                    CommitSyncCursor::Page { .. }
+                ),
+                "intermediate limit=2 cursor must be a Page token"
+            );
+            assert!(
+                pages_limit_2 < 10,
+                "pagination did not terminate within 10 pages"
+            );
+        } else {
+            break;
+        }
+    }
+    assert_eq!(pages_limit_2, 3, "limit=2 over 5 commits must take 3 pages");
+    assert_eq!(
+        seen_limit_2, expected_ids,
+        "limit=2 full sync must return every commit in ascending numeric xid8 order"
+    );
+    match decode_commit_sync_cursor(&cursor, cluster_id).unwrap() {
+        CommitSyncCursor::Watermark(final_xid) => {
+            assert!(
+                final_xid > 100,
+                "terminal watermark must advance past seeded xids, got {final_xid}"
+            );
+        }
+        other => panic!("expected terminal Watermark cursor after limit=2 sync, got {other:?}"),
+    }
+    let (tail_ids, _, tail_has_more) = store
+        .list_commit_ids_since(&proj_id, &cursor, 10)
+        .await
+        .unwrap();
+    assert!(tail_ids.is_empty() && !tail_has_more);
+}
+
+#[tokio::test]
+async fn postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 8,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!(
+                "skipping postgres_batch_writes_recover_unready_child_before_parent_and_map_fk_errors: {err}"
+            );
+            return;
+        }
+    };
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("pg-batch-{suffix}");
+    let missing_proj = format!("pg-missing-{suffix}");
+    store.register_project(&proj_id, None).await.unwrap();
+
+    // 1. Seed a crashed/interrupted `ready = FALSE` child tree directly in PostgreSQL, hold a
+    //    `FOR UPDATE` lock on that row in a second connection, and run `put_trees_batch` with
+    //    [child, sibling_leaf, parent_referencing_child]. Chunk 1 must commit `sibling` and block
+    //    recovering `child` while `parent` stays invisible, proving `child` recovers to
+    //    `ready = TRUE` BEFORE `parent` commits as `ready = TRUE`.
+    let child_id = vec![0xa1; jj_server_common::TREE_ID_LENGTH];
+    let sibling_id = vec![0xa2; jj_server_common::TREE_ID_LENGTH];
+    let parent_id = vec![0xa3; jj_server_common::TREE_ID_LENGTH];
+    let file_id = vec![0xa4; jj_server_common::FILE_ID_LENGTH];
+    {
+        let client = store.checkout_client_for_test().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO trees (project_id, tree_id, ready) VALUES ($1, $2, FALSE)",
+                &[&proj_id, &child_id],
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        store.get_tree(&proj_id, &child_id).await.unwrap().is_none(),
+        "unready child tree must stay hidden before batch recovery"
+    );
+
+    let child_entries = vec![TreeEntry {
+        name: "child.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(5),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let sibling_entries = vec![TreeEntry {
+        name: "sib.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(5),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let parent_entries = vec![
+        TreeEntry {
+            name: "child_dir".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(child_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "sib_dir".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(sibling_id.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    let mut locker_client = store.checkout_client_for_test().await.unwrap();
+    let locker_pid: i32 = locker_client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let locker_tx = locker_client.transaction().await.unwrap();
+    locker_tx
+        .query_one(
+            "SELECT 1 FROM trees WHERE project_id = $1 AND tree_id = $2 FOR UPDATE",
+            &[&proj_id, &child_id],
+        )
+        .await
+        .unwrap();
+
+    let batch_task = {
+        let store = store.clone();
+        let proj = proj_id.clone();
+        let child_id = child_id.clone();
+        let sibling_id = sibling_id.clone();
+        let parent_id = parent_id.clone();
+        let child_entries = child_entries.clone();
+        let sibling_entries = sibling_entries.clone();
+        let parent_entries = parent_entries.clone();
+        tokio::spawn(async move {
+            store
+                .put_trees_batch(
+                    &proj,
+                    &[
+                        (child_id.as_slice(), child_entries.as_slice()),
+                        (sibling_id.as_slice(), sibling_entries.as_slice()),
+                        (parent_id.as_slice(), parent_entries.as_slice()),
+                    ],
+                )
+                .await
+        })
+    };
+
+    // Wait until `put_trees_batch` is blocked on our `FOR UPDATE` lock while recovering `child_id`.
+    let observer = store.checkout_client_for_test().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: i64 = observer
+            .query_one(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&locker_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "put_trees_batch never reached FOR UPDATE recovery lock on child_id"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(observer);
+
+    // Chunk 1's CTE already committed `sibling_id`, `child_id` is still unready, and `parent_id`
+    // MUST NOT have committed yet.
+    assert_eq!(
+        store.get_tree(&proj_id, &sibling_id).await.unwrap(),
+        Some(sibling_entries.clone()),
+        "sibling leaf in chunk 1 should commit before child recovery completes"
+    );
+    assert!(
+        store.get_tree(&proj_id, &child_id).await.unwrap().is_none(),
+        "locked unready child must remain hidden while recovery is blocked"
+    );
+    assert!(
+        store
+            .get_tree(&proj_id, &parent_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "parent tree must not commit before unready child recovery completes"
+    );
+
+    locker_tx.rollback().await.unwrap();
+    drop(locker_client);
+    batch_task.await.unwrap().unwrap();
+
+    assert_eq!(
+        store.get_tree(&proj_id, &child_id).await.unwrap(),
+        Some(child_entries),
+        "unready child tree must be recovered with all entries"
+    );
+    assert_eq!(
+        store.get_tree(&proj_id, &sibling_id).await.unwrap(),
+        Some(sibling_entries)
+    );
+    assert_eq!(
+        store.get_tree(&proj_id, &parent_id).await.unwrap(),
+        Some(parent_entries)
+    );
+
+    // 1b. `put_symlinks_batch` rejects NUL bytes before executing SQL (neither valid nor invalid
+    //     entry in the batch is persisted).
+    let valid_sym_id = vec![0xa5; jj_server_common::SYMLINK_ID_LENGTH];
+    let bad_sym_id = vec![0xa6; jj_server_common::SYMLINK_ID_LENGTH];
+    let nul_err = store
+        .put_symlinks_batch(
+            &proj_id,
+            &[
+                (valid_sym_id.as_slice(), "../valid-target"),
+                (bad_sym_id.as_slice(), "bad\0target"),
+            ],
+        )
+        .await
+        .expect_err("symlink batch containing a NUL byte must fail");
+    assert!(
+        matches!(nul_err, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for NUL symlink target, got {nul_err:?}"
+    );
+    assert!(
+        store
+            .get_symlink(&proj_id, &valid_sym_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre-validation failure must not persist earlier symlinks in the batch"
+    );
+    assert!(
+        store
+            .get_symlink(&proj_id, &bad_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Unregistered project FK violations (SQLSTATE 23503) map to StoreError::RepoNotFound
+    //    across all four batch write methods, including Step-2 existing-blob linking.
+    let commit_id = vec![0xb1; jj_server_common::COMMIT_ID_LENGTH];
+    let commit = Commit {
+        commit_id: commit_id.clone(),
+        change_id: vec![0xb2; jj_server_common::CHANGE_ID_LENGTH],
+        ..Default::default()
+    };
+    assert!(matches!(
+        store
+            .put_commits_batch(&missing_proj, &[(commit_id.as_slice(), &commit, 1)])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        store
+            .put_trees_batch(&missing_proj, &[(child_id.as_slice(), &[])])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    let sym_id = vec![0xb3; jj_server_common::SYMLINK_ID_LENGTH];
+    assert!(matches!(
+        store
+            .put_symlinks_batch(&missing_proj, &[(sym_id.as_slice(), "../target")])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    let mut fresh_blob_id = vec![0xb4; jj_server_common::FILE_ID_LENGTH];
+    fresh_blob_id[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let fresh_blob = BlobRecord {
+        blob_id: fresh_blob_id.clone(),
+        content_size: 3,
+        inline_content: Some(bytes::Bytes::from_static(b"abc")),
+        primary_location: None,
+        replicated_locations: Vec::new(),
+    };
+    // Fast-path CTE FK violation on brand-new blob.
+    assert!(matches!(
+        store
+            .put_blob_records_batch(&missing_proj, std::slice::from_ref(&fresh_blob))
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    // Persist the blob under the valid project first, then link it to missing_proj so Step 2
+    // (`run_tx_with_retry`) also maps FK 23503 -> RepoNotFound.
+    store
+        .put_blob_records_batch(&proj_id, std::slice::from_ref(&fresh_blob))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .put_blob_records_batch(&missing_proj, std::slice::from_ref(&fresh_blob))
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+
+    // 3. Concurrent overlapping `put_blob_records_batch` replica merges on the same blobs
+    //    preserve existing `inline_content` and union every worker's `replicated_locations`
+    //    without lost updates or deadlocks.
+    let mut shared_blobs: Vec<Vec<u8>> = Vec::with_capacity(8);
+    for i in 0u8..8 {
+        let mut bid = vec![0xc0 + i; jj_server_common::FILE_ID_LENGTH];
+        bid[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+        shared_blobs.push(bid);
+    }
+    let seed_records: Vec<BlobRecord> = shared_blobs
+        .iter()
+        .enumerate()
+        .map(|(i, bid)| BlobRecord {
+            blob_id: bid.clone(),
+            content_size: 4,
+            inline_content: if i % 2 == 0 {
+                Some(bytes::Bytes::from_static(b"keep"))
+            } else {
+                None
+            },
+            primary_location: Some("gs://seed".to_string()),
+            replicated_locations: vec!["gs://seed".to_string()],
+        })
+        .collect();
+    store
+        .put_blob_records_batch(&proj_id, &seed_records)
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let store = store.clone();
+        let proj = proj_id.clone();
+        let blobs = shared_blobs.clone();
+        handles.push(tokio::spawn(async move {
+            let mut batch: Vec<BlobRecord> = blobs
+                .iter()
+                .map(|bid| BlobRecord {
+                    blob_id: bid.clone(),
+                    content_size: 999,
+                    inline_content: Some(bytes::Bytes::from(format!("w{worker:03}"))),
+                    primary_location: Some(format!("gs://w{worker}")),
+                    replicated_locations: vec![format!("gs://replica-{worker}")],
+                })
+                .collect();
+            if worker % 2 == 1 {
+                batch.reverse();
+            }
+            store.put_blob_records_batch(&proj, &batch).await
+        }));
+    }
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    for (i, bid) in shared_blobs.iter().enumerate() {
+        let rec = store
+            .get_blob_record(&proj_id, bid)
+            .await
+            .unwrap()
+            .expect("concurrently merged blob must exist");
+        assert_eq!(rec.content_size, 4);
+        assert_eq!(rec.primary_location.as_deref(), Some("gs://seed"));
+        if i % 2 == 0 {
+            assert_eq!(rec.inline_content, Some(bytes::Bytes::from_static(b"keep")));
+        } else {
+            assert!(
+                rec.inline_content.is_some(),
+                "previously absent inline_content must be filled by one concurrent writer"
+            );
+        }
+        assert_eq!(
+            rec.replicated_locations,
+            vec![
+                "gs://replica-0".to_string(),
+                "gs://replica-1".to_string(),
+                "gs://replica-2".to_string(),
+                "gs://replica-3".to_string(),
+                "gs://seed".to_string(),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn postgres_ping_evicts_connection_on_timeout_and_fails_fast_when_expired() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel_requests = Arc::new(AtomicUsize::new(0));
+    let cancel_count_srv = Arc::clone(&cancel_requests);
+
+    let mock_pg = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cancel_count = Arc::clone(&cancel_count_srv);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 8];
+                if stream.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let code = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let remaining = msg_len.saturating_sub(8);
+                let mut rest = vec![0u8; remaining];
+                if remaining > 0 && stream.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                if code == CANCEL_REQUEST_CODE {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                // Minimal PostgreSQL v3 startup handshake, then stall on `SELECT 1`.
+                let mut handshake = Vec::new();
+                handshake.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                handshake.push(b'K');
+                handshake.extend_from_slice(&12u32.to_be_bytes());
+                handshake.extend_from_slice(&2000i32.to_be_bytes());
+                handshake.extend_from_slice(&99i32.to_be_bytes());
+                handshake.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                if stream.write_all(&handshake).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host("127.0.0.1")
+        .port(addr.port())
+        .user("jj")
+        .dbname("jj")
+        .ssl_mode(PgSslMode::Disable);
+    let mgr = Manager::from_config(
+        pg_cfg,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    let pool = Pool::builder(mgr)
+        .max_size(1)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+    // Pre-warm one pooled connection before running expired-deadline and timeout checks.
+    drop(pool.get().await.unwrap());
+
+    let store = PostgresMetadataStore {
+        pool: pool.clone(),
+        cancel_tls: PgCancelTls::NoTls,
+        cancel_limiter: Arc::new(Semaphore::new(2)),
+        tx_retries: None,
+    };
+
+    // Expired deadline fails fast without sending a query or evicting the pooled connection.
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on expired deadline, got {err:?}"
+    );
+    assert_eq!(pool.status().size, 1);
+    assert_eq!(pool.status().available, 1);
+    assert_eq!(cancel_requests.load(Ordering::SeqCst), 0);
+
+    // Mid-ping timeout evicts the dirty connection and issues a best-effort CancelRequest.
+    let short_deadline = std::time::Instant::now() + Duration::from_millis(150);
+    let err = crate::resilience::with_rpc_deadline(Some(short_deadline), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on stalled ping, got {err:?}"
+    );
+    assert_eq!(
+        pool.status().size,
+        0,
+        "timed-out ping must evict the connection rather than returning it dirty"
+    );
+    let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cancel_requests.load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < wait_until);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    mock_pg.abort();
+}
+
+#[tokio::test]
+async fn postgres_live_ping_succeeds_and_honors_rpc_deadline() {
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "postgres_live_ping_succeeds_and_honors_rpc_deadline: \
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 2,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "postgres_live_ping_succeeds_and_honors_rpc_deadline: \
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!("skipping postgres_live_ping_succeeds_and_honors_rpc_deadline: {err}");
+            return;
+        }
+    };
+
+    store
+        .ping()
+        .await
+        .expect("live PostgreSQL ping should succeed");
+
+    let active_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    crate::resilience::with_rpc_deadline(Some(active_deadline), store.ping())
+        .await
+        .expect("live PostgreSQL ping under 5s deadline should succeed");
+
+    let status = store.pool.status();
+    assert_eq!(
+        status.available, status.size,
+        "healthy ping must return connection cleanly to pool"
+    );
+
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), store.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on expired deadline, got {err:?}"
     );
 }

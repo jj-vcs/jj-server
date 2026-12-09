@@ -807,6 +807,9 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
         }
+        async fn ping(&self) -> StoreResult<()> {
+            self.inner.ping().await
+        }
         async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
             self.inner.register_project(project_id, name).await
         }

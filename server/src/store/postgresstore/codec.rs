@@ -25,7 +25,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use deadpool_postgres::{HookError, PoolError};
+use deadpool_postgres::{HookError, PoolError, TimeoutType};
 use jj_server_common::workspace::WorkspaceState;
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::error::SqlState;
@@ -220,6 +220,9 @@ pub(super) fn map_pool_err(err: PoolError) -> StoreError {
         PoolError::PostCreateHook(HookError::Message(msg)) => {
             StoreError::Unavailable(format!("PostgreSQL connection pool hook failed: {msg}"))
         }
+        PoolError::Timeout(TimeoutType::Wait) => StoreError::ResourceExhausted(
+            "PostgreSQL connection pool exhausted waiting for connection (Wait)".to_string(),
+        ),
         PoolError::Timeout(kind) => {
             StoreError::Unavailable(format!("PostgreSQL connection pool timed out ({kind:?})"))
         }

@@ -77,6 +77,7 @@ async fn export_tree_recursive_rejects_cyclic_trees_and_allows_diamonds() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(id.to_vec())),
         }),
+        ..Default::default()
     };
 
     let mut trees = HashMap::new();
@@ -98,6 +99,7 @@ async fn export_tree_recursive_rejects_cyclic_trees_and_allows_diamonds() {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         }],
     );
     trees.insert(
@@ -198,6 +200,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
 
     let tid_mismatch = vec![0x01; TREE_ID_LENGTH];
@@ -244,6 +247,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 TreeEntry {
                     name: "no_val.txt".to_string(),
                     value: None,
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -258,6 +262,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                 TreeEntry {
                     name: "empty_val.txt".to_string(),
                     value: Some(TreeValue { value: None }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -302,6 +307,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -323,6 +329,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -357,6 +364,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::TreeId(child_subtree_id.clone())),
                         }),
+                        ..Default::default()
                     },
                     file_entry(bad_name),
                 ],
@@ -386,6 +394,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
                         nul_symlink_oid.as_bytes().to_vec(),
                     )),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1121,6 +1130,7 @@ async fn export_tree_recursive_rejects_oversized_read_file_stream() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         };
@@ -1745,12 +1755,14 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             },
             TreeEntry {
                 name: "b_link".to_string(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::SymlinkId(oid.as_bytes().to_vec())),
                 }),
+                ..Default::default()
             },
         ]
     };
@@ -1787,12 +1799,14 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "b_link".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::SymlinkId(shared_oid.as_bytes().to_vec())),
                     }),
+                    ..Default::default()
                 },
             ],
             next_page_token: String::new(),
@@ -1948,6 +1962,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1963,6 +1978,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                         expected_sym_oid.as_bytes().to_vec(),
                     )),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -1976,6 +1992,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
                 }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         }]),
@@ -2393,6 +2410,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
 
     // Valid opaque / non-monotonic tokens: `"" -> "zzz" -> "aaa" -> ""`.
@@ -2623,6 +2641,7 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
             entries: vec![TreeEntry {
                 name: name.to_string(),
                 value: Some(TreeValue { value: Some(val) }),
+                ..Default::default()
             }],
             next_page_token: String::new(),
         };
@@ -3997,6 +4016,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         };
         (blob_oid, content.to_vec(), tree_oid, tree_buf, vec![entry])
     };
@@ -4712,6 +4732,7 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             }],
         )]),
         files: HashMap::from([(b2_oid.as_bytes().to_vec(), b2)]),
@@ -4816,6 +4837,7 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
             .map(|(name, _, _, val)| TreeEntry {
                 name: name.to_string(),
                 value: Some(TreeValue { value: Some(val) }),
+                ..Default::default()
             })
             .collect();
         let behavior = MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
@@ -5279,6 +5301,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
 
     let b1 = b"child blob\n".to_vec();
@@ -5305,6 +5328,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
 
     let mut c0 = Commit {
@@ -5753,6 +5777,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -5771,6 +5796,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -6006,6 +6032,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -6024,6 +6051,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     }],
                     next_page_token: String::new(),
                 }]),
@@ -6178,4 +6206,208 @@ fn serialize_proto_commit_to_git_matches_jj_server_backend_canonical_bytes() {
     assert!(parsed.extra_headers().find("jj:trees").is_some());
     assert!(parsed.extra_headers().find("jj:conflict-labels").is_some());
     assert!(parsed.extra_headers().find("gpgsig").is_some());
+}
+
+#[tokio::test]
+async fn export_tree_recursive_preserves_legacy_modes_and_tree_not_sorted_and_rejects_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init_bare(dir.path()).unwrap();
+
+    let file_bytes = b"legacy file content\n".to_vec();
+    let file_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &file_bytes).unwrap();
+    let link_target = "foo-bar".to_string();
+    let link_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Blob,
+        link_target.as_bytes(),
+    )
+    .unwrap();
+
+    // Build a legacy tree stored in UTF-8 order (`exec.sh`, `foo`, `foo-bar`, `other.txt`,
+    // `padded.txt`, `sym`) whose original Git encoding places `040000 foo` BEFORE `100664 foo-bar`.
+    let legacy_entries = vec![
+        TreeEntry {
+            name: "exec.sh".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100775".to_string()),
+            raw_git_order: Some(2),
+        },
+        TreeEntry {
+            name: "foo".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+        TreeEntry {
+            name: "foo-bar".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+        TreeEntry {
+            name: "other.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("100645".to_string()),
+            raw_git_order: Some(3),
+        },
+        TreeEntry {
+            name: "padded.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_oid.as_bytes().to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: Some("0100644".to_string()),
+            raw_git_order: Some(4),
+        },
+        TreeEntry {
+            name: "sym".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(link_oid.as_bytes().to_vec())),
+            }),
+            raw_git_mode: Some("120777".to_string()),
+            raw_git_order: Some(5),
+        },
+    ];
+    let expected_raw_tree =
+        jj_server_common::validate_and_serialize_git_tree_bytes(&legacy_entries).unwrap();
+    let legacy_tree_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &expected_raw_tree,
+    )
+    .unwrap();
+
+    // Invalid legacy trees must fail BEFORE issuing any ReadFile RPC.
+    let tid_bad_mode = vec![0x91; TREE_ID_LENGTH];
+    let tid_bad_order = vec![0x92; TREE_ID_LENGTH];
+    let mut bad_mode_entry = legacy_entries[2].clone();
+    bad_mode_entry.raw_git_mode = Some("100644".to_string());
+    bad_mode_entry.raw_git_order = None;
+
+    let read_file_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut trees = HashMap::new();
+    trees.insert(
+        legacy_tree_oid.as_bytes().to_vec(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: legacy_tree_oid.as_bytes().to_vec(),
+            entries: legacy_entries,
+            next_page_token: String::new(),
+        }]),
+    );
+    trees.insert(
+        tid_bad_mode.clone(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: tid_bad_mode.clone(),
+            entries: vec![bad_mode_entry],
+            next_page_token: String::new(),
+        }]),
+    );
+    trees.insert(
+        tid_bad_order.clone(),
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
+            tree_id: tid_bad_order.clone(),
+            entries: vec![TreeEntry {
+                name: "only.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: file_oid.as_bytes().to_vec(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: None,
+                raw_git_order: Some(0),
+            }],
+            next_page_token: String::new(),
+        }]),
+    );
+
+    let backend = ValidationMockBackendService {
+        commits: HashMap::new(),
+        trees,
+        files: HashMap::from([(file_oid.as_bytes().to_vec(), file_bytes)]),
+        chunked_files: HashMap::new(),
+        symlinks: HashMap::from([(link_oid.as_bytes().to_vec(), link_target)]),
+        read_commit_calls: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        read_tree_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        read_file_calls: Arc::clone(&read_file_calls),
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
+            )
+            .serve_with_incoming(incoming),
+    );
+
+    let ts_repo = repo.into_sync();
+    let mut backend_client = connect_backend_client(url).await.unwrap();
+    let mut state = ExportTreeState::default();
+
+    // Invalid `raw_git_mode` and `raw_git_order` fail closed before fetching child blobs.
+    for (label, tid) in [
+        ("canonical raw_git_mode", &tid_bad_mode),
+        ("1-entry raw_git_order", &tid_bad_order),
+    ] {
+        export_tree_recursive(&ts_repo, &mut backend_client, "proj", tid, &mut state)
+            .await
+            .expect_err(&format!("{label} must fail"));
+        assert_eq!(
+            read_file_calls.load(Ordering::SeqCst),
+            0,
+            "{label}: must fail before fetching child blobs"
+        );
+    }
+
+    // Valid legacy tree exports verbatim with identical raw tree object bytes.
+    export_tree_recursive(
+        &ts_repo,
+        &mut backend_client,
+        "proj",
+        legacy_tree_oid.as_bytes(),
+        &mut state,
+    )
+    .await
+    .expect("legacy Git tree must export cleanly");
+    let local_repo = ts_repo.to_thread_local();
+    let written = local_repo.find_object(legacy_tree_oid).unwrap();
+    assert_eq!(written.kind, gix::object::Kind::Tree);
+    assert_eq!(written.data.as_slice(), expected_raw_tree.as_slice());
 }

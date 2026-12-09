@@ -641,6 +641,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
 
     for bad_name in ["", ".", "..", "a/b", "a\0b"] {
@@ -662,6 +663,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_file).is_err());
 
@@ -673,6 +675,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 10
             ])),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_tree).is_err());
 
@@ -683,6 +686,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 vec![0xab; 19],
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_symlink).is_err());
 
@@ -693,6 +697,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 jj_server_common::backend::tree_value::Value::GitSubmoduleId(vec![0xab; 19]),
             ),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(short_submodule).is_err());
 
@@ -703,6 +708,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 vec![0xab; 20],
             )),
         }),
+        ..Default::default()
     };
     let conflict_err =
         tree_entry_from_proto(conflict_entry).expect_err("ConflictId tree entry must be rejected");
@@ -723,6 +729,7 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(non_empty_copy_id).is_err());
 
@@ -1321,6 +1328,7 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let cap_svc = Arc::new(MockTreeAndStreamBackend {
         mode: ReadTreeMockMode::ExceedEntryCap {
@@ -1539,6 +1547,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     assert!(tree_entry_from_proto(bad_file).is_err());
 
@@ -1554,6 +1563,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let err = tree_entry_from_proto(non_empty_copy)
         .unwrap_err()
@@ -1572,6 +1582,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
                 },
             )),
         }),
+        ..Default::default()
     };
     let (name, val) = tree_entry_from_proto(valid_file).unwrap();
     assert_eq!(name.as_internal_str(), "ok.txt");
@@ -2172,6 +2183,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     dir_oid.to_vec(),
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "foo-bar".to_string(),
@@ -2185,6 +2197,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     },
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "run.sh".to_string(),
@@ -2198,6 +2211,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     },
                 )),
             }),
+            ..Default::default()
         },
         jj_server_common::backend::TreeEntry {
             name: "sym".to_string(),
@@ -2206,6 +2220,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                     link_oid.to_vec(),
                 )),
             }),
+            ..Default::default()
         },
     ];
 
@@ -2258,6 +2273,323 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                 && mismatch_err.to_string().contains("digest mismatch"),
             "unexpected tree mismatch error: {mismatch_err:?}"
         );
+    });
+}
+
+#[test]
+fn test_read_tree_verifies_legacy_git_modes_and_tree_not_sorted() {
+    let dir_oid = [0x11u8; jj_server_common::TREE_ID_LENGTH];
+    let file_oid = [0x22u8; jj_server_common::FILE_ID_LENGTH];
+    let exec_oid = [0x33u8; jj_server_common::FILE_ID_LENGTH];
+    let other_oid = [0x44u8; jj_server_common::FILE_ID_LENGTH];
+    let padded_oid = [0x55u8; jj_server_common::FILE_ID_LENGTH];
+    let link_oid = [0x66u8; jj_server_common::SYMLINK_ID_LENGTH];
+
+    // Stored in UTF-8 order (`exec.sh`, `foo`, `foo-bar`, `other.txt`, `padded.txt`, `sym`),
+    // while original raw tree placed directory `foo` (`040000`) before `foo-bar` (`100664`).
+    let proto_entries = vec![
+        jj_server_common::backend::TreeEntry {
+            name: "exec.sh".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
+                        id: exec_oid.to_vec(),
+                        executable: true,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    },
+                )),
+            }),
+            raw_git_mode: Some("100775".to_string()),
+            raw_git_order: Some(2),
+        },
+        jj_server_common::backend::TreeEntry {
+            name: "foo".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::TreeId(
+                    dir_oid.to_vec(),
+                )),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+        jj_server_common::backend::TreeEntry {
+            name: "foo-bar".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
+                        id: file_oid.to_vec(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    },
+                )),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+        jj_server_common::backend::TreeEntry {
+            name: "other.txt".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
+                        id: other_oid.to_vec(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    },
+                )),
+            }),
+            raw_git_mode: Some("100645".to_string()),
+            raw_git_order: Some(3),
+        },
+        jj_server_common::backend::TreeEntry {
+            name: "padded.txt".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
+                        id: padded_oid.to_vec(),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    },
+                )),
+            }),
+            raw_git_mode: Some("0100644".to_string()),
+            raw_git_order: Some(4),
+        },
+        jj_server_common::backend::TreeEntry {
+            name: "sym".to_string(),
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::SymlinkId(
+                    link_oid.to_vec(),
+                )),
+            }),
+            raw_git_mode: Some("120777".to_string()),
+            raw_git_order: Some(5),
+        },
+    ];
+
+    let mut raw_tree = Vec::new();
+    for (mode, name, oid) in [
+        ("040000", "foo", &dir_oid[..]),
+        ("100664", "foo-bar", &file_oid[..]),
+        ("100775", "exec.sh", &exec_oid[..]),
+        ("100645", "other.txt", &other_oid[..]),
+        ("0100644", "padded.txt", &padded_oid[..]),
+        ("120777", "sym", &link_oid[..]),
+    ] {
+        raw_tree.extend_from_slice(mode.as_bytes());
+        raw_tree.push(b' ');
+        raw_tree.extend_from_slice(name.as_bytes());
+        raw_tree.push(0);
+        raw_tree.extend_from_slice(oid);
+    }
+    let mut hasher = Sha1::new();
+    hasher.update(format!("tree {}\0", raw_tree.len()).as_bytes());
+    hasher.update(&raw_tree);
+    let expected_tree_id = TreeId::from_bytes(&hasher.finalize());
+
+    let url = spawn_integrity_mock_backend(IntegrityMockBackend {
+        file_chunks: Vec::new(),
+        file_chunks_yielded: Arc::new(AtomicUsize::new(0)),
+        symlink_target: String::new(),
+        tree_entries: proto_entries.clone(),
+    });
+    let backend = JjServerBackend::from_config(JjServerConfig {
+        server_url: url.clone(),
+        repo_id: "repo-legacy-tree".to_string(),
+        project_id: Some("proj-legacy-tree".to_string()),
+    });
+
+    futures::executor::block_on(async {
+        // 1) RPC path verifies legacy raw modes and `treeNotSorted` order before building `Tree`.
+        let tree = backend
+            .read_tree(RepoPath::root(), &expected_tree_id)
+            .await
+            .expect("legacy Git tree must pass ReadTree digest verification");
+        let names: Vec<&str> = tree.entries().map(|e| e.name().as_internal_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "exec.sh",
+                "foo",
+                "foo-bar",
+                "other.txt",
+                "padded.txt",
+                "sym"
+            ]
+        );
+        assert!(matches!(
+            tree.value(jj_lib::repo_path::RepoPathComponent::new("exec.sh").unwrap()),
+            Some(jj_lib::backend::TreeValue::File {
+                executable: true,
+                ..
+            })
+        ));
+        for non_exec in ["foo-bar", "other.txt", "padded.txt"] {
+            assert!(matches!(
+                tree.value(jj_lib::repo_path::RepoPathComponent::new(non_exec).unwrap()),
+                Some(jj_lib::backend::TreeValue::File {
+                    executable: false,
+                    ..
+                })
+            ));
+        }
+
+        // 2) Staged WriteBatcher path verifies legacy raw modes and `treeNotSorted` order
+        //    without falling back to gRPC (pointing at an unreachable URL ensures no RPC fires).
+        let batcher = Arc::new(crate::write_batcher::WriteBatcher::new(
+            "http://127.0.0.1:1",
+            "proj-legacy-tree",
+            "repo-legacy-tree",
+        ));
+        batcher.stage_tree(
+            expected_tree_id.as_bytes().to_vec(),
+            String::new(),
+            proto_entries.clone(),
+        );
+        let staged_backend = JjServerBackend::from_config(JjServerConfig {
+            server_url: "http://127.0.0.1:1".to_string(),
+            repo_id: "repo-legacy-tree".to_string(),
+            project_id: Some("proj-legacy-tree".to_string()),
+        })
+        .with_write_batcher(Arc::clone(&batcher));
+        let staged_tree = staged_backend
+            .read_tree(RepoPath::root(), &expected_tree_id)
+            .await
+            .expect("staged legacy Git tree must pass digest verification");
+        assert_eq!(staged_tree, tree);
+
+        // 3) Invalid `raw_git_mode` (canonical mode explicitly set) is rejected on read.
+        let mut bad_entries = proto_entries.clone();
+        bad_entries[0].raw_git_mode = Some("100755".to_string());
+        let bad_url = spawn_integrity_mock_backend(IntegrityMockBackend {
+            file_chunks: Vec::new(),
+            file_chunks_yielded: Arc::new(AtomicUsize::new(0)),
+            symlink_target: String::new(),
+            tree_entries: bad_entries,
+        });
+        let bad_backend = JjServerBackend::from_config(JjServerConfig {
+            server_url: bad_url,
+            repo_id: "repo-legacy-tree".to_string(),
+            project_id: Some("proj-legacy-tree".to_string()),
+        });
+        let err = bad_backend
+            .read_tree(RepoPath::root(), &expected_tree_id)
+            .await
+            .expect_err("canonical raw_git_mode must be rejected on ReadTree");
+        assert!(
+            err.to_string().contains("canonical mode"),
+            "unexpected error: {err}"
+        );
+
+        // Invalid `raw_git_order` (partial order) is rejected on the staged WriteBatcher path.
+        let mut invalid_staged_order = proto_entries.clone();
+        invalid_staged_order[0].raw_git_order = None;
+        let invalid_order_batcher = Arc::new(crate::write_batcher::WriteBatcher::new(
+            "http://127.0.0.1:1",
+            "proj-legacy-tree",
+            "repo-legacy-tree",
+        ));
+        invalid_order_batcher.stage_tree(
+            expected_tree_id.as_bytes().to_vec(),
+            String::new(),
+            invalid_staged_order,
+        );
+        let invalid_order_backend = JjServerBackend::from_config(JjServerConfig {
+            server_url: "http://127.0.0.1:1".to_string(),
+            repo_id: "repo-legacy-tree".to_string(),
+            project_id: Some("proj-legacy-tree".to_string()),
+        })
+        .with_write_batcher(invalid_order_batcher);
+        let invalid_order_err = invalid_order_backend
+            .read_tree(RepoPath::root(), &expected_tree_id)
+            .await
+            .expect_err("partial raw_git_order must be rejected on staged ReadTree");
+        assert!(
+            invalid_order_err.to_string().contains("raw_git_order"),
+            "unexpected staged invalid raw_git_order error: {invalid_order_err}"
+        );
+
+        // 4) Schema-valid tampered `raw_git_mode` (stripped or mutated) and tampered
+        //    `raw_git_order` (cleared or swapped) must all fail with "digest mismatch" on both
+        //    RPC and staged WriteBatcher ReadTree paths.
+        let mut stripped_mode_entries = proto_entries.clone();
+        stripped_mode_entries[1].raw_git_mode = None;
+
+        let mut mutated_mode_entries = proto_entries.clone();
+        assert_eq!(
+            mutated_mode_entries[2].raw_git_mode.as_deref(),
+            Some("100664")
+        );
+        mutated_mode_entries[2].raw_git_mode = Some("100660".to_string());
+
+        let mut cleared_order_entries = proto_entries.clone();
+        for entry in &mut cleared_order_entries {
+            entry.raw_git_order = None;
+        }
+
+        let mut swapped_order_entries = proto_entries;
+        let ord_a = swapped_order_entries[3].raw_git_order;
+        swapped_order_entries[3].raw_git_order = swapped_order_entries[4].raw_git_order;
+        swapped_order_entries[4].raw_git_order = ord_a;
+
+        for (label, tampered) in [
+            ("stripped raw_git_mode", stripped_mode_entries),
+            ("mutated raw_git_mode", mutated_mode_entries),
+            ("cleared raw_git_order", cleared_order_entries),
+            ("swapped raw_git_order", swapped_order_entries),
+        ] {
+            let tamper_url = spawn_integrity_mock_backend(IntegrityMockBackend {
+                file_chunks: Vec::new(),
+                file_chunks_yielded: Arc::new(AtomicUsize::new(0)),
+                symlink_target: String::new(),
+                tree_entries: tampered.clone(),
+            });
+            let tamper_backend = JjServerBackend::from_config(JjServerConfig {
+                server_url: tamper_url,
+                repo_id: "repo-legacy-tree".to_string(),
+                project_id: Some("proj-legacy-tree".to_string()),
+            });
+            let Err(rpc_err) = tamper_backend
+                .read_tree(RepoPath::root(), &expected_tree_id)
+                .await
+            else {
+                panic!("RPC {label} must fail digest verification");
+            };
+            assert!(
+                rpc_err.to_string().contains("digest mismatch"),
+                "unexpected RPC {label} error: {rpc_err}"
+            );
+
+            let tamper_batcher = Arc::new(crate::write_batcher::WriteBatcher::new(
+                "http://127.0.0.1:1",
+                "proj-legacy-tree",
+                "repo-legacy-tree",
+            ));
+            tamper_batcher.stage_tree(
+                expected_tree_id.as_bytes().to_vec(),
+                String::new(),
+                tampered,
+            );
+            let tamper_staged_backend = JjServerBackend::from_config(JjServerConfig {
+                server_url: "http://127.0.0.1:1".to_string(),
+                repo_id: "repo-legacy-tree".to_string(),
+                project_id: Some("proj-legacy-tree".to_string()),
+            })
+            .with_write_batcher(tamper_batcher);
+            let Err(staged_err) = tamper_staged_backend
+                .read_tree(RepoPath::root(), &expected_tree_id)
+                .await
+            else {
+                panic!("staged {label} must fail digest verification");
+            };
+            assert!(
+                staged_err.to_string().contains("digest mismatch"),
+                "unexpected staged {label} error: {staged_err}"
+            );
+        }
     });
 }
 

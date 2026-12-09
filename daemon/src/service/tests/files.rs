@@ -1850,6 +1850,7 @@ async fn optional_path_forwarded_to_upstream_and_malformed_paths_rejected_before
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             },
             &upstream_url,

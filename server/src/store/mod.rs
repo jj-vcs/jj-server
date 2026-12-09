@@ -107,9 +107,88 @@ pub(crate) fn workspace_list_entry_bytes(ws: &WorkspaceState) -> usize {
     ws.encoded_len().saturating_add(8)
 }
 
+/// Merges `incoming` into `existing` without duplicates; when at least one new location is
+/// appended, sorts and deduplicates `existing` and returns `true`.
+pub(crate) fn merge_replicated_locations(existing: &mut Vec<String>, incoming: &[String]) -> bool {
+    let mut added = false;
+    for loc in incoming {
+        if !existing.iter().any(|cur| cur == loc) {
+            existing.push(loc.clone());
+            added = true;
+        }
+    }
+    if added {
+        existing.sort();
+        existing.dedup();
+    }
+    added
+}
+
+/// Deduplicates `records` by `blob_id` in memory, preserving first-writer `content_size`,
+/// first non-`None` `inline_content` and `primary_location`, and deduplicated sorted
+/// `replicated_locations`. When `sort_by_id` is `true`, returns records ordered by `blob_id`
+/// ascending to enforce a canonical lock order across concurrent batch writers.
+pub(crate) fn merge_blob_records_by_id(
+    records: &[BlobRecord],
+    sort_by_id: bool,
+) -> Vec<BlobRecord> {
+    let mut index_by_id: HashMap<&[u8], usize> = HashMap::with_capacity(records.len());
+    let mut merged: Vec<BlobRecord> = Vec::with_capacity(records.len());
+    for rec in records {
+        if let Some(&idx) = index_by_id.get(rec.blob_id.as_slice()) {
+            let existing = &mut merged[idx];
+            if existing.inline_content.is_none() {
+                existing.inline_content = rec.inline_content.clone();
+            }
+            if existing.primary_location.is_none() {
+                existing.primary_location = rec.primary_location.clone();
+            }
+            merge_replicated_locations(
+                &mut existing.replicated_locations,
+                &rec.replicated_locations,
+            );
+        } else {
+            let mut locs = rec.replicated_locations.clone();
+            locs.sort();
+            locs.dedup();
+            index_by_id.insert(rec.blob_id.as_slice(), merged.len());
+            merged.push(BlobRecord {
+                blob_id: rec.blob_id.clone(),
+                content_size: rec.content_size,
+                inline_content: rec.inline_content.clone(),
+                primary_location: rec.primary_location.clone(),
+                replicated_locations: locs,
+            });
+        }
+    }
+    if sort_by_id {
+        merged.sort_by(|a, b| a.blob_id.cmp(&b.blob_id));
+    }
+    merged
+}
+
+/// Returns `true` when any `TreeId` entry in `entries` references a tree present in `ids`.
+pub(crate) fn tree_references_any_id(entries: &[TreeEntry], ids: &HashSet<&[u8]>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    entries.iter().any(|entry| {
+        matches!(
+            entry.value.as_ref().and_then(|v| v.value.as_ref()),
+            Some(tree_value::Value::TreeId(child_id)) if ids.contains(child_id.as_slice())
+        )
+    })
+}
+
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     fn backend_name(&self) -> &'static str;
+
+    /// Verifies metadata backend reachability with a lightweight read-only probe.
+    ///
+    /// Implementations should honor the active [`crate::resilience::remaining_rpc_deadline`]
+    /// and avoid writer locks so long write transactions do not fail readiness checks.
+    async fn ping(&self) -> StoreResult<()>;
 
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()>;
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool>;
@@ -202,6 +281,36 @@ pub trait MetadataStore: Send + Sync {
             .await?;
         Ok(found.into_iter().flatten().collect())
     }
+    /// Returns both the stored [`Commit`] and its generation number for every commit in
+    /// `commit_ids` that exists in `project_id`; missing commits are omitted. The default
+    /// implementation runs up to 16 [`MetadataStore::get_commit_with_generation`] reads
+    /// concurrently, so backends with a native batched read should override it.
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(commit_ids.len());
+        let mut lookups = Vec::with_capacity(commit_ids.len());
+        for commit_id in commit_ids {
+            if !seen.insert(commit_id.as_slice()) {
+                continue;
+            }
+            lookups.push(async move {
+                let row = self
+                    .get_commit_with_generation(project_id, commit_id)
+                    .await?;
+                Ok::<_, StoreError>(row.map(|pair| (commit_id.clone(), pair)))
+            });
+        }
+        let found: Vec<_> = futures::stream::iter(lookups)
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        Ok(found.into_iter().flatten().collect())
+    }
     async fn put_commit(
         &self,
         project_id: &str,
@@ -209,6 +318,19 @@ pub trait MetadataStore: Send + Sync {
         commit: &Commit,
         generation: u64,
     ) -> StoreResult<()>;
+    /// Persists a batch of commits in parent-first order. Backends with native multi-row
+    /// inserts should override this while preserving parent-first visibility across chunks.
+    async fn put_commits_batch(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        for &(commit_id, commit, generation) in commits {
+            self.put_commit(project_id, commit_id, commit, generation)
+                .await?;
+        }
+        Ok(())
+    }
     async fn list_commit_ids(
         &self,
         project_id: &str,
@@ -257,6 +379,19 @@ pub trait MetadataStore: Send + Sync {
         tree_id: &[u8],
         entries: &[TreeEntry],
     ) -> StoreResult<()>;
+    /// Persists a batch of trees in leaf-first order. Implementations must guarantee that any
+    /// child tree (including recovering an interrupted unready child row) becomes ready before
+    /// any parent tree referencing it commits as ready.
+    async fn put_trees_batch(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        for &(tree_id, entries) in trees {
+            self.put_tree(project_id, tree_id, entries).await?;
+        }
+        Ok(())
+    }
     async fn find_existing_trees(
         &self,
         project_id: &str,
@@ -271,6 +406,17 @@ pub trait MetadataStore: Send + Sync {
         symlink_id: &[u8],
         target: &str,
     ) -> StoreResult<()>;
+    /// Persists a batch of symlinks idempotently (first-writer-wins).
+    async fn put_symlinks_batch(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        for &(symlink_id, target) in symlinks {
+            self.put_symlink(project_id, symlink_id, target).await?;
+        }
+        Ok(())
+    }
     async fn find_existing_symlinks(
         &self,
         project_id: &str,
@@ -296,6 +442,19 @@ pub trait MetadataStore: Send + Sync {
     /// only when absent) and union `record.replicated_locations` without dropping concurrent
     /// locations.
     async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()>;
+    /// Persists a batch of blob records and links each `(project_id, record.blob_id)`,
+    /// applying the same first-writer preservation and replica-location union semantics as
+    /// [`MetadataStore::put_blob_record`].
+    async fn put_blob_records_batch(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        for record in records {
+            self.put_blob_record(project_id, record).await?;
+        }
+        Ok(())
+    }
     async fn add_blob_replica_location(&self, blob_id: &[u8], location: &str) -> StoreResult<()>;
 
     async fn get_operation(&self, repo_id: &str, op_id: &[u8]) -> StoreResult<Option<Operation>>;

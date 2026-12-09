@@ -1082,6 +1082,7 @@ async fn delete_and_reregister_purge_giant_trees_and_block_inflight_repopulation
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
     let giant_tree_id = vec![0x91; 20];
     let giant_entries: Vec<TreeEntry> = (0..6).map(|i| entry(&format!("entry-{i:02}"))).collect();
@@ -1667,6 +1668,7 @@ async fn cancelled_delete_repository_purges_local_cache_and_giant_trees() {
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
             }),
+            ..Default::default()
         })
         .collect();
     let delete_entered = Arc::new(Notify::new());

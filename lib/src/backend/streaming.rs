@@ -18,11 +18,12 @@
 //! # Authority and Crash-Safety Ordering
 //! File uploads stream in `FILE_STREAM_CHUNK_SIZE` chunks through `WriteFileStream`
 //! with transparent fallback to unary `WriteFile` when an older server returns
-//! `UNIMPLEMENTED`. Tree and blob reads verify canonical Git SHA-1 digests before
-//! returning bytes or `Tree` values to `jj_lib`. `read_file_range`, for clients
-//! outside `jj_lib`, passes chunks on as they arrive: a read of a whole file ends
-//! in an error after its bytes on a mismatch, and a partial read isn't checked.
-//! Given the file's size, it hashes a whole read as it streams, with no buffer.
+//! `UNIMPLEMENTED`. Tree and blob reads verify Git SHA-1 digests (including legacy
+//! `raw_git_mode` / `raw_git_order` trees) before returning bytes or `Tree` values to
+//! `jj_lib`. `read_file_range`, for clients outside `jj_lib`, passes chunks on as they
+//! arrive: a read of a whole file ends in an error after its bytes on a mismatch, and a
+//! partial read isn't checked. Given the file's size, it hashes a whole read as it
+//! streams, with no buffer.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Caps buffered `ReadFile` and `WriteFile` streams at `MAX_STREAM_FILE_BYTES` (512 MiB),
@@ -90,6 +91,8 @@ pub fn tree_entry_to_proto(
     Ok(jj_server_common::backend::TreeEntry {
         name: entry.name().as_internal_str().to_string(),
         value: Some(value),
+        raw_git_mode: None,
+        raw_git_order: None,
     })
 }
 
@@ -266,8 +269,15 @@ pub(super) fn compute_git_tree_hash(tree: &Tree) -> BackendResult<gix::hash::Obj
         .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))
 }
 
-fn verify_git_tree_digest(tree: &Tree, expected_id: &TreeId) -> BackendResult<()> {
-    let computed = compute_git_tree_hash(tree)?;
+fn verify_git_tree_digest(
+    proto_entries: &[jj_server_common::backend::TreeEntry],
+    expected_id: &TreeId,
+) -> BackendResult<()> {
+    let raw_bytes = jj_server_common::validate_and_serialize_git_tree_bytes(proto_entries)
+        .map_err(|e| BackendError::Other(e.into()))?;
+    let computed =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &raw_bytes)
+            .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?;
     if computed.as_bytes() != expected_id.as_bytes() {
         return Err(BackendError::Other(
             format!(
@@ -601,14 +611,13 @@ impl JjServerBackend {
         }
 
         let proto_entries = self.read_tree_proto_entries(path, id).await?;
-        let tree = tree_from_proto_entries(proto_entries)?;
-        verify_git_tree_digest(&tree, id)?;
-        Ok(tree)
+        verify_git_tree_digest(&proto_entries, id)?;
+        tree_from_proto_entries(proto_entries)
     }
 
     /// The entries of tree `id` as the server stores them: from the write
     /// batcher if the tree is staged there, or else from `ReadTree`, all pages.
-    /// Not verified against `id`; callers verify the tree they build from them.
+    /// Not verified against `id`; callers verify them with `verify_git_tree_digest`.
     async fn read_tree_proto_entries(
         &self,
         path: &RepoPath,
@@ -820,8 +829,8 @@ impl JjServerBackend {
                 std::collections::hash_map::Entry::Occupied(_) => {}
             }
         }
-        let tree = tree_from_proto_entries(proto_entries)?;
-        verify_git_tree_digest(&tree, id)?;
+        verify_git_tree_digest(&proto_entries, id)?;
+        tree_from_proto_entries(proto_entries)?;
         Ok(sizes)
     }
 

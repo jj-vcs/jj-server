@@ -17,18 +17,17 @@
 //! # Authority and Crash-Safety Ordering
 //! Validates authorization, quarantine state, repository-to-project binding, limits, paths,
 //! digests, and in-batch DAG acyclicity before mutating storage. Persists stages strictly
-//! bottom-up (files and symlinks, then trees in leaf-first topological waves, then commits in
-//! parent-first topological waves, then an optional atomic `PublishOperation`).
+//! bottom-up via multi-row batch writes (files and symlinks, then flattened leaf-first trees,
+//! then flattened parent-first commits, then an optional atomic `PublishOperation`).
 //!
 //! # Concurrency and Merge Invariants
-//! Deduplicates identical objects within each request before persisting with bounded
-//! concurrency (`BATCH_WRITE_CONCURRENCY`), keeping every object write idempotent and
-//! ensuring `PublishOperation` never runs if any earlier stage fails.
+//! Deduplicates identical objects within each request, resolves and authorizes the target
+//! project once, stamps commit actor attribution once via [`crate::auth::PreparedCommit`],
+//! and ensures `PublishOperation` never runs if any earlier stage fails.
 
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jj_server_common::backend::*;
 use jj_server_common::op_store::{Operation, PublishOperationResponse, View};
 use tonic::{Request, Response, Status};
@@ -36,12 +35,11 @@ use tonic::{Request, Response, Status};
 use super::{
     JjServerBackendService, validate_digest_len, validate_identifier, validate_optional_path,
 };
+use crate::auth::PreparedCommit;
 use crate::hash_utils::{
     compute_git_tree_hash, hash_operation, hash_view, try_compute_git_blob_hash,
 };
 use crate::op_store::{validate_operation, validate_view};
-
-const BATCH_WRITE_CONCURRENCY: usize = 16;
 
 struct PreparedFile {
     file_id: Vec<u8>,
@@ -296,23 +294,11 @@ impl JjServerBackendService {
             store.max_blob_size_bytes(),
             &mut total_inline_bytes,
         )?;
-        let project_id = store
-            .resolve_project_namespace(&req.project_id, "writing files")
-            .await?;
-
-        stream::iter(unique_files)
-            .map(|file| {
-                let store = &store;
-                let project_id = &project_id;
-                async move {
-                    store
-                        .put_file(project_id, &file.file_id, file.content)
-                        .await
-                }
-            })
-            .buffer_unordered(BATCH_WRITE_CONCURRENCY)
-            .try_collect::<Vec<()>>()
-            .await?;
+        let file_refs: Vec<(&[u8], Bytes)> = unique_files
+            .iter()
+            .map(|file| (file.file_id.as_slice(), file.content.clone()))
+            .collect();
+        store.put_files_batch(&req.project_id, &file_refs).await?;
 
         Ok(Response::new(WriteFilesResponse { file_ids }))
     }
@@ -398,19 +384,20 @@ impl JjServerBackendService {
 
         let mut commit_ids = Vec::with_capacity(req.commits.len());
         let mut seen_commits: HashSet<Vec<u8>> = HashSet::with_capacity(req.commits.len());
-        let mut unique_commits = Vec::with_capacity(req.commits.len());
+        let mut unique_commits: Vec<PreparedCommit> = Vec::with_capacity(req.commits.len());
         for item in req.commits {
-            let mut commit = item
+            let commit = item
                 .commit
                 .ok_or_else(|| Status::invalid_argument("BatchCommitItem must include commit"))?;
-            let commit_id = store.prepare_commit(&mut commit)?;
+            let prepared = store.prepare_commit(commit)?;
+            let commit_id = prepared.commit_id().to_vec();
             commit_ids.push(commit_id.clone());
             if seen_commits.insert(commit_id) {
-                unique_commits.push(commit);
+                unique_commits.push(prepared);
             }
         }
 
-        let tree_waves = topological_waves(
+        let ordered_trees: Vec<PreparedTree> = topological_waves(
             unique_trees,
             |t| &t.tree_id,
             |t| {
@@ -423,20 +410,27 @@ impl JjServerBackendService {
                     .collect()
             },
             "BatchWrite trees contain a dependency cycle",
-        )?;
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let commit_waves = topological_waves(
+        let ordered_commits: Vec<PreparedCommit> = topological_waves(
             unique_commits,
-            |c| &c.commit_id,
+            |c| c.commit_id(),
             |c| {
-                c.parent_commit_ids
+                c.commit()
+                    .parent_commit_ids
                     .iter()
                     .filter(|p| p.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES)
                     .cloned()
                     .collect()
             },
             "BatchWrite commits contain a parent cycle",
-        )?;
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
 
         let project_id = store
             .resolve_project_namespace(&req.project_id, "batch writing objects")
@@ -448,67 +442,45 @@ impl JjServerBackendService {
         }
 
         // Stage 1: Files and symlinks (independent leaves).
-        stream::iter(unique_files)
-            .map(|file| {
-                let store = &store;
-                let project_id = &project_id;
-                async move {
-                    store
-                        .put_file(project_id, &file.file_id, file.content)
-                        .await
-                }
-            })
-            .buffer_unordered(BATCH_WRITE_CONCURRENCY)
-            .try_collect::<Vec<()>>()
-            .await?;
-
-        stream::iter(unique_symlinks)
-            .map(|sym| {
-                let store = &store;
-                let project_id = &project_id;
-                async move {
-                    store
-                        .put_symlink(project_id, &sym.symlink_id, &sym.target)
-                        .await
-                }
-            })
-            .buffer_unordered(BATCH_WRITE_CONCURRENCY)
-            .try_collect::<Vec<()>>()
-            .await?;
-
-        // Stage 2: Trees in leaf-first topological waves.
-        for wave in tree_waves {
-            stream::iter(wave)
-                .map(|tree| {
-                    let store = &store;
-                    let project_id = &project_id;
-                    async move {
-                        store
-                            .put_tree(project_id, &tree.tree_id, &tree.entries)
-                            .await
-                    }
-                })
-                .buffer_unordered(BATCH_WRITE_CONCURRENCY)
-                .try_collect::<Vec<()>>()
+        if !unique_files.is_empty() {
+            let file_refs: Vec<(&[u8], Bytes)> = unique_files
+                .iter()
+                .map(|file| (file.file_id.as_slice(), file.content.clone()))
+                .collect();
+            store
+                .put_files_batch_for_project(&project_id, &file_refs)
                 .await?;
         }
 
-        // Stage 3: Commits in parent-first topological waves.
-        for wave in commit_waves {
-            stream::iter(wave)
-                .map(|mut commit| {
-                    let store = &store;
-                    let project_id = &project_id;
-                    let metrics = &self.metrics;
-                    async move {
-                        store.put_commit(project_id, &mut commit).await?;
-                        metrics.record_commit();
-                        Ok::<(), Status>(())
-                    }
-                })
-                .buffer_unordered(BATCH_WRITE_CONCURRENCY)
-                .try_collect::<Vec<()>>()
+        if !unique_symlinks.is_empty() {
+            let symlink_refs: Vec<(&[u8], &str)> = unique_symlinks
+                .iter()
+                .map(|sym| (sym.symlink_id.as_slice(), sym.target.as_str()))
+                .collect();
+            store
+                .put_symlinks_batch_for_project(&project_id, &symlink_refs)
                 .await?;
+        }
+
+        // Stage 2: Trees in flattened leaf-first topological order.
+        if !ordered_trees.is_empty() {
+            let tree_refs: Vec<(&[u8], &[TreeEntry])> = ordered_trees
+                .iter()
+                .map(|tree| (tree.tree_id.as_slice(), tree.entries.as_slice()))
+                .collect();
+            store
+                .put_trees_batch_for_project(&project_id, &tree_refs)
+                .await?;
+        }
+
+        // Stage 3: Commits in flattened parent-first topological order.
+        if !ordered_commits.is_empty() {
+            store
+                .put_commits_batch_for_project(&project_id, &ordered_commits)
+                .await?;
+            for _ in 0..ordered_commits.len() {
+                self.metrics.record_commit();
+            }
         }
 
         // Stage 4: Optional atomic PublishOperation pinned to `project_id` after every staged

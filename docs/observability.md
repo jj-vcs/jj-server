@@ -14,6 +14,7 @@ jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LIS
 | Path | Format | Access | Content |
 |---|---|---|---|
 | `/healthz` | text `ok` | Unauthenticated | Liveness: 200 while the process serves HTTP |
+| `/readyz` | text `ok` or `not ready` | Unauthenticated | Readiness: 200 when a ping to the metadata store succeeds within 5 seconds, otherwise 503. Concurrent probes share one ping; a result is reused for 250 ms |
 | `/metrics` | Prometheus text 0.0.4 | Unauthenticated | The counters, gauges, and histogram listed below |
 | `/statz` | JSON (`StatzSnapshot`) | Unauthenticated | The counters and gauges from `/metrics` under JSON keys, plus a 10-second commit rate and RPC p50 and p95 |
 | `/perfz` | JSON, phase name to `PhaseSummary` | Unauthenticated | Phase latency of the `RunActions` and `Query` RPCs. `GET` reads without clearing |

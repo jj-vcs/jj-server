@@ -104,6 +104,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         "JJ_SERVER_DAEMON_BIN",
         "JJ_SERVER_UPSTREAM",
         "JJ_SERVER_CLIENT_AUTH_TOKEN",
+        "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
     ] {
         assert_eq!(
             envs.get(OsStr::new(var)),
@@ -123,12 +124,15 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         },
         &[],
     );
-    let token_val = authed
-        .as_std()
-        .get_envs()
-        .find(|(k, _)| *k == OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN"))
-        .and_then(|(_, v)| v);
-    assert_eq!(token_val, Some(OsStr::new("secret-tok")));
+    let authed_envs: HashMap<&OsStr, Option<&OsStr>> = authed.as_std().get_envs().collect();
+    assert_eq!(
+        authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")),
+        Some(&Some(OsStr::new("secret-tok")))
+    );
+    assert_eq!(
+        authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
+        Some(&None)
+    );
 
     let guard = BenchDaemonGuard {
         jj_bin: PathBuf::from("jj"),

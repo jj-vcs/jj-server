@@ -46,7 +46,13 @@ use super::git_repo::{
     ReftableObjectsDir, ensure_no_checked_out_branch_conflict, open_or_init_git_repo,
     resolve_dot_git_dir, resolve_git_common_dir,
 };
-use super::import::{collect_git_graph, import_tree_recursive};
+use super::import::{
+    BlobBatchPacker, CommitBatchPacker, IMPORT_BATCH_ENCODED_MAX_BYTES, IMPORT_BATCH_MAX_COMMITS,
+    IMPORT_BATCH_SYMLINK_MAX_BYTES, IMPORT_BATCH_TREE_MAX_ENTRIES, IMPORT_WRITE_FILES_MAX_BYTES,
+    INLINE_BATCH_FILE_MAX_BYTES, MAX_BATCH_REQUEST_ENCODED_BYTES, SymlinkBatchPacker,
+    TreeBatchPacker, build_git_tree_entries, collect_git_graph, verify_batch_write_response,
+    verify_oid_list,
+};
 use super::objects::{
     decode_change_id_header, export_single_commit, parse_jj_trees_header,
     serialize_proto_commit_to_git, validate_git_tree_entry_name,
@@ -587,6 +593,7 @@ impl jj_server_common::backend::backend_service_server::BackendService
                     TreeEntry {
                         name: "e".to_string(),
                         value: None,
+                        ..Default::default()
                     };
                     *page_entries
                 ];

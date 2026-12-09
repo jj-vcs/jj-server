@@ -69,6 +69,13 @@ pub use external_ids::{
     MAX_EXTERNAL_IDS, MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
 };
 
+pub mod git_tree;
+pub use git_tree::{
+    canonical_git_mode, classify_raw_git_mode, cmp_git_tree_entry_names,
+    is_canonical_git_tree_order, parse_raw_git_tree_bytes, validate_and_serialize_git_tree_bytes,
+    validate_raw_git_mode, ParsedGitTreeMode, RawGitTreeEntry,
+};
+
 pub const COMMIT_ID_LENGTH: usize = 20;
 pub const TREE_ID_LENGTH: usize = 20;
 pub const FILE_ID_LENGTH: usize = 20;
@@ -88,6 +95,10 @@ pub const MAX_BATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum total staged objects (`files + symlinks + trees + commits`) accepted in a single
 /// `BatchWrite` request.
 pub const MAX_BATCH_OBJECTS: usize = 2_000;
+
+/// Canonical error message prefix emitted on `FAILED_PRECONDITION` when a caller's
+/// `expected_wc_commit_id` does not match the server's current `@`.
+pub const STALE_WC_ERROR_PREFIX: &str = "stale working copy: ";
 
 /// Optional gRPC response metadata header emitted by `jj-server` carrying a 64-char
 /// lowercase hex SHA-256 digest of the cryptographically verified stable caller identity

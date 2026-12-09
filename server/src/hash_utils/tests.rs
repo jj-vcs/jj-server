@@ -135,6 +135,7 @@ fn entry(name: &str, value: Option<Value>) -> TreeEntry {
     TreeEntry {
         name: name.to_string(),
         value: Some(TreeValue { value }),
+        ..Default::default()
     }
 }
 
@@ -192,6 +193,7 @@ fn test_compute_git_tree_hash_rejects_entries_the_digest_cannot_cover() {
             TreeEntry {
                 name: "x".to_string(),
                 value: None,
+                ..Default::default()
             },
         ],
         vec![file("a.txt"), file("a.txt")],
@@ -208,6 +210,183 @@ fn test_compute_git_tree_hash_rejects_entries_the_digest_cannot_cover() {
         assert!(
             compute_git_tree_hash(entries).is_err(),
             "accepted {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn test_compute_git_tree_hash_preserves_legacy_modes_and_tree_not_sorted() {
+    let make_file =
+        |name: &str, byte: u8, executable: bool, raw_mode: Option<&str>, raw_order: Option<u32>| {
+            TreeEntry {
+                name: name.to_string(),
+                value: Some(TreeValue {
+                    value: Some(Value::File(File {
+                        id: vec![byte; 20],
+                        executable,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+                raw_git_mode: raw_mode.map(ToOwned::to_owned),
+                raw_git_order: raw_order,
+            }
+        };
+    let make_dir =
+        |name: &str, byte: u8, raw_mode: Option<&str>, raw_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(Value::TreeId(vec![byte; 20])),
+            }),
+            raw_git_mode: raw_mode.map(ToOwned::to_owned),
+            raw_git_order: raw_order,
+        };
+    let make_sym =
+        |name: &str, byte: u8, raw_mode: Option<&str>, raw_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(Value::SymlinkId(vec![byte; 20])),
+            }),
+            raw_git_mode: raw_mode.map(ToOwned::to_owned),
+            raw_git_order: raw_order,
+        };
+    let make_sub =
+        |name: &str, byte: u8, raw_mode: Option<&str>, raw_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(Value::GitSubmoduleId(vec![byte; 20])),
+            }),
+            raw_git_mode: raw_mode.map(ToOwned::to_owned),
+            raw_git_order: raw_order,
+        };
+
+    // Entries supplied in UTF-8 order (`exec.sh`, `foo`, `foo-bar`, `other.txt`, `padded.txt`,
+    // `sub`, `sym`), with `raw_git_order` placing directory `foo` (`040000`) BEFORE file
+    // `foo-bar` (`100664`), plus `100775`, `100645` (non-exec via owner-exec mask `0o100`),
+    // `0100644`, `120777`, and `0160000`.
+    let legacy_entries = vec![
+        make_file("exec.sh", 0x11, true, Some("100775"), Some(2)),
+        make_dir("foo", 0x22, Some("040000"), Some(0)),
+        make_file("foo-bar", 0x33, false, Some("100664"), Some(1)),
+        make_file("other.txt", 0x44, false, Some("100645"), Some(3)),
+        make_file("padded.txt", 0x55, false, Some("0100644"), Some(4)),
+        make_sub("sub", 0x66, Some("0160000"), Some(5)),
+        make_sym("sym", 0x77, Some("120777"), Some(6)),
+    ];
+
+    let mut expected_raw = Vec::new();
+    for (mode, name, byte) in [
+        ("040000", "foo", 0x22u8),
+        ("100664", "foo-bar", 0x33),
+        ("100775", "exec.sh", 0x11),
+        ("100645", "other.txt", 0x44),
+        ("0100644", "padded.txt", 0x55),
+        ("0160000", "sub", 0x66),
+        ("120777", "sym", 0x77),
+    ] {
+        expected_raw.extend_from_slice(mode.as_bytes());
+        expected_raw.push(b' ');
+        expected_raw.extend_from_slice(name.as_bytes());
+        expected_raw.push(0);
+        expected_raw.extend_from_slice(&[byte; 20]);
+    }
+    let expected_hash =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &expected_raw)
+            .unwrap();
+    assert_eq!(
+        compute_git_tree_hash(&legacy_entries).unwrap(),
+        expected_hash.as_bytes()
+    );
+
+    // Canonical sort order matches `gix::objs::Tree` for dirs, files, and submodules.
+    let canonical_entries = vec![
+        make_dir("foo", 0x22, None, None),
+        make_file("foo-bar", 0x33, false, None, None),
+        make_file("foo.txt", 0x44, false, None, None),
+        make_file("foo0", 0x55, false, None, None),
+        make_sub("sub", 0x66, None, None),
+        make_file("sub-file", 0x77, false, None, None),
+    ];
+    let mut gix_entries = vec![
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Tree.into(),
+            filename: "foo".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x22; 20][..]).unwrap(),
+        },
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: "foo-bar".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x33; 20][..]).unwrap(),
+        },
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: "foo.txt".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x44; 20][..]).unwrap(),
+        },
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: "foo0".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x55; 20][..]).unwrap(),
+        },
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Commit.into(),
+            filename: "sub".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x66; 20][..]).unwrap(),
+        },
+        gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: "sub-file".into(),
+            oid: gix::hash::ObjectId::try_from(&[0x77; 20][..]).unwrap(),
+        },
+    ];
+    gix_entries.sort_unstable();
+    let mut gix_buf = Vec::new();
+    use gix::objs::WriteTo as _;
+    gix::objs::Tree {
+        entries: gix_entries,
+    }
+    .write_to(&mut gix_buf)
+    .unwrap();
+    let gix_hash =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &gix_buf).unwrap();
+    assert_eq!(
+        compute_git_tree_hash(&canonical_entries).unwrap(),
+        gix_hash.as_bytes()
+    );
+
+    // Invalid legacy modes and orderings are rejected.
+    let invalid_cases = [
+        vec![make_file("a", 0x11, false, Some("100644"), None)],
+        vec![make_dir("d", 0x11, Some("40000"), None)],
+        vec![make_file("a", 0x11, true, Some("100664"), None)],
+        vec![make_file("a", 0x11, true, Some("100645"), None)],
+        vec![make_file("a", 0x11, false, Some("100775"), None)],
+        vec![make_file("a", 0x11, false, Some("010644"), None)],
+        vec![make_file("a", 0x11, false, Some("140755"), None)],
+        vec![make_file("a", 0x11, true, Some("104755"), None)],
+        vec![make_dir("d", 0x11, Some("040755"), None)],
+        vec![make_file("only", 0x11, false, None, Some(0))],
+        vec![
+            make_file("b", 0x11, false, None, Some(0)),
+            make_file("a", 0x22, false, None, None),
+        ],
+        vec![
+            make_file("b", 0x11, false, None, Some(0)),
+            make_file("a", 0x22, false, None, Some(0)),
+        ],
+        vec![
+            make_file("b", 0x11, false, None, Some(0)),
+            make_file("a", 0x22, false, None, Some(2)),
+        ],
+        vec![
+            make_file("a", 0x11, false, None, Some(0)),
+            make_file("b", 0x22, false, None, Some(1)),
+        ],
+    ];
+    for case in &invalid_cases {
+        assert!(
+            compute_git_tree_hash(case).is_err(),
+            "expected invalid legacy tree to be rejected: {case:?}"
         );
     }
 }

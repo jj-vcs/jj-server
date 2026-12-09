@@ -212,6 +212,14 @@ impl CompositeStore {
         &self.blobs
     }
 
+    /// Verifies metadata backend reachability with a lightweight read-only probe.
+    ///
+    /// Probes only `MetadataStore` so frequent readiness checks do not generate
+    /// Cloud Storage or S3 API traffic.
+    pub async fn ping(&self) -> StoreResult<()> {
+        self.metadata.ping().await
+    }
+
     /// Resolves the `project_id` bound to `repo_id` (consulting the opt-in cache when
     /// enabled), returning `StoreError::RepoNotFound` when `repo_id` has not been registered.
     pub async fn resolve_repo_project(&self, repo_id: &str, action: &str) -> StoreResult<String> {

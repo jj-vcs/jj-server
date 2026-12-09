@@ -58,6 +58,7 @@ fn file_entry(name: &str, content: &[u8], size: Option<u64>) -> TreeEntry {
                 size_bytes: size,
             })),
         }),
+        ..Default::default()
     }
 }
 
@@ -65,6 +66,7 @@ fn other_entry(name: &str, value: tree_value::Value) -> TreeEntry {
     TreeEntry {
         name: name.to_owned(),
         value: Some(TreeValue { value: Some(value) }),
+        ..Default::default()
     }
 }
 

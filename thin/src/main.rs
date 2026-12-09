@@ -29,7 +29,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use jj_server_common::v1::{
-    Action, CommitAction, DescribeAction, EditAction, MergeAction, NewAction, RebaseAction, action,
+    AbandonAction, Action, BookmarkSetAction, CommitAction, DescribeAction, EditAction,
+    MergeAction, NewAction, RebaseAction, RestoreAction, SquashAction, action,
 };
 use jj_server_thin::auth::AuthInterceptor;
 use jj_server_thin::rpc::{
@@ -88,6 +89,16 @@ enum Command {
     Describe(DescribeArgs),
     /// Create a new empty commit on parent revision(s).
     New(NewArgs),
+    /// Switch `@` to `<revision>` and materialize its tree.
+    Edit(EditArgs),
+    /// Move changes from source revision(s) into a destination revision.
+    Squash(SquashArgs),
+    /// Abandon revision(s) and rebase descendants onto their parent(s).
+    Abandon(AbandonArgs),
+    /// Restore file contents from another revision.
+    Restore(RestoreArgs),
+    /// Manage local bookmarks.
+    Bookmark(BookmarkArgs),
     /// Show workspace status.
     Status,
     /// Show diff summary or patch for `@` or a revision.
@@ -130,8 +141,13 @@ struct OpenArgs {
     #[arg(long = "no-checkout", default_value_t = false)]
     no_checkout: bool,
 
-    /// Overwrite uncommitted local edits when resyncing disk after remote `@` moved.
-    #[arg(long = "force", default_value_t = false)]
+    /// Overwrite tracked local modifications and deletions to resync disk with remote `@`
+    /// (preserves untracked local files).
+    #[arg(
+        long = "force",
+        default_value_t = false,
+        conflicts_with = "no_checkout"
+    )]
     force: bool,
 
     /// Target workspace directory (defaults to `-R` or current directory).
@@ -171,6 +187,85 @@ struct NewArgs {
     /// Create the commit without moving `@` onto it.
     #[arg(long = "no-edit", default_value_t = false)]
     no_edit: bool,
+}
+
+#[derive(Debug, Args)]
+struct EditArgs {
+    /// Target commit hex ID or revset to check out as `@`.
+    revision: String,
+}
+
+#[derive(Debug, Args)]
+struct SquashArgs {
+    /// Revision(s) to squash from (defaults to `@`; repeatable).
+    #[arg(short = 'f', long = "from")]
+    from: Vec<String>,
+
+    /// Destination revision to squash into (defaults to `@-`, or `@` when `--from` is set).
+    #[arg(short = 't', long = "into", visible_alias = "to")]
+    into: Option<String>,
+
+    /// Description for the resulting squashed commit.
+    #[arg(short = 'm', long = "message", default_value = "")]
+    message: String,
+
+    /// Keep source revision(s) even if they become empty after squashing.
+    #[arg(short = 'k', long = "keep-emptied", default_value_t = false)]
+    keep_emptied: bool,
+
+    /// Optional repository-relative paths to move (defaults to all changed paths).
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct AbandonArgs {
+    /// Revision(s) to abandon (defaults to `@`).
+    revisions: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    /// Revision to restore from (defaults to `@-`, or `@` when `--to` is set).
+    #[arg(short = 'f', long = "from")]
+    from: Option<String>,
+
+    /// Revision to restore into (defaults to `@`).
+    #[arg(short = 't', long = "to", visible_alias = "into")]
+    to: Option<String>,
+
+    /// Optional repository-relative paths to restore (defaults to all paths).
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct BookmarkArgs {
+    #[command(subcommand)]
+    command: BookmarkCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum BookmarkCommand {
+    /// Create or update a local bookmark to point to a revision.
+    Set(BookmarkSetArgs),
+}
+
+#[derive(Debug, Args)]
+struct BookmarkSetArgs {
+    /// Bookmark name to create or move.
+    name: String,
+
+    /// Target revision for the bookmark (defaults to `@`).
+    #[arg(
+        short = 'r',
+        long = "revision",
+        visible_alias = "to",
+        default_value = "@"
+    )]
+    revision: String,
+
+    /// Allow moving the bookmark backwards or sideways.
+    #[arg(short = 'B', long = "allow-backwards", default_value_t = false)]
+    allow_backwards: bool,
 }
 
 #[derive(Debug, Args)]
@@ -234,7 +329,8 @@ struct CheckoutArgs {
     target: String,
 
     /// Materialize `<target>`'s tree via the read-only `Checkout` RPC without moving `@` on the
-    /// server (requires a clean working copy; detaches the workspace until `open` or `checkout <rev>`).
+    /// server (requires a clean working copy; detaches the workspace until `open`, `edit <rev>`,
+    /// or `checkout <rev>`).
     #[arg(long = "read-only", default_value_t = false)]
     read_only: bool,
 }
@@ -332,12 +428,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let mut client = ThinClient::connect(&state.server_url, auth, max_bytes).await?;
                 let project_id = state.project_id.clone();
                 let workspace_id = state.workspace_id.clone();
+                let expected_wc = state.wc_commit_id.clone();
                 let outcome = client
                     .run_actions_with_progress(
                         &project_id,
                         &workspace_id,
                         scan.changes,
                         vec![],
+                        Some(&expected_wc),
                         |progress| {
                             persist_snapshot_batch_progress(
                                 &root,
@@ -438,6 +536,81 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             .await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Edit(args) => {
+            run_edit_action(
+                cli.workspace.as_deref(),
+                auth,
+                max_bytes,
+                json_mode,
+                args.revision,
+            )
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Squash(args) => {
+            let act = Action {
+                action: Some(action::Action::Squash(build_squash_action(args)?)),
+            };
+            run_single_action(
+                cli.workspace.as_deref(),
+                auth,
+                max_bytes,
+                json_mode,
+                act,
+                false,
+            )
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Abandon(args) => {
+            let act = Action {
+                action: Some(action::Action::Abandon(build_abandon_action(args)?)),
+            };
+            run_single_action(
+                cli.workspace.as_deref(),
+                auth,
+                max_bytes,
+                json_mode,
+                act,
+                false,
+            )
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Restore(args) => {
+            let act = Action {
+                action: Some(action::Action::Restore(build_restore_action(args)?)),
+            };
+            run_single_action(
+                cli.workspace.as_deref(),
+                auth,
+                max_bytes,
+                json_mode,
+                act,
+                false,
+            )
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Bookmark(args) => match args.command {
+            BookmarkCommand::Set(set_args) => {
+                let act = Action {
+                    action: Some(action::Action::BookmarkSet(build_bookmark_set_action(
+                        set_args,
+                    )?)),
+                };
+                run_single_action(
+                    cli.workspace.as_deref(),
+                    auth,
+                    max_bytes,
+                    json_mode,
+                    act,
+                    false,
+                )
+                .await?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Status => {
             run_query_cmd(
                 cli.workspace.as_deref(),
@@ -527,133 +700,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Checkout(args) => {
             if !args.read_only {
-                let (root, mut state) = load_workspace(cli.workspace.as_deref())?;
-                require_initialized_wc(&state)?;
-                if state.is_detached() {
-                    let scan = scan_files(&root, &state.detached_files, state.last_scan_ns)?;
-                    if !scan.changes.is_empty() {
-                        bail!(
-                            "detached read-only workspace has {} local modification(s); discard \
-                             them before running `checkout` to return to @",
-                            scan.changes.len()
-                        );
-                    }
-                    let mut client =
-                        ThinClient::connect(&state.server_url, auth, max_bytes).await?;
-                    let act = Action {
-                        action: Some(action::Action::Edit(EditAction {
-                            revision: args.target,
-                        })),
-                    };
-                    let outcome = client
-                        .run_actions(
-                            &state.project_id,
-                            &state.workspace_id,
-                            Vec::new(),
-                            vec![act],
-                        )
-                        .await?;
-
-                    let root_commit_hex = hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES);
-                    let next_wc_commit_id = outcome.response.wc_commit_id.clone();
-                    let next_tree_id = outcome.wc_tree_id.clone().unwrap_or_default();
-                    let full_checkout = state.detached_tree_id.is_empty()
-                        || (state.detached_tree_id == jj_server_common::EMPTY_TREE_ID_HEX
-                            && !state.detached_files.is_empty());
-                    let from_tree_id = if full_checkout {
-                        String::new()
-                    } else {
-                        state.detached_tree_id.clone()
-                    };
-                    let mut changes = Vec::new();
-                    let needs_checkout =
-                        !next_wc_commit_id.is_empty() && next_wc_commit_id != root_commit_hex;
-                    if needs_checkout {
-                        let co_resp = client
-                            .checkout(
-                                state.project_id.clone(),
-                                state.repo_id.clone(),
-                                from_tree_id,
-                                next_wc_commit_id.clone(),
-                            )
-                            .await?;
-                        changes = co_resp.changes;
-                    }
-                    if full_checkout || !needs_checkout {
-                        let target_paths: std::collections::HashSet<String> =
-                            changes.iter().map(|c| c.path.clone()).collect();
-                        for tracked in state.detached_files.keys() {
-                            if !target_paths.contains(tracked.as_str()) {
-                                changes.push(jj_server_common::v1::ChangeEntry {
-                                    path: tracked.clone(),
-                                    kind: jj_server_common::v1::ChangeKind::Delete as i32,
-                                    content: Vec::new(),
-                                    symlink_target: String::new(),
-                                    executable: false,
-                                    seq: 0,
-                                    file_id: Vec::new(),
-                                });
-                            }
-                        }
-                    }
-
-                    validate_server_changes(&changes)?;
-
-                    let mat_start_ns = jj_server_thin::state::current_unix_ns();
-                    let mut disk_files = scan.next_files;
-                    state.detached_files.clear();
-                    state.detached_commit_id = None;
-                    state.detached_tree_id.clear();
-                    state.wc_change_id = outcome.response.wc_change_id.clone();
-                    state.operation_id = outcome.response.operation_id.clone();
-
-                    if !changes.is_empty() {
-                        let mut pending_files = disk_files.clone();
-                        add_pending_write_placeholders(&mut pending_files, &changes);
-                        state.files = pending_files;
-                        state.wc_commit_id.clear();
-                        state.tree_id.clear();
-                        state.materialized = false;
-                        state.save(&root).context(
-                            "failed to persist pre-materialization state; run `jj-server-thin open` \
-                             to resync disk with @",
-                        )?;
-                        if let Err(err) = materialize_changes(&root, &mut disk_files, &changes) {
-                            state.files.extend(disk_files);
-                            state.wc_commit_id.clear();
-                            state.tree_id.clear();
-                            state.materialized = false;
-                            let _ = state.save(&root);
-                            return Err(err).context(
-                                "failed to materialize working-copy changes; run `jj-server-thin \
-                                 open` to resync disk with @",
-                            );
-                        }
-                    }
-                    state.files = disk_files;
-                    state.last_scan_ns = scan.scan_start_ns.min(mat_start_ns);
-                    state.wc_commit_id = next_wc_commit_id;
-                    state.tree_id = next_tree_id;
-                    state.materialized = true;
-                    state.save(&root)?;
-
-                    print_action_response(&outcome.response, &state.tree_id, json_mode, false);
-                } else {
-                    let act = Action {
-                        action: Some(action::Action::Edit(EditAction {
-                            revision: args.target,
-                        })),
-                    };
-                    run_single_action(
-                        cli.workspace.as_deref(),
-                        auth,
-                        max_bytes,
-                        json_mode,
-                        act,
-                        false,
-                    )
-                    .await?;
-                }
+                run_edit_action(
+                    cli.workspace.as_deref(),
+                    auth,
+                    max_bytes,
+                    json_mode,
+                    args.target,
+                )
+                .await?;
             } else {
                 let (root, mut state) = load_workspace(cli.workspace.as_deref())?;
                 require_initialized_wc(&state)?;
@@ -908,7 +962,8 @@ async fn cmd_open(
                 }
                 bail!(
                     "workspace is in detached read-only mode at {}; run `jj-server-thin open` \
-                     (without `--no-checkout`) or `jj-server-thin checkout <rev>` to restore @",
+                     (without `--no-checkout`), `jj-server-thin edit <rev>`, or `jj-server-thin \
+                     checkout <rev>` to restore @",
                     prev.detached_commit_id.as_deref().unwrap_or("unknown"),
                 );
             }
@@ -993,10 +1048,12 @@ async fn cmd_open(
             tree_id.clear();
             materialized = false;
         }
-    } else if let Some(prev) = prev_state
-        .as_ref()
-        .filter(|p| p.wc_commit_id == open_resp.wc_commit_id && p.materialized && !p.is_detached())
-    {
+    } else if let Some(prev) = prev_state.as_ref().filter(|p| {
+        !args.force
+            && p.wc_commit_id == open_resp.wc_commit_id
+            && p.materialized
+            && !p.is_detached()
+    }) {
         // Reopening the same materialized `@`: rebuild the stat cache from durable `@` without
         // overwriting uncommitted local edits on disk. Preserving matching stat stamps and
         // `last_scan_ns` keeps untouched files fast-path clean while modified or locally deleted
@@ -1195,6 +1252,199 @@ async fn cmd_open(
     Ok(())
 }
 
+async fn run_edit_action(
+    workspace_override: Option<&Path>,
+    auth: AuthInterceptor,
+    max_bytes: usize,
+    json_mode: bool,
+    revision: String,
+) -> Result<()> {
+    if revision.trim().is_empty() {
+        bail!("edit revision must not be empty");
+    }
+    let (root, mut state) = load_workspace(workspace_override)?;
+    require_initialized_wc(&state)?;
+    if state.is_detached() {
+        let scan = scan_files(&root, &state.detached_files, state.last_scan_ns)?;
+        if !scan.changes.is_empty() {
+            bail!(
+                "detached read-only workspace has {} local modification(s); discard \
+                 them before running `edit` or `checkout` to return to @",
+                scan.changes.len()
+            );
+        }
+        let mut client = ThinClient::connect(&state.server_url, auth, max_bytes).await?;
+        let act = Action {
+            action: Some(action::Action::Edit(EditAction { revision })),
+        };
+        let outcome = client
+            .run_actions(
+                &state.project_id,
+                &state.workspace_id,
+                Vec::new(),
+                vec![act],
+                None,
+            )
+            .await?;
+
+        let root_commit_hex = hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES);
+        let next_wc_commit_id = outcome.response.wc_commit_id.clone();
+        let next_tree_id = outcome.wc_tree_id.clone().unwrap_or_default();
+        let full_checkout = state.detached_tree_id.is_empty()
+            || (state.detached_tree_id == jj_server_common::EMPTY_TREE_ID_HEX
+                && !state.detached_files.is_empty());
+        let from_tree_id = if full_checkout {
+            String::new()
+        } else {
+            state.detached_tree_id.clone()
+        };
+        let mut changes = Vec::new();
+        let needs_checkout = !next_wc_commit_id.is_empty() && next_wc_commit_id != root_commit_hex;
+        if needs_checkout {
+            let co_resp = client
+                .checkout(
+                    state.project_id.clone(),
+                    state.repo_id.clone(),
+                    from_tree_id,
+                    next_wc_commit_id.clone(),
+                )
+                .await?;
+            changes = co_resp.changes;
+        }
+        if full_checkout || !needs_checkout {
+            let target_paths: std::collections::HashSet<String> =
+                changes.iter().map(|c| c.path.clone()).collect();
+            for tracked in state.detached_files.keys() {
+                if !target_paths.contains(tracked.as_str()) {
+                    changes.push(jj_server_common::v1::ChangeEntry {
+                        path: tracked.clone(),
+                        kind: jj_server_common::v1::ChangeKind::Delete as i32,
+                        content: Vec::new(),
+                        symlink_target: String::new(),
+                        executable: false,
+                        seq: 0,
+                        file_id: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        validate_server_changes(&changes)?;
+
+        let mat_start_ns = jj_server_thin::state::current_unix_ns();
+        let mut disk_files = scan.next_files;
+        state.detached_files.clear();
+        state.detached_commit_id = None;
+        state.detached_tree_id.clear();
+        state.wc_change_id = outcome.response.wc_change_id.clone();
+        state.operation_id = outcome.response.operation_id.clone();
+
+        if !changes.is_empty() {
+            let mut pending_files = disk_files.clone();
+            add_pending_write_placeholders(&mut pending_files, &changes);
+            state.files = pending_files;
+            state.wc_commit_id.clear();
+            state.tree_id.clear();
+            state.materialized = false;
+            state.save(&root).context(
+                "failed to persist pre-materialization state; run `jj-server-thin open` \
+                 to resync disk with @",
+            )?;
+            if let Err(err) = materialize_changes(&root, &mut disk_files, &changes) {
+                state.files.extend(disk_files);
+                state.wc_commit_id.clear();
+                state.tree_id.clear();
+                state.materialized = false;
+                let _ = state.save(&root);
+                return Err(err).context(
+                    "failed to materialize working-copy changes; run `jj-server-thin \
+                     open` to resync disk with @",
+                );
+            }
+        }
+        state.files = disk_files;
+        state.last_scan_ns = scan.scan_start_ns.min(mat_start_ns);
+        state.wc_commit_id = next_wc_commit_id;
+        state.tree_id = next_tree_id;
+        state.materialized = true;
+        state.save(&root)?;
+
+        print_action_response(&outcome.response, &state.tree_id, json_mode, false);
+        Ok(())
+    } else {
+        let act = Action {
+            action: Some(action::Action::Edit(EditAction { revision })),
+        };
+        run_single_action(workspace_override, auth, max_bytes, json_mode, act, false).await
+    }
+}
+
+fn build_squash_action(args: SquashArgs) -> Result<SquashAction> {
+    if args.from.iter().any(|s| s.trim().is_empty()) {
+        bail!("--from revision must not be empty");
+    }
+    let destination = match args.into {
+        Some(dest) => {
+            if dest.trim().is_empty() {
+                bail!("--into revision must not be empty");
+            }
+            dest
+        }
+        None if !args.from.is_empty() => "@".to_string(),
+        None => String::new(),
+    };
+    Ok(SquashAction {
+        sources: args.from,
+        destination,
+        message: args.message,
+        keep_emptied: args.keep_emptied,
+        paths: args.paths,
+    })
+}
+
+fn build_abandon_action(args: AbandonArgs) -> Result<AbandonAction> {
+    if args.revisions.iter().any(|r| r.trim().is_empty()) {
+        bail!("abandon revision must not be empty");
+    }
+    Ok(AbandonAction {
+        revisions: args.revisions,
+    })
+}
+
+fn build_restore_action(args: RestoreArgs) -> Result<RestoreAction> {
+    if args.from.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        bail!("--from revision must not be empty");
+    }
+    if args.to.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        bail!("--to revision must not be empty");
+    }
+    let from_revision = match args.from {
+        Some(from) => from,
+        None if args.to.is_some() => "@".to_string(),
+        None => String::new(),
+    };
+    let into_revision = args.to.unwrap_or_default();
+    Ok(RestoreAction {
+        from_revision,
+        into_revision,
+        paths: args.paths,
+    })
+}
+
+fn build_bookmark_set_action(args: BookmarkSetArgs) -> Result<BookmarkSetAction> {
+    if args.name.trim().is_empty() {
+        bail!("bookmark name must not be empty");
+    }
+    if args.revision.trim().is_empty() {
+        bail!("--revision must not be empty");
+    }
+    Ok(BookmarkSetAction {
+        name: args.name,
+        revision: args.revision,
+        allow_backwards: args.allow_backwards,
+    })
+}
+
 async fn run_single_action(
     workspace_override: Option<&Path>,
     auth: AuthInterceptor,
@@ -1211,12 +1461,14 @@ async fn run_single_action(
 
     let project_id = state.project_id.clone();
     let workspace_id = state.workspace_id.clone();
+    let expected_wc = state.wc_commit_id.clone();
     let outcome = client
         .run_actions_with_progress(
             &project_id,
             &workspace_id,
             scan.changes,
             vec![act],
+            Some(&expected_wc),
             |progress| {
                 persist_snapshot_batch_progress(
                     &root,
@@ -1353,12 +1605,14 @@ async fn run_query_cmd(
     let had_changes = !inline_changes.is_empty();
     let project_id = state.project_id.clone();
     let workspace_id = state.workspace_id.clone();
+    let expected_wc = had_changes.then(|| state.wc_commit_id.clone());
     let resp = client
         .query_with_progress(
             &project_id,
             &workspace_id,
             inline_changes,
             query_params,
+            expected_wc.as_deref(),
             |progress| {
                 if let Some((ref next_files, scan_start_ns)) = next_scan {
                     persist_snapshot_batch_progress(
@@ -1432,7 +1686,8 @@ fn require_attached(state: &WorkspaceState) -> Result<()> {
     if let Some(detached) = &state.detached_commit_id {
         bail!(
             "workspace {} is in detached read-only mode at {detached}; return to @ via \
-             `jj-server-thin open` or `jj-server-thin checkout <rev>` before running mutating commands",
+             `jj-server-thin open`, `jj-server-thin edit <rev>`, or `jj-server-thin checkout <rev>` \
+             before running mutating commands",
             state.workspace_id
         );
     }
@@ -1514,4 +1769,273 @@ fn persist_snapshot_batch_progress(
     state
         .save(root)
         .context("failed to persist intermediate snapshot batch progress")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("jj-server-thin").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn parse_edit_args() {
+        let cli = parse_cli(&["edit", "@-"]).unwrap();
+        match cli.command {
+            Command::Edit(args) => assert_eq!(args.revision, "@-"),
+            other => panic!("expected Edit, got {other:?}"),
+        }
+        assert!(parse_cli(&["edit"]).is_err());
+    }
+
+    #[test]
+    fn parse_squash_args_and_destination_defaults() {
+        // Default: no --from, no --into -> empty destination (server defaults to `@-`).
+        let cli = parse_cli(&["squash"]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        let act = build_squash_action(args).unwrap();
+        assert!(act.sources.is_empty());
+        assert_eq!(act.destination, "");
+        assert_eq!(act.message, "");
+        assert!(!act.keep_emptied);
+        assert!(act.paths.is_empty());
+
+        // `--from X` without `--into` must default destination to `@` (matching upstream jj).
+        let cli = parse_cli(&["squash", "--from", "abc123"]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        let act = build_squash_action(args).unwrap();
+        assert_eq!(act.sources, vec!["abc123"]);
+        assert_eq!(act.destination, "@");
+
+        // Repeatable `-f` without `--into` also defaults destination to `@`.
+        let cli = parse_cli(&["squash", "-f", "rev1", "-f", "rev2"]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        let act = build_squash_action(args).unwrap();
+        assert_eq!(act.sources, vec!["rev1", "rev2"]);
+        assert_eq!(act.destination, "@");
+
+        // Explicit `--into` / `-t` / `--to` without `--from`.
+        for flag in ["--into", "-t", "--to"] {
+            let cli = parse_cli(&["squash", flag, "dest"]).unwrap();
+            let Command::Squash(args) = cli.command else {
+                panic!("expected Squash");
+            };
+            let act = build_squash_action(args).unwrap();
+            assert!(act.sources.is_empty());
+            assert_eq!(act.destination, "dest");
+        }
+
+        // Full flags + positional paths.
+        let cli = parse_cli(&[
+            "squash",
+            "-f",
+            "src1",
+            "-t",
+            "dst1",
+            "-m",
+            "combined",
+            "-k",
+            "a.txt",
+            "src/lib.rs",
+        ])
+        .unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        let act = build_squash_action(args).unwrap();
+        assert_eq!(act.sources, vec!["src1"]);
+        assert_eq!(act.destination, "dst1");
+        assert_eq!(act.message, "combined");
+        assert!(act.keep_emptied);
+        assert_eq!(act.paths, vec!["a.txt", "src/lib.rs"]);
+
+        // Long `--keep-emptied` flag.
+        let cli = parse_cli(&["squash", "--keep-emptied", "a.txt"]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        let act = build_squash_action(args).unwrap();
+        assert!(act.keep_emptied);
+        assert_eq!(act.paths, vec!["a.txt"]);
+
+        // Blank `--from` or `--into` rejected before sending RPCs.
+        let cli = parse_cli(&["squash", "--from", "  "]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        assert!(build_squash_action(args).is_err());
+
+        let cli = parse_cli(&["squash", "--into", ""]).unwrap();
+        let Command::Squash(args) = cli.command else {
+            panic!("expected Squash");
+        };
+        assert!(build_squash_action(args).is_err());
+    }
+
+    #[test]
+    fn parse_abandon_args() {
+        let cli = parse_cli(&["abandon"]).unwrap();
+        let Command::Abandon(args) = cli.command else {
+            panic!("expected Abandon");
+        };
+        let act = build_abandon_action(args).unwrap();
+        assert!(act.revisions.is_empty());
+
+        let cli = parse_cli(&["abandon", "@-", "other"]).unwrap();
+        let Command::Abandon(args) = cli.command else {
+            panic!("expected Abandon");
+        };
+        let act = build_abandon_action(args).unwrap();
+        assert_eq!(act.revisions, vec!["@-", "other"]);
+
+        let cli = parse_cli(&["abandon", "  "]).unwrap();
+        let Command::Abandon(args) = cli.command else {
+            panic!("expected Abandon");
+        };
+        assert!(build_abandon_action(args).is_err());
+    }
+
+    #[test]
+    fn parse_restore_args_and_defaults() {
+        // Default: empty from/into (server defaults to `@-` into `@`).
+        let cli = parse_cli(&["restore"]).unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expected Restore");
+        };
+        let act = build_restore_action(args).unwrap();
+        assert_eq!(act.from_revision, "");
+        assert_eq!(act.into_revision, "");
+        assert!(act.paths.is_empty());
+
+        // Only `--from`: into stays empty (server defaults to `@`).
+        let cli = parse_cli(&["restore", "-f", "rev1", "a.txt"]).unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expected Restore");
+        };
+        let act = build_restore_action(args).unwrap();
+        assert_eq!(act.from_revision, "rev1");
+        assert_eq!(act.into_revision, "");
+        assert_eq!(act.paths, vec!["a.txt"]);
+
+        // Only `--to` / `-t` / `--into`: from defaults to `@` (matching upstream jj).
+        for flag in ["--to", "-t", "--into"] {
+            let cli = parse_cli(&["restore", flag, "@-", "a.txt"]).unwrap();
+            let Command::Restore(args) = cli.command else {
+                panic!("expected Restore");
+            };
+            let act = build_restore_action(args).unwrap();
+            assert_eq!(act.from_revision, "@");
+            assert_eq!(act.into_revision, "@-");
+            assert_eq!(act.paths, vec!["a.txt"]);
+        }
+
+        // Both `--from` and `--to` with multiple paths.
+        let cli =
+            parse_cli(&["restore", "--from", "src", "--to", "dst", "a.txt", "b.txt"]).unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expected Restore");
+        };
+        let act = build_restore_action(args).unwrap();
+        assert_eq!(act.from_revision, "src");
+        assert_eq!(act.into_revision, "dst");
+        assert_eq!(act.paths, vec!["a.txt", "b.txt"]);
+
+        // Blank `--from` or `--to` rejected upfront.
+        let cli = parse_cli(&["restore", "--from", ""]).unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expected Restore");
+        };
+        assert!(build_restore_action(args).is_err());
+
+        let cli = parse_cli(&["restore", "--to", "   "]).unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expected Restore");
+        };
+        assert!(build_restore_action(args).is_err());
+    }
+
+    #[test]
+    fn parse_bookmark_set_args() {
+        let cli = parse_cli(&["bookmark", "set", "main"]).unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        let act = build_bookmark_set_action(args).unwrap();
+        assert_eq!(act.name, "main");
+        assert_eq!(act.revision, "@");
+        assert!(!act.allow_backwards);
+
+        let cli = parse_cli(&["bookmark", "set", "release", "-r", "@-", "-B"]).unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        let act = build_bookmark_set_action(args).unwrap();
+        assert_eq!(act.name, "release");
+        assert_eq!(act.revision, "@-");
+        assert!(act.allow_backwards);
+
+        let cli = parse_cli(&[
+            "bookmark",
+            "set",
+            "--revision",
+            "abc123",
+            "--allow-backwards",
+            "feature",
+        ])
+        .unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        let act = build_bookmark_set_action(args).unwrap();
+        assert_eq!(act.name, "feature");
+        assert_eq!(act.revision, "abc123");
+        assert!(act.allow_backwards);
+
+        let cli = parse_cli(&["bookmark", "set", "main", "--to", "@-"]).unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        let act = build_bookmark_set_action(args).unwrap();
+        assert_eq!(act.revision, "@-");
+
+        // Missing bookmark name fails clap parsing; blank name/revision fail validation.
+        assert!(parse_cli(&["bookmark", "set"]).is_err());
+
+        let cli = parse_cli(&["bookmark", "set", "  "]).unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        assert!(build_bookmark_set_action(args).is_err());
+
+        let cli = parse_cli(&["bookmark", "set", "main", "-r", ""]).unwrap();
+        let Command::Bookmark(BookmarkArgs {
+            command: BookmarkCommand::Set(args),
+        }) = cli.command
+        else {
+            panic!("expected Bookmark Set");
+        };
+        assert!(build_bookmark_set_action(args).is_err());
+    }
 }

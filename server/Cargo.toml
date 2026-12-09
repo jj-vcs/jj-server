@@ -65,3 +65,4 @@ assert_cmd = "2.0"
 aws-lc-rs = "1"
 predicates = "3.1"
 testutils = { path = "../testutils" }
+tokio = { version = "1.39", features = ["test-util"] }

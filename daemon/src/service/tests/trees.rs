@@ -25,7 +25,9 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::super::backend_tree::{slice_tree_page, validate_sorted_tree_entries};
 use super::super::{DaemonProxy, MAX_TREE_PAGE_SIZE};
-use super::{MockUpstream, git_blob_id, req_with_upstream, spawn_mock_upstream, unused};
+use super::{
+    MockUpstream, git_blob_id, git_tree_id, req_with_upstream, spawn_mock_upstream, unused,
+};
 use crate::cache::{CacheScope, ObjectKind, TwoTierCache};
 use crate::upstream::UpstreamPool;
 
@@ -73,18 +75,21 @@ async fn write_tree_sorts_utf8_and_enriches_cached_file_sizes() {
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "foo".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "bar".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::SymlinkId(vec![0xaa; 20])),
                         }),
+                        ..Default::default()
                     },
                 ],
             },
@@ -155,6 +160,7 @@ async fn write_tree_sorts_utf8_and_enriches_cached_file_sizes() {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             },
             &url,
@@ -201,6 +207,7 @@ async fn read_tree_multipages_validates_entries_and_clamps_page_size() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
     let file_entry = |name: &str, id: &[u8]| TreeEntry {
         name: name.to_string(),
@@ -212,13 +219,19 @@ async fn read_tree_multipages_validates_entries_and_clamps_page_size() {
                 size_bytes: Some(1),
             })),
         }),
+        ..Default::default()
     };
 
-    let multi_id = vec![0x31; 20];
     let file_a = vec![0xa1; 20];
     let file_foo = vec![0xa2; 20];
     let file_foo_rs = vec![0xa3; 20];
     let file_z = vec![0xa4; 20];
+    let multi_id = git_tree_id(&[
+        file_entry("a", &file_a),
+        file_entry("foo", &file_foo),
+        file_entry("foo.rs", &file_foo_rs),
+        file_entry("z", &file_z),
+    ]);
     let empty_page_id = vec![0x32; 20];
     let mismatch_id = vec![0x33; 20];
     let dup_id = vec![0x34; 20];
@@ -431,11 +444,12 @@ async fn read_tree_accepts_non_lexicographic_cursors_and_rejects_duplicate_curso
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     // 3-page tree whose opaque/numeric cursors go `"9"` -> `"10"` -> `""` (where `"10" < "9"`
     // lexicographically) and whose entry names arrive in Git trailing-slash order.
-    let numeric_cursor_tree = vec![0x61; 20];
+    let numeric_cursor_tree = git_tree_id(&[entry("foo"), entry("foo.rs"), entry("z.rs")]);
     let cycle_tree = vec![0x62; 20];
     {
         let mut st = mock.state.lock().unwrap();
@@ -551,6 +565,7 @@ async fn read_tree_paginated_giant_tree_falls_back_to_direct_upstream_passthroug
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     let giant_entries_tree = vec![0x71; 20];
@@ -723,12 +738,13 @@ async fn read_tree_falls_back_to_unpaginated_when_upstream_rejects_page_size() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
-    let single_page_tree = vec![0x81; 20];
-    let second_single_page_tree = vec![0x84; 20];
-    let multi_page_tree = vec![0x82; 20];
-    let paginated_only_tree = vec![0x83; 20];
+    let single_page_tree = git_tree_id(&[entry("foo.rs"), entry("foo")]);
+    let second_single_page_tree = git_tree_id(&[entry("bar.txt")]);
+    let multi_page_tree = git_tree_id(&[entry("b"), entry("a")]);
+    let paginated_only_tree = git_tree_id(&[entry("x")]);
     {
         let mut st = mock.state.lock().unwrap();
         st.reject_nonzero_tree_page_size = true;
@@ -1097,6 +1113,7 @@ async fn read_tree_giant_tree_coalesced_waiters_fail_fast_without_redundant_full
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
             }),
+            ..Default::default()
         })
         .collect();
     let first_full_entered = Arc::new(Notify::new());
@@ -1236,6 +1253,7 @@ async fn write_tree_skips_write_through_when_exceeding_tree_cache_limits() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     // Tree exceeding `max_cached_tree_entries` succeeds on upstream without write-through.
@@ -1457,15 +1475,18 @@ async fn read_tree_unpaginated_waiter_coalesced_on_paginated_leader_retries_afte
     let url = format!("http://{}", listener.local_addr().unwrap());
     let incoming =
         tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    let tree_entries = vec![TreeEntry {
+        name: "hello.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
+        }),
+        ..Default::default()
+    }];
+    let tree_id = git_tree_id(&tree_entries);
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(BackendServiceServer::new(GatedUnpaginatedUpstream {
-                entries: vec![TreeEntry {
-                    name: "hello.txt".to_string(),
-                    value: Some(TreeValue {
-                        value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
-                    }),
-                }],
+                entries: tree_entries,
                 first_paginated_entered: Arc::clone(&first_paginated_entered),
                 release_first_paginated: Arc::clone(&release_first_paginated),
                 calls: Arc::clone(&calls),
@@ -1476,7 +1497,6 @@ async fn read_tree_unpaginated_waiter_coalesced_on_paginated_leader_retries_afte
     let dir = tempfile::tempdir().unwrap();
     let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
     let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
-    let tree_id = vec![0x95; 20];
 
     // Cold paginated caller leads and hits `UNIMPLEMENTED`.
     let paginated_leader = tokio::spawn({
@@ -1561,6 +1581,7 @@ async fn write_tree_skips_write_through_for_invalid_or_duplicate_entry_names() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
         }),
+        ..Default::default()
     };
 
     for bad_entries in [
@@ -1862,4 +1883,757 @@ async fn read_tree_empty_tree_enforces_caller_verification_and_scope_caching() {
     assert_eq!(no_auth_mock.state.lock().unwrap().read_tree_calls, 1);
     assert_eq!(no_auth_cache.stats().upstream_rpcs, 1);
     assert_eq!(no_auth_cache.stats().l1_hits, 1);
+}
+
+#[tokio::test]
+async fn write_tree_legacy_rolling_upgrade_mismatch_does_not_poison_cache() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use prost::Message as _;
+
+    #[derive(Clone, Default)]
+    struct LegacyTreeUpstream {
+        strip_legacy_fields: Arc<AtomicBool>,
+        read_tree_calls: Arc<AtomicUsize>,
+        files: Arc<Mutex<HashMap<Vec<u8>, u64>>>,
+        trees: Arc<Mutex<HashMap<Vec<u8>, Vec<TreeEntry>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl BackendService for LegacyTreeUpstream {
+        type ReadFileStream =
+            Pin<Box<dyn Stream<Item = Result<ReadFileResponse, Status>> + Send + 'static>>;
+
+        async fn register_project(
+            &self,
+            _: Request<RegisterProjectRequest>,
+        ) -> Result<Response<RegisterProjectResponse>, Status> {
+            unused()
+        }
+        async fn register_repository(
+            &self,
+            _: Request<RegisterRepositoryRequest>,
+        ) -> Result<Response<RegisterRepositoryResponse>, Status> {
+            unused()
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+            unused()
+        }
+        async fn read_commit(
+            &self,
+            _: Request<ReadCommitRequest>,
+        ) -> Result<Response<ReadCommitResponse>, Status> {
+            unused()
+        }
+        async fn write_commit(
+            &self,
+            _: Request<WriteCommitRequest>,
+        ) -> Result<Response<WriteCommitResponse>, Status> {
+            unused()
+        }
+        async fn list_commits(
+            &self,
+            _: Request<ListCommitsRequest>,
+        ) -> Result<Response<ListCommitsResponse>, Status> {
+            unused()
+        }
+        async fn resolve_commit_prefix(
+            &self,
+            _: Request<ResolveCommitPrefixRequest>,
+        ) -> Result<Response<ResolveCommitPrefixResponse>, Status> {
+            unused()
+        }
+        async fn resolve_change_prefix(
+            &self,
+            _: Request<ResolveChangePrefixRequest>,
+        ) -> Result<Response<ResolveChangePrefixResponse>, Status> {
+            unused()
+        }
+        async fn read_tree(
+            &self,
+            request: Request<ReadTreeRequest>,
+        ) -> Result<Response<ReadTreeResponse>, Status> {
+            self.read_tree_calls.fetch_add(1, Ordering::SeqCst);
+            let req = request.into_inner();
+            let entries = self
+                .trees
+                .lock()
+                .unwrap()
+                .get(&req.tree_id)
+                .cloned()
+                .ok_or_else(|| Status::not_found("tree not found"))?;
+            Ok(Response::new(ReadTreeResponse {
+                tree_id: req.tree_id,
+                entries,
+                next_page_token: String::new(),
+            }))
+        }
+        async fn write_tree(
+            &self,
+            request: Request<WriteTreeRequest>,
+        ) -> Result<Response<WriteTreeResponse>, Status> {
+            let mut entries = request.into_inner().entries;
+            entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            if self.strip_legacy_fields.load(Ordering::SeqCst) {
+                for entry in &mut entries {
+                    entry.raw_git_mode = None;
+                    entry.raw_git_order = None;
+                }
+            }
+            {
+                let files = self.files.lock().unwrap();
+                for entry in &mut entries {
+                    if let Some(tree_value::Value::File(f)) =
+                        entry.value.as_mut().and_then(|v| v.value.as_mut())
+                        && let Some(&sz) = files.get(&f.id)
+                    {
+                        f.size_bytes = Some(sz);
+                    }
+                }
+            }
+            let tree_id = git_tree_id(&entries);
+            self.trees
+                .lock()
+                .unwrap()
+                .entry(tree_id.clone())
+                .or_insert(entries);
+            Ok(Response::new(WriteTreeResponse { tree_id }))
+        }
+        async fn read_file(
+            &self,
+            _: Request<ReadFileRequest>,
+        ) -> Result<Response<Self::ReadFileStream>, Status> {
+            unused()
+        }
+        async fn write_file(
+            &self,
+            request: Request<WriteFileRequest>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            let content = request.into_inner().content;
+            let file_id = git_blob_id(&content);
+            self.files
+                .lock()
+                .unwrap()
+                .insert(file_id.clone(), content.len() as u64);
+            Ok(Response::new(WriteFileResponse { file_id }))
+        }
+        async fn write_file_stream(
+            &self,
+            _: Request<Streaming<WriteFileChunk>>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            unused()
+        }
+        async fn read_symlink(
+            &self,
+            _: Request<ReadSymlinkRequest>,
+        ) -> Result<Response<ReadSymlinkResponse>, Status> {
+            unused()
+        }
+        async fn write_symlink(
+            &self,
+            _: Request<WriteSymlinkRequest>,
+        ) -> Result<Response<WriteSymlinkResponse>, Status> {
+            unused()
+        }
+        async fn write_files(
+            &self,
+            _: Request<WriteFilesRequest>,
+        ) -> Result<Response<WriteFilesResponse>, Status> {
+            unused()
+        }
+        async fn batch_write(
+            &self,
+            _: Request<BatchWriteRequest>,
+        ) -> Result<Response<BatchWriteResponse>, Status> {
+            unused()
+        }
+    }
+
+    let upstream = LegacyTreeUpstream::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(BackendServiceServer::new(upstream.clone()))
+            .serve_with_incoming(incoming),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj");
+
+    let write_file = |content: &[u8]| {
+        let proxy = &proxy;
+        let url = &url;
+        let content = content.to_vec();
+        async move {
+            BackendService::write_file(
+                proxy,
+                req_with_upstream(
+                    WriteFileRequest {
+                        project_id: "proj".to_string(),
+                        content,
+                        path: String::new(),
+                    },
+                    url,
+                    None,
+                ),
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .file_id
+        }
+    };
+
+    let file_entry =
+        |name: &str, id: &[u8], raw_git_mode: Option<&str>, raw_git_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: id.to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            raw_git_mode: raw_git_mode.map(ToOwned::to_owned),
+            raw_git_order,
+        };
+
+    let file_a_id = write_file(b"alpha").await;
+    let file_b_id = write_file(b"beta-data").await;
+    let file_c_id = write_file(b"gamma").await;
+    let file_d_id = write_file(b"delta").await;
+
+    // 1. Older server strips unknown proto3 tags 3 & 4 and returns H_canonical.
+    //    WriteTree returns H_canonical to the caller unchanged, but skips L1/L2 caching.
+    upstream.strip_legacy_fields.store(true, Ordering::SeqCst);
+    let h_a_canonical = git_tree_id(&[file_entry("a.txt", &file_a_id, None, None)]);
+    let legacy_mode_entries = vec![file_entry("a.txt", &file_a_id, Some("100664"), None)];
+    assert_ne!(git_tree_id(&legacy_mode_entries), h_a_canonical);
+
+    let wt_before = cache.stats().write_through_objects;
+    let returned_id = BackendService::write_tree(
+        &proxy,
+        req_with_upstream(
+            WriteTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                entries: legacy_mode_entries.clone(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .tree_id;
+    assert_eq!(returned_id, h_a_canonical);
+    assert_eq!(cache.stats().write_through_objects, wt_before);
+    assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &h_a_canonical));
+    assert!(
+        !cache
+            .object_path(&scope, ObjectKind::Tree, &h_a_canonical)
+            .unwrap()
+            .exists()
+    );
+
+    // Reading H_canonical fetches the clean canonical tree from upstream and populates L1/L2.
+    let fetched = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                tree_id: h_a_canonical.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fetched.entries.len(), 1);
+    assert_eq!(fetched.entries[0].raw_git_mode, None);
+    assert_eq!(fetched.entries[0].raw_git_order, None);
+    assert!(cache.is_authorized(&scope, ObjectKind::Tree, &h_a_canonical));
+    let l2_canon_path = cache
+        .object_path(&scope, ObjectKind::Tree, &h_a_canonical)
+        .unwrap();
+    assert!(l2_canon_path.exists());
+
+    // 2. Sending the legacy WriteTree again while H_canonical is already cached in L1/L2
+    //    must NOT overwrite or poison either tier.
+    let returned_again = BackendService::write_tree(
+        &proxy,
+        req_with_upstream(
+            WriteTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                entries: legacy_mode_entries,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .tree_id;
+    assert_eq!(returned_again, h_a_canonical);
+
+    let cached_canon = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                tree_id: h_a_canonical.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_canon.entries[0].raw_git_mode, None);
+    assert_eq!(cached_canon.entries[0].raw_git_order, None);
+    let l2_decoded =
+        ReadTreeResponse::decode(std::fs::read(&l2_canon_path).unwrap().as_slice()).unwrap();
+    assert_eq!(l2_decoded.entries[0].raw_git_mode, None);
+    assert_eq!(l2_decoded.entries[0].raw_git_order, None);
+
+    // 3. Unsorted legacy raw_git_order against older server also skips caching.
+    let legacy_order_entries = vec![
+        file_entry("a.txt", &file_a_id, None, Some(1)),
+        file_entry("b.txt", &file_b_id, None, Some(0)),
+    ];
+    let h_ab_canonical = git_tree_id(&[
+        file_entry("a.txt", &file_a_id, None, None),
+        file_entry("b.txt", &file_b_id, None, None),
+    ]);
+    let order_returned = BackendService::write_tree(
+        &proxy,
+        req_with_upstream(
+            WriteTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                entries: legacy_order_entries,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .tree_id;
+    assert_eq!(order_returned, h_ab_canonical);
+    assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &h_ab_canonical));
+    assert!(
+        !cache
+            .object_path(&scope, ObjectKind::Tree, &h_ab_canonical)
+            .unwrap()
+            .exists()
+    );
+
+    // 4. Malformed raw_git_mode / raw_git_order accepted by an older server must not cache.
+    let malformed_cases = [
+        // Canonical mode explicitly populated.
+        vec![file_entry("c.txt", &file_c_id, Some("100644"), None)],
+        // Invalid octal digits.
+        vec![file_entry("d.txt", &file_d_id, Some("999999"), None)],
+        // Partial raw_git_order (set on one entry only).
+        vec![
+            file_entry("c.txt", &file_c_id, None, Some(0)),
+            file_entry("d.txt", &file_d_id, None, None),
+        ],
+        // Already-canonical raw_git_order.
+        vec![
+            file_entry("c.txt", &file_c_id, None, Some(0)),
+            file_entry("d.txt", &file_d_id, None, Some(1)),
+        ],
+    ];
+    for entries in malformed_cases {
+        let tid = BackendService::write_tree(
+            &proxy,
+            req_with_upstream(
+                WriteTreeRequest {
+                    project_id: "proj".to_string(),
+                    path: String::new(),
+                    entries,
+                },
+                &url,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .tree_id;
+        assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &tid));
+        assert!(
+            !cache
+                .object_path(&scope, ObjectKind::Tree, &tid)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    // 5. Upgraded server returning H_legacy caches into both L1 and L2 and round-trips cleanly.
+    upstream.strip_legacy_fields.store(false, Ordering::SeqCst);
+    let legacy_combined = vec![
+        file_entry("b.txt", &file_b_id, None, Some(0)),
+        file_entry("a.txt", &file_a_id, Some("100664"), Some(1)),
+    ];
+    let h_legacy = git_tree_id(&legacy_combined);
+    assert_ne!(h_legacy, h_ab_canonical);
+
+    let legacy_returned = BackendService::write_tree(
+        &proxy,
+        req_with_upstream(
+            WriteTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                entries: legacy_combined,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .tree_id;
+    assert_eq!(legacy_returned, h_legacy);
+    assert!(cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+
+    let read_calls_before = upstream.read_tree_calls.load(Ordering::SeqCst);
+    let cached_legacy = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        upstream.read_tree_calls.load(Ordering::SeqCst),
+        read_calls_before
+    );
+    assert_eq!(cached_legacy.entries.len(), 2);
+    assert_eq!(cached_legacy.entries[0].name, "a.txt");
+    assert_eq!(
+        cached_legacy.entries[0].raw_git_mode.as_deref(),
+        Some("100664")
+    );
+    assert_eq!(cached_legacy.entries[0].raw_git_order, Some(1));
+    assert_eq!(cached_legacy.entries[1].name, "b.txt");
+    assert_eq!(cached_legacy.entries[1].raw_git_mode, None);
+    assert_eq!(cached_legacy.entries[1].raw_git_order, Some(0));
+
+    let l2_legacy_path = cache
+        .object_path(&scope, ObjectKind::Tree, &h_legacy)
+        .unwrap();
+    assert!(l2_legacy_path.exists());
+    let l2_legacy =
+        ReadTreeResponse::decode(std::fs::read(&l2_legacy_path).unwrap().as_slice()).unwrap();
+    assert_eq!(l2_legacy.entries, cached_legacy.entries);
+}
+
+#[tokio::test]
+async fn read_tree_rejects_mixed_replica_stripped_legacy_entries_and_retries_cleanly() {
+    use prost::Message as _;
+
+    let mock = MockUpstream::default();
+    let file_a = git_blob_id(b"mixed-a");
+    let file_b = git_blob_id(b"mixed-b");
+    let file_entry =
+        |name: &str, id: &[u8], raw_git_mode: Option<&str>, raw_git_order: Option<u32>| TreeEntry {
+            name: name.to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: id.to_vec(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(7),
+                })),
+            }),
+            raw_git_mode: raw_git_mode.map(ToOwned::to_owned),
+            raw_git_order,
+        };
+
+    let legacy_entries = vec![
+        file_entry("a.txt", &file_a, Some("100664"), Some(1)),
+        file_entry("b.txt", &file_b, None, Some(0)),
+    ];
+    let stripped_entries = vec![
+        file_entry("a.txt", &file_a, None, None),
+        file_entry("b.txt", &file_b, None, None),
+    ];
+    let h_legacy = git_tree_id(&legacy_entries);
+
+    // Mixed-replica older server serves stripped canonical entries under `H_legacy`.
+    mock.state.lock().unwrap().trees.insert(
+        h_legacy.clone(),
+        vec![ReadTreeResponse {
+            tree_id: h_legacy.clone(),
+            entries: stripped_entries,
+            next_page_token: String::new(),
+        }],
+    );
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj-mixed");
+
+    let err = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .expect_err("stripped legacy entries under H_legacy must fail with DATA_LOSS");
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 1);
+    assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+    assert!(
+        cache
+            .lookup_cached(&scope, ObjectKind::Tree, &h_legacy)
+            .is_none()
+    );
+    let l2_path = cache
+        .object_path(&scope, ObjectKind::Tree, &h_legacy)
+        .unwrap();
+    assert!(!l2_path.exists());
+
+    // Retry hitting an upgraded replica returns full legacy metadata and caches cleanly.
+    mock.state.lock().unwrap().trees.insert(
+        h_legacy.clone(),
+        vec![ReadTreeResponse {
+            tree_id: h_legacy.clone(),
+            entries: legacy_entries.clone(),
+            next_page_token: String::new(),
+        }],
+    );
+    let upgraded = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 2);
+    assert_eq!(upgraded.tree_id, h_legacy);
+    assert_eq!(upgraded.entries, legacy_entries);
+    assert!(cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+    assert!(l2_path.exists());
+    let l2_decoded = ReadTreeResponse::decode(std::fs::read(&l2_path).unwrap().as_slice()).unwrap();
+    assert_eq!(l2_decoded.entries, legacy_entries);
+
+    // Subsequent ReadTree serves from cache with zero additional upstream RPCs.
+    let cached = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed".to_string(),
+                path: String::new(),
+                tree_id: h_legacy,
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 2);
+    assert_eq!(cached.entries, legacy_entries);
+}
+
+#[tokio::test]
+async fn read_tree_rejects_multipage_mixed_replica_partial_raw_git_order() {
+    let mock = MockUpstream::default();
+    let file_a = git_blob_id(b"page-a");
+    let file_b = git_blob_id(b"page-b");
+    let file_entry = |name: &str, id: &[u8], raw_git_order: Option<u32>| TreeEntry {
+        name: name.to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: id.to_vec(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(6),
+            })),
+        }),
+        raw_git_mode: None,
+        raw_git_order,
+    };
+
+    let full_legacy_entries = vec![
+        file_entry("a.txt", &file_a, Some(1)),
+        file_entry("b.txt", &file_b, Some(0)),
+    ];
+    let h_legacy = git_tree_id(&full_legacy_entries);
+
+    // Page 1 comes from an upgraded replica (with `raw_git_order`), page 2 from an older replica
+    // (missing `raw_git_order`). Assembled tree has partial `raw_git_order` and must fail closed.
+    mock.state.lock().unwrap().trees.insert(
+        h_legacy.clone(),
+        vec![
+            ReadTreeResponse {
+                tree_id: h_legacy.clone(),
+                entries: vec![file_entry("a.txt", &file_a, Some(1))],
+                next_page_token: "a.txt".to_string(),
+            },
+            ReadTreeResponse {
+                tree_id: h_legacy.clone(),
+                entries: vec![file_entry("b.txt", &file_b, None)],
+                next_page_token: String::new(),
+            },
+        ],
+    );
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj-mixed-page");
+
+    let err = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed-page".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .expect_err("partial multi-page raw_git_order must fail with DATA_LOSS");
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 2);
+    assert!(!cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+    assert!(
+        cache
+            .lookup_cached(&scope, ObjectKind::Tree, &h_legacy)
+            .is_none()
+    );
+    let l2_path = cache
+        .object_path(&scope, ObjectKind::Tree, &h_legacy)
+        .unwrap();
+    assert!(!l2_path.exists());
+
+    // Retry when both pages come from upgraded replicas succeeds and caches cleanly.
+    mock.state.lock().unwrap().trees.insert(
+        h_legacy.clone(),
+        vec![
+            ReadTreeResponse {
+                tree_id: h_legacy.clone(),
+                entries: vec![file_entry("a.txt", &file_a, Some(1))],
+                next_page_token: "a.txt".to_string(),
+            },
+            ReadTreeResponse {
+                tree_id: h_legacy.clone(),
+                entries: vec![file_entry("b.txt", &file_b, Some(0))],
+                next_page_token: String::new(),
+            },
+        ],
+    );
+    let resp = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed-page".to_string(),
+                path: String::new(),
+                tree_id: h_legacy.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 4);
+    assert_eq!(resp.entries, full_legacy_entries);
+    assert!(cache.is_authorized(&scope, ObjectKind::Tree, &h_legacy));
+    assert!(l2_path.exists());
+
+    let cached = BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-mixed-page".to_string(),
+                path: String::new(),
+                tree_id: h_legacy,
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 4);
+    assert_eq!(cached.entries, full_legacy_entries);
 }

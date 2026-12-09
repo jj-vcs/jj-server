@@ -353,6 +353,15 @@ fn git_blob_id(content: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+fn git_tree_id(entries: &[TreeEntry]) -> Vec<u8> {
+    let raw = jj_server_common::validate_and_serialize_git_tree_bytes(entries)
+        .expect("test tree entries must serialize as a valid Git tree");
+    let mut hasher = Sha1::new();
+    hasher.update(format!("tree {}\0", raw.len()).as_bytes());
+    hasher.update(&raw);
+    hasher.finalize().to_vec()
+}
+
 #[tonic::async_trait]
 impl BackendService for MockUpstream {
     async fn register_project(
@@ -620,6 +629,11 @@ impl BackendService for MockUpstream {
         }
         let tree_id = if entries.is_empty() {
             jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()
+        } else if let Ok(raw) = jj_server_common::validate_and_serialize_git_tree_bytes(&entries) {
+            let mut hasher = Sha1::new();
+            hasher.update(format!("tree {}\0", raw.len()).as_bytes());
+            hasher.update(&raw);
+            hasher.finalize().to_vec()
         } else {
             Sha1::digest(
                 ReadTreeResponse {

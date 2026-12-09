@@ -39,7 +39,7 @@ use jj_server_common::v1::{
 };
 
 use super::revset_eval::{
-    ForeignCommitScanBudget, build_path_matcher, ensure_foreign_commits_indexed_with_budget,
+    ForeignCommitScanBudget, build_path_matcher, check_commit_id_refs_with_budget,
     evaluate_ordered_commits, evaluate_rewritable_commits, evaluate_single_commit,
     evaluate_single_rewritable_commit, revset_evaluation_status, write_commit_dedup,
 };
@@ -164,6 +164,57 @@ async fn rebase_descendants_tracking(
     Ok(count)
 }
 
+/// Synchronously enforces the per-RPC commit-ID reference budget across all revset-bearing
+/// fields in `actions` so over-budget `RunActions` requests fail fast before persisting inline
+/// changes, acquiring repository locks, or snapshotting the working copy.
+pub(crate) fn check_actions_commit_id_refs_budget(actions: &[Action]) -> Result<(), tonic::Status> {
+    let mut budget = ForeignCommitScanBudget::default();
+    for act in actions {
+        let Some(variant) = act.action.as_ref() else {
+            continue;
+        };
+        match variant {
+            action::Action::New(a) => {
+                check_commit_id_refs_with_budget(&a.parent_revisions, &mut budget)?;
+            }
+            action::Action::Commit(_) => {}
+            action::Action::Describe(a) => {
+                check_commit_id_refs_with_budget(&[a.revision.as_str()], &mut budget)?;
+            }
+            action::Action::Edit(a) => {
+                check_commit_id_refs_with_budget(&[a.revision.as_str()], &mut budget)?;
+            }
+            action::Action::Rebase(a) => {
+                check_commit_id_refs_with_budget(&a.sources, &mut budget)?;
+                check_commit_id_refs_with_budget(&a.revisions, &mut budget)?;
+                check_commit_id_refs_with_budget(&a.destinations, &mut budget)?;
+                check_commit_id_refs_with_budget(&a.insert_after, &mut budget)?;
+                check_commit_id_refs_with_budget(&a.insert_before, &mut budget)?;
+            }
+            action::Action::Squash(a) => {
+                check_commit_id_refs_with_budget(&a.sources, &mut budget)?;
+                check_commit_id_refs_with_budget(&[a.destination.as_str()], &mut budget)?;
+            }
+            action::Action::Abandon(a) => {
+                check_commit_id_refs_with_budget(&a.revisions, &mut budget)?;
+            }
+            action::Action::Restore(a) => {
+                check_commit_id_refs_with_budget(
+                    &[a.from_revision.as_str(), a.into_revision.as_str()],
+                    &mut budget,
+                )?;
+            }
+            action::Action::BookmarkSet(a) => {
+                check_commit_id_refs_with_budget(&[a.revision.as_str()], &mut budget)?;
+            }
+            action::Action::Merge(a) => {
+                check_commit_id_refs_with_budget(&a.parent_revisions, &mut budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes one typed `Action` against `tx` in `workspace_name`.
 pub(crate) async fn execute_action(
     tx: &mut Transaction,
@@ -200,12 +251,7 @@ async fn run_new(
     } else {
         act.parent_revisions.iter().map(String::as_str).collect()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &parent_exprs,
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&parent_exprs, &mut outcome.foreign_commit_scan_budget)?;
     let parent_commits =
         evaluate_ordered_commits(tx.repo_mut(), workspace_name, &parent_exprs).await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;
@@ -376,12 +422,7 @@ async fn run_describe(
     } else {
         act.revision.as_str()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &[rev],
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
     let target = evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, rev).await?;
     if target.description() == act.message {
         let _ = writeln!(
@@ -426,12 +467,10 @@ async fn run_edit(
             "EditAction.revision must not be empty",
         ));
     }
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
+    check_commit_id_refs_with_budget(
         &[act.revision.as_str()],
         &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    )?;
     let commit =
         evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, &act.revision).await?;
     let current_wc_id = tx.repo().view().get_wc_commit_id(workspace_name).cloned();
@@ -471,16 +510,13 @@ async fn compute_rebase_destination(
         ));
     }
     let (new_parents, new_children, is_direct_dest) = if has_dest {
-        ensure_foreign_commits_indexed_with_budget(tx.repo_mut(), &act.destinations, scan_budget)
-            .await?;
+        check_commit_id_refs_with_budget(&act.destinations, scan_budget)?;
         let dest_commits =
             evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.destinations).await?;
         (dest_commits, Vec::new(), true)
     } else {
-        ensure_foreign_commits_indexed_with_budget(tx.repo_mut(), &act.insert_after, scan_budget)
-            .await?;
-        ensure_foreign_commits_indexed_with_budget(tx.repo_mut(), &act.insert_before, scan_budget)
-            .await?;
+        check_commit_id_refs_with_budget(&act.insert_after, scan_budget)?;
+        check_commit_id_refs_with_budget(&act.insert_before, scan_budget)?;
         let after_opt = if act.insert_after.is_empty() {
             None
         } else {
@@ -580,12 +616,7 @@ async fn run_rebase(
     } else {
         vec!["@".to_string()]
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &source_exprs,
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
     let target_commits =
         evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
     let (new_parents, new_children, is_direct_dest) = compute_rebase_destination(
@@ -686,18 +717,8 @@ async fn run_squash(
     } else {
         act.destination.as_str()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &source_exprs,
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &[dest_expr],
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&source_exprs, &mut outcome.foreign_commit_scan_budget)?;
+    check_commit_id_refs_with_budget(&[dest_expr], &mut outcome.foreign_commit_scan_budget)?;
     let sources = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &source_exprs).await?;
     let destination =
         evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, dest_expr).await?;
@@ -789,12 +810,7 @@ async fn run_abandon(
     } else {
         act.revisions.clone()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &rev_exprs,
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&rev_exprs, &mut outcome.foreign_commit_scan_budget)?;
     let commits = evaluate_rewritable_commits(tx.repo_mut(), workspace_name, &rev_exprs).await?;
     let total = commits.len();
     for commit in &commits {
@@ -833,12 +849,10 @@ async fn run_restore(
     } else {
         act.into_revision.as_str()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
+    check_commit_id_refs_with_budget(
         &[from_rev, into_rev],
         &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    )?;
     let source_commit = evaluate_single_commit(tx.repo_mut(), workspace_name, from_rev).await?;
     let dest_commit =
         evaluate_single_rewritable_commit(tx.repo_mut(), workspace_name, into_rev).await?;
@@ -931,12 +945,7 @@ async fn run_bookmark_set(
     } else {
         act.revision.as_str()
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
-        &[rev],
-        &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    check_commit_id_refs_with_budget(&[rev], &mut outcome.foreign_commit_scan_budget)?;
     let target = evaluate_single_commit(tx.repo_mut(), workspace_name, rev).await?;
     if target.id() == tx.repo().store().root_commit_id() {
         return Err(tonic::Status::invalid_argument(
@@ -976,12 +985,10 @@ async fn run_merge(
             "MergeAction.bookmark_name",
         )?)
     };
-    ensure_foreign_commits_indexed_with_budget(
-        tx.repo_mut(),
+    check_commit_id_refs_with_budget(
         &act.parent_revisions,
         &mut outcome.foreign_commit_scan_budget,
-    )
-    .await?;
+    )?;
     let parent_commits =
         evaluate_ordered_commits(tx.repo_mut(), workspace_name, &act.parent_revisions).await?;
     reject_root_in_multi_parents(&parent_commits, tx.repo().store().root_commit_id())?;

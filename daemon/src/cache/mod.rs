@@ -63,6 +63,7 @@ mod tests;
 
 pub use eviction::{EvictionStats, PendingPurgeGuard};
 pub(crate) use l1::clone_status;
+pub(crate) use l2::matches_git_tree_id;
 pub use spool::BlobSpooler;
 
 use eviction::{cleanup_stale_staging_files, prune_legacy_flat_scope_dirs};

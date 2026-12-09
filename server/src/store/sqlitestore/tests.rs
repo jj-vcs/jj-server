@@ -361,6 +361,11 @@ async fn test_sqlite_negative_integers_surface_corruption() {
         Err(StoreError::Corruption(_))
     ));
     assert!(matches!(
+        meta.get_commits_with_generations_batch("proj-neg", &[vec![0x01; 20]])
+            .await,
+        Err(StoreError::Corruption(_))
+    ));
+    assert!(matches!(
         meta.get_blob_record("proj-neg", &[0x03; 20]).await,
         Err(StoreError::Corruption(_))
     ));
@@ -678,6 +683,7 @@ async fn test_sqlite_reopen_preserves_disk_data() {
                 size_bytes: Some(5),
             })),
         }),
+        ..Default::default()
     };
     let view = test_view();
     let op = test_op(
@@ -1427,5 +1433,54 @@ async fn test_sqlite_commit_hook_aborts_commit_after_deadline_cancellation_and_p
         meta.is_project_registered("after-timeout-abort")
             .await
             .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_sqlite_ping_uses_wal_reader_and_honors_rpc_deadline() {
+    let mem = SqliteMetadataStore::in_memory().unwrap();
+    mem.ping().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let meta = SqliteMetadataStore::open(&dir.path().join("ping_wal.db")).unwrap();
+    meta.ping().await.unwrap();
+
+    // Hold the dedicated writer connection inside an IMMEDIATE transaction; `ping()` must run
+    // on the WAL reader pool and succeed immediately without waiting for the writer.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer_meta = meta.clone();
+    let writer_task = tokio::spawn(async move {
+        writer_meta
+            .with_write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| StoreError::Backend(format!("begin immediate failed: {e}")))?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                tx.rollback()
+                    .map_err(|e| StoreError::Backend(format!("rollback failed: {e}")))
+            })
+            .await
+    });
+
+    entered_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), meta.ping())
+        .await
+        .expect("WAL reader ping must not block on an active write transaction")
+        .unwrap();
+    let _ = release_tx.send(());
+    writer_task.await.unwrap().unwrap();
+
+    // Expired RPC deadline must fail fast with DeadlineExceeded.
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), meta.ping())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on expired deadline, got {err:?}"
     );
 }

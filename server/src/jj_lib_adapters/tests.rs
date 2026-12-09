@@ -511,6 +511,9 @@ impl MetadataStore for FaultyCommitMeta {
     fn backend_name(&self) -> &'static str {
         "faulty_memory"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(
         &self,
         project_id: &str,
@@ -1088,6 +1091,7 @@ async fn test_server_backend_read_tree_rejects_duplicate_entry_names() {
                 },
             )),
         }),
+        ..Default::default()
     };
 
     let dup_tree_id = vec![0xab; jj_server_common::TREE_ID_LENGTH];
@@ -1211,14 +1215,12 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
     let u2 = vec![0x22; 20];
     let u_side = vec![0x2f; 20];
     for (cid, parent) in [(&u0, &root), (&u1, &u0), (&u2, &u1), (&u_side, &root)] {
-        meta.put_commit(
+        meta.insert_commit_raw_generation_for_test(
             "budget-repo",
             cid,
             &dummy_proto_commit(cid, vec![parent.clone()]),
             u64::MAX,
-        )
-        .await
-        .unwrap();
+        );
     }
 
     let jj_c0 = CommitId::from_bytes(&c0);
@@ -1245,6 +1247,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
         IndexWalkLimits {
             max_walk_commits: 2,
             max_total_walk_visits: 100,
+            ..IndexWalkLimits::default()
         },
     );
     assert_budget_err(tight.is_ancestor(&jj_c_side, &jj_c3).await.unwrap_err(), 2);
@@ -1281,6 +1284,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
         IndexWalkLimits {
             max_walk_commits: 16,
             max_total_walk_visits: 100,
+            ..IndexWalkLimits::default()
         },
     );
     assert!(!ample.is_ancestor(&jj_c_side, &jj_c3).await.unwrap());
@@ -1309,6 +1313,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
     let shared_budget = IndexWalkBudget::new(IndexWalkLimits {
         max_walk_commits: 16,
         max_total_walk_visits: 3,
+        ..IndexWalkLimits::default()
     });
     let idx_a = ServerIndex::with_budget(
         store.clone(),
@@ -2275,4 +2280,2916 @@ async fn test_with_op_walk_budget_resets_per_request_and_bounds_view_cache() {
     assert!(small_store.read_view(&written_views[0]).await.is_err());
     assert!(small_store.read_view(&written_views[1]).await.is_ok());
     assert!(small_store.read_view(&written_views[2]).await.is_ok());
+}
+
+/// Deterministic gate allowing tests to pause a storage read after it acquires a pool permit,
+/// observe entry via `entered.notified()`, and release it without timing-sensitive sleeps.
+pub(crate) struct ReadGate {
+    armed: std::sync::atomic::AtomicBool,
+    pub(crate) entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ReadGate {
+    fn new() -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn release(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    async fn wait_if_armed(&self) {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.release.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.entered.notify_waiters();
+        notified.await;
+    }
+}
+
+struct InFlightReadGuard<'a> {
+    active: &'a std::sync::atomic::AtomicUsize,
+    dropped: &'a std::sync::atomic::AtomicUsize,
+    started: bool,
+    completed: bool,
+}
+
+impl Drop for InFlightReadGuard<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.started && !self.completed {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Semaphore-backed `MemoryMetadataStore` wrapper simulating a tiny pooled DB (`max_conns = 1..2`)
+/// to deterministically catch pool self-deadlocks, mid-flight `get_tree`/`get_commit`/
+/// `get_commit_with_generation`/`get_commits_with_generations_batch`/`get_operation`/
+/// `get_blob_record`/`get_symlink` drops, and unbatched `get_blob_sizes_batch` calls.
+pub(crate) struct PooledMetadataStore {
+    inner: MemoryMetadataStore,
+    pool: Arc<tokio::sync::Semaphore>,
+    read_delay: std::time::Duration,
+    tree_gate: ReadGate,
+    commit_gate: ReadGate,
+    pub(crate) index_gate: ReadGate,
+    op_gate: ReadGate,
+    pub(crate) blob_gate: ReadGate,
+    pub(crate) symlink_gate: ReadGate,
+    pub(crate) repo_lookup_gate: ReadGate,
+    panic_on_tree_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_commit_id: std::sync::Mutex<Option<Vec<u8>>>,
+    panic_on_op_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_blob_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) panic_on_symlink_id: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) observed_deadlines: std::sync::Mutex<Vec<Option<std::time::Instant>>>,
+    pub(crate) observed_metrics_present: std::sync::Mutex<Vec<bool>>,
+    active_tree_reads: std::sync::atomic::AtomicUsize,
+    started_tree_reads: std::sync::atomic::AtomicUsize,
+    completed_tree_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_tree_reads: std::sync::atomic::AtomicUsize,
+    active_commit_reads: std::sync::atomic::AtomicUsize,
+    started_commit_reads: std::sync::atomic::AtomicUsize,
+    started_index_reads: std::sync::atomic::AtomicUsize,
+    completed_commit_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_commit_reads: std::sync::atomic::AtomicUsize,
+    active_op_reads: std::sync::atomic::AtomicUsize,
+    started_op_reads: std::sync::atomic::AtomicUsize,
+    completed_op_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_op_reads: std::sync::atomic::AtomicUsize,
+    active_blob_reads: std::sync::atomic::AtomicUsize,
+    started_blob_reads: std::sync::atomic::AtomicUsize,
+    completed_blob_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_blob_reads: std::sync::atomic::AtomicUsize,
+    active_symlink_reads: std::sync::atomic::AtomicUsize,
+    started_symlink_reads: std::sync::atomic::AtomicUsize,
+    completed_symlink_reads: std::sync::atomic::AtomicUsize,
+    dropped_in_flight_symlink_reads: std::sync::atomic::AtomicUsize,
+    blob_record_calls: std::sync::atomic::AtomicUsize,
+    blob_size_calls: std::sync::atomic::AtomicUsize,
+    blob_size_batch_lens: std::sync::Mutex<Vec<usize>>,
+}
+
+impl PooledMetadataStore {
+    pub(crate) fn new(pool_permits: usize, read_delay: std::time::Duration) -> Self {
+        Self {
+            inner: MemoryMetadataStore::new(),
+            pool: Arc::new(tokio::sync::Semaphore::new(pool_permits)),
+            read_delay,
+            tree_gate: ReadGate::new(),
+            commit_gate: ReadGate::new(),
+            index_gate: ReadGate::new(),
+            op_gate: ReadGate::new(),
+            blob_gate: ReadGate::new(),
+            symlink_gate: ReadGate::new(),
+            repo_lookup_gate: ReadGate::new(),
+            panic_on_tree_id: std::sync::Mutex::new(None),
+            panic_on_commit_id: std::sync::Mutex::new(None),
+            panic_on_op_id: std::sync::Mutex::new(None),
+            panic_on_blob_id: std::sync::Mutex::new(None),
+            panic_on_symlink_id: std::sync::Mutex::new(None),
+            observed_deadlines: std::sync::Mutex::new(Vec::new()),
+            observed_metrics_present: std::sync::Mutex::new(Vec::new()),
+            active_tree_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_tree_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_tree_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_tree_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_commit_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_commit_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_index_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_commit_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_commit_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_op_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_op_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_op_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_op_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_blob_reads: std::sync::atomic::AtomicUsize::new(0),
+            active_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            started_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            completed_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            dropped_in_flight_symlink_reads: std::sync::atomic::AtomicUsize::new(0),
+            blob_record_calls: std::sync::atomic::AtomicUsize::new(0),
+            blob_size_calls: std::sync::atomic::AtomicUsize::new(0),
+            blob_size_batch_lens: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn reset_counters(&self) {
+        use std::sync::atomic::Ordering;
+        self.started_tree_reads.store(0, Ordering::SeqCst);
+        self.completed_tree_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_tree_reads.store(0, Ordering::SeqCst);
+        self.started_commit_reads.store(0, Ordering::SeqCst);
+        self.started_index_reads.store(0, Ordering::SeqCst);
+        self.completed_commit_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_commit_reads
+            .store(0, Ordering::SeqCst);
+        self.started_op_reads.store(0, Ordering::SeqCst);
+        self.completed_op_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_op_reads.store(0, Ordering::SeqCst);
+        self.started_blob_reads.store(0, Ordering::SeqCst);
+        self.completed_blob_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_blob_reads.store(0, Ordering::SeqCst);
+        self.started_symlink_reads.store(0, Ordering::SeqCst);
+        self.completed_symlink_reads.store(0, Ordering::SeqCst);
+        self.dropped_in_flight_symlink_reads
+            .store(0, Ordering::SeqCst);
+        self.blob_record_calls.store(0, Ordering::SeqCst);
+        self.blob_size_calls.store(0, Ordering::SeqCst);
+        self.blob_size_batch_lens.lock().unwrap().clear();
+        self.observed_deadlines.lock().unwrap().clear();
+        self.observed_metrics_present.lock().unwrap().clear();
+    }
+
+    pub(crate) fn pool_available_permits(&self) -> usize {
+        self.pool.available_permits()
+    }
+
+    pub(crate) fn started_tree_reads(&self) -> usize {
+        self.started_tree_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_tree_reads(&self) -> usize {
+        self.completed_tree_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_tree_reads(&self) -> usize {
+        self.dropped_in_flight_tree_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_commit_reads(&self) -> usize {
+        self.started_commit_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_index_reads(&self) -> usize {
+        self.started_index_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_commit_reads(&self) -> usize {
+        self.completed_commit_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_commit_reads(&self) -> usize {
+        self.dropped_in_flight_commit_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_op_reads(&self) -> usize {
+        self.started_op_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_op_reads(&self) -> usize {
+        self.completed_op_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_op_reads(&self) -> usize {
+        self.dropped_in_flight_op_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_blob_reads(&self) -> usize {
+        self.started_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_blob_reads(&self) -> usize {
+        self.completed_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_blob_reads(&self) -> usize {
+        self.dropped_in_flight_blob_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn started_symlink_reads(&self) -> usize {
+        self.started_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn completed_symlink_reads(&self) -> usize {
+        self.completed_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn dropped_in_flight_symlink_reads(&self) -> usize {
+        self.dropped_in_flight_symlink_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn blob_record_calls(&self) -> usize {
+        self.blob_record_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn blob_size_calls(&self) -> usize {
+        self.blob_size_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn blob_size_batch_lens(&self) -> Vec<usize> {
+        self.blob_size_batch_lens.lock().unwrap().clone()
+    }
+
+    pub(crate) async fn wait_for_tree_reads_settled(&self) {
+        self.wait_for_reads_settled().await;
+    }
+
+    pub(crate) async fn wait_for_reads_settled(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self
+            .active_tree_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            || self
+                .active_commit_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            || self
+                .active_op_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            || self
+                .active_blob_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            || self
+                .active_symlink_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for detached metadata reads to settle"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn run_pooled_commit_read<T, P, F, Fut>(
+        &self,
+        gate: &ReadGate,
+        is_index_read: bool,
+        should_panic: P,
+        fetch: F,
+    ) -> crate::store::StoreResult<T>
+    where
+        P: FnOnce() -> bool,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = crate::store::StoreResult<T>>,
+    {
+        use std::sync::atomic::Ordering;
+        self.active_commit_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_commit_reads,
+            dropped: &self.dropped_in_flight_commit_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_commit_reads.fetch_add(1, Ordering::SeqCst);
+        if is_index_read {
+            self.started_index_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        gate.wait_if_armed().await;
+        if should_panic() {
+            panic!("injected get_commit panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = fetch().await;
+        guard.completed = true;
+        self.completed_commit_reads.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+
+    async fn run_pooled_op_read<F, Fut>(
+        &self,
+        id: &[u8],
+        fetch: F,
+    ) -> crate::store::StoreResult<Option<ProtoOperation>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = crate::store::StoreResult<Option<ProtoOperation>>>,
+    {
+        use std::sync::atomic::Ordering;
+        self.active_op_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_op_reads,
+            dropped: &self.dropped_in_flight_op_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_op_reads.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.op_gate.wait_if_armed().await;
+        if self.panic_on_op_id.lock().unwrap().as_deref() == Some(id) {
+            panic!("injected get_operation panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = fetch().await;
+        guard.completed = true;
+        self.completed_op_reads.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+
+    async fn simulate_pooled_read_io(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if !self.read_delay.is_zero() {
+            tokio::time::sleep(self.read_delay).await;
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn acquire_pool_permit(
+        &self,
+    ) -> crate::store::StoreResult<tokio::sync::OwnedSemaphorePermit> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return self.pool.clone().try_acquire_owned().map_err(|_| {
+                StoreError::ResourceExhausted("simulated pool exhausted (non-tokio)".to_string())
+            });
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.pool.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(StoreError::Unavailable("simulated pool closed".to_string())),
+            Err(_) => Err(StoreError::ResourceExhausted(
+                "simulated pool timed out waiting for connection (deadlock)".to_string(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl MetadataStore for PooledMetadataStore {
+    fn backend_name(&self) -> &'static str {
+        "pooled_memory"
+    }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
+    async fn register_project(&self, p: &str, name: Option<&str>) -> crate::store::StoreResult<()> {
+        self.inner.register_project(p, name).await
+    }
+    async fn is_project_registered(&self, p: &str) -> crate::store::StoreResult<bool> {
+        self.inner.is_project_registered(p).await
+    }
+    async fn get_repo_project_id(&self, r: &str) -> crate::store::StoreResult<Option<String>> {
+        let _permit = self.acquire_pool_permit().await?;
+        self.repo_lookup_gate.wait_if_armed().await;
+        self.inner.get_repo_project_id(r).await
+    }
+    async fn get_repo_project_and_op_heads(
+        &self,
+        r: &str,
+    ) -> crate::store::StoreResult<(String, Vec<crate::store::OpId>)> {
+        self.inner.get_repo_project_and_op_heads(r).await
+    }
+    async fn register_repo_in_project(
+        &self,
+        r: &str,
+        p: &str,
+        n: Option<&str>,
+    ) -> crate::store::StoreResult<String> {
+        self.inner.register_repo_in_project(r, p, n).await
+    }
+    async fn delete_repository(&self, r: &str, p: Option<&str>) -> crate::store::StoreResult<bool> {
+        self.inner.delete_repository(r, p).await
+    }
+    async fn get_commit(
+        &self,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<ProtoCommit>> {
+        self.run_pooled_commit_read(
+            &self.commit_gate,
+            false,
+            || self.panic_on_commit_id.lock().unwrap().as_deref() == Some(id),
+            || self.inner.get_commit(p, id),
+        )
+        .await
+    }
+    async fn get_commit_with_generation(
+        &self,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<(ProtoCommit, u64)>> {
+        self.run_pooled_commit_read(
+            &self.index_gate,
+            true,
+            || self.panic_on_commit_id.lock().unwrap().as_deref() == Some(id),
+            || self.inner.get_commit_with_generation(p, id),
+        )
+        .await
+    }
+    async fn get_commits_with_generations_batch(
+        &self,
+        p: &str,
+        ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<HashMap<Vec<u8>, (ProtoCommit, u64)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.run_pooled_commit_read(
+            &self.index_gate,
+            true,
+            || {
+                self.panic_on_commit_id
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|target| ids.iter().any(|id| id.as_slice() == target))
+            },
+            || self.inner.get_commits_with_generations_batch(p, ids),
+        )
+        .await
+    }
+    async fn get_commit_generation(
+        &self,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<u64>> {
+        self.inner.get_commit_generation(p, id).await
+    }
+    async fn put_commit(
+        &self,
+        p: &str,
+        id: &[u8],
+        c: &ProtoCommit,
+        g: u64,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_commit(p, id, c, g).await
+    }
+    async fn list_commit_ids(
+        &self,
+        p: &str,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner.list_commit_ids(p, after, limit).await
+    }
+    async fn current_commit_watermark(&self, p: &str) -> crate::store::StoreResult<Vec<u8>> {
+        self.inner.current_commit_watermark(p).await
+    }
+    async fn list_commit_ids_since(
+        &self,
+        p: &str,
+        since: &[u8],
+        limit: usize,
+    ) -> crate::store::StoreResult<(Vec<crate::store::CommitId>, Vec<u8>, bool)> {
+        self.inner.list_commit_ids_since(p, since, limit).await
+    }
+    async fn resolve_commit_id_prefix(
+        &self,
+        p: &str,
+        min: &[u8],
+        max: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner.resolve_commit_id_prefix(p, min, max).await
+    }
+    async fn get_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+    ) -> crate::store::StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
+        use std::sync::atomic::Ordering;
+        self.active_tree_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_tree_reads,
+            dropped: &self.dropped_in_flight_tree_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_tree_reads.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.tree_gate.wait_if_armed().await;
+        if self.panic_on_tree_id.lock().unwrap().as_deref() == Some(tree_id) {
+            panic!("injected get_tree panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = self.inner.get_tree(project_id, tree_id).await;
+        guard.completed = true;
+        self.completed_tree_reads.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+    async fn put_tree(
+        &self,
+        p: &str,
+        id: &[u8],
+        entries: &[jj_server_common::backend::TreeEntry],
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_tree(p, id, entries).await
+    }
+    async fn find_existing_trees(
+        &self,
+        p: &str,
+        ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<HashSet<Vec<u8>>> {
+        self.inner.find_existing_trees(p, ids).await
+    }
+    async fn get_symlink(&self, p: &str, id: &[u8]) -> crate::store::StoreResult<Option<String>> {
+        use std::sync::atomic::Ordering;
+        self.active_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_symlink_reads,
+            dropped: &self.dropped_in_flight_symlink_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.symlink_gate.wait_if_armed().await;
+        if self.panic_on_symlink_id.lock().unwrap().as_deref() == Some(id) {
+            panic!("injected get_symlink panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = self.inner.get_symlink(p, id).await;
+        guard.completed = true;
+        self.completed_symlink_reads.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+    async fn put_symlink(&self, p: &str, id: &[u8], t: &str) -> crate::store::StoreResult<()> {
+        self.inner.put_symlink(p, id, t).await
+    }
+    async fn find_existing_symlinks(
+        &self,
+        p: &str,
+        ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<HashSet<Vec<u8>>> {
+        self.inner.find_existing_symlinks(p, ids).await
+    }
+    async fn get_blob_record(
+        &self,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        use std::sync::atomic::Ordering;
+        self.active_blob_reads.fetch_add(1, Ordering::SeqCst);
+        let mut guard = InFlightReadGuard {
+            active: &self.active_blob_reads,
+            dropped: &self.dropped_in_flight_blob_reads,
+            started: false,
+            completed: false,
+        };
+        let _permit = self.acquire_pool_permit().await?;
+        guard.started = true;
+        self.started_blob_reads.fetch_add(1, Ordering::SeqCst);
+        self.blob_record_calls.fetch_add(1, Ordering::SeqCst);
+        self.observed_deadlines
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_deadline());
+        self.observed_metrics_present
+            .lock()
+            .unwrap()
+            .push(crate::resilience::current_rpc_metrics().is_some());
+        self.blob_gate.wait_if_armed().await;
+        if self.panic_on_blob_id.lock().unwrap().as_deref() == Some(id) {
+            panic!("injected get_blob_record panic");
+        }
+        self.simulate_pooled_read_io().await;
+        let res = self.inner.get_blob_record(p, id).await;
+        guard.completed = true;
+        self.completed_blob_reads.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+    async fn get_blob_sizes_batch(
+        &self,
+        p: &str,
+        ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<HashMap<Vec<u8>, u64>> {
+        let _permit = self.acquire_pool_permit().await?;
+        self.blob_size_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.blob_size_batch_lens.lock().unwrap().push(ids.len());
+        self.simulate_pooled_read_io().await;
+        self.inner.get_blob_sizes_batch(p, ids).await
+    }
+    async fn get_global_blob_record(
+        &self,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        self.inner.get_global_blob_record(id).await
+    }
+    async fn put_blob_record(
+        &self,
+        p: &str,
+        r: &crate::store::BlobRecord,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_blob_record(p, r).await
+    }
+    async fn add_blob_replica_location(
+        &self,
+        id: &[u8],
+        loc: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.add_blob_replica_location(id, loc).await
+    }
+    async fn get_operation(
+        &self,
+        r: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<ProtoOperation>> {
+        self.run_pooled_op_read(id, || self.inner.get_operation(r, id))
+            .await
+    }
+    async fn get_operation_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<ProtoOperation>> {
+        self.run_pooled_op_read(id, || self.inner.get_operation_for_project(r, p, id))
+            .await
+    }
+    async fn put_operation(
+        &self,
+        r: &str,
+        id: &[u8],
+        op: &ProtoOperation,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_operation(r, id, op).await
+    }
+    async fn put_operation_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        id: &[u8],
+        op: &ProtoOperation,
+        req: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_operation_for_project(r, p, id, op, req)
+            .await
+    }
+    async fn resolve_operation_id_prefix(
+        &self,
+        r: &str,
+        min: &[u8],
+        max: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner.resolve_operation_id_prefix(r, min, max).await
+    }
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        min: &[u8],
+        max: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .resolve_operation_id_prefix_for_project(r, p, min, max)
+            .await
+    }
+    async fn get_view(&self, r: &str, id: &[u8]) -> crate::store::StoreResult<Option<ProtoView>> {
+        let _permit = self.acquire_pool_permit().await?;
+        self.simulate_pooled_read_io().await;
+        self.inner.get_view(r, id).await
+    }
+    async fn get_view_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<Option<ProtoView>> {
+        let _permit = self.acquire_pool_permit().await?;
+        self.simulate_pooled_read_io().await;
+        self.inner.get_view_for_project(r, p, id).await
+    }
+    async fn has_view_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        id: &[u8],
+    ) -> crate::store::StoreResult<bool> {
+        self.inner.has_view_for_project(r, p, id).await
+    }
+    async fn put_view(&self, r: &str, id: &[u8], v: &ProtoView) -> crate::store::StoreResult<()> {
+        self.inner.put_view(r, id, v).await
+    }
+    async fn put_view_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        id: &[u8],
+        v: &ProtoView,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_view_for_project(r, p, id, v).await
+    }
+    async fn get_op_heads(
+        &self,
+        r: &str,
+    ) -> crate::store::StoreResult<Option<Vec<crate::store::OpId>>> {
+        self.inner.get_op_heads(r).await
+    }
+    async fn update_op_heads(
+        &self,
+        r: &str,
+        old: &[Vec<u8>],
+        new: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner.update_op_heads(r, old, new).await
+    }
+    async fn update_op_heads_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        old: &[Vec<u8>],
+        new: &[u8],
+        req: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .update_op_heads_for_project(r, p, old, new, req)
+            .await
+    }
+    async fn publish_operation_atomic(
+        &self,
+        r: &str,
+        vid: &[u8],
+        v: &ProtoView,
+        oid: &[u8],
+        op: &ProtoOperation,
+        old: &[Vec<u8>],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_atomic(r, vid, v, oid, op, old)
+            .await
+    }
+    async fn publish_operation_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        vid: &[u8],
+        v: &ProtoView,
+        oid: &[u8],
+        op: &ProtoOperation,
+        old: &[Vec<u8>],
+        req: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_for_project(r, p, vid, v, oid, op, old, req)
+            .await
+    }
+    async fn compare_and_swap_op_heads(
+        &self,
+        r: &str,
+        old: &[Vec<u8>],
+        new: &[u8],
+    ) -> crate::store::StoreResult<()> {
+        self.inner.compare_and_swap_op_heads(r, old, new).await
+    }
+    async fn update_op_heads_cas_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        old: &[Vec<u8>],
+        new: &[u8],
+        req: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .update_op_heads_cas_for_project(r, p, old, new, req)
+            .await
+    }
+    async fn get_workspace(
+        &self,
+        r: &str,
+        w: &str,
+    ) -> crate::store::StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.get_workspace(r, w).await
+    }
+    async fn get_repo_project_and_workspace(
+        &self,
+        r: &str,
+        w: &str,
+    ) -> crate::store::StoreResult<
+        Option<(String, Option<jj_server_common::workspace::WorkspaceState>)>,
+    > {
+        self.inner.get_repo_project_and_workspace(r, w).await
+    }
+    async fn put_workspace_cas(
+        &self,
+        ws: &jj_server_common::workspace::WorkspaceState,
+        exp: Option<&[u8]>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_workspace_cas(ws, exp).await
+    }
+    async fn put_workspace_cas_for_project(
+        &self,
+        p: &str,
+        ws: &jj_server_common::workspace::WorkspaceState,
+        exp: Option<&[u8]>,
+        req: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas_for_project(p, ws, exp, req)
+            .await
+    }
+    async fn list_workspaces(
+        &self,
+        r: &str,
+    ) -> crate::store::StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.list_workspaces(r).await
+    }
+    async fn list_workspaces_page_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        after: Option<&str>,
+        limit: usize,
+        max_b: Option<usize>,
+    ) -> crate::store::StoreResult<(Vec<jj_server_common::workspace::WorkspaceState>, bool)> {
+        self.inner
+            .list_workspaces_page_for_project(r, p, after, limit, max_b)
+            .await
+    }
+    async fn delete_workspace(&self, r: &str, w: &str) -> crate::store::StoreResult<bool> {
+        self.inner.delete_workspace(r, w).await
+    }
+    async fn delete_workspace_for_project(
+        &self,
+        r: &str,
+        p: &str,
+        w: &str,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner.delete_workspace_for_project(r, p, w).await
+    }
+}
+
+#[tokio::test]
+async fn test_server_backend_read_tree_spawn_isolation_context_and_panic_handling() {
+    use jj_lib::backend::{CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    let meta = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("tree-iso-repo", Some("tree-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let backend = ServerBackend::new(store.clone(), "tree-iso-repo".to_string());
+    assert_eq!(backend.concurrency(), 8);
+
+    let fid = backend
+        .write_file(
+            RepoPath::from_internal_string("a.txt").unwrap(),
+            &mut b"hello".as_slice(),
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: fid,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+
+    // 1) Deadline and metrics propagate into the spawned read_tree task, and
+    // `detached_cached_read_deadline` detaches only the deadline while keeping metrics.
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    meta.reset_counters();
+    let loaded = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.entries().count(), 1);
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    let detached_backend = ServerBackend::with_project(
+        store.clone(),
+        "tree-iso-repo".to_string(),
+        "tree-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true);
+    meta.reset_counters();
+    let _ = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![None]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    // 2) Dropping a started `read_tree` future (deterministically paused at `tree_gate`) lets
+    // the spawned fetch finish cleanly without dropping `MetadataStore::get_tree` mid-flight.
+    meta.reset_counters();
+    meta.tree_gate.arm();
+    {
+        let entered = meta.tree_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(detached_backend.read_tree(RepoPath::root(), &tree_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated tree read should pause at tree_gate, got {res:?}"),
+        }
+        assert_eq!(meta.started_tree_reads(), 1);
+    }
+    meta.tree_gate.release();
+    meta.wait_for_tree_reads_settled().await;
+    assert_eq!(meta.completed_tree_reads(), 1);
+    assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+
+    // 3) Dropping a `read_tree` future while queued on `tree_read_slots` cancels before calling
+    // `MetadataStore::get_tree`. Fill the 1-slot FIFO semaphore with `fut1` parked at `tree_gate`,
+    // queue and drop `fut2`, release `fut1`, then run `fut3` to verify `fut2` never started.
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let gated_backend = ServerBackend::with_project(
+        store.clone(),
+        "tree-iso-repo".to_string(),
+        "tree-iso-proj".to_string(),
+    )
+    .with_tree_read_slots(slots.clone());
+    meta.reset_counters();
+    meta.tree_gate.arm();
+    let entered = meta.tree_gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut fut1 = Box::pin(gated_backend.read_tree(RepoPath::root(), &tree_id));
+    tokio::select! {
+        biased;
+        () = &mut entered => {}
+        res = &mut fut1 => panic!("first gated tree read must pause at tree_gate, got {res:?}"),
+    }
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(meta.started_tree_reads(), 1);
+    {
+        let mut fut2 = Box::pin(gated_backend.read_tree(RepoPath::root(), &tree_id));
+        tokio::select! {
+            biased;
+            res = &mut fut2 => panic!("queued tree read must wait on semaphore slot, got {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    meta.tree_gate.release();
+    fut1.await.unwrap();
+    gated_backend
+        .read_tree(RepoPath::root(), &tree_id)
+        .await
+        .unwrap();
+    meta.wait_for_tree_reads_settled().await;
+    assert_eq!(meta.started_tree_reads(), 2);
+    assert_eq!(meta.completed_tree_reads(), 2);
+    assert_eq!(meta.dropped_in_flight_tree_reads(), 0);
+    assert_eq!(slots.available_permits(), 1);
+
+    // 4) Attached AND detached panics inside the spawned `read_tree` task are caught in-task,
+    // return `BackendError::Other(Backend)` when attached, record `panics_total`, and release
+    // the semaphore permit without unwinding into the caller.
+    let panic_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let panic_backend = ServerBackend::with_project(
+        store.clone(),
+        "tree-iso-repo".to_string(),
+        "tree-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true)
+    .with_tree_read_slots(panic_slots.clone());
+
+    *meta.panic_on_tree_id.lock().unwrap() = Some(tree_id.as_bytes().to_vec());
+    let panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        panic_backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .unwrap_err();
+    *meta.panic_on_tree_id.lock().unwrap() = None;
+    match panic_err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Backend(_))
+                ),
+                "expected StoreError::Backend on spawned panic, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on spawned panic, got {other:?}"),
+    }
+    assert_eq!(metrics.snapshot().panics_total, 1);
+    assert_eq!(panic_slots.available_permits(), 1);
+
+    // Detached panic: caller drops `read_tree` while paused at `tree_gate`, then the task panics
+    // after release. The in-task `catch_unwind` still increments `panics_total` and frees the slot.
+    meta.tree_gate.arm();
+    {
+        let entered = meta.tree_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(crate::resilience::with_rpc_context(
+            None,
+            Some(metrics.clone()),
+            panic_backend.read_tree(RepoPath::root(), &tree_id),
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected tree read to pause at tree_gate, got {res:?}"),
+        }
+        assert_eq!(panic_slots.available_permits(), 0);
+    }
+    *meta.panic_on_tree_id.lock().unwrap() = Some(tree_id.as_bytes().to_vec());
+    meta.tree_gate.release();
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        panic_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("detached panicking tree read must release its semaphore permit")
+    .unwrap();
+    drop(permit);
+    *meta.panic_on_tree_id.lock().unwrap() = None;
+    meta.wait_for_tree_reads_settled().await;
+    assert_eq!(metrics.snapshot().panics_total, 2);
+
+    // 5) Non-Tokio fallback executes `read_tree` inline when no Tokio runtime is entered.
+    let sync_meta = Arc::new(PooledMetadataStore::new(1, std::time::Duration::ZERO));
+    let sync_store = Arc::new(CompositeStore::with_config(
+        sync_meta,
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    sync_store
+        .register_repo_in_project("sync-repo", Some("sync-proj"), None)
+        .await
+        .unwrap();
+    let sync_backend =
+        ServerBackend::with_project(sync_store, "sync-repo".to_string(), "sync-proj".to_string());
+    let sync_tid = sync_backend
+        .write_tree(RepoPath::root(), &tree)
+        .await
+        .unwrap();
+    let count = std::thread::spawn(move || {
+        futures::executor::block_on(sync_backend.read_tree(RepoPath::root(), &sync_tid))
+            .unwrap()
+            .entries()
+            .count()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn test_server_backend_read_commit_isolation_and_detached_timeout_caps() {
+    use jj_lib::backend::{CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    let meta = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("commit-iso-repo", Some("commit-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let backend = ServerBackend::new(store.clone(), "commit-iso-repo".to_string());
+    let fid = backend
+        .write_file(
+            RepoPath::from_internal_string("a.txt").unwrap(),
+            &mut b"commit iso".as_slice(),
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: fid,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let commit = Commit {
+        parents: vec![CommitId::from_bytes(
+            &jj_server_common::ROOT_COMMIT_ID_BYTES,
+        )],
+        predecessors: Vec::new(),
+        root_tree: jj_lib::merge::Merge::resolved(tree_id.clone()),
+        conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+        change_id: ChangeId::from_bytes(&[0x55; jj_server_common::CHANGE_ID_LENGTH]),
+        description: "isolated commit read\n".to_string(),
+        author: Signature {
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            timestamp: Timestamp {
+                timestamp: MillisSinceEpoch(1_700_000_000_000),
+                tz_offset: 0,
+            },
+        },
+        committer: Signature {
+            name: "Alice".to_string(),
+            email: "alice@example.com".to_string(),
+            timestamp: Timestamp {
+                timestamp: MillisSinceEpoch(1_700_000_000_000),
+                tz_offset: 0,
+            },
+        },
+        secure_sig: None,
+    };
+    let (commit_id, _) = backend.write_commit(commit, None).await.unwrap();
+
+    // 1) Context propagation and detached deadline for `read_commit`.
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    meta.reset_counters();
+    let loaded = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        backend.read_commit(&commit_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.description, "isolated commit read\n");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    let detached_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true);
+    meta.reset_counters();
+    let _ = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_commit(&commit_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![None]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    // 2) Dropping a started `read_commit` future lets `get_commit` finish cleanly with zero drops.
+    meta.reset_counters();
+    meta.commit_gate.arm();
+    {
+        let entered = meta.commit_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(detached_backend.read_commit(&commit_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated commit read must pause at commit_gate, got {res:?}"),
+        }
+        assert_eq!(meta.started_commit_reads(), 1);
+    }
+    meta.commit_gate.release();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.completed_commit_reads(), 1);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+
+    // 3) Separate semaphores: saturating `commit_read_slots` never starves `read_tree`, and
+    // saturating `tree_read_slots` never starves `read_commit`. Also verify FIFO queued-slot
+    // cancellation on `commit_read_slots`.
+    let tree_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let split_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    )
+    .with_tree_read_slots(tree_slots.clone())
+    .with_commit_read_slots(commit_slots.clone());
+
+    meta.reset_counters();
+    meta.commit_gate.arm();
+    let entered = meta.commit_gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut c1 = Box::pin(split_backend.read_commit(&commit_id));
+    tokio::select! {
+        biased;
+        () = &mut entered => {}
+        res = &mut c1 => panic!("first commit read must pause at commit_gate, got {res:?}"),
+    }
+    assert_eq!(commit_slots.available_permits(), 0);
+
+    // `read_tree` succeeds immediately even while `commit_read_slots` is completely saturated.
+    let tree_while_commits_full = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        split_backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .expect("saturating commit_read_slots must not starve read_tree")
+    .unwrap();
+    assert_eq!(tree_while_commits_full.entries().count(), 1);
+
+    // Queue and drop `c2` behind `c1` on `commit_read_slots`, then release `c1` and run `c3`.
+    {
+        let mut c2 = Box::pin(split_backend.read_commit(&commit_id));
+        tokio::select! {
+            biased;
+            res = &mut c2 => panic!("queued commit read must wait on commit_read_slots, got {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    meta.commit_gate.release();
+    c1.await.unwrap();
+    split_backend.read_commit(&commit_id).await.unwrap();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.started_commit_reads(), 2);
+    assert_eq!(meta.completed_commit_reads(), 2);
+    assert_eq!(meta.dropped_in_flight_commit_reads(), 0);
+    assert_eq!(commit_slots.available_permits(), 1);
+
+    // Conversely, saturating `tree_read_slots` never starves `read_commit`.
+    let held_tree_slot = tree_slots.clone().acquire_owned().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        split_backend.read_commit(&commit_id),
+    )
+    .await
+    .expect("saturating tree_read_slots must not starve read_commit")
+    .unwrap();
+    drop(held_tree_slot);
+
+    // 4) Stalled detached `read_tree` and `read_commit` time out cleanly at `detached_read_timeout`
+    // and release their semaphore permits (both attached and caller-dropped), and `acquire_read_slot`
+    // is likewise bounded by `detached_read_timeout` (not an expired caller deadline).
+    let timeout_tree_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let timeout_commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let timeout_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true)
+    .with_tree_read_slots(timeout_tree_slots.clone())
+    .with_commit_read_slots(timeout_commit_slots.clone())
+    .with_detached_read_timeout(std::time::Duration::from_millis(50));
+
+    // 4a) Attached stalled detached `read_tree` -> StoreError::Unavailable, permit released.
+    meta.tree_gate.arm();
+    let tree_timeout_err = timeout_backend
+        .read_tree(RepoPath::root(), &tree_id)
+        .await
+        .unwrap_err();
+    match tree_timeout_err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on detached read_tree timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on detached timeout, got {other:?}"),
+    }
+    assert_eq!(timeout_tree_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+
+    // 4b) Caller-dropped stalled detached `read_tree` still times out and releases its permit
+    // without `tree_gate` ever being released.
+    {
+        let entered = meta.tree_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(timeout_backend.read_tree(RepoPath::root(), &tree_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected tree read to stall at tree_gate, got {res:?}"),
+        }
+        assert_eq!(timeout_tree_slots.available_permits(), 0);
+    }
+    let freed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        timeout_tree_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("orphaned stalled read_tree must time out and release its semaphore permit")
+    .unwrap();
+    drop(freed);
+    meta.wait_for_reads_settled().await;
+    meta.tree_gate.release();
+
+    // 4c) Attached stalled detached `read_commit` -> StoreError::Unavailable, permit released.
+    meta.commit_gate.arm();
+    let commit_timeout_err = timeout_backend.read_commit(&commit_id).await.unwrap_err();
+    match commit_timeout_err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on detached read_commit timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on detached commit timeout, got {other:?}"),
+    }
+    assert_eq!(timeout_commit_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+    meta.commit_gate.release();
+
+    // 4d) Saturated slot wait under `detached_cached_read_deadline = true` with an already-expired
+    // caller deadline does NOT fail immediately on the caller's deadline; instead it waits up to
+    // `detached_read_timeout` and fails with `StoreError::Unavailable`.
+    let held_for_slot_cap = timeout_tree_slots.clone().acquire_owned().await.unwrap();
+    let expired = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let slot_start = std::time::Instant::now();
+    let slot_err = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        timeout_backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        slot_start.elapsed() >= std::time::Duration::from_millis(35),
+        "detached slot wait must use detached_read_timeout rather than caller's expired deadline"
+    );
+    match slot_err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on detached slot timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on detached slot timeout, got {other:?}"),
+    }
+    drop(held_for_slot_cap);
+
+    // 4e) Non-detached `deadline == Some(d)` bounds stalled reads via `timeout_at` with
+    // `StoreError::DeadlineExceeded` and releases the semaphore permit.
+    let dl_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let dl_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    )
+    .with_tree_read_slots(dl_slots.clone());
+    meta.tree_gate.arm();
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        dl_backend.read_tree(RepoPath::root(), &tree_id),
+    )
+    .await
+    .unwrap_err();
+    match dl_err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded on RPC deadline timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on RPC deadline timeout, got {other:?}"),
+    }
+    assert_eq!(dl_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+    meta.tree_gate.release();
+
+    // 5) Detached panic in `read_commit` is caught in-task, increments `panics_total`, and
+    // releases its semaphore permit.
+    let panic_commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let panic_commit_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true)
+    .with_commit_read_slots(panic_commit_slots.clone());
+    meta.commit_gate.arm();
+    {
+        let entered = meta.commit_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(crate::resilience::with_rpc_context(
+            None,
+            Some(metrics.clone()),
+            panic_commit_backend.read_commit(&commit_id),
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected commit read to pause at commit_gate, got {res:?}"),
+        }
+        assert_eq!(panic_commit_slots.available_permits(), 0);
+    }
+    *meta.panic_on_commit_id.lock().unwrap() = Some(commit_id.as_bytes().to_vec());
+    meta.commit_gate.release();
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        panic_commit_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("detached panicking commit read must release its semaphore permit")
+    .unwrap();
+    drop(permit);
+    *meta.panic_on_commit_id.lock().unwrap() = None;
+    meta.wait_for_reads_settled().await;
+    assert_eq!(metrics.snapshot().panics_total, 1);
+
+    // 6) Non-Tokio fallback executes `read_commit` inline when no Tokio runtime is entered.
+    let sync_backend = ServerBackend::with_project(
+        store.clone(),
+        "commit-iso-repo".to_string(),
+        "commit-iso-proj".to_string(),
+    );
+    let sync_cid = commit_id.clone();
+    let desc = std::thread::spawn(move || {
+        futures::executor::block_on(sync_backend.read_commit(&sync_cid))
+            .unwrap()
+            .description
+    })
+    .join()
+    .unwrap();
+    assert_eq!(desc, "isolated commit read\n");
+}
+
+#[tokio::test]
+async fn test_server_op_store_read_operation_spawn_isolation_timeout_and_panic_handling() {
+    use jj_lib::backend::{CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    let meta = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("op-iso-repo", Some("op-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let make_op = |desc: &str| {
+        let proto = ProtoOperation {
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            metadata: Some(jj_server_common::op_store::OperationMetadata {
+                start_time_millis: 1,
+                end_time_millis: 2,
+                description: desc.to_string(),
+                hostname: String::new(),
+                username: String::new(),
+                is_snapshot: false,
+                workspace_name: None,
+                attributes: HashMap::new(),
+            }),
+            commit_predecessors: vec![],
+            commit_predecessors_set: true,
+        };
+        let id = hash_operation(&proto).unwrap();
+        (OperationId::from_bytes(&id), id, proto)
+    };
+
+    let (op_id_1, op_bytes_1, op_proto_1) = make_op("op-iso-1");
+    let (op_id_2, op_bytes_2, op_proto_2) = make_op("op-iso-2");
+    let (op_id_3, op_bytes_3, op_proto_3) = make_op("op-iso-3");
+    for (id_bytes, proto) in [
+        (&op_bytes_1, &op_proto_1),
+        (&op_bytes_2, &op_proto_2),
+        (&op_bytes_3, &op_proto_3),
+    ] {
+        store
+            .put_operation_for_project("op-iso-repo", "op-iso-proj", id_bytes, proto)
+            .await
+            .unwrap();
+    }
+
+    // 1) RPC deadline and metrics propagate into spawned `read_operation` for both pinned-project
+    // and unpinned `ServerOpStore` instances.
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pinned_op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    );
+    meta.reset_counters();
+    let op1 = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        pinned_op_store.read_operation(&op_id_1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(op1.metadata.description, "op-iso-1");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    let unpinned_op_store = ServerOpStore::new(store.clone(), "op-iso-repo".to_string());
+    meta.reset_counters();
+    let op2 = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        unpinned_op_store.read_operation(&op_id_2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(op2.metadata.description, "op-iso-2");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    // 2) Dropping a started `read_operation` future lets `get_operation_for_project` finish
+    // cleanly without dropping the DB future mid-flight.
+    let drop_op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    );
+    meta.reset_counters();
+    meta.op_gate.arm();
+    {
+        let entered = meta.op_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(drop_op_store.read_operation(&op_id_1));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated op read must pause at op_gate, got {res:?}"),
+        }
+        assert_eq!(meta.started_op_reads(), 1);
+    }
+    meta.op_gate.release();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.completed_op_reads(), 1);
+    assert_eq!(meta.dropped_in_flight_op_reads(), 0);
+
+    // 3) Queued-slot cancellation on `op_read_slots` (FIFO proof using distinct op IDs so
+    // `operation_cache` never intercepts) AND separate-semaphore non-starvation against
+    // `read_tree` and `read_commit`.
+    let op_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let gated_op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    )
+    .with_op_read_slots(op_slots.clone());
+
+    let backend = ServerBackend::with_project(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    );
+    let fid = backend
+        .write_file(
+            RepoPath::from_internal_string("f.txt").unwrap(),
+            &mut b"ok".as_slice(),
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("f.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: fid,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let (commit_id, _) = backend
+        .write_commit(
+            Commit {
+                parents: vec![CommitId::from_bytes(
+                    &jj_server_common::ROOT_COMMIT_ID_BYTES,
+                )],
+                predecessors: Vec::new(),
+                root_tree: jj_lib::merge::Merge::resolved(tree_id.clone()),
+                conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+                change_id: ChangeId::from_bytes(&[0x66; jj_server_common::CHANGE_ID_LENGTH]),
+                description: "op non-starvation\n".to_string(),
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                committer: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                secure_sig: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    meta.reset_counters();
+    meta.op_gate.arm();
+    let entered = meta.op_gate.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut o1 = Box::pin(gated_op_store.read_operation(&op_id_1));
+    tokio::select! {
+        biased;
+        () = &mut entered => {}
+        res = &mut o1 => panic!("first op read must pause at op_gate, got {res:?}"),
+    }
+    assert_eq!(op_slots.available_permits(), 0);
+
+    // Saturating `op_read_slots` must never starve `read_tree` or `read_commit`.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        backend.read_tree(RepoPath::root(), &tree_id).await.unwrap();
+        backend.read_commit(&commit_id).await.unwrap();
+    })
+    .await
+    .expect("saturating op_read_slots must not starve read_tree or read_commit");
+
+    // Queue and drop `o2` behind `o1`, then release `o1` and read distinct `op_id_3`.
+    {
+        let mut o2 = Box::pin(gated_op_store.read_operation(&op_id_2));
+        tokio::select! {
+            biased;
+            res = &mut o2 => panic!("queued op read must wait on op_read_slots, got {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    meta.op_gate.release();
+    o1.await.unwrap();
+    gated_op_store.read_operation(&op_id_3).await.unwrap();
+    meta.wait_for_reads_settled().await;
+    assert_eq!(meta.started_op_reads(), 2);
+    assert_eq!(meta.completed_op_reads(), 2);
+    assert_eq!(meta.dropped_in_flight_op_reads(), 0);
+    assert_eq!(op_slots.available_permits(), 1);
+
+    // 4) Stalled `read_operation` times out cleanly under both `detached_read_timeout` (when
+    // RPC_DEADLINE is unset, attached and caller-dropped) and active `RPC_DEADLINE`, releasing
+    // its semaphore permit in every case.
+    let timeout_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let timeout_op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    )
+    .with_op_read_slots(timeout_slots.clone())
+    .with_detached_read_timeout(std::time::Duration::from_millis(50));
+
+    meta.op_gate.arm();
+    let detached_err = timeout_op_store.read_operation(&op_id_1).await.unwrap_err();
+    match detached_err {
+        OpStoreError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on detached op read timeout, got {source:?}"
+            );
+        }
+        other => panic!("expected OpStoreError::Other on detached op timeout, got {other:?}"),
+    }
+    assert_eq!(timeout_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+
+    // Caller-dropped stalled `read_operation` also times out and releases its permit.
+    {
+        let entered = meta.op_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(timeout_op_store.read_operation(&op_id_1));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected op read to stall at op_gate, got {res:?}"),
+        }
+        assert_eq!(timeout_slots.available_permits(), 0);
+    }
+    let freed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        timeout_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("orphaned stalled read_operation must time out and release its semaphore permit")
+    .unwrap();
+    drop(freed);
+    meta.wait_for_reads_settled().await;
+
+    // Active `RPC_DEADLINE` bounds stalled `read_operation` with `DeadlineExceeded`.
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        timeout_op_store.read_operation(&op_id_1),
+    )
+    .await
+    .unwrap_err();
+    match dl_err {
+        OpStoreError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "expected StoreError::DeadlineExceeded on op read deadline, got {source:?}"
+            );
+        }
+        other => panic!("expected OpStoreError::Other on op deadline, got {other:?}"),
+    }
+    assert_eq!(timeout_slots.available_permits(), 1);
+    meta.wait_for_reads_settled().await;
+    meta.op_gate.release();
+
+    // 5) Attached AND detached panics in `read_operation` are caught in-task, increment
+    // `panics_total`, and release the semaphore permit.
+    let panic_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let panic_op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "op-iso-repo".to_string(),
+        "op-iso-proj".to_string(),
+    )
+    .with_op_read_slots(panic_slots.clone());
+
+    *meta.panic_on_op_id.lock().unwrap() = Some(op_bytes_1.clone());
+    let panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        panic_op_store.read_operation(&op_id_1),
+    )
+    .await
+    .unwrap_err();
+    *meta.panic_on_op_id.lock().unwrap() = None;
+    match panic_err {
+        OpStoreError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Backend(_))
+                ),
+                "expected StoreError::Backend on spawned op read panic, got {source:?}"
+            );
+        }
+        other => panic!("expected OpStoreError::Other on spawned op panic, got {other:?}"),
+    }
+    assert_eq!(metrics.snapshot().panics_total, 1);
+    assert_eq!(panic_slots.available_permits(), 1);
+
+    meta.op_gate.arm();
+    {
+        let entered = meta.op_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(crate::resilience::with_rpc_context(
+            None,
+            Some(metrics.clone()),
+            panic_op_store.read_operation(&op_id_2),
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("expected op read to pause at op_gate, got {res:?}"),
+        }
+        assert_eq!(panic_slots.available_permits(), 0);
+    }
+    *meta.panic_on_op_id.lock().unwrap() = Some(op_bytes_2.clone());
+    meta.op_gate.release();
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        panic_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("detached panicking op read must release its semaphore permit")
+    .unwrap();
+    drop(permit);
+    *meta.panic_on_op_id.lock().unwrap() = None;
+    meta.wait_for_reads_settled().await;
+    assert_eq!(metrics.snapshot().panics_total, 2);
+
+    // 6) Non-Tokio fallback executes `read_operation` inline when no Tokio runtime is entered.
+    let sync_op_store =
+        ServerOpStore::with_project_id(store, "op-iso-repo".to_string(), "op-iso-proj".to_string());
+    let sync_oid = op_id_3.clone();
+    let desc = std::thread::spawn(move || {
+        futures::executor::block_on(sync_op_store.read_operation(&sync_oid))
+            .unwrap()
+            .metadata
+            .description
+    })
+    .join()
+    .unwrap();
+    assert_eq!(desc, "op-iso-3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_isolated_metadata_read_single_detached_deadline() {
+    use jj_lib::backend::{CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    // DetachedCap shares a single absolute `tokio::time::Instant` deadline across slot
+    // acquisition and fetch: under Tokio's paused virtual clock, holding the slot for 100ms +
+    // a 150ms fetch deterministically enters `get_tree` at t=100ms and times out at t=200ms
+    // even though each phase alone is shorter than the 200ms cap.
+    let delayed_meta = Arc::new(PooledMetadataStore::new(
+        2,
+        std::time::Duration::from_millis(150),
+    ));
+    let delayed_store = Arc::new(CompositeStore::with_config(
+        delayed_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    delayed_store
+        .register_repo_in_project("cap-repo", Some("cap-proj"), None)
+        .await
+        .unwrap();
+
+    let seed_backend = ServerBackend::with_project(
+        delayed_store.clone(),
+        "cap-repo".to_string(),
+        "cap-proj".to_string(),
+    );
+    let fid = seed_backend
+        .write_file(
+            RepoPath::from_internal_string("a.txt").unwrap(),
+            &mut b"deadline-cap".as_slice(),
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: fid,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = seed_backend
+        .write_tree(RepoPath::root(), &tree)
+        .await
+        .unwrap();
+
+    let cap_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cap_backend = ServerBackend::with_project(
+        delayed_store.clone(),
+        "cap-repo".to_string(),
+        "cap-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true)
+    .with_tree_read_slots(cap_slots.clone())
+    .with_detached_read_timeout(std::time::Duration::from_millis(200));
+
+    delayed_meta.reset_counters();
+    let held_slot = cap_slots.clone().acquire_owned().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let release_handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held_slot);
+    });
+    let err = cap_backend
+        .read_tree(RepoPath::root(), &tree_id)
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    release_handle.await.unwrap();
+    match err {
+        BackendError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::Unavailable(_))
+                ),
+                "expected StoreError::Unavailable on combined detached cap, got {source:?}"
+            );
+        }
+        other => panic!("expected BackendError::Other on combined detached cap, got {other:?}"),
+    }
+    assert_eq!(elapsed, std::time::Duration::from_millis(200));
+    assert_eq!(cap_slots.available_permits(), 1);
+    delayed_meta.wait_for_reads_settled().await;
+    assert_eq!(delayed_meta.started_tree_reads(), 1);
+}
+
+#[tokio::test]
+async fn test_isolated_metadata_read_cold_init_cancel() {
+    use jj_lib::backend::{CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    // Dropping a cold unpinned `read_tree`, `read_commit`, or `read_operation` while paused
+    // in `get_repo_project_id` lets the repo lookup finish cleanly and skips the second DB call.
+    let meta = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("cold-repo", Some("cold-proj"), None)
+        .await
+        .unwrap();
+
+    let init_backend = ServerBackend::with_project(
+        store.clone(),
+        "cold-repo".to_string(),
+        "cold-proj".to_string(),
+    );
+    let cold_fid = init_backend
+        .write_file(
+            RepoPath::from_internal_string("a.txt").unwrap(),
+            &mut b"cold-cancel".as_slice(),
+        )
+        .await
+        .unwrap();
+    let cold_sym_id = init_backend
+        .write_symlink(
+            RepoPath::from_internal_string("link").unwrap(),
+            "target/cold-cancel",
+        )
+        .await
+        .unwrap();
+    let cold_tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: cold_fid.clone(),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let cold_tree_id = init_backend
+        .write_tree(RepoPath::root(), &cold_tree)
+        .await
+        .unwrap();
+    let (cold_commit_id, _) = init_backend
+        .write_commit(
+            Commit {
+                parents: vec![CommitId::from_bytes(
+                    &jj_server_common::ROOT_COMMIT_ID_BYTES,
+                )],
+                predecessors: Vec::new(),
+                root_tree: jj_lib::merge::Merge::resolved(cold_tree_id.clone()),
+                conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+                change_id: ChangeId::from_bytes(&[0x77; jj_server_common::CHANGE_ID_LENGTH]),
+                description: "cold cancel\n".to_string(),
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                committer: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                secure_sig: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let cold_op_proto = ProtoOperation {
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: vec![],
+        commit_predecessors_set: true,
+    };
+    let cold_op_bytes = hash_operation(&cold_op_proto).unwrap();
+    store
+        .put_operation_for_project("cold-repo", "cold-proj", &cold_op_bytes, &cold_op_proto)
+        .await
+        .unwrap();
+    let cold_op_id = OperationId::from_bytes(&cold_op_bytes);
+
+    // 2a) Cold `read_tree` cancelled during `resolve_repo_project` skips `get_tree`.
+    let tree_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_tree_backend = ServerBackend::new(store.clone(), "cold-repo".to_string())
+        .with_tree_read_slots(tree_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(cold_tree_backend.read_tree(RepoPath::root(), &cold_tree_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("cold read_tree must pause at repo_lookup_gate, got {res:?}"),
+        }
+        assert_eq!(tree_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tree_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_tree must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_tree_reads(), 0);
+
+    // 2b) Cold `read_commit` cancelled during `resolve_repo_project` skips `get_commit`.
+    let commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_commit_backend = ServerBackend::new(store.clone(), "cold-repo".to_string())
+        .with_commit_read_slots(commit_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(cold_commit_backend.read_commit(&cold_commit_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("cold read_commit must pause at repo_lookup_gate, got {res:?}"),
+        }
+        assert_eq!(commit_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        commit_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_commit must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_commit_reads(), 0);
+
+    // 2c) Cold unpinned `read_operation` cancelled during `ensure_repo_registered` skips `get_operation`.
+    let op_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_op_store = ServerOpStore::new(store.clone(), "cold-repo".to_string())
+        .with_op_read_slots(op_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(cold_op_store.read_operation(&cold_op_id));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("cold read_operation must pause at repo_lookup_gate, got {res:?}"),
+        }
+        assert_eq!(op_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        op_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_operation must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_op_reads(), 0);
+
+    // 2d) Cold `read_file` cancelled during `resolve_repo_project` skips `get_blob_record`.
+    let file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_file_backend = ServerBackend::new(store.clone(), "cold-repo".to_string())
+        .with_file_read_slots(file_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(
+            cold_file_backend
+                .read_file(RepoPath::from_internal_string("a.txt").unwrap(), &cold_fid),
+        );
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!(
+                "cold read_file must pause at repo_lookup_gate, got err={:?}",
+                res.err()
+            ),
+        }
+        assert_eq!(file_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        file_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_file must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_blob_reads(), 0);
+
+    // 2e) Cold `read_symlink` cancelled during `resolve_repo_project` skips `get_symlink`.
+    let symlink_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let cold_symlink_backend = ServerBackend::new(store, "cold-repo".to_string())
+        .with_symlink_read_slots(symlink_slots.clone());
+    meta.reset_counters();
+    meta.repo_lookup_gate.arm();
+    {
+        let entered = meta.repo_lookup_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut = Box::pin(cold_symlink_backend.read_symlink(
+            RepoPath::from_internal_string("link").unwrap(),
+            &cold_sym_id,
+        ));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("cold read_symlink must pause at repo_lookup_gate, got {res:?}"),
+        }
+        assert_eq!(symlink_slots.available_permits(), 0);
+    }
+    meta.repo_lookup_gate.release();
+    let p = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        symlink_slots.clone().acquire_owned(),
+    )
+    .await
+    .expect("cold cancelled read_symlink must release semaphore slot")
+    .unwrap();
+    drop(p);
+    assert_eq!(meta.started_symlink_reads(), 0);
+}
+
+#[tokio::test]
+async fn test_server_backend_read_file_and_read_symlink_spawn_isolation() {
+    use bytes::Bytes;
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::{CopyId, FileId, Tree, TreeValue};
+    use jj_lib::repo_path::RepoPathComponentBuf;
+    use tokio::sync::mpsc;
+
+    use crate::store::{BlobRecord, BlobStore, StoreResult};
+
+    struct GatedBlobStore {
+        inner: MemoryBlobStore,
+        stream_open_gate: ReadGate,
+    }
+
+    #[async_trait]
+    impl BlobStore for GatedBlobStore {
+        fn location_id(&self) -> &str {
+            "gated-mem"
+        }
+
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            self.inner.put_blob(blob_id, data).await
+        }
+
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+
+        async fn get_blob_range(
+            &self,
+            blob_id: &[u8],
+            offset: u64,
+            length: Option<u64>,
+        ) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob_range(blob_id, offset, length).await
+        }
+
+        async fn get_blob_range_stream(
+            self: Arc<Self>,
+            record: BlobRecord,
+            offset: u64,
+            length: Option<u64>,
+        ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+            self.stream_open_gate.wait_if_armed().await;
+            let Some(bytes) = self
+                .inner
+                .get_blob_range(&record.blob_id, offset, length)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let (tx, rx) = mpsc::channel(4);
+            if !bytes.is_empty() {
+                let _ = tx.send(Ok(bytes)).await;
+            }
+            Ok(Some(rx))
+        }
+    }
+
+    let meta = Arc::new(PooledMetadataStore::new(1, std::time::Duration::ZERO));
+    let blobs = Arc::new(GatedBlobStore {
+        inner: MemoryBlobStore::new(),
+        stream_open_gate: ReadGate::new(),
+    });
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        blobs.clone(),
+        CompositeStoreConfig {
+            inline_blob_threshold: 16,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("fs-iso-repo", Some("fs-iso-proj"), None)
+        .await
+        .unwrap();
+
+    let seed = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    );
+    let inline_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &mut b"inline-ok".as_slice(),
+        )
+        .await
+        .unwrap();
+    let external_payload = b"external-blob-payload-exceeding-16-bytes";
+    let external_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("ext.txt").unwrap(),
+            &mut external_payload.as_slice(),
+        )
+        .await
+        .unwrap();
+    let empty_fid = seed
+        .write_file(
+            RepoPath::from_internal_string("empty.txt").unwrap(),
+            &mut b"".as_slice(),
+        )
+        .await
+        .unwrap();
+    let sym_id = seed
+        .write_symlink(
+            RepoPath::from_internal_string("sym").unwrap(),
+            "dir/target.txt",
+        )
+        .await
+        .unwrap();
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("inline.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: inline_fid.clone(),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = seed.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let (commit_id, _) = seed
+        .write_commit(
+            Commit {
+                parents: vec![CommitId::from_bytes(
+                    &jj_server_common::ROOT_COMMIT_ID_BYTES,
+                )],
+                predecessors: Vec::new(),
+                root_tree: jj_lib::merge::Merge::resolved(tree_id.clone()),
+                conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+                change_id: ChangeId::from_bytes(&[0x88; jj_server_common::CHANGE_ID_LENGTH]),
+                description: "fs iso\n".to_string(),
+                author: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                committer: Signature {
+                    name: "Alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                    timestamp: Timestamp {
+                        timestamp: MillisSinceEpoch(1_700_000_000_000),
+                        tz_offset: 0,
+                    },
+                },
+                secure_sig: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1) Even with `with_detached_cached_read_deadline(true)`, `read_file` and `read_symlink`
+    // keep `detached_cached_read_deadline = false` so active RPC deadlines & metrics propagate.
+    let detached_backend = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    )
+    .with_detached_cached_read_deadline(true);
+    let metrics = crate::metrics::ServerMetrics::new();
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    meta.reset_counters();
+    let mut reader = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &inline_fid,
+        ),
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"inline-ok");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    meta.reset_counters();
+    let target = crate::resilience::with_rpc_context(
+        Some(dl),
+        Some(metrics.clone()),
+        detached_backend.read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sym_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(target, "dir/target.txt");
+    assert_eq!(*meta.observed_deadlines.lock().unwrap(), vec![Some(dl)]);
+    assert_eq!(*meta.observed_metrics_present.lock().unwrap(), vec![true]);
+
+    // 2) Object-store HTTP/range-stream opening runs OUTSIDE the metadata-read semaphore and
+    // DB pool: pausing `GatedBlobStore::get_blob_range_stream` leaves both `file_read_slots`
+    // (capacity 1) and the 1-permit DB pool completely free for concurrent metadata reads.
+    let file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let sym_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let tree_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let commit_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let split_backend = ServerBackend::with_project(
+        store.clone(),
+        "fs-iso-repo".to_string(),
+        "fs-iso-proj".to_string(),
+    )
+    .with_file_read_slots(file_slots.clone())
+    .with_symlink_read_slots(sym_slots.clone())
+    .with_tree_read_slots(tree_slots.clone())
+    .with_commit_read_slots(commit_slots.clone());
+
+    meta.reset_counters();
+    blobs.stream_open_gate.arm();
+    let stream_entered = blobs.stream_open_gate.entered.notified();
+    tokio::pin!(stream_entered);
+    stream_entered.as_mut().enable();
+    let mut ext_fut = Box::pin(split_backend.read_file(
+        RepoPath::from_internal_string("ext.txt").unwrap(),
+        &external_fid,
+    ));
+    tokio::select! {
+        biased;
+        () = &mut stream_entered => {}
+        res = &mut ext_fut => panic!(
+            "external read_file must pause in BlobStore, got err={:?}",
+            res.err()
+        ),
+    }
+    assert_eq!(
+        file_slots.available_permits(),
+        1,
+        "BlobStore I/O must not hold file_read_slots"
+    );
+    assert_eq!(
+        meta.pool_available_permits(),
+        1,
+        "BlobStore I/O must not hold a DB pool connection"
+    );
+    // Another `read_file` (inline), `read_symlink`, `read_tree`, and `read_commit` all succeed
+    // while `ext_fut` is stalled in object-store streaming.
+    let mut inline_r = split_backend
+        .read_file(
+            RepoPath::from_internal_string("inline.txt").unwrap(),
+            &inline_fid,
+        )
+        .await
+        .unwrap();
+    let mut inline_got = Vec::new();
+    inline_r.read_to_end(&mut inline_got).await.unwrap();
+    assert_eq!(inline_got, b"inline-ok");
+    assert_eq!(
+        split_backend
+            .read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sym_id)
+            .await
+            .unwrap(),
+        "dir/target.txt"
+    );
+    split_backend
+        .read_tree(RepoPath::root(), &tree_id)
+        .await
+        .unwrap();
+    split_backend.read_commit(&commit_id).await.unwrap();
+
+    blobs.stream_open_gate.release();
+    let mut ext_r = ext_fut.await.unwrap();
+    let mut ext_got = Vec::new();
+    ext_r.read_to_end(&mut ext_got).await.unwrap();
+    assert_eq!(ext_got, external_payload);
+
+    // 3) Dropping started `read_file` and `read_symlink` mid-metadata-read completes cleanly with
+    // zero drops, and separate semaphores never starve each other or tree/commit reads.
+    let meta2 = Arc::new(PooledMetadataStore::new(2, std::time::Duration::ZERO));
+    let store2 = Arc::new(CompositeStore::with_config(
+        meta2.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 16,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store2
+        .register_repo_in_project("fs-iso2-repo", Some("fs-iso2-proj"), None)
+        .await
+        .unwrap();
+    let seed2 = ServerBackend::with_project(
+        store2.clone(),
+        "fs-iso2-repo".to_string(),
+        "fs-iso2-proj".to_string(),
+    );
+    let f2 = seed2
+        .write_file(
+            RepoPath::from_internal_string("f.txt").unwrap(),
+            &mut b"hello".as_slice(),
+        )
+        .await
+        .unwrap();
+    let s2 = seed2
+        .write_symlink(RepoPath::from_internal_string("s").unwrap(), "dest")
+        .await
+        .unwrap();
+    let t2 = seed2
+        .write_tree(
+            RepoPath::root(),
+            &Tree::from_sorted_entries(vec![(
+                RepoPathComponentBuf::new("f.txt".to_string()).unwrap(),
+                TreeValue::File {
+                    id: f2.clone(),
+                    executable: false,
+                    copy_id: CopyId::placeholder(),
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+
+    let fs_file_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let fs_sym_slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let iso2 = ServerBackend::with_project(
+        store2.clone(),
+        "fs-iso2-repo".to_string(),
+        "fs-iso2-proj".to_string(),
+    )
+    .with_file_read_slots(fs_file_slots.clone())
+    .with_symlink_read_slots(fs_sym_slots.clone());
+
+    meta2.reset_counters();
+    meta2.blob_gate.arm();
+    {
+        let entered = meta2.blob_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut =
+            Box::pin(iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!(
+                "gated read_file must pause at blob_gate, got err={:?}",
+                res.err()
+            ),
+        }
+        assert_eq!(fs_file_slots.available_permits(), 0);
+        // Saturating `file_read_slots` never starves `read_symlink` or `read_tree`.
+        assert_eq!(
+            iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2)
+                .await
+                .unwrap(),
+            "dest"
+        );
+        iso2.read_tree(RepoPath::root(), &t2).await.unwrap();
+        // Queue and drop a second `read_file` waiting on `file_read_slots`.
+        {
+            let mut queued =
+                Box::pin(iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2));
+            tokio::select! {
+                biased;
+                res = &mut queued => panic!(
+                    "queued read_file must wait on file_read_slots, got err={:?}",
+                    res.err()
+                ),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    meta2.blob_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(meta2.started_blob_reads(), 1);
+    assert_eq!(meta2.completed_blob_reads(), 1);
+    assert_eq!(meta2.dropped_in_flight_blob_reads(), 0);
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    meta2.reset_counters();
+    meta2.symlink_gate.arm();
+    {
+        let entered = meta2.symlink_gate.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let mut fut =
+            Box::pin(iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2));
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut fut => panic!("gated read_symlink must pause at symlink_gate, got {res:?}"),
+        }
+        assert_eq!(fs_sym_slots.available_permits(), 0);
+        // Saturating `symlink_read_slots` never starves `read_file` or `read_tree`.
+        let _ = iso2
+            .read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2)
+            .await
+            .unwrap();
+        iso2.read_tree(RepoPath::root(), &t2).await.unwrap();
+    }
+    meta2.symlink_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(meta2.started_symlink_reads(), 1);
+    assert_eq!(meta2.completed_symlink_reads(), 1);
+    assert_eq!(meta2.dropped_in_flight_symlink_reads(), 0);
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+
+    // 4) Active RPC deadline -> DeadlineExceeded, panic -> Backend + panics_total, permits freed.
+    meta2.blob_gate.arm();
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let file_dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2),
+    )
+    .await
+    .err()
+    .expect("stalled read_file must fail on RPC deadline");
+    assert!(
+        matches!(
+            file_dl_err,
+            BackendError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected DeadlineExceeded for stalled read_file, got {file_dl_err:?}"
+    );
+    meta2.blob_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    meta2.symlink_gate.arm();
+    let short_dl = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let sym_dl_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            sym_dl_err,
+            BackendError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::DeadlineExceeded(_)))
+        ),
+        "expected DeadlineExceeded for stalled read_symlink, got {sym_dl_err:?}"
+    );
+    meta2.symlink_gate.release();
+    meta2.wait_for_reads_settled().await;
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+
+    *meta2.panic_on_blob_id.lock().unwrap() = Some(f2.as_bytes().to_vec());
+    let file_panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        iso2.read_file(RepoPath::from_internal_string("f.txt").unwrap(), &f2),
+    )
+    .await
+    .err()
+    .expect("panicking read_file must return error");
+    *meta2.panic_on_blob_id.lock().unwrap() = None;
+    assert!(matches!(
+        file_panic_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Backend(_)))
+    ));
+    assert_eq!(fs_file_slots.available_permits(), 1);
+
+    *meta2.panic_on_symlink_id.lock().unwrap() = Some(s2.as_bytes().to_vec());
+    let sym_panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        iso2.read_symlink(RepoPath::from_internal_string("s").unwrap(), &s2),
+    )
+    .await
+    .unwrap_err();
+    *meta2.panic_on_symlink_id.lock().unwrap() = None;
+    assert!(matches!(
+        sym_panic_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Backend(_)))
+    ));
+    assert_eq!(fs_sym_slots.available_permits(), 1);
+    assert_eq!(metrics.snapshot().panics_total, 2);
+
+    // 5) Missing file / missing symlink preserve `BackendError::ObjectNotFound`, and NUL-byte
+    // symlink target preserves `StoreError::Corruption`.
+    let missing_fid = FileId::from_bytes(&[0xfe; jj_server_common::FILE_ID_LENGTH]);
+    assert!(matches!(
+        iso2.read_file(RepoPath::root(), &missing_fid).await,
+        Err(BackendError::ObjectNotFound { .. })
+    ));
+    let missing_sid = SymlinkId::from_bytes(&[0xfd; jj_server_common::SYMLINK_ID_LENGTH]);
+    assert!(matches!(
+        iso2.read_symlink(RepoPath::root(), &missing_sid).await,
+        Err(BackendError::ObjectNotFound { .. })
+    ));
+    let corrupt_sid = [0xfc; jj_server_common::SYMLINK_ID_LENGTH];
+    meta2
+        .put_symlink("fs-iso2-proj", &corrupt_sid, "bad\0sym")
+        .await
+        .unwrap();
+    let corrupt_err = iso2
+        .read_symlink(RepoPath::root(), &SymlinkId::from_bytes(&corrupt_sid))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        corrupt_err,
+        BackendError::Other(ref s)
+            if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Corruption(_)))
+    ));
+
+    // 6) Non-Tokio inline fallback for `read_symlink` and empty `read_file`.
+    let sync_backend =
+        ServerBackend::with_project(store, "fs-iso-repo".to_string(), "fs-iso-proj".to_string());
+    let sync_sym = sym_id.clone();
+    let sync_empty = empty_fid.clone();
+    let (got_sym, got_empty) = std::thread::spawn(move || {
+        futures::executor::block_on(async {
+            let sym = sync_backend
+                .read_symlink(RepoPath::from_internal_string("sym").unwrap(), &sync_sym)
+                .await
+                .unwrap();
+            let mut r = sync_backend
+                .read_file(
+                    RepoPath::from_internal_string("empty.txt").unwrap(),
+                    &sync_empty,
+                )
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).await.unwrap();
+            (sym, buf)
+        })
+    })
+    .join()
+    .unwrap();
+    assert_eq!(got_sym, "dir/target.txt");
+    assert!(got_empty.is_empty());
+}
+
+#[test]
+fn test_walk_budget_clamp_and_charge_saturation() {
+    let op = OpWalkBudget::new(10);
+    assert_eq!(op.remaining(), 10);
+    assert!(op.charge_reads(0).is_ok());
+    assert!(op.charge_reads(4).is_ok());
+    assert_eq!(op.remaining(), 6);
+    assert!(op.charge_reads(6).is_ok());
+    assert_eq!(op.remaining(), 0);
+    assert!(op.charge_reads(0).is_ok());
+    assert_eq!(
+        op.charge_reads(1).unwrap_err(),
+        OpWalkCapExceeded { limit: 10 }
+    );
+    assert_eq!(op.remaining(), 0);
+    assert_eq!(
+        op.charge_reads(usize::MAX).unwrap_err(),
+        OpWalkCapExceeded { limit: 10 }
+    );
+    assert_eq!(op.reads(), usize::MAX);
+
+    let outer = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 50,
+        max_total_walk_visits: 20,
+        max_prefix_lookups: 5,
+    });
+    assert!(outer.charge_total_visits(12).is_ok());
+    assert!(outer.charge_prefix_lookups(3).is_ok());
+    assert_eq!(outer.remaining_total_visits(), 8);
+    assert_eq!(outer.remaining_prefix_lookups(), 2);
+
+    let clamped = outer.clamp_child_limits(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        max_prefix_lookups: 100,
+    });
+    assert_eq!(
+        clamped,
+        IndexWalkLimits {
+            max_walk_commits: 50,
+            max_total_walk_visits: 8,
+            max_prefix_lookups: 2,
+        }
+    );
+
+    // When ceiling is tighter than outer remaining headroom, ceiling wins on every field.
+    let ceiling_tighter = outer.clamp_child_limits(IndexWalkLimits {
+        max_walk_commits: 10,
+        max_total_walk_visits: 4,
+        max_prefix_lookups: 1,
+    });
+    assert_eq!(
+        ceiling_tighter,
+        IndexWalkLimits {
+            max_walk_commits: 10,
+            max_total_walk_visits: 4,
+            max_prefix_lookups: 1,
+        }
+    );
+
+    // Charging a child that overflows visits still charges its prefix lookups without short-circuiting.
+    let child = IndexWalkBudget::new(clamped);
+    for _ in 0..8 {
+        child.record_aggregate_visit().unwrap();
+    }
+    assert!(child.record_aggregate_visit().is_err());
+    child.record_prefix_lookup().unwrap();
+    let visit_err = outer.charge_from(&child).unwrap_err();
+    assert_eq!(visit_err, IndexWalkBudgetExceeded::commit_visits(20));
+    assert_eq!(
+        visit_err.to_string(),
+        "commit ancestry walk exceeded budget of 20 commits"
+    );
+    assert_eq!(outer.total_visits(), 21);
+    assert_eq!(outer.prefix_lookups(), 4);
+    assert_eq!(outer.remaining_total_visits(), 0);
+    assert_eq!(outer.remaining_prefix_lookups(), 1);
+    let prefix_err = outer.charge_prefix_lookups(usize::MAX).unwrap_err();
+    assert_eq!(prefix_err, IndexWalkBudgetExceeded::prefix_lookups(5));
+    assert_eq!(
+        prefix_err.to_string(),
+        "commit prefix lookup exceeded budget of 5 lookups"
+    );
+    assert_eq!(outer.prefix_lookups(), usize::MAX);
 }

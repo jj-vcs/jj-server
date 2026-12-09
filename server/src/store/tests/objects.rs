@@ -58,6 +58,7 @@ async fn test_composite_store_enforces_dependency_validation_size_enrichment_and
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     }];
     let err = store
         .put_tree("repo-a", &[0x22; 20], &tree_entries)
@@ -85,12 +86,14 @@ async fn test_composite_store_enforces_dependency_validation_size_enrichment_and
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "foo".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
             }),
+            ..Default::default()
         },
     ];
     store
@@ -190,6 +193,7 @@ async fn test_put_tree_is_insert_only_per_project() {
                 size_bytes: None,
             })),
         }),
+        ..Default::default()
     };
     store
         .put_tree("repo-p1", &tree_id, std::slice::from_ref(&original_entry))
@@ -203,6 +207,7 @@ async fn test_put_tree_is_insert_only_per_project() {
         value: Some(TreeValue {
             value: Some(tree_value::Value::GitSubmoduleId(vec![0x99; 20])),
         }),
+        ..Default::default()
     };
     store
         .put_tree(
@@ -422,6 +427,7 @@ async fn test_get_tree_page_enforces_ceiling_when_page_size_is_zero() {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             })
             .collect();
         let tree_id = vec![0x55; 20];
@@ -931,6 +937,56 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     assert_eq!(gens.get(&c3_id), Some(&3));
     assert!(!gens.contains_key(&vec![0x99; 20]));
 
+    // Batched commit + generation fetch: empty, duplicates, missing IDs, non-standard ID lengths,
+    // legacy generation == 0, unregistered project, and project isolation.
+    assert!(
+        meta.get_commits_with_generations_batch(&proj_a, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let batch = meta
+        .get_commits_with_generations_batch(
+            &proj_a,
+            &[
+                c1_id.clone(),
+                c3_id.clone(),
+                c1_id.clone(),
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                vec![0x99; jj_server_common::COMMIT_ID_LENGTH],
+                vec![],
+                vec![0x77; 32],
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(&c1_id), Some(&(c1.clone(), 1)));
+    assert_eq!(batch.get(&c3_id), Some(&(c3.clone(), 3)));
+    assert!(
+        meta.get_commits_with_generations_batch(&proj_b, &[c1_id.clone(), c3_id.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        meta.get_commits_with_generations_batch("unregistered-proj", std::slice::from_ref(&c1_id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let legacy_gen0_id = vec![0x49; jj_server_common::COMMIT_ID_LENGTH];
+    let legacy_gen0 = make_commit(&legacy_gen0_id, 0xa4, "legacy-gen-0\n");
+    meta.put_commit(&proj_b, &legacy_gen0_id, &legacy_gen0, 0)
+        .await
+        .unwrap();
+    let legacy_batch = meta
+        .get_commits_with_generations_batch(&proj_b, &[legacy_gen0_id.clone(), c1_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(legacy_batch.len(), 1);
+    assert_eq!(legacy_batch.get(&legacy_gen0_id), Some(&(legacy_gen0, 0)));
+
     let page1 = meta.list_commit_ids(&proj_a, None, 2).await.unwrap();
     assert_eq!(page1.len(), 2);
     let page2 = meta
@@ -995,6 +1051,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
                     size_bytes: Some(10),
                 })),
             }),
+            ..Default::default()
         },
         TreeEntry {
             name: "beta".to_string(),
@@ -1006,6 +1063,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
                     size_bytes: Some(20),
                 })),
             }),
+            ..Default::default()
         },
     ];
     meta.put_tree(&proj_a, &tree_id, &entries).await.unwrap();
@@ -1039,6 +1097,54 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
         .await
         .unwrap();
     assert_eq!(existing_trees, HashSet::from([tree_id]));
+
+    // Legacy tree fields (`raw_git_mode` and `raw_git_order`) must round-trip intact through
+    // both `get_tree` and paginated `get_tree_page` across every `MetadataStore` backend.
+    let legacy_tree_id = vec![0x43; jj_server_common::TREE_ID_LENGTH];
+    let legacy_entries = vec![
+        TreeEntry {
+            name: "alpha".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: vec![0x53; jj_server_common::FILE_ID_LENGTH],
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(12),
+                })),
+            }),
+            raw_git_mode: Some("100664".to_string()),
+            raw_git_order: Some(1),
+        },
+        TreeEntry {
+            name: "beta".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+            raw_git_mode: Some("040000".to_string()),
+            raw_git_order: Some(0),
+        },
+    ];
+    meta.put_tree(&proj_a, &legacy_tree_id, &legacy_entries)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_tree(&proj_a, &legacy_tree_id).await.unwrap(),
+        Some(legacy_entries.clone())
+    );
+    let legacy_page1 = meta
+        .get_tree_page(&proj_a, &legacy_tree_id, None, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_page1, vec![legacy_entries[0].clone()]);
+    let legacy_page2 = meta
+        .get_tree_page(&proj_a, &legacy_tree_id, Some("alpha"), 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_page2, vec![legacy_entries[1].clone()]);
 
     // 3. Symlinks: put/get/find_existing_symlinks + project isolation.
     let sym_id = vec![0x61; jj_server_common::SYMLINK_ID_LENGTH];
@@ -1171,6 +1277,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
                 size_bytes: Some(size),
             })),
         }),
+        ..Default::default()
     };
     let first_tree = vec![
         make_file_entry("a.txt", 0xa1, 10),
@@ -1445,6 +1552,678 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
     );
 }
 
+/// Parameterized contract suite exercising multi-row batch writes (`put_blob_records_batch`,
+/// `put_symlinks_batch`, `put_trees_batch`, `put_commits_batch`) against any [`MetadataStore`]:
+/// empty batches, in-batch duplicates, partial pre-existing overlap, idempotent replays,
+/// wide-tree interleaving, blob location merging, and 500-commit generation chains.
+pub(crate) async fn run_batch_write_metadata_contract_tests(meta: &dyn MetadataStore) {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let proj_a = format!("batch-a-{suffix}");
+    let proj_b = format!("batch-b-{suffix}");
+    meta.register_project(&proj_a, None).await.unwrap();
+    meta.register_project(&proj_b, None).await.unwrap();
+
+    // 0. Empty batches are clean no-ops.
+    meta.put_blob_records_batch(&proj_a, &[]).await.unwrap();
+    meta.put_symlinks_batch(&proj_a, &[]).await.unwrap();
+    meta.put_trees_batch(&proj_a, &[]).await.unwrap();
+    meta.put_commits_batch(&proj_a, &[]).await.unwrap();
+
+    // 1. Symlinks batch: duplicates inside one batch + partial overlap + idempotent replay.
+    let sym_pre = vec![0x10; jj_server_common::SYMLINK_ID_LENGTH];
+    let sym_new_1 = vec![0x11; jj_server_common::SYMLINK_ID_LENGTH];
+    let sym_new_2 = vec![0x12; jj_server_common::SYMLINK_ID_LENGTH];
+    meta.put_symlink(&proj_a, &sym_pre, "../pre-existing")
+        .await
+        .unwrap();
+    let sym_batch = vec![
+        (sym_pre.as_slice(), "../should-not-overwrite"),
+        (sym_new_1.as_slice(), "../first-in-batch"),
+        (sym_new_1.as_slice(), "../dup-in-batch"),
+        (sym_new_2.as_slice(), "../second-new"),
+    ];
+    meta.put_symlinks_batch(&proj_a, &sym_batch).await.unwrap();
+    meta.put_symlinks_batch(&proj_a, &sym_batch).await.unwrap();
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_pre)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../pre-existing"),
+        "{}: put_symlinks_batch must preserve pre-existing symlink",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_new_1)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../first-in-batch"),
+        "{}: put_symlinks_batch must keep first duplicate in batch",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_symlink(&proj_a, &sym_new_2)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("../second-new"),
+        "{}: put_symlinks_batch must persist all unique symlinks",
+        meta.backend_name()
+    );
+
+    // 2. Blob records batch: inline + out-of-line + duplicate IDs inside one batch +
+    //    pre-existing partial overlap + cross-project linking + replicated_locations merge.
+    let mut blob_pre = vec![0x20; jj_server_common::FILE_ID_LENGTH];
+    blob_pre[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_inline = vec![0x21; jj_server_common::FILE_ID_LENGTH];
+    blob_inline[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_dup = vec![0x22; jj_server_common::FILE_ID_LENGTH];
+    blob_dup[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+    let mut blob_fresh = vec![0x23; jj_server_common::FILE_ID_LENGTH];
+    blob_fresh[..8].copy_from_slice(&suffix.as_bytes()[..8]);
+
+    meta.put_blob_record(
+        &proj_a,
+        &BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 12,
+            inline_content: None,
+            primary_location: Some("gs://origin".to_string()),
+            replicated_locations: vec!["gs://origin".to_string()],
+        },
+    )
+    .await
+    .unwrap();
+
+    let blob_batch = vec![
+        BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 999,
+            inline_content: Some(Bytes::from_static(b"0123456789ab")),
+            primary_location: Some("gs://should-not-win".to_string()),
+            replicated_locations: vec![
+                "gs://replica-z".to_string(),
+                "gs://origin".to_string(),
+                "gs://replica-a".to_string(),
+            ],
+        },
+        BlobRecord {
+            blob_id: blob_inline.clone(),
+            content_size: 4,
+            inline_content: Some(Bytes::from_static(b"tiny")),
+            primary_location: None,
+            replicated_locations: Vec::new(),
+        },
+        BlobRecord {
+            blob_id: blob_dup.clone(),
+            content_size: 7,
+            inline_content: None,
+            primary_location: None,
+            replicated_locations: vec!["gs://loc-b".to_string()],
+        },
+        BlobRecord {
+            blob_id: blob_dup.clone(),
+            content_size: 77,
+            inline_content: Some(Bytes::from_static(b"1234567")),
+            primary_location: Some("gs://loc-a".to_string()),
+            replicated_locations: vec!["gs://loc-a".to_string(), "gs://loc-b".to_string()],
+        },
+        BlobRecord {
+            blob_id: blob_fresh.clone(),
+            content_size: 20,
+            inline_content: None,
+            primary_location: Some("s3://bucket/\"quoted\"".to_string()),
+            replicated_locations: vec!["s3://bucket/\"quoted\"".to_string()],
+        },
+    ];
+    meta.put_blob_records_batch(&proj_a, &blob_batch)
+        .await
+        .unwrap();
+    // Idempotent repeat batch write.
+    meta.put_blob_records_batch(&proj_a, &blob_batch)
+        .await
+        .unwrap();
+
+    let got_pre = meta
+        .get_blob_record(&proj_a, &blob_pre)
+        .await
+        .unwrap()
+        .expect("pre-existing blob must remain visible");
+    assert_eq!(got_pre.content_size, 12);
+    assert_eq!(got_pre.primary_location.as_deref(), Some("gs://origin"));
+    assert_eq!(
+        got_pre.inline_content,
+        Some(Bytes::from_static(b"0123456789ab")),
+        "{}: absent inline_content should be populated on merge",
+        meta.backend_name()
+    );
+    let assert_locations_eq = |actual: &[String], expected: &[&str], label: &str| {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{}: {label} replicated_locations must be deduplicated (got {actual:?})",
+            meta.backend_name()
+        );
+        let mut sorted_actual = actual.to_vec();
+        sorted_actual.sort();
+        let mut sorted_expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        sorted_expected.sort();
+        assert_eq!(
+            sorted_actual,
+            sorted_expected,
+            "{}: {label} replicated_locations mismatch",
+            meta.backend_name()
+        );
+    };
+    assert_locations_eq(
+        &got_pre.replicated_locations,
+        &["gs://origin", "gs://replica-a", "gs://replica-z"],
+        "pre-existing blob",
+    );
+
+    // Updating an already-inlined blob with new primary/replica locations and conflicting
+    // inline_content must preserve the existing inline_content bytes (first-writer-wins) while
+    // merging primary_location and replicated_locations.
+    meta.put_blob_records_batch(
+        &proj_a,
+        &[BlobRecord {
+            blob_id: blob_inline.clone(),
+            content_size: 404,
+            inline_content: Some(Bytes::from_static(b"NOPE")),
+            primary_location: Some("gs://inline-primary".to_string()),
+            replicated_locations: vec![
+                "gs://inline-replica-b".to_string(),
+                "gs://inline-replica-a".to_string(),
+            ],
+        }],
+    )
+    .await
+    .unwrap();
+    let got_inline = meta
+        .get_blob_record(&proj_a, &blob_inline)
+        .await
+        .unwrap()
+        .expect("inline blob must exist");
+    assert_eq!(got_inline.content_size, 4);
+    assert_eq!(got_inline.inline_content, Some(Bytes::from_static(b"tiny")));
+    assert_eq!(
+        got_inline.primary_location.as_deref(),
+        Some("gs://inline-primary")
+    );
+    assert_locations_eq(
+        &got_inline.replicated_locations,
+        &["gs://inline-replica-a", "gs://inline-replica-b"],
+        "inline blob",
+    );
+
+    let got_dup = meta
+        .get_blob_record(&proj_a, &blob_dup)
+        .await
+        .unwrap()
+        .expect("in-batch duplicate blob must merge cleanly");
+    assert_eq!(got_dup.content_size, 7);
+    assert_eq!(got_dup.primary_location.as_deref(), Some("gs://loc-a"));
+    assert_eq!(got_dup.inline_content, Some(Bytes::from_static(b"1234567")));
+    assert_locations_eq(
+        &got_dup.replicated_locations,
+        &["gs://loc-a", "gs://loc-b"],
+        "in-batch duplicate blob",
+    );
+
+    let got_fresh = meta
+        .get_blob_record(&proj_a, &blob_fresh)
+        .await
+        .unwrap()
+        .expect("fresh blob must exist");
+    assert_eq!(
+        got_fresh.replicated_locations,
+        vec!["s3://bucket/\"quoted\"".to_string()]
+    );
+
+    // Cross-project batch link of an already-existing global blob grants proj_b ownership
+    // without leaking other proj_a blobs.
+    meta.put_blob_records_batch(
+        &proj_b,
+        &[BlobRecord {
+            blob_id: blob_pre.clone(),
+            content_size: 12,
+            inline_content: None,
+            primary_location: Some("gs://origin".to_string()),
+            replicated_locations: vec!["gs://origin".to_string()],
+        }],
+    )
+    .await
+    .unwrap();
+    let got_pre_b = meta
+        .get_blob_record(&proj_b, &blob_pre)
+        .await
+        .unwrap()
+        .expect("cross-project batch link must make blob visible in proj_b");
+    assert_eq!(got_pre_b.content_size, 12);
+    assert_eq!(got_pre_b.primary_location.as_deref(), Some("gs://origin"));
+    assert_eq!(
+        got_pre_b.inline_content,
+        Some(Bytes::from_static(b"0123456789ab"))
+    );
+    assert_locations_eq(
+        &got_pre_b.replicated_locations,
+        &["gs://origin", "gs://replica-a", "gs://replica-z"],
+        "cross-project linked blob",
+    );
+    assert!(
+        meta.get_blob_record(&proj_b, &blob_fresh)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_symlink(&proj_b, &sym_new_1)
+            .await
+            .unwrap()
+            .is_none(),
+        "{}: batch-written symlinks must stay isolated to proj_a",
+        meta.backend_name()
+    );
+    assert!(matches!(
+        meta.put_blob_records_batch(
+            &proj_a,
+            &[BlobRecord {
+                blob_id: vec![0x2f; jj_server_common::FILE_ID_LENGTH],
+                content_size: (i64::MAX as u64) + 1,
+                inline_content: None,
+                primary_location: None,
+                replicated_locations: Vec::new(),
+            }],
+        )
+        .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    // 3. Trees batch: empty tree + leaf trees + wide tree (> 1_000 entries) interleaved +
+    //    parent tree referencing leaves and wide tree + duplicates + partial overlap.
+    let tree_pre = vec![0x30; jj_server_common::TREE_ID_LENGTH];
+    let tree_empty = vec![0x31; jj_server_common::TREE_ID_LENGTH];
+    let tree_leaf = vec![0x32; jj_server_common::TREE_ID_LENGTH];
+    let tree_wide = vec![0x33; jj_server_common::TREE_ID_LENGTH];
+    let tree_parent = vec![0x34; jj_server_common::TREE_ID_LENGTH];
+
+    let pre_entries = vec![TreeEntry {
+        name: "keep.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+        ..Default::default()
+    }];
+    meta.put_tree(&proj_a, &tree_pre, &pre_entries)
+        .await
+        .unwrap();
+
+    let leaf_entries = vec![TreeEntry {
+        name: "a.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let leaf_entries_alt = vec![TreeEntry {
+        name: "alt.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: blob_inline.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(4),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let wide_entries: Vec<TreeEntry> = (0..1_050usize)
+        .map(|i| TreeEntry {
+            name: format!("entry_{i:04}.txt"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+            ..Default::default()
+        })
+        .collect();
+    let parent_entries = vec![
+        TreeEntry {
+            name: "empty".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_empty.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "leaf".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_leaf.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "wide".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(tree_wide.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    let tree_dup_names = vec![0x35; jj_server_common::TREE_ID_LENGTH];
+    let dup_name_entries = vec![
+        TreeEntry {
+            name: "z.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "a.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_inline.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(4),
+                })),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "a.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_fresh.clone(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(20),
+                })),
+            }),
+            ..Default::default()
+        },
+    ];
+    let expected_dup_name_entries = vec![dup_name_entries[1].clone(), dup_name_entries[0].clone()];
+
+    let tree_batch: Vec<(&[u8], &[TreeEntry])> = vec![
+        (tree_pre.as_slice(), leaf_entries_alt.as_slice()),
+        (tree_empty.as_slice(), &[]),
+        (tree_leaf.as_slice(), leaf_entries.as_slice()),
+        (tree_leaf.as_slice(), leaf_entries_alt.as_slice()),
+        (tree_wide.as_slice(), wide_entries.as_slice()),
+        (tree_parent.as_slice(), parent_entries.as_slice()),
+        (tree_dup_names.as_slice(), dup_name_entries.as_slice()),
+    ];
+    meta.put_trees_batch(&proj_a, &tree_batch).await.unwrap();
+    // Idempotent repeat batch write.
+    meta.put_trees_batch(&proj_a, &tree_batch).await.unwrap();
+
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_pre).await.unwrap(),
+        Some(pre_entries)
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_empty).await.unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_leaf).await.unwrap(),
+        Some(leaf_entries)
+    );
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_dup_names).await.unwrap(),
+        Some(expected_dup_name_entries),
+        "{}: put_trees_batch must keep first duplicate entry.name and sort by UTF-8 bytes",
+        meta.backend_name()
+    );
+    let fetched_wide = meta
+        .get_tree(&proj_a, &tree_wide)
+        .await
+        .unwrap()
+        .expect("wide tree must exist");
+    assert_eq!(fetched_wide, wide_entries);
+    assert_eq!(
+        meta.get_tree(&proj_a, &tree_parent).await.unwrap(),
+        Some(parent_entries)
+    );
+    assert!(
+        meta.get_tree(&proj_b, &tree_leaf).await.unwrap().is_none(),
+        "{}: batch-written trees must stay isolated to proj_a",
+        meta.backend_name()
+    );
+
+    // 4. Commits batch: 500-commit linear chain + duplicates + partial pre-existing overlap +
+    //    generation monotonicity + idempotent repeat.
+    let mut chain_ids: Vec<Vec<u8>> = Vec::with_capacity(500);
+    let mut chain_commits: Vec<Commit> = Vec::with_capacity(500);
+    for i in 0u64..500 {
+        let mut cid = vec![0x40; jj_server_common::COMMIT_ID_LENGTH];
+        cid[12..20].copy_from_slice(&i.to_be_bytes());
+        let parent_id = if i == 0 {
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        } else {
+            chain_ids[(i - 1) as usize].clone()
+        };
+        let commit = Commit {
+            commit_id: cid.clone(),
+            change_id: vec![0x41; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![parent_id],
+            root_tree_id: vec![tree_parent.clone()],
+            description: format!("chain-{i}"),
+            ..Default::default()
+        };
+        chain_ids.push(cid);
+        chain_commits.push(commit);
+    }
+
+    let wm_before = meta.current_commit_watermark(&proj_a).await.unwrap();
+    // Seed first 50 commits before batching 25..500 (overlapping 25..50 with altered descriptions).
+    let pre_batch: Vec<(&[u8], &Commit, u64)> = (0..50usize)
+        .map(|i| (chain_ids[i].as_slice(), &chain_commits[i], (i as u64) + 1))
+        .collect();
+    meta.put_commits_batch(&proj_a, &pre_batch).await.unwrap();
+    let wm_after_pre = meta.current_commit_watermark(&proj_a).await.unwrap();
+
+    let mut alt_commit = chain_commits[30].clone();
+    alt_commit.description = "should-not-overwrite".to_string();
+    let mut main_batch: Vec<(&[u8], &Commit, u64)> = Vec::with_capacity(477);
+    main_batch.push((chain_ids[30].as_slice(), &alt_commit, 999));
+    for i in 25..500usize {
+        main_batch.push((chain_ids[i].as_slice(), &chain_commits[i], (i as u64) + 1));
+    }
+    // Duplicate of commit 499 with different description/generation inside the same batch.
+    let mut dup_tail = chain_commits[499].clone();
+    dup_tail.description = "dup-tail".to_string();
+    main_batch.push((chain_ids[499].as_slice(), &dup_tail, 9999));
+
+    meta.put_commits_batch(&proj_a, &main_batch).await.unwrap();
+    let wm_after_main = meta.current_commit_watermark(&proj_a).await.unwrap();
+    // Idempotent repeat.
+    meta.put_commits_batch(&proj_a, &main_batch).await.unwrap();
+
+    // Verify incremental commit sync watermarks paginate cleanly across batch boundaries.
+    let collect_since = |start: Vec<u8>| async {
+        let mut collected = Vec::new();
+        let mut cursor = start;
+        loop {
+            let (page, next, has_more) = meta
+                .list_commit_ids_since(&proj_a, &cursor, 73)
+                .await
+                .unwrap();
+            collected.extend(page);
+            cursor = next;
+            if !has_more {
+                break;
+            }
+        }
+        collected
+    };
+    let all_synced = collect_since(wm_before).await;
+    let expected_all: HashSet<Vec<u8>> = chain_ids.iter().cloned().collect();
+    assert_eq!(
+        all_synced.len(),
+        500,
+        "{}: list_commit_ids_since from initial watermark must yield 500 unique commits",
+        meta.backend_name()
+    );
+    assert_eq!(
+        all_synced.into_iter().collect::<HashSet<_>>(),
+        expected_all,
+        "{}: list_commit_ids_since from initial watermark missed commits",
+        meta.backend_name()
+    );
+    let delta_synced: HashSet<Vec<u8>> = collect_since(wm_after_pre).await.into_iter().collect();
+    for cid in &chain_ids[50..] {
+        assert!(
+            delta_synced.contains(cid),
+            "{}: list_commit_ids_since after pre_batch missed commit {}",
+            meta.backend_name(),
+            hex::encode(cid)
+        );
+    }
+    let after_repeat = collect_since(wm_after_main).await;
+    assert!(
+        after_repeat.iter().all(|cid| expected_all.contains(cid)),
+        "{}: unexpected commit IDs after idempotent repeat",
+        meta.backend_name()
+    );
+    if meta.backend_name() != "postgres" {
+        assert!(
+            after_repeat.is_empty(),
+            "{}: idempotent repeat must not re-emit commits past fresh watermark",
+            meta.backend_name()
+        );
+    }
+
+    let gens = meta
+        .get_commit_generations(&proj_a, &chain_ids)
+        .await
+        .unwrap();
+    assert_eq!(
+        gens.len(),
+        500,
+        "{}: all 500 commits must be stored",
+        meta.backend_name()
+    );
+    for (i, cid) in chain_ids.iter().enumerate() {
+        assert_eq!(
+            gens.get(cid.as_slice()).copied(),
+            Some((i as u64) + 1),
+            "{}: commit {i} generation mismatch",
+            meta.backend_name()
+        );
+    }
+    assert_eq!(
+        meta.get_commit(&proj_a, &chain_ids[30])
+            .await
+            .unwrap()
+            .unwrap()
+            .description,
+        "chain-30",
+        "{}: pre-existing commit must keep first write",
+        meta.backend_name()
+    );
+    assert_eq!(
+        meta.get_commit(&proj_a, &chain_ids[499])
+            .await
+            .unwrap()
+            .unwrap()
+            .description,
+        "chain-499",
+        "{}: duplicate commit in batch must keep first write",
+        meta.backend_name()
+    );
+    assert!(
+        meta.get_commit(&proj_b, &chain_ids[0])
+            .await
+            .unwrap()
+            .is_none(),
+        "{}: batch-written commits must stay isolated to proj_a",
+        meta.backend_name()
+    );
+    let overflow_cid = vec![0x4f; jj_server_common::COMMIT_ID_LENGTH];
+    assert!(matches!(
+        meta.put_commits_batch(
+            &proj_a,
+            &[(
+                overflow_cid.as_slice(),
+                &chain_commits[0],
+                (i64::MAX as u64) + 1
+            )],
+        )
+        .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn merge_blob_records_by_id_merges_fields_and_optionally_sorts_by_id() {
+    let b_hi = vec![0x20; jj_server_common::FILE_ID_LENGTH];
+    let b_lo = vec![0x10; jj_server_common::FILE_ID_LENGTH];
+    let merged = super::super::merge_blob_records_by_id(
+        &[
+            BlobRecord {
+                blob_id: b_hi.clone(),
+                content_size: 5,
+                inline_content: None,
+                primary_location: None,
+                replicated_locations: vec!["gs://z".to_string(), "gs://a".to_string()],
+            },
+            BlobRecord {
+                blob_id: b_lo.clone(),
+                content_size: 3,
+                inline_content: Some(Bytes::from_static(b"abc")),
+                primary_location: Some("gs://p1".to_string()),
+                replicated_locations: vec!["gs://p1".to_string()],
+            },
+            BlobRecord {
+                blob_id: b_hi.clone(),
+                content_size: 99,
+                inline_content: Some(Bytes::from_static(b"hello")),
+                primary_location: Some("gs://p2".to_string()),
+                replicated_locations: vec!["gs://m".to_string(), "gs://a".to_string()],
+            },
+        ],
+        true,
+    );
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].blob_id, b_lo);
+    assert_eq!(merged[1].blob_id, b_hi);
+    assert_eq!(merged[1].content_size, 5);
+    assert_eq!(merged[1].inline_content, Some(Bytes::from_static(b"hello")));
+    assert_eq!(merged[1].primary_location.as_deref(), Some("gs://p2"));
+    assert_eq!(
+        merged[1].replicated_locations,
+        vec![
+            "gs://a".to_string(),
+            "gs://m".to_string(),
+            "gs://z".to_string()
+        ]
+    );
+}
+
 /// Parameterized contract suite exercising content-addressed blob writes, range reads,
 /// streaming reads, and temp-file uploads against any [`BlobStore`] implementation.
 pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
@@ -1522,4 +2301,869 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
             .as_ref(),
         file_bytes
     );
+}
+#[tokio::test]
+async fn composite_and_default_get_commits_with_generations_batch_filter_root_dedup_and_propagate_errors()
+ {
+    let spy = Arc::new(super::repos::NamespaceLookupCountingMeta::new());
+    let store = CompositeStore::new(spy.clone(), Arc::new(MemoryBlobStore::new()));
+    store
+        .register_repo_in_project("repo-a", Some("proj-a"), None)
+        .await
+        .unwrap();
+    store
+        .register_repo_in_project("repo-b", Some("proj-b"), None)
+        .await
+        .unwrap();
+
+    let empty_tree = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let c1_id = vec![0x31; jj_server_common::COMMIT_ID_LENGTH];
+    let c1 = Commit {
+        commit_id: c1_id.clone(),
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![empty_tree.clone()],
+        change_id: vec![0x41; jj_server_common::CHANGE_ID_LENGTH],
+        description: "c1".to_string(),
+        ..Default::default()
+    };
+    let c2_id = vec![0x32; jj_server_common::COMMIT_ID_LENGTH];
+    let c2 = Commit {
+        commit_id: c2_id.clone(),
+        parent_commit_ids: vec![c1_id.clone()],
+        root_tree_id: vec![empty_tree.clone()],
+        change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
+        description: "c2".to_string(),
+        ..Default::default()
+    };
+    let legacy_gen0_id = vec![0x33; jj_server_common::COMMIT_ID_LENGTH];
+    let legacy_gen0 = Commit {
+        commit_id: legacy_gen0_id.clone(),
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![empty_tree],
+        change_id: vec![0x43; jj_server_common::CHANGE_ID_LENGTH],
+        description: "legacy-gen-0".to_string(),
+        ..Default::default()
+    };
+    store.put_commit("repo-a", &c1_id, &c1).await.unwrap();
+    store.put_commit("repo-a", &c2_id, &c2).await.unwrap();
+    spy.put_commit("proj-a", &legacy_gen0_id, &legacy_gen0, 0)
+        .await
+        .unwrap();
+
+    // Unregistered namespaces fail closed even on empty or root-only inputs.
+    assert!(matches!(
+        store
+            .get_commits_with_generations_batch("unknown-repo", &[])
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        store
+            .get_commits_with_generations_batch(
+                "unknown-repo",
+                &[jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            )
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+
+    // Only root commit or empty slice short-circuits with zero backend reads.
+    spy.commit_with_gen_reads.lock().unwrap().clear();
+    assert!(
+        store
+            .get_commits_with_generations_batch(
+                "repo-a",
+                &[jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_commits_with_generations_batch("repo-a", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        spy.commit_with_gen_reads.lock().unwrap().is_empty(),
+        "empty and root-only batches must not hit MetadataStore"
+    );
+
+    // Mixed batch strips root, deduplicates repeats, preserves legacy gen 0, and isolates projects.
+    let missing_id = vec![0x99; jj_server_common::COMMIT_ID_LENGTH];
+    let batch = store
+        .get_commits_with_generations_batch(
+            "repo-a",
+            &[
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                c1_id.clone(),
+                c2_id.clone(),
+                legacy_gen0_id.clone(),
+                c1_id.clone(),
+                missing_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch.get(&c1_id), Some(&(c1.clone(), 1)));
+    assert_eq!(batch.get(&c2_id), Some(&(c2.clone(), 2)));
+    assert_eq!(batch.get(&legacy_gen0_id), Some(&(legacy_gen0.clone(), 0)));
+    let recorded_reads: Vec<Vec<u8>> = spy
+        .commit_with_gen_reads
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
+    assert_eq!(recorded_reads.len(), 4);
+    assert!(
+        !recorded_reads.contains(&jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        "ROOT_COMMIT_ID_BYTES must be stripped before hitting MetadataStore"
+    );
+    let recorded_set: HashSet<Vec<u8>> = recorded_reads.into_iter().collect();
+    assert_eq!(
+        recorded_set,
+        HashSet::from([
+            c1_id.clone(),
+            c2_id.clone(),
+            legacy_gen0_id.clone(),
+            missing_id.clone(),
+        ])
+    );
+
+    // Project isolation: repo-b in proj-b sees none of proj-a's commits.
+    assert!(
+        store
+            .get_commits_with_generations_batch("repo-b", &[c1_id.clone(), c2_id.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Default MetadataStore::get_commits_with_generations_batch deduplicates direct callers
+    // and propagates backend errors.
+    spy.commit_with_gen_reads.lock().unwrap().clear();
+    let direct = spy
+        .get_commits_with_generations_batch(
+            "proj-a",
+            &[
+                c1_id.clone(),
+                c1_id.clone(),
+                legacy_gen0_id.clone(),
+                missing_id,
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct.get(&c1_id), Some(&(c1, 1)));
+    assert_eq!(direct.get(&legacy_gen0_id), Some(&(legacy_gen0, 0)));
+    assert_eq!(spy.commit_with_gen_reads.lock().unwrap().len(), 3);
+
+    *spy.fail_commit_with_gen_id.lock().unwrap() = Some(c2_id.clone());
+    assert!(matches!(
+        spy.get_commits_with_generations_batch("proj-a", &[c1_id, c2_id])
+            .await,
+        Err(StoreError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn composite_store_batch_writes_enforce_ordering_enrichment_and_validation() {
+    use std::sync::Mutex;
+
+    struct EventRecordingBlobStore {
+        inner: MemoryBlobStore,
+        meta: Arc<MemoryMetadataStore>,
+        events: Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for EventRecordingBlobStore {
+        fn location_id(&self) -> &str {
+            self.inner.location_id()
+        }
+
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            assert!(
+                self.meta
+                    .get_blob_record("proj-comp", blob_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "BlobStore::put_blob must run before MetadataStore publishes the BlobRecord"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("put_blob", blob_id.to_vec()));
+            self.inner.put_blob(blob_id, data).await
+        }
+
+        async fn notify_blob_published(&self, blob_id: &[u8], _data: Bytes) {
+            assert!(
+                self.meta
+                    .get_blob_record("proj-comp", blob_id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "notify_blob_published must run only after MetadataStore publishes the BlobRecord"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(("notify", blob_id.to_vec()));
+        }
+
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+
+        async fn has_blob(&self, blob_id: &[u8]) -> StoreResult<bool> {
+            self.inner.has_blob(blob_id).await
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(EventRecordingBlobStore {
+        inner: MemoryBlobStore::new(),
+        meta: Arc::clone(&meta),
+        events: Arc::clone(&events),
+    });
+    let store = CompositeStore::with_config(
+        meta.clone(),
+        blobs,
+        CompositeStoreConfig {
+            inline_blob_threshold: 4,
+            validate_dependencies: true,
+            registered_projects_cache_capacity: 0,
+        },
+    );
+    store.register_project("proj-comp", None).await.unwrap();
+
+    // 1. put_files_batch: empty + inline (<= 4) + out-of-line (> 4) + duplicate.
+    let empty_id = vec![0x01; 20];
+    let inline_id = vec![0x02; 20];
+    let ext_id = vec![0x03; 20];
+    store
+        .put_files_batch(
+            "proj-comp",
+            &[
+                (empty_id.as_slice(), Bytes::new()),
+                (inline_id.as_slice(), Bytes::from_static(b"tiny")),
+                (ext_id.as_slice(), Bytes::from_static(b"out-of-line-bytes")),
+                (ext_id.as_slice(), Bytes::from_static(b"out-of-line-bytes")),
+            ],
+        )
+        .await
+        .unwrap();
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![("put_blob", ext_id.clone()), ("notify", ext_id.clone())],
+        "only out-of-line deduplicated blobs should hit put_blob then notify_blob_published"
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &empty_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_some()
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &inline_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_some()
+    );
+    assert!(
+        meta.get_blob_record("proj-comp", &ext_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inline_content
+            .is_none()
+    );
+
+    // 1b. put_symlinks_batch rejects NUL targets upfront without persisting valid siblings.
+    let valid_sym_id = vec![0x0a; 20];
+    let bad_sym_id = vec![0x0b; 20];
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_symlinks_batch(
+                    ns,
+                    &[
+                        (valid_sym_id.as_slice(), "../valid-target"),
+                        (bad_sym_id.as_slice(), "bad\0target"),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_symlinks_batch_in_project(
+                "proj-comp",
+                &[
+                    (valid_sym_id.as_slice(), "../valid-target"),
+                    (bad_sym_id.as_slice(), "bad\0target"),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        meta.get_symlink("proj-comp", &valid_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_symlink("proj-comp", &bad_sym_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. put_trees_batch with validate_dependencies = true rejects missing file/symlink/subtree
+    //    dependencies, out-of-order subtrees, and non-empty EMPTY_TREE_ID without persisting any
+    //    valid sibling tree in the failed batch.
+    let leaf_id = vec![0x11; 20];
+    let parent_id = vec![0x12; 20];
+    let leaf_entries = vec![
+        TreeEntry {
+            name: "foo.rs".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: ext_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "foo".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+            ..Default::default()
+        },
+    ];
+    let parent_entries = vec![TreeEntry {
+        name: "sub".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(leaf_id.clone())),
+        }),
+        ..Default::default()
+    }];
+    let sibling_tree_id = vec![0x13; 20];
+    let bad_tree_id = vec![0x14; 20];
+    let missing_file_entries = vec![TreeEntry {
+        name: "missing.bin".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![0x91; 20],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+        ..Default::default()
+    }];
+    let missing_sym_entries = vec![TreeEntry {
+        name: "missing.link".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::SymlinkId(vec![0x92; 20])),
+        }),
+        ..Default::default()
+    }];
+    let missing_sub_entries = vec![TreeEntry {
+        name: "missing_dir".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(vec![0x93; 20])),
+        }),
+        ..Default::default()
+    }];
+
+    // Non-empty EMPTY_TREE_ID_BYTES rejected upfront (both registered and unregistered namespace).
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_trees_batch(
+                    ns,
+                    &[
+                        (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                        (
+                            jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(),
+                            leaf_entries.as_slice(),
+                        ),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_trees_batch_in_project(
+                "proj-comp",
+                &[
+                    (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                    (
+                        jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(),
+                        leaf_entries.as_slice(),
+                    ),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Missing file, missing symlink, missing external subtree, and out-of-order [parent, leaf]
+    // with validate_dependencies = true all fail with exact MissingDependency kinds without
+    // persisting any sibling tree in the batch.
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_file_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "file",
+                ..
+            }
+        ),
+        "expected missing file dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_sym_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "symlink",
+                ..
+            }
+        ),
+        "expected missing symlink dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (bad_tree_id.as_slice(), missing_sub_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "subtree",
+                ..
+            }
+        ),
+        "expected missing subtree dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let err = store
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (sibling_tree_id.as_slice(), leaf_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "tree",
+                missing_kind: "subtree",
+                ..
+            }
+        ),
+        "expected out-of-order subtree dependency, got {err:?}"
+    );
+    assert!(
+        meta.get_tree("proj-comp", &sibling_tree_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_tree("proj-comp", &leaf_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        meta.get_tree("proj-comp", &parent_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2b. put_trees_batch with validate_dependencies = false STILL enriches File.size_bytes,
+    //     sorts entries in UTF-8 order, and rejects out-of-order within-batch subtrees.
+    let relaxed = CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 4,
+            validate_dependencies: false,
+            registered_projects_cache_capacity: 0,
+        },
+    );
+    // Out-of-order [parent, leaf] rejected even when validate_dependencies = false.
+    let err = relaxed
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (parent_id.as_slice(), parent_entries.as_slice()),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidArgument(_)));
+
+    // Leaf-first succeeds, skips EMPTY_TREE_ID_BYTES, enriches File.size_bytes, sorts UTF-8.
+    relaxed
+        .put_trees_batch(
+            "proj-comp",
+            &[
+                (jj_server_common::EMPTY_TREE_ID_BYTES.as_slice(), &[]),
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap();
+    let stored_leaf = relaxed.get_tree("proj-comp", &leaf_id).await.unwrap();
+    assert_eq!(stored_leaf[0].name, "foo");
+    assert_eq!(stored_leaf[1].name, "foo.rs");
+    match stored_leaf[1]
+        .value
+        .as_ref()
+        .unwrap()
+        .value
+        .as_ref()
+        .unwrap()
+    {
+        tree_value::Value::File(f) => assert_eq!(f.size_bytes, Some(17)),
+        other => panic!("expected File, got {other:?}"),
+    }
+
+    // 3. put_commits_batch: 500-commit chain computes monotonic generations 1..=500, and
+    //    out-of-order within-batch parent references fail closed.
+    let mut ids: Vec<Vec<u8>> = Vec::with_capacity(500);
+    let mut commits = Vec::with_capacity(500);
+    for i in 0u64..500 {
+        let mut cid = vec![0x55; 20];
+        cid[12..20].copy_from_slice(&i.to_be_bytes());
+        let parent = if i == 0 {
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        } else {
+            ids[(i - 1) as usize].clone()
+        };
+        let commit = Commit {
+            commit_id: cid.clone(),
+            change_id: vec![0x56; 16],
+            parent_commit_ids: vec![parent],
+            root_tree_id: vec![parent_id.clone()],
+            description: format!("c-{i}"),
+            ..Default::default()
+        };
+        ids.push(cid);
+        commits.push(commit);
+    }
+    // Out-of-order [c1, c0] fails with MissingDependency when validate_dependencies = true.
+    let err = store
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (ids[1].as_slice(), &commits[1]),
+                (ids[0].as_slice(), &commits[0]),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingDependency {
+                parent_kind: "commit",
+                missing_kind: "parent commit",
+                ..
+            }
+        ),
+        "expected missing parent commit dependency, got {err:?}"
+    );
+    // And with InvalidArgument when validate_dependencies = false.
+    let err = relaxed
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (ids[1].as_slice(), &commits[1]),
+                (ids[0].as_slice(), &commits[0]),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::InvalidArgument(_)));
+
+    let batch_refs: Vec<(&[u8], &Commit)> = ids
+        .iter()
+        .zip(commits.iter())
+        .map(|(cid, c)| (cid.as_slice(), c))
+        .collect();
+    store
+        .put_commits_batch("proj-comp", &batch_refs)
+        .await
+        .unwrap();
+    let gens = meta
+        .get_commit_generations("proj-comp", &ids)
+        .await
+        .unwrap();
+    for (i, cid) in ids.iter().enumerate() {
+        assert_eq!(gens.get(cid.as_slice()).copied(), Some((i as u64) + 1));
+    }
+
+    // Unknown/overflowing parent generations (`0`, `u64::MAX`, `i64::MAX`, or missing with
+    // `validate_dependencies = false`) normalize to `0` and propagate `0` to intra-batch
+    // descendants, matching `CompositeStore::put_commit` 1:1.
+    let max_parent = vec![0xfe; 20];
+    meta.put_commit(
+        "proj-comp",
+        &max_parent,
+        &Commit::default(),
+        i64::MAX as u64,
+    )
+    .await
+    .unwrap();
+    let legacy_zero_parent = vec![0xfc; 20];
+    meta.put_commit("proj-comp", &legacy_zero_parent, &Commit::default(), 0)
+        .await
+        .unwrap();
+    let legacy_u64_max_parent = vec![0xfb; 20];
+    meta.insert_commit_raw_generation_for_test(
+        "proj-comp",
+        &legacy_u64_max_parent,
+        &Commit::default(),
+        u64::MAX,
+    );
+
+    let make_gen_commit = |id_byte: u8, parents: Vec<Vec<u8>>| {
+        let id = vec![id_byte; 20];
+        let commit = Commit {
+            commit_id: id.clone(),
+            change_id: vec![id_byte; 16],
+            parent_commit_ids: parents,
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            ..Default::default()
+        };
+        (id, commit)
+    };
+    let (normal_sibling_id, normal_sibling) =
+        make_gen_commit(0xfd, vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()]);
+    let (overflow_child_id, overflow_child) = make_gen_commit(0xff, vec![max_parent]);
+    let (overflow_grandchild_id, overflow_grandchild) =
+        make_gen_commit(0xfa, vec![overflow_child_id.clone(), ids[0].clone()]);
+    let (zero_child_id, zero_child) =
+        make_gen_commit(0xf9, vec![legacy_zero_parent, ids[0].clone()]);
+    let (zero_grandchild_id, zero_grandchild) = make_gen_commit(0xf8, vec![zero_child_id.clone()]);
+    let (u64_max_child_id, u64_max_child) = make_gen_commit(0xf7, vec![legacy_u64_max_parent]);
+    store
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (normal_sibling_id.as_slice(), &normal_sibling),
+                (overflow_child_id.as_slice(), &overflow_child),
+                (overflow_grandchild_id.as_slice(), &overflow_grandchild),
+                (zero_child_id.as_slice(), &zero_child),
+                (zero_grandchild_id.as_slice(), &zero_grandchild),
+                (u64_max_child_id.as_slice(), &u64_max_child),
+            ],
+        )
+        .await
+        .unwrap();
+    let norm_gens = meta
+        .get_commit_generations(
+            "proj-comp",
+            &[
+                normal_sibling_id.clone(),
+                overflow_child_id.clone(),
+                overflow_grandchild_id.clone(),
+                zero_child_id.clone(),
+                zero_grandchild_id.clone(),
+                u64_max_child_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(norm_gens.get(&normal_sibling_id).copied(), Some(1));
+    assert_eq!(norm_gens.get(&overflow_child_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&overflow_grandchild_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&zero_child_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&zero_grandchild_id).copied(), Some(0));
+    assert_eq!(norm_gens.get(&u64_max_child_id).copied(), Some(0));
+
+    // Missing parent with validate_dependencies = false also normalizes to 0 and propagates
+    // within the batch.
+    let (missing_parent_child_id, missing_parent_child) =
+        make_gen_commit(0xf6, vec![vec![0xee; 20]]);
+    let (missing_parent_grandchild_id, missing_parent_grandchild) =
+        make_gen_commit(0xf5, vec![missing_parent_child_id.clone()]);
+    relaxed
+        .put_commits_batch(
+            "proj-comp",
+            &[
+                (missing_parent_child_id.as_slice(), &missing_parent_child),
+                (
+                    missing_parent_grandchild_id.as_slice(),
+                    &missing_parent_grandchild,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let relaxed_gens = meta
+        .get_commit_generations(
+            "proj-comp",
+            &[
+                missing_parent_child_id.clone(),
+                missing_parent_grandchild_id.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(relaxed_gens.get(&missing_parent_child_id).copied(), Some(0));
+    assert_eq!(
+        relaxed_gens.get(&missing_parent_grandchild_id).copied(),
+        Some(0)
+    );
+
+    // Synthetic ROOT_COMMIT_ID_BYTES is rejected in both single-row and batch writes before
+    // persisting any commit (and before namespace lookup).
+    let root_commit = Commit {
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        change_id: jj_server_common::ROOT_CHANGE_ID_BYTES.to_vec(),
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+    let sibling_id = vec![0x77; 20];
+    let sibling_commit = Commit {
+        commit_id: sibling_id.clone(),
+        change_id: vec![0x78; 16],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        ..Default::default()
+    };
+    for ns in ["proj-comp", "unregistered-proj"] {
+        assert!(matches!(
+            store
+                .put_commit(ns, &jj_server_common::ROOT_COMMIT_ID_BYTES, &root_commit)
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store
+                .put_commits_batch(
+                    ns,
+                    &[
+                        (sibling_id.as_slice(), &sibling_commit),
+                        (
+                            jj_server_common::ROOT_COMMIT_ID_BYTES.as_slice(),
+                            &root_commit
+                        ),
+                    ],
+                )
+                .await,
+            Err(StoreError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        store
+            .put_commits_batch_in_project(
+                "proj-comp",
+                &[
+                    (sibling_id.as_slice(), &sibling_commit),
+                    (
+                        jj_server_common::ROOT_COMMIT_ID_BYTES.as_slice(),
+                        &root_commit,
+                    ),
+                ],
+            )
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        !meta
+            .has_commit("proj-comp", &jj_server_common::ROOT_COMMIT_ID_BYTES)
+            .await
+            .unwrap()
+    );
+    assert!(!meta.has_commit("proj-comp", &sibling_id).await.unwrap());
 }

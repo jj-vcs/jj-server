@@ -16,11 +16,13 @@
 //! 20-byte Git SHA-1 commit, tree, symlink, and blob digests.
 //!
 //! # Authority and Crash-Safety Ordering
-//! - [`GitImporter`] uploads blobs (`WriteFileStream` in 64 KiB chunks) and symlinks first, then
-//!   bottom-up trees (`WriteTree`), then commits (`WriteCommit`) oldest-first, and publishes the
-//!   updated `View`, `Operation`, and `OpHeads` in one atomic `PublishOperation` call on top of
-//!   the current `View`. Like `jj git import`, it reads only `HEAD`, `refs/heads/*`,
-//!   `refs/remotes/*`, and `refs/tags/*`, and never writes to the source repository.
+//! - [`GitImporter`] uploads blobs (`WriteFiles` for `<= 1 MiB` blobs, `WriteFileStream` for
+//!   larger blobs) and symlinks (`BatchWrite`) first, then bottom-up directory trees in height
+//!   waves (`BatchWrite` with strict barriers between heights), then commits (`BatchWrite`)
+//!   sequentially oldest-first, and publishes `View`, `Operation`, and `OpHeads` in one atomic
+//!   `PublishOperation` call. Batched RPCs degrade cleanly to per-object RPCs on `UNIMPLEMENTED`
+//!   or `JJ_SERVER_BATCH_WRITES=0`. Reads only `HEAD`, `refs/heads/*`, `refs/remotes/*`, and
+//!   `refs/tags/*`, and never writes to the source repository.
 //! - [`GitExporter`] is strictly read-only on JJ Server (`GetOpHeads` and read RPCs only,
 //!   never `ReconcileOpHeads`, unless `--project-id` is set), verifies every object SHA-1 before
 //!   writing `.git/objects/`, enforces fast-forward branch updates unless `--force` is set, and
@@ -30,9 +32,10 @@
 //!   checked-out branches. Invalid, conflicted, or root-target bookmarks are skipped.
 //!
 //! # Concurrency and Merge Invariants
-//! File and symlink uploads pipeline up to `CONCURRENT_UPLOADS` (16) streams over the pooled
-//! HTTP/2 channel in 64 KiB frames. Imported commits without `change-id` get jj's synthetic
-//! `ChangeId` and preserve `raw_git_commit` bytes so round-trips reproduce Git commits bit-for-bit.
+//! Batched uploads cap in-flight `WriteFiles` and `BatchWrite` RPCs to bound client RAM while
+//! large-blob and fallback uploads pipeline up to `CONCURRENT_UPLOADS` (16) streams over the
+//! pooled HTTP/2 channel. Imported commits without `change-id` get jj's synthetic `ChangeId`
+//! and preserve `raw_git_commit` bytes for bit-for-bit round-trips.
 
 mod export;
 mod git_repo;

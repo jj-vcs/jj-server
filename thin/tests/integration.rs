@@ -241,6 +241,10 @@ async fn end_to_end_open_track_commit_query_checkout_rebase_merge_close() {
         vec!["describe", "-m", "should fail"],
         vec!["rebase", "-r", "@", "-d", &c1_id],
         vec!["merge", &c1_id, &c3_id, "-m", "should fail"],
+        vec!["squash"],
+        vec!["abandon"],
+        vec!["restore"],
+        vec!["bookmark", "set", "blocked"],
     ] {
         let out = thin_cmd()
             .current_dir(ws2.path())
@@ -284,6 +288,7 @@ async fn end_to_end_open_track_commit_query_checkout_rebase_merge_close() {
     for blocked_args in [
         vec!["checkout", "--read-only", &c1_id],
         vec!["checkout", &c1_id],
+        vec!["edit", &c1_id],
     ] {
         let out = thin_cmd()
             .current_dir(ws2.path())
@@ -864,6 +869,11 @@ async fn incomplete_materialization_guards_commands_and_sync_reports_conflicted_
         vec!["status"],
         vec!["sync"],
         vec!["commit", "-m", "blocked"],
+        vec!["edit", "@"],
+        vec!["squash"],
+        vec!["abandon"],
+        vec!["restore"],
+        vec!["bookmark", "set", "blocked"],
         vec!["checkout", "@"],
         vec!["checkout", "--read-only", "@"],
     ] {
@@ -989,6 +999,11 @@ async fn interrupted_detached_checkout_recovers_cleanly_via_open() {
         vec!["status"],
         vec!["sync"],
         vec!["commit", "-m", "blocked"],
+        vec!["edit", "@"],
+        vec!["squash"],
+        vec!["abandon"],
+        vec!["restore"],
+        vec!["bookmark", "set", "blocked"],
         vec!["checkout", "@"],
         vec!["checkout", "--read-only", "@"],
     ] {
@@ -1570,12 +1585,14 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
     struct RecordedActionCall {
         action_count: usize,
         paths: Vec<String>,
+        expected_wc_commit_id: String,
     }
 
     #[derive(Clone)]
     struct BatchMock {
         run_actions_calls: Arc<Mutex<Vec<RecordedActionCall>>>,
         query_calls: Arc<AtomicUsize>,
+        query_expected_wcs: Arc<Mutex<Vec<String>>>,
         fail_non_empty_action_once: Arc<AtomicUsize>,
         fail_query: Arc<AtomicUsize>,
         snapshot_counter: Arc<AtomicUsize>,
@@ -1618,6 +1635,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
                 .push(RecordedActionCall {
                     action_count: req.actions.len(),
                     paths,
+                    expected_wc_commit_id: req.expected_wc_commit_id,
                 });
 
             if !req.actions.is_empty() && self.fail_non_empty_action_once.load(Ordering::SeqCst) > 0
@@ -1656,9 +1674,13 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
 
         async fn query(
             &self,
-            _request: Request<QueryRequest>,
+            request: Request<QueryRequest>,
         ) -> Result<Response<QueryResponse>, Status> {
             self.query_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_expected_wcs
+                .lock()
+                .unwrap()
+                .push(request.into_inner().expected_wc_commit_id);
             if self.fail_query.load(Ordering::SeqCst) > 0 {
                 self.fail_query.fetch_sub(1, Ordering::SeqCst);
                 return Err(Status::invalid_argument("simulated query failure"));
@@ -1719,11 +1741,13 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
     let server_url = format!("http://{addr}");
     let run_actions_calls = Arc::new(Mutex::new(Vec::new()));
     let query_calls = Arc::new(AtomicUsize::new(0));
+    let query_expected_wcs = Arc::new(Mutex::new(Vec::new()));
     let fail_non_empty_action_once = Arc::new(AtomicUsize::new(1));
     let fail_query = Arc::new(AtomicUsize::new(1));
     let svc = BatchMock {
         run_actions_calls: Arc::clone(&run_actions_calls),
         query_calls: Arc::clone(&query_calls),
+        query_expected_wcs: Arc::clone(&query_expected_wcs),
         fail_non_empty_action_once: Arc::clone(&fail_non_empty_action_once),
         fail_query: Arc::clone(&fail_query),
         snapshot_counter: Arc::new(AtomicUsize::new(0)),
@@ -1810,6 +1834,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
             "batch-repo/default",
             multi_entries.clone(),
             vec![oversize_action],
+            None,
         )
         .await
         .unwrap_err();
@@ -1825,6 +1850,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
                 args: vec!["r".repeat(4 * 1024 * 1024)],
                 max_bytes: 0,
             },
+            None,
         )
         .await
         .unwrap_err();
@@ -1849,6 +1875,16 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         .output()
         .unwrap();
     assert!(!failed_commit.status.success());
+    {
+        let calls = run_actions_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "expected chunk 0 + final RPC: {calls:?}");
+        assert_eq!(calls[0].expected_wc_commit_id, "a".repeat(40));
+        assert_eq!(
+            calls[1].expected_wc_commit_id,
+            "1".repeat(40),
+            "final RunActions must chain wc_commit_id returned by snapshot chunk 0"
+        );
+    }
 
     let state_after_chunk0 = jj_server_thin::state::WorkspaceState::load(ws.path()).unwrap();
     assert_eq!(state_after_chunk0.wc_commit_id, "1".repeat(40));
@@ -1884,6 +1920,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         assert_eq!(calls.len(), 1, "retry should fit in 1 RPC: {calls:?}");
         assert_eq!(calls[0].action_count, 1);
         assert_eq!(calls[0].paths, vec!["f4.bin".to_string()]);
+        assert_eq!(calls[0].expected_wc_commit_id, "1".repeat(40));
     }
 
     // 4. Multi-batch `status` (Query) where chunk 0 succeeds and final `Query` fails must also
@@ -1898,6 +1935,21 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
         .output()
         .unwrap();
     assert!(!failed_query.status.success());
+    {
+        let calls = run_actions_calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected 1 pre-query snapshot chunk: {calls:?}"
+        );
+        assert_eq!(calls[0].expected_wc_commit_id, "2".repeat(40));
+        let q_wcs = query_expected_wcs.lock().unwrap();
+        assert_eq!(
+            q_wcs.as_slice(),
+            &["3".repeat(40)],
+            "final Query must chain wc_commit_id returned by pre-query snapshot chunk"
+        );
+    }
 
     let state_after_q_chunk0 = jj_server_thin::state::WorkspaceState::load(ws.path()).unwrap();
     assert_eq!(state_after_q_chunk0.wc_commit_id, "3".repeat(40));
@@ -1931,13 +1983,15 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
             .arg(ws1.path()),
     );
     fs::write(ws1.path().join("a.txt"), b"v1\n").unwrap();
+    fs::write(ws1.path().join("removed_clean.txt"), b"gone in v2\n").unwrap();
+    fs::write(ws1.path().join("removed_dirty.txt"), b"also gone in v2\n").unwrap();
     run_json(
         thin_cmd()
             .current_dir(ws1.path())
             .args(["--json", "commit", "-m", "v1"]),
     );
 
-    // Advance remote `@` from ws2.
+    // Advance remote `@` from ws2, including deleting tracked files remotely.
     run_json(
         thin_cmd()
             .arg("--json")
@@ -1949,14 +2003,21 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     );
     fs::write(ws2.path().join("a.txt"), b"v2\n").unwrap();
     fs::write(ws2.path().join("remote.txt"), b"from remote\n").unwrap();
+    fs::remove_file(ws2.path().join("removed_clean.txt")).unwrap();
+    fs::remove_file(ws2.path().join("removed_dirty.txt")).unwrap();
     run_json(
         thin_cmd()
             .current_dir(ws2.path())
             .args(["--json", "commit", "-m", "remote v2"]),
     );
 
-    // Make an uncommitted local edit in ws1 while remote `@` has moved.
+    // Make uncommitted local edits in ws1 (including to a remotely deleted file) while remote `@` moved.
     fs::write(ws1.path().join("a.txt"), b"local dirty edit\n").unwrap();
+    fs::write(
+        ws1.path().join("removed_dirty.txt"),
+        b"local edit on remotely deleted file\n",
+    )
+    .unwrap();
     let state_path = ws1.path().join(".jj-server-thin/state.json");
     let state_before = fs::read_to_string(&state_path).unwrap();
 
@@ -1979,10 +2040,18 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
         fs::read_to_string(ws1.path().join("a.txt")).unwrap(),
         "local dirty edit\n"
     );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("removed_clean.txt")).unwrap(),
+        "gone in v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("removed_dirty.txt")).unwrap(),
+        "local edit on remotely deleted file\n"
+    );
     assert!(!ws1.path().join("remote.txt").exists());
     assert_eq!(fs::read_to_string(&state_path).unwrap(), state_before);
 
-    // `open --force` must overwrite local edits and resync cleanly to remote `@`.
+    // `open --force` must overwrite tracked edits, remove remotely deleted files, and resync to remote `@`.
     run_json(
         thin_cmd()
             .arg("--json")
@@ -2000,6 +2069,14 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     assert_eq!(
         fs::read_to_string(ws1.path().join("remote.txt")).unwrap(),
         "from remote\n"
+    );
+    assert!(
+        !ws1.path().join("removed_clean.txt").exists(),
+        "remotely deleted clean file must be removed on `open --force`"
+    );
+    assert!(
+        !ws1.path().join("removed_dirty.txt").exists(),
+        "remotely deleted locally-modified file must be removed on `open --force`"
     );
     let diff_out = thin_cmd()
         .current_dir(ws1.path())
@@ -2036,9 +2113,1075 @@ async fn open_refuses_to_clobber_dirty_edits_when_remote_moved_unless_forced() {
     );
 }
 
+#[tokio::test]
+async fn stale_wc_blocks_mutations_and_dirty_queries_without_reverting_remote_edits() {
+    let server = testutils::spawn_server().await;
+    let ws1 = tempfile::tempdir().unwrap();
+    let ws2 = tempfile::tempdir().unwrap();
+
+    // Open ws1 on `stale-repo/default` and commit `a.txt = "v1\n"`.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws1.path()),
+    );
+    fs::write(ws1.path().join("a.txt"), b"v1\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws1.path())
+            .args(["--json", "commit", "-m", "v1"]),
+    );
+
+    // Advance remote `@` from ws2: edit `a.txt` and add `remote.txt`.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws2.path()),
+    );
+    fs::write(ws2.path().join("a.txt"), b"v2\n").unwrap();
+    fs::write(ws2.path().join("remote.txt"), b"from remote\n").unwrap();
+    let remote_c =
+        run_json(
+            thin_cmd()
+                .current_dir(ws2.path())
+                .args(["--json", "commit", "-m", "remote v2"]),
+        );
+    let remote_wc = remote_c["wc_commit_id"].as_str().unwrap().to_string();
+
+    let state_path = ws1.path().join(".jj-server-thin/state.json");
+    let wc_before = jj_server_thin::state::WorkspaceState::load(ws1.path())
+        .unwrap()
+        .wc_commit_id;
+    assert_ne!(wc_before, remote_wc);
+
+    // 0. A clean read-only `status` against the moved remote `@` must succeed (emitting a resync
+    //    note) WITHOUT advancing `state.json`'s `wc_commit_id`, so subsequent mutations still fail
+    //    closed until the workspace explicitly resyncs.
+    let clean_status = thin_cmd()
+        .current_dir(ws1.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        clean_status.status.success(),
+        "clean status on moved remote @ must succeed: {}",
+        String::from_utf8_lossy(&clean_status.stderr)
+    );
+    let clean_status_stderr = String::from_utf8_lossy(&clean_status.stderr);
+    assert!(
+        clean_status_stderr.contains("remote @ moved")
+            && clean_status_stderr.contains("jj-server-thin open"),
+        "expected remote-moved resync note on stderr, got: {clean_status_stderr}"
+    );
+    let wc_after_clean_status = jj_server_thin::state::WorkspaceState::load(ws1.path())
+        .unwrap()
+        .wc_commit_id;
+    assert_eq!(
+        wc_after_clean_status, wc_before,
+        "clean Query must not advance state.wc_commit_id to moved remote @"
+    );
+    let state_before = fs::read_to_string(&state_path).unwrap();
+
+    // 1. Even with a clean local disk (and after a clean `status`), mutating commands on a stale
+    //    `@` must still fail closed so `state.json` never advances without updating disk.
+    for clean_mut in [
+        vec!["describe", "-m", "stale clean describe"],
+        vec!["commit", "-m", "stale clean commit"],
+        vec!["edit", "@-"],
+        vec!["squash"],
+        vec!["abandon"],
+        vec!["restore"],
+        vec!["bookmark", "set", "stale-bm"],
+    ] {
+        let out = thin_cmd()
+            .current_dir(ws1.path())
+            .args(&clean_mut)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "stale clean command {clean_mut:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("working copy is stale") && stderr.contains("jj-server-thin open"),
+            "unexpected stale error for {clean_mut:?}: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), state_before);
+    }
+
+    // 2. With a local edit (`b.txt`), every dirty query and mutation must fail closed without
+    //    advancing `state.json`, losing local `b.txt`, or touching remote `@`.
+    fs::write(ws1.path().join("b.txt"), b"local work\n").unwrap();
+    for dirty_cmd in [
+        vec!["status"],
+        vec!["diff", "--name-only"],
+        vec!["sync"],
+        vec!["commit", "-m", "stale dirty commit"],
+        vec!["describe", "-m", "stale dirty describe"],
+    ] {
+        let out = thin_cmd()
+            .current_dir(ws1.path())
+            .args(&dirty_cmd)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "stale dirty command {dirty_cmd:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("working copy is stale") && stderr.contains("jj-server-thin open"),
+            "unexpected stale error for {dirty_cmd:?}: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&state_path).unwrap(),
+            state_before,
+            "{dirty_cmd:?} must not mutate state.json on stale rejection"
+        );
+        assert_eq!(
+            fs::read_to_string(ws1.path().join("b.txt")).unwrap(),
+            "local work\n"
+        );
+    }
+
+    // 3. `open` without `--force` refuses because `b.txt` is uncommitted; `open --force`
+    //    resyncs disk to remote `@` without reverting `a.txt` or deleting `remote.txt`.
+    let refused_open = thin_cmd()
+        .arg("open")
+        .args(["--server", server.url()])
+        .args(["--project", "stale-proj"])
+        .args(["--repo", "stale-repo"])
+        .arg(ws1.path())
+        .output()
+        .unwrap();
+    assert!(!refused_open.status.success());
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .arg("--force")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-repo"])
+            .arg(ws1.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("remote.txt")).unwrap(),
+        "from remote\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws1.path().join("b.txt")).unwrap(),
+        "local work\n",
+        "`open --force` must preserve untracked local files"
+    );
+
+    // Committing `b.txt` after resync keeps both remote edits (`a.txt = v2`, `remote.txt`) intact.
+    let c3 = run_json(thin_cmd().current_dir(ws1.path()).args([
+        "--json",
+        "commit",
+        "-m",
+        "add b after resync",
+    ]));
+    let c3_id = c3["commit"].as_str().unwrap().to_string();
+    let ws3 = tempfile::tempdir().unwrap();
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "stale-proj"])
+            .args(["--repo", "stale-verify-repo"])
+            .args(["--base", &c3_id])
+            .arg(ws3.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("remote.txt")).unwrap(),
+        "from remote\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws3.path().join("b.txt")).unwrap(),
+        "local work\n"
+    );
+}
+
+#[tokio::test]
+async fn open_force_reconciles_disk_even_when_wc_commit_id_matches() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    fs::write(ws.path().join("a.txt"), b"v1\n").unwrap();
+    fs::write(ws.path().join("keep.txt"), b"keep\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "initial"]),
+    );
+
+    // Modify `a.txt` and delete `keep.txt` locally while `state.wc_commit_id` still equals `@`.
+    fs::write(ws.path().join("a.txt"), b"local drift\n").unwrap();
+    fs::remove_file(ws.path().join("keep.txt")).unwrap();
+
+    // `open --no-checkout --force` is contradictory and rejected upfront.
+    let conflict = thin_cmd()
+        .arg("open")
+        .args(["--no-checkout", "--force"])
+        .args(["--server", server.url()])
+        .args(["--project", "same-force-proj"])
+        .args(["--repo", "same-force-repo"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    // Plain `open` on the same `@` preserves uncommitted local edits.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "local drift\n"
+    );
+    assert!(!ws.path().join("keep.txt").exists());
+
+    // `open --force` on the same `@` must bypass the same-commit fast path and resync disk.
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .arg("--force")
+            .args(["--server", server.url()])
+            .args(["--project", "same-force-proj"])
+            .args(["--repo", "same-force-repo"])
+            .arg(ws.path()),
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert_eq!(
+        fs::read_to_string(ws.path().join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+
+    let diff_out = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&diff_out.stdout).trim().is_empty(),
+        "forced open on same @ must leave disk clean: {}",
+        String::from_utf8_lossy(&diff_out.stdout)
+    );
+}
+
 fn update_state_server_url(ws: &Path, new_url: &str) {
     let state_path = ws.join(".jj-server-thin/state.json");
     let mut doc: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     doc["server_url"] = Value::String(new_url.to_string());
     fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn edit_command_attached_and_reattaches_from_detached_readonly() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "edit-proj"])
+            .args(["--repo", "edit-repo"])
+            .arg(ws.path()),
+    );
+
+    fs::write(ws.path().join("a.txt"), b"v1\n").unwrap();
+    let c1 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c1"]),
+    );
+    let c1_id = c1["commit"].as_str().unwrap().to_string();
+
+    fs::write(ws.path().join("a.txt"), b"v2\n").unwrap();
+    fs::write(ws.path().join("only_c2.txt"), b"c2\n").unwrap();
+    let c2 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c2"]),
+    );
+    let c2_id = c2["commit"].as_str().unwrap().to_string();
+
+    // Attached plain-text `edit <c1>` switches `@` and materializes c1's tree on disk.
+    let edit_c1 = thin_cmd()
+        .current_dir(ws.path())
+        .args(["edit", &c1_id])
+        .output()
+        .unwrap();
+    assert!(
+        edit_c1.status.success(),
+        "edit c1 failed: {}",
+        String::from_utf8_lossy(&edit_c1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&edit_c1.stdout).contains("Working copy"),
+        "unexpected plain edit output: {}",
+        String::from_utf8_lossy(&edit_c1.stdout)
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert!(!ws.path().join("only_c2.txt").exists());
+
+    // Attached JSON `edit <c2>` brings back c2's files.
+    let edit_c2 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "edit", &c2_id]),
+    );
+    assert_eq!(edit_c2["wc_commit_id"], c2_id);
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        fs::read_to_string(ws.path().join("only_c2.txt")).unwrap(),
+        "c2\n"
+    );
+
+    // Enter detached read-only mode at c1, confirm dirty edit blocks `edit`, then reattach via `edit`.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "checkout", "--read-only", &c1_id]),
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert!(!ws.path().join("only_c2.txt").exists());
+
+    fs::write(ws.path().join("a.txt"), b"dirty detached\n").unwrap();
+    let dirty_edit = thin_cmd()
+        .current_dir(ws.path())
+        .args(["edit", &c2_id])
+        .output()
+        .unwrap();
+    assert!(!dirty_edit.status.success());
+    assert!(
+        String::from_utf8_lossy(&dirty_edit.stderr).contains("detached read-only workspace"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&dirty_edit.stderr)
+    );
+
+    // Restore clean detached tree, then reattach onto c2 via `edit <c2>`.
+    fs::write(ws.path().join("a.txt"), b"v1\n").unwrap();
+    let reattach = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "edit", &c2_id]),
+    );
+    assert_eq!(reattach["wc_commit_id"], c2_id);
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        fs::read_to_string(ws.path().join("only_c2.txt")).unwrap(),
+        "c2\n"
+    );
+    let state = jj_server_thin::state::WorkspaceState::load(ws.path()).unwrap();
+    assert!(!state.is_detached());
+
+    // Detach at c2 and reattach onto c1 via `edit <c1>` (verifies deletion of c2-only files).
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "checkout", "--read-only", &c2_id]),
+    );
+    let reattach_c1 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "edit", &c1_id]),
+    );
+    assert_eq!(reattach_c1["wc_commit_id"], c1_id);
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert!(!ws.path().join("only_c2.txt").exists());
+    // Mutating command succeeds after reattach.
+    run_json(thin_cmd().current_dir(ws.path()).args([
+        "--json",
+        "describe",
+        "-m",
+        "c1 after reattach",
+    ]));
+}
+
+#[tokio::test]
+async fn squash_command_default_from_into_keep_emptied_and_paths() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "squash-proj"])
+            .args(["--repo", "squash-repo"])
+            .arg(ws.path()),
+    );
+
+    fs::write(ws.path().join("base.txt"), b"base\n").unwrap();
+    let c1 =
+        run_json(
+            thin_cmd()
+                .current_dir(ws.path())
+                .args(["--json", "commit", "-m", "base commit"]),
+        );
+    let c1_id = c1["commit"].as_str().unwrap().to_string();
+
+    // 1. Default `squash` moves `@` into `@-` (plain text output).
+    fs::write(ws.path().join("base.txt"), b"base+squashed\n").unwrap();
+    fs::write(ws.path().join("extra.txt"), b"extra\n").unwrap();
+    let sq_default = thin_cmd()
+        .current_dir(ws.path())
+        .args(["squash", "-m", "base plus extra"])
+        .output()
+        .unwrap();
+    assert!(
+        sq_default.status.success(),
+        "default squash failed: {}",
+        String::from_utf8_lossy(&sq_default.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&sq_default.stdout).contains("Squashed into"),
+        "unexpected plain squash output: {}",
+        String::from_utf8_lossy(&sq_default.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("base.txt")).unwrap(),
+        "base+squashed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("extra.txt")).unwrap(),
+        "extra\n"
+    );
+    let wc_diff = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(wc_diff.status.success());
+    assert!(String::from_utf8_lossy(&wc_diff.stdout).trim().is_empty());
+
+    let parent_show = thin_cmd()
+        .current_dir(ws.path())
+        .args(["query", "show", "@-"])
+        .output()
+        .unwrap();
+    assert!(parent_show.status.success());
+    let parent_show_str = String::from_utf8_lossy(&parent_show.stdout);
+    assert!(parent_show_str.contains("base plus extra"));
+    assert!(parent_show_str.contains("extra.txt"));
+
+    // 2. Path-filtered `squash` moves only selected path into `@-`.
+    fs::write(ws.path().join("move.txt"), b"moved\n").unwrap();
+    fs::write(ws.path().join("stay.txt"), b"stayed\n").unwrap();
+    let sq_path = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "squash", "move.txt"]),
+    );
+    assert!(
+        sq_path["output"]
+            .as_str()
+            .unwrap()
+            .contains("Squashed into")
+    );
+    let wc_diff_after = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    let wc_diff_str = String::from_utf8_lossy(&wc_diff_after.stdout);
+    assert!(wc_diff_str.contains("stay.txt"));
+    assert!(!wc_diff_str.contains("move.txt"));
+
+    let parent_diff = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "-r", "@-", "--name-only"])
+        .output()
+        .unwrap();
+    let parent_diff_str = String::from_utf8_lossy(&parent_diff.stdout);
+    assert!(parent_diff_str.contains("move.txt"));
+    assert!(!parent_diff_str.contains("stay.txt"));
+
+    // Finalize `stay.txt` so `@` is fresh for `--keep-emptied`.
+    let base2 =
+        run_json(
+            thin_cmd()
+                .current_dir(ws.path())
+                .args(["--json", "commit", "-m", "stay commit"]),
+        );
+    let base2_id = base2["commit"].as_str().unwrap().to_string();
+    assert_ne!(base2_id, c1_id);
+
+    // 3. `--keep-emptied` (`-k`) preserves `@`'s change ID instead of abandoning it.
+    fs::write(ws.path().join("kept.txt"), b"kept\n").unwrap();
+    let desc_before = run_json(thin_cmd().current_dir(ws.path()).args([
+        "--json",
+        "describe",
+        "-m",
+        "kept empty source",
+    ]));
+    let change_id_before = desc_before["wc_change_id"].as_str().unwrap().to_string();
+    let sq_keep = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "squash", "-k"]),
+    );
+    assert_eq!(sq_keep["wc_change_id"], change_id_before);
+    let parent_diff2 = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "-r", "@-", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&parent_diff2.stdout).contains("kept.txt"));
+
+    // 4. `squash --from <X>` (without `--into`) must default destination to `@`, NOT `@-`.
+    let x_new = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &base2_id, "-m", "branch x"]),
+    );
+    assert!(!x_new["wc_commit_id"].as_str().unwrap().is_empty());
+    fs::write(ws.path().join("from_x.txt"), b"from x\n").unwrap();
+    let x_commit = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "commit x"]),
+    );
+    let x_id = x_commit["commit"].as_str().unwrap().to_string();
+
+    // Start `@` on a sibling branch from `base2_id` with its own file `in_wc.txt`.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &base2_id, "-m", "wc dest"]),
+    );
+    assert!(!ws.path().join("from_x.txt").exists());
+    fs::write(ws.path().join("in_wc.txt"), b"in wc\n").unwrap();
+
+    run_json(thin_cmd().current_dir(ws.path()).args([
+        "--json",
+        "squash",
+        "--from",
+        &x_id,
+        "-m",
+        "wc with x",
+    ]));
+    // `from_x.txt` must be materialized in `@` on disk, and NOT in `@-` (`base2_id`).
+    assert_eq!(
+        fs::read_to_string(ws.path().join("from_x.txt")).unwrap(),
+        "from x\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("in_wc.txt")).unwrap(),
+        "in wc\n"
+    );
+    let wc_diff_x = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    let wc_diff_x_str = String::from_utf8_lossy(&wc_diff_x.stdout);
+    assert!(wc_diff_x_str.contains("from_x.txt"));
+    assert!(wc_diff_x_str.contains("in_wc.txt"));
+    let parent_diff_x = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "-r", "@-", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&parent_diff_x.stdout).contains("from_x.txt"));
+
+    // 5. `squash --from <S> --into <D>` between two non-`@` commits.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &base2_id]),
+    );
+    fs::write(ws.path().join("s.txt"), b"source\n").unwrap();
+    let s_commit = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "source s"]),
+    );
+    let s_id = s_commit["commit"].as_str().unwrap().to_string();
+
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &base2_id]),
+    );
+    fs::write(ws.path().join("d.txt"), b"dest\n").unwrap();
+    let d_commit = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "dest d"]),
+    );
+    let d_id = d_commit["commit"].as_str().unwrap().to_string();
+    let d_change_out = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", &d_id, "--no-graph", "-T", "change_id"])
+        .output()
+        .unwrap();
+    let d_change_id = String::from_utf8_lossy(&d_change_out.stdout)
+        .trim()
+        .to_string();
+
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &base2_id]),
+    );
+    run_json(thin_cmd().current_dir(ws.path()).args([
+        "--json", "squash", "--from", &s_id, "--into", &d_id, "-m", "s into d",
+    ]));
+    let d_show = thin_cmd()
+        .current_dir(ws.path())
+        .args(["query", "show", &d_change_id])
+        .output()
+        .unwrap();
+    assert!(d_show.status.success());
+    let d_show_str = String::from_utf8_lossy(&d_show.stdout);
+    assert!(d_show_str.contains("s into d"));
+    assert!(d_show_str.contains("s.txt"));
+    assert!(d_show_str.contains("d.txt"));
+}
+
+#[tokio::test]
+async fn abandon_command_default_wc_and_explicit_revision() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "abandon-proj"])
+            .args(["--repo", "abandon-repo"])
+            .arg(ws.path()),
+    );
+
+    fs::write(ws.path().join("a.txt"), b"v1\n").unwrap();
+    let c1 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c1"]),
+    );
+    let c1_id = c1["commit"].as_str().unwrap().to_string();
+
+    fs::write(ws.path().join("a.txt"), b"v2\n").unwrap();
+    fs::write(ws.path().join("c2.txt"), b"two\n").unwrap();
+    let c2 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c2"]),
+    );
+    let c2_id = c2["commit"].as_str().unwrap().to_string();
+
+    // 1. Default `abandon` (no args) abandons dirty `@` and materializes clean new `@` on `c2`.
+    fs::write(ws.path().join("a.txt"), b"dirty\n").unwrap();
+    fs::write(ws.path().join("temp.txt"), b"temp\n").unwrap();
+    let ab_wc = thin_cmd()
+        .current_dir(ws.path())
+        .arg("abandon")
+        .output()
+        .unwrap();
+    assert!(
+        ab_wc.status.success(),
+        "abandon @ failed: {}",
+        String::from_utf8_lossy(&ab_wc.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ab_wc.stdout).contains("Abandoned 1 commits"),
+        "unexpected plain abandon output: {}",
+        String::from_utf8_lossy(&ab_wc.stdout)
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        fs::read_to_string(ws.path().join("c2.txt")).unwrap(),
+        "two\n"
+    );
+    assert!(!ws.path().join("temp.txt").exists());
+    let diff_after_wc = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&diff_after_wc.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // 2. Explicit `abandon <c2_id>` (JSON) rebases `@` onto `c1` and updates disk.
+    let ab_c2 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "abandon", &c2_id]),
+    );
+    assert!(
+        ab_c2["output"]
+            .as_str()
+            .unwrap()
+            .contains("Abandoned 1 commits")
+    );
+    assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "v1\n");
+    assert!(!ws.path().join("c2.txt").exists());
+    let parent_log = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert!(parent_log.status.success());
+    assert_eq!(String::from_utf8_lossy(&parent_log.stdout).trim(), c1_id);
+}
+
+#[tokio::test]
+async fn restore_command_reverts_dirty_wc_paths_from_and_to() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "restore-proj"])
+            .args(["--repo", "restore-repo"])
+            .arg(ws.path()),
+    );
+
+    fs::write(ws.path().join("a.txt"), b"a-v1\n").unwrap();
+    fs::write(ws.path().join("b.txt"), b"b-v1\n").unwrap();
+    let c1 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c1"]),
+    );
+    let c1_id = c1["commit"].as_str().unwrap().to_string();
+
+    fs::write(ws.path().join("a.txt"), b"a-v2\n").unwrap();
+    fs::write(ws.path().join("b.txt"), b"b-v2\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c2"]),
+    );
+
+    // 1. Restore a single dirty path in `@` from `@-` (plain text output).
+    fs::write(ws.path().join("a.txt"), b"dirty-a\n").unwrap();
+    fs::write(ws.path().join("b.txt"), b"dirty-b\n").unwrap();
+    fs::write(ws.path().join("local_only.txt"), b"local\n").unwrap();
+
+    let rest_a = thin_cmd()
+        .current_dir(ws.path())
+        .args(["restore", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        rest_a.status.success(),
+        "restore a.txt failed: {}",
+        String::from_utf8_lossy(&rest_a.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rest_a.stdout).contains("restored from"),
+        "unexpected plain restore output: {}",
+        String::from_utf8_lossy(&rest_a.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "a-v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("b.txt")).unwrap(),
+        "dirty-b\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("local_only.txt")).unwrap(),
+        "local\n"
+    );
+
+    // 2. Restore all remaining dirty edits in `@` from `@-` (JSON).
+    let rest_all = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "restore"]),
+    );
+    assert!(
+        rest_all["output"]
+            .as_str()
+            .unwrap()
+            .contains("restored from")
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("b.txt")).unwrap(),
+        "b-v2\n"
+    );
+    assert!(!ws.path().join("local_only.txt").exists());
+    let clean_diff = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&clean_diff.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // 3. Restore a locally deleted file on disk.
+    fs::remove_file(ws.path().join("a.txt")).unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "restore", "a.txt"]),
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "a-v2\n"
+    );
+
+    // 4. Restore `--from <c1>` into `@` for a specific path.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "restore", "--from", &c1_id, "a.txt"]),
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "a-v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("b.txt")).unwrap(),
+        "b-v2\n"
+    );
+
+    // 5. Restore `--to @-` (without `--from`) defaults `--from` to `@`, copying `@`'s `a.txt` into `@-`.
+    fs::write(ws.path().join("a.txt"), b"a-from-wc\n").unwrap();
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "restore", "--to", "@-", "a.txt"]),
+    );
+    let diff_wc_after_to = thin_cmd()
+        .current_dir(ws.path())
+        .args(["diff", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&diff_wc_after_to.stdout)
+            .trim()
+            .is_empty(),
+        "after restoring @'s a.txt into @-, @ should match @-: {}",
+        String::from_utf8_lossy(&diff_wc_after_to.stdout)
+    );
+    let show_parent = thin_cmd()
+        .current_dir(ws.path())
+        .args(["query", "show", "@-"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&show_parent.stdout).contains("a-from-wc"));
+
+    // 6. Restore `--from <c1> --to @-` on `b.txt` updates `@-` and rebases `@` cleanly.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "restore", "--from", &c1_id, "--to", "@-", "b.txt"]),
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("b.txt")).unwrap(),
+        "b-v1\n"
+    );
+}
+
+#[tokio::test]
+async fn bookmark_set_create_fast_forward_and_backwards_guard() {
+    let server = testutils::spawn_server().await;
+    let ws = tempfile::tempdir().unwrap();
+
+    run_json(
+        thin_cmd()
+            .arg("--json")
+            .arg("open")
+            .args(["--server", server.url()])
+            .args(["--project", "bm-proj"])
+            .args(["--repo", "bm-repo"])
+            .arg(ws.path()),
+    );
+
+    fs::write(ws.path().join("a.txt"), b"1\n").unwrap();
+    let c1 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c1"]),
+    );
+    let c1_id = c1["commit"].as_str().unwrap().to_string();
+
+    fs::write(ws.path().join("a.txt"), b"2\n").unwrap();
+    let c2 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c2"]),
+    );
+    let c2_id = c2["commit"].as_str().unwrap().to_string();
+
+    // 1. Create bookmark (plain text) on c1.
+    let bm_create = thin_cmd()
+        .current_dir(ws.path())
+        .args(["bookmark", "set", "main", "-r", &c1_id])
+        .output()
+        .unwrap();
+    assert!(
+        bm_create.status.success(),
+        "bookmark set create failed: {}",
+        String::from_utf8_lossy(&bm_create.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bm_create.stdout).contains("Moved/created bookmark main"),
+        "unexpected plain bookmark output: {}",
+        String::from_utf8_lossy(&bm_create.stdout)
+    );
+    let log_main = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "main", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_main.stdout).trim(), c1_id);
+
+    // 2. Fast-forward bookmark (JSON) to c2.
+    let bm_ff = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "bookmark", "set", "main", "-r", &c2_id]),
+    );
+    assert!(bm_ff["output"].as_str().unwrap().contains("bookmark main"));
+    let log_main2 = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "main", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_main2.stdout).trim(), c2_id);
+
+    // 3. Default `-r @` points new bookmark `tip` at current `@`.
+    let bm_tip = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "bookmark", "set", "tip"]),
+    );
+    let wc_id = bm_tip["wc_commit_id"].as_str().unwrap().to_string();
+    let log_tip = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "tip", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_tip.stdout).trim(), wc_id);
+
+    // 4. Backwards move without `-B` fails and leaves `main` at c2.
+    let bm_back_fail = thin_cmd()
+        .current_dir(ws.path())
+        .args(["bookmark", "set", "main", "-r", &c1_id])
+        .output()
+        .unwrap();
+    assert!(!bm_back_fail.status.success());
+    let stderr = String::from_utf8_lossy(&bm_back_fail.stderr);
+    assert!(
+        stderr.contains("backwards or sideways"),
+        "expected backwards/sideways refusal, got: {stderr}"
+    );
+    let log_still_c2 = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "main", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_still_c2.stdout).trim(), c2_id);
+
+    // 5. Backwards move with `-B` succeeds.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "bookmark", "set", "main", "-r", &c1_id, "-B"]),
+    );
+    let log_back_ok = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "main", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_back_ok.stdout).trim(), c1_id);
+
+    // 6. Sideways move without `--allow-backwards` fails; with `--allow-backwards` succeeds.
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "new", &c1_id]),
+    );
+    fs::write(ws.path().join("side.txt"), b"side\n").unwrap();
+    let c3 = run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "commit", "-m", "c3"]),
+    );
+    let c3_id = c3["commit"].as_str().unwrap().to_string();
+
+    run_json(
+        thin_cmd()
+            .current_dir(ws.path())
+            .args(["--json", "bookmark", "set", "main", "-r", &c2_id]),
+    );
+    let bm_side_fail = thin_cmd()
+        .current_dir(ws.path())
+        .args(["bookmark", "set", "main", "-r", &c3_id])
+        .output()
+        .unwrap();
+    assert!(!bm_side_fail.status.success());
+
+    run_json(thin_cmd().current_dir(ws.path()).args([
+        "--json",
+        "bookmark",
+        "set",
+        "main",
+        "-r",
+        &c3_id,
+        "--allow-backwards",
+    ]));
+    let log_side_ok = thin_cmd()
+        .current_dir(ws.path())
+        .args(["log", "-r", "main", "--no-graph", "-T", "commit_id"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log_side_ok.stdout).trim(), c3_id);
 }

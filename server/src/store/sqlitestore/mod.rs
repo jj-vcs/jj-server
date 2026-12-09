@@ -475,6 +475,19 @@ impl MetadataStore for SqliteMetadataStore {
         "sqlite"
     }
 
+    async fn ping(&self) -> StoreResult<()> {
+        self.with_read_conn(|conn| {
+            // `PRAGMA schema_version` starts a real O(1) read transaction against the database
+            // header/WAL (unlike `SELECT 1`, which compiles to constant bytecode) without
+            // acquiring a write lock or blocking on an active WAL writer.
+            let _schema_version: i64 = conn
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .map_err(|e| StoreError::Backend(format!("SQLite ping failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.register_project_impl(project_id, name).await
     }
@@ -547,6 +560,15 @@ impl MetadataStore for SqliteMetadataStore {
             .await
     }
 
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        self.get_commits_with_generations_batch_impl(project_id, commit_ids)
+            .await
+    }
+
     async fn put_commit(
         &self,
         project_id: &str,
@@ -556,6 +578,14 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> StoreResult<()> {
         self.put_commit_impl(project_id, commit_id, commit, generation)
             .await
+    }
+
+    async fn put_commits_batch(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        self.put_commits_batch_impl(project_id, commits).await
     }
 
     async fn list_commit_ids(
@@ -620,6 +650,14 @@ impl MetadataStore for SqliteMetadataStore {
         self.put_tree_impl(project_id, tree_id, entries).await
     }
 
+    async fn put_trees_batch(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        self.put_trees_batch_impl(project_id, trees).await
+    }
+
     async fn find_existing_trees(
         &self,
         project_id: &str,
@@ -643,6 +681,14 @@ impl MetadataStore for SqliteMetadataStore {
         target: &str,
     ) -> StoreResult<()> {
         self.put_symlink_impl(project_id, symlink_id, target).await
+    }
+
+    async fn put_symlinks_batch(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        self.put_symlinks_batch_impl(project_id, symlinks).await
     }
 
     async fn find_existing_symlinks(
@@ -676,6 +722,14 @@ impl MetadataStore for SqliteMetadataStore {
 
     async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
         self.put_blob_record_impl(project_id, record).await
+    }
+
+    async fn put_blob_records_batch(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        self.put_blob_records_batch_impl(project_id, records).await
     }
 
     async fn add_blob_replica_location(&self, blob_id: &[u8], location: &str) -> StoreResult<()> {

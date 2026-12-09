@@ -15,11 +15,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jj_server::backend::JjServerBackendService;
-use jj_server::metrics::{MetricsLayer, ServerMetrics, StatzSnapshot, bind_and_serve_metrics};
+use jj_server::metrics::{
+    MetricsLayer, ReadinessProbe, ServerMetrics, StatzSnapshot, bind_and_serve_metrics,
+    bind_and_serve_metrics_with_readiness,
+};
 use jj_server::op_store::JjServerOpStoreService;
 use jj_server::store::{
     CompositeStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, ReplicatedBlobStore,
@@ -181,6 +184,11 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     let (status, _, health_body) = http_get(metrics_addr, "/healthz").await;
     assert_eq!(status, 200);
     assert_eq!(health_body, "ok\n");
+
+    // `bind_and_serve_metrics` leaves readiness unwired, so `/readyz` fails closed.
+    let (ready_status, _, ready_body) = http_get(metrics_addr, "/readyz").await;
+    assert_eq!(ready_status, 503);
+    assert_eq!(ready_body, "not ready\n");
 
     // Health probes over gRPC must not count toward RPC duration histogram samples.
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
@@ -571,6 +579,10 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     assert_eq!(h_status, 200);
     assert_eq!(h_body, "ok\n");
 
+    let (r_status, _, r_body) = http_get(metrics_addr, "/readyz").await;
+    assert_eq!(r_status, 200);
+    assert_eq!(r_body, "ok\n");
+
     let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
         .unwrap()
         .connect()
@@ -840,4 +852,70 @@ async fn test_multi_replica_delete_and_reregister_immediately_isolates_projects_
     assert_eq!(pub_err.code(), Code::FailedPrecondition);
 
     let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_observability_readyz_live_tcp_returns_503_on_backend_failure() {
+    let metrics = ServerMetrics::new();
+    let healthy = Arc::new(AtomicBool::new(true));
+    let healthy_probe = Arc::clone(&healthy);
+    let probe = ReadinessProbe::new(move || {
+        let is_healthy = healthy_probe.load(Ordering::SeqCst);
+        async move {
+            if is_healthy {
+                Ok(())
+            } else {
+                Err(
+                    "postgres://admin:secret-pass@db.internal:5432/jj: connection refused"
+                        .to_string(),
+                )
+            }
+        }
+    })
+    .with_cache_ttl(Duration::ZERO);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (metrics_addr, metrics_task) = bind_and_serve_metrics_with_readiness(
+        "127.0.0.1:0".parse().unwrap(),
+        metrics,
+        Some(probe),
+        None,
+        async move {
+            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+        },
+    )
+    .await
+    .unwrap();
+
+    let (ok_status, ok_headers, ok_body) = http_get(metrics_addr, "/readyz").await;
+    assert_eq!(ok_status, 200);
+    assert_eq!(
+        ok_headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(ok_body, "ok\n");
+
+    healthy.store(false, Ordering::SeqCst);
+    let (fail_status, fail_headers, fail_body) = http_get(metrics_addr, "/readyz").await;
+    assert_eq!(fail_status, 503);
+    assert_eq!(
+        fail_headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(fail_body, "not ready\n");
+    assert!(!fail_body.contains("secret-pass"));
+    assert!(!fail_body.contains("postgres://"));
+
+    // Liveness stays 200 ok\n while readiness fails.
+    let (health_status, _, health_body) = http_get(metrics_addr, "/healthz").await;
+    assert_eq!(health_status, 200);
+    assert_eq!(health_body, "ok\n");
+
+    healthy.store(true, Ordering::SeqCst);
+    let (rec_status, _, rec_body) = http_get(metrics_addr, "/readyz").await;
+    assert_eq!(rec_status, 200);
+    assert_eq!(rec_body, "ok\n");
+
+    let _ = shutdown_tx.send(true);
+    metrics_task.await.unwrap();
 }

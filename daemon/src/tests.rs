@@ -1789,15 +1789,23 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
     }
 
     let mock = RamOnlyMockUpstream::default();
-    let tree_id = vec![0x42; 20];
+    let tree_entries = vec![TreeEntry {
+        name: "hello.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(EMPTY_TREE_ID_BYTES.to_vec())),
+        }),
+        ..Default::default()
+    }];
+    let raw_tree = jj_server_common::validate_and_serialize_git_tree_bytes(&tree_entries).unwrap();
+    let mut tree_hasher = Sha1::new();
+    tree_hasher.update(format!("tree {}\0", raw_tree.len()).as_bytes());
+    tree_hasher.update(&raw_tree);
+    let tree_id = tree_hasher.finalize().to_vec();
     mock.state.lock().unwrap().trees.insert(
         tree_id.clone(),
         ReadTreeResponse {
             tree_id: tree_id.clone(),
-            entries: vec![TreeEntry {
-                name: "hello.txt".to_string(),
-                value: None,
-            }],
+            entries: tree_entries,
             next_page_token: String::new(),
         },
     );

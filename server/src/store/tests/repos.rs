@@ -182,12 +182,14 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
                                 size_bytes: None,
                             })),
                         }),
+                        ..Default::default()
                     },
                     TreeEntry {
                         name: "link".to_string(),
                         value: Some(TreeValue {
                             value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                         }),
+                        ..Default::default()
                     },
                 ],
             )
@@ -530,6 +532,7 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             )
             .await
@@ -949,18 +952,22 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
     }
 }
 
-struct NamespaceLookupCountingMeta {
+pub(super) struct NamespaceLookupCountingMeta {
     inner: MemoryMetadataStore,
     project_checks: AtomicUsize,
     repo_checks: AtomicUsize,
+    pub(super) commit_with_gen_reads: std::sync::Mutex<Vec<Vec<u8>>>,
+    pub(super) fail_commit_with_gen_id: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl NamespaceLookupCountingMeta {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inner: MemoryMetadataStore::new(),
             project_checks: AtomicUsize::new(0),
             repo_checks: AtomicUsize::new(0),
+            commit_with_gen_reads: std::sync::Mutex::new(Vec::new()),
+            fail_commit_with_gen_id: std::sync::Mutex::new(None),
         }
     }
 }
@@ -969,6 +976,9 @@ impl NamespaceLookupCountingMeta {
 impl MetadataStore for NamespaceLookupCountingMeta {
     fn backend_name(&self) -> &'static str {
         "counting-namespace-memory"
+    }
+    async fn ping(&self) -> StoreResult<()> {
+        self.inner.ping().await
     }
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.inner.register_project(project_id, name).await
@@ -1016,6 +1026,24 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     ) -> StoreResult<Option<u64>> {
         self.inner
             .get_commit_generation(project_id, commit_id)
+            .await
+    }
+    async fn get_commit_with_generation(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> StoreResult<Option<(Commit, u64)>> {
+        self.commit_with_gen_reads
+            .lock()
+            .unwrap()
+            .push(commit_id.to_vec());
+        if self.fail_commit_with_gen_id.lock().unwrap().as_deref() == Some(commit_id) {
+            return Err(StoreError::Unavailable(
+                "injected commit_with_generation error".to_string(),
+            ));
+        }
+        self.inner
+            .get_commit_with_generation(project_id, commit_id)
             .await
     }
     async fn put_commit(

@@ -469,6 +469,10 @@ impl MetadataStore for SpannerMetadataStore {
         "spanner"
     }
 
+    async fn ping(&self) -> StoreResult<()> {
+        self.ping_impl().await
+    }
+
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.register_project_impl(project_id, name).await
     }
@@ -543,6 +547,15 @@ impl MetadataStore for SpannerMetadataStore {
             .await
     }
 
+    async fn get_commits_with_generations_batch(
+        &self,
+        project_id: &str,
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, (Commit, u64)>> {
+        self.get_commits_with_generations_batch_impl(project_id, commit_ids)
+            .await
+    }
+
     async fn put_commit(
         &self,
         project_id: &str,
@@ -552,6 +565,14 @@ impl MetadataStore for SpannerMetadataStore {
     ) -> StoreResult<()> {
         self.put_commit_impl(project_id, commit_id, commit, generation)
             .await
+    }
+
+    async fn put_commits_batch(
+        &self,
+        project_id: &str,
+        commits: &[(&[u8], &Commit, u64)],
+    ) -> StoreResult<()> {
+        self.put_commits_batch_impl(project_id, commits).await
     }
 
     async fn list_commit_ids(
@@ -616,6 +637,14 @@ impl MetadataStore for SpannerMetadataStore {
         self.put_tree_impl(project_id, tree_id, entries).await
     }
 
+    async fn put_trees_batch(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> StoreResult<()> {
+        self.put_trees_batch_impl(project_id, trees).await
+    }
+
     async fn find_existing_trees(
         &self,
         project_id: &str,
@@ -639,6 +668,14 @@ impl MetadataStore for SpannerMetadataStore {
         target: &str,
     ) -> StoreResult<()> {
         self.put_symlink_impl(project_id, symlink_id, target).await
+    }
+
+    async fn put_symlinks_batch(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> StoreResult<()> {
+        self.put_symlinks_batch_impl(project_id, symlinks).await
     }
 
     async fn find_existing_symlinks(
@@ -672,6 +709,14 @@ impl MetadataStore for SpannerMetadataStore {
 
     async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
         self.put_blob_record_impl(project_id, record).await
+    }
+
+    async fn put_blob_records_batch(
+        &self,
+        project_id: &str,
+        records: &[BlobRecord],
+    ) -> StoreResult<()> {
+        self.put_blob_records_batch_impl(project_id, records).await
     }
 
     async fn add_blob_replica_location(&self, blob_id: &[u8], location: &str) -> StoreResult<()> {

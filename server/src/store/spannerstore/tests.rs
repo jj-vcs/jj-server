@@ -14,9 +14,13 @@
 
 use super::codec::*;
 use super::objects::{
-    MAX_SPANNER_TREE_ENTRY_NAME_BYTES, MAX_TREE_ENTRIES_PER_BATCH, MAX_TREE_MUTATION_BATCH_BYTES,
+    MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES, MAX_MUTATION_BATCH_BYTES,
+    MAX_SPANNER_TREE_ENTRY_NAME_BYTES, MAX_TREE_ENTRIES_PER_BATCH, SpannerTreeBatchStep,
+    estimate_blob_mutation_bytes, estimate_commit_mutation_bytes, estimate_symlink_mutation_bytes,
     estimate_tree_entry_mutation_bytes, estimate_tree_parent_mutation_bytes,
-    plan_tree_entry_batches,
+    plan_blob_batches_with_limits, plan_commit_batches_with_limits,
+    plan_symlink_batches_with_limits, plan_tree_batch_steps_with_limits, plan_tree_entry_batches,
+    should_retry_batch_after_already_exists,
 };
 use super::repo::*;
 use super::schema::*;
@@ -1154,6 +1158,7 @@ fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
                 size_bytes: Some(123),
             })),
         }),
+        ..Default::default()
     };
 
     // Exact 1,024-byte name is accepted; 1,025 bytes is rejected with InvalidArgument.
@@ -1194,7 +1199,7 @@ fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
         .map(|e| estimate_tree_entry_mutation_bytes(project_id, &tree_id, e))
         .sum();
     assert!(
-        total_estimated > MAX_TREE_MUTATION_BATCH_BYTES,
+        total_estimated > MAX_MUTATION_BATCH_BYTES,
         "test fixture must exceed 8 MiB estimated mutation bytes (got {total_estimated})"
     );
     let byte_batches = plan_tree_entry_batches(project_id, &tree_id, &long_entries).unwrap();
@@ -1210,7 +1215,7 @@ fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
             .map(|e| estimate_tree_entry_mutation_bytes(project_id, &tree_id, e))
             .sum();
         assert!(
-            batch_bytes + parent_overhead <= MAX_TREE_MUTATION_BATCH_BYTES,
+            batch_bytes + parent_overhead <= MAX_MUTATION_BATCH_BYTES,
             "batch of {} entries exceeded 8 MiB ceiling: {}",
             batch.len(),
             batch_bytes + parent_overhead
@@ -1288,6 +1293,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
                         size_bytes: Some(size),
                     })),
                 }),
+                ..Default::default()
             })
             .collect()
     };
@@ -1325,6 +1331,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
                 size_bytes: Some(1234),
             })),
         }),
+        ..Default::default()
     }];
     store
         .put_tree(project_id, &wide_tree_id, &alt_small)
@@ -1759,4 +1766,896 @@ fn publish_with_workspace_contention_is_retryable() {
             "{code:?}"
         );
     }
+}
+
+#[test]
+fn spanner_batch_planners_enforce_independence_dedup_and_caps() {
+    // 1. Commit planner deduplicates preserving parent-first order, enforces count & byte caps,
+    //    and rejects generation > i64::MAX.
+    let c1_id = vec![0x01; 20];
+    let c2_id = vec![0x02; 20];
+    let c3_id = vec![0x03; 20];
+    let c1 = Commit {
+        commit_id: c1_id.clone(),
+        change_id: vec![0x11; 16],
+        description: "c1".to_string(),
+        ..Default::default()
+    };
+    let c2 = Commit {
+        commit_id: c2_id.clone(),
+        change_id: vec![0x12; 16],
+        description: "c2".to_string(),
+        ..Default::default()
+    };
+    let c3 = Commit {
+        commit_id: c3_id.clone(),
+        change_id: vec![0x13; 16],
+        description: "c3".to_string(),
+        ..Default::default()
+    };
+    let commit_inputs = [
+        (c1_id.as_slice(), &c1, 1),
+        (c1_id.as_slice(), &c2, 99),
+        (c2_id.as_slice(), &c2, 2),
+        (c3_id.as_slice(), &c3, 3),
+    ];
+    let commit_batches =
+        plan_commit_batches_with_limits("proj", &commit_inputs, 2, 1024 * 1024).unwrap();
+    assert_eq!(commit_batches.len(), 2);
+    assert_eq!(commit_batches[0].len(), 2);
+    assert_eq!(commit_batches[0][0].0, c1_id.as_slice());
+    assert_eq!(commit_batches[0][0].2, 1);
+    assert_eq!(commit_batches[0][1].0, c2_id.as_slice());
+    assert_eq!(commit_batches[1].len(), 1);
+    assert_eq!(commit_batches[1][0].0, c3_id.as_slice());
+
+    // Byte-cap split in commit planner with high count cap: exact sum fits 2 commits, -1 splits.
+    let c1_bytes = estimate_commit_mutation_bytes("proj", &c1_id, &c1);
+    let c2_bytes = estimate_commit_mutation_bytes("proj", &c2_id, &c2);
+    let two_commits = [(c1_id.as_slice(), &c1, 1), (c2_id.as_slice(), &c2, 2)];
+    let commit_byte_fit =
+        plan_commit_batches_with_limits("proj", &two_commits, 10, c1_bytes + c2_bytes).unwrap();
+    assert_eq!(commit_byte_fit.len(), 1);
+    assert_eq!(commit_byte_fit[0].len(), 2);
+    let commit_byte_split =
+        plan_commit_batches_with_limits("proj", &two_commits, 10, c1_bytes + c2_bytes - 1).unwrap();
+    assert_eq!(commit_byte_split.len(), 2);
+    assert_eq!(commit_byte_split[0].len(), 1);
+    assert_eq!(commit_byte_split[0][0].0, c1_id.as_slice());
+    assert_eq!(commit_byte_split[1].len(), 1);
+    assert_eq!(commit_byte_split[1][0].0, c2_id.as_slice());
+
+    assert!(matches!(
+        plan_commit_batches_with_limits(
+            "proj",
+            &[(c1_id.as_slice(), &c1, (i64::MAX as u64) + 1)],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+    // Duplicate commit_id with generation > i64::MAX is still rejected upfront.
+    assert!(matches!(
+        plan_commit_batches_with_limits(
+            "proj",
+            &[
+                (c1_id.as_slice(), &c1, 1),
+                (c1_id.as_slice(), &c1, (i64::MAX as u64) + 1),
+            ],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(
+        plan_commit_batches_with_limits("proj", &[], 10, 1024)
+            .unwrap()
+            .is_empty()
+    );
+    // max_commits = 0 clamps to 1.
+    let commit_clamped =
+        plan_commit_batches_with_limits("proj", &two_commits, 0, 1024 * 1024).unwrap();
+    assert_eq!(commit_clamped.len(), 2);
+    assert_eq!(commit_clamped[0].len(), 1);
+    assert_eq!(commit_clamped[1].len(), 1);
+
+    // 2. Tree planner packs independent leaves together, splits before any parent referencing a
+    //    pending tree, routes wide trees in-order, and rejects oversized entry names upfront.
+    let t_leaf1 = vec![0x21; 20];
+    let t_leaf2 = vec![0x22; 20];
+    let t_wide = vec![0x23; 20];
+    let t_parent = vec![0x24; 20];
+    let file_entry = |name: &str| TreeEntry {
+        name: name.to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![0xaa; 20],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(1),
+            })),
+        }),
+        ..Default::default()
+    };
+    let leaf1_entries = vec![file_entry("a")];
+    let leaf2_entries = vec![file_entry("b")];
+    let wide_entries = vec![
+        file_entry("e0"),
+        file_entry("e1"),
+        file_entry("e2"),
+        file_entry("e3"),
+    ];
+    let parent_entries = vec![
+        TreeEntry {
+            name: "l1".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(t_leaf1.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "w".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(t_wide.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+    // With max_rows = 3, leaf1 (2 rows) + leaf2 (2 rows) exceeds 3 and splits into [leaf1], [leaf2].
+    let row_capped_inputs = [
+        (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+        (t_leaf2.as_slice(), leaf2_entries.as_slice()),
+    ];
+    let row_capped =
+        plan_tree_batch_steps_with_limits("proj", &row_capped_inputs, 3, 1024 * 1024).unwrap();
+    assert_eq!(row_capped.len(), 2);
+    assert!(matches!(
+        &row_capped[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf1.as_slice()
+    ));
+    assert!(matches!(
+        &row_capped[1],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf2.as_slice()
+    ));
+
+    // With max_rows = 10 and parent referencing leaf1 directly after leaf1+leaf2:
+    let tree_inputs = [
+        (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+        (t_leaf2.as_slice(), leaf2_entries.as_slice()),
+        (t_parent.as_slice(), parent_entries.as_slice()),
+    ];
+    let steps = plan_tree_batch_steps_with_limits("proj", &tree_inputs, 10, 1024 * 1024).unwrap();
+    assert_eq!(
+        steps.len(),
+        2,
+        "parent referencing pending leaf must split wave"
+    );
+    match &steps[0] {
+        SpannerTreeBatchStep::NormalChunk(chunk) => {
+            assert_eq!(chunk.len(), 2);
+            assert_eq!(chunk[0].0, t_leaf1.as_slice());
+            assert_eq!(chunk[1].0, t_leaf2.as_slice());
+        }
+        other => panic!("expected NormalChunk, got {other:?}"),
+    }
+    match &steps[1] {
+        SpannerTreeBatchStep::NormalChunk(chunk) => {
+            assert_eq!(chunk.len(), 1);
+            assert_eq!(chunk[0].0, t_parent.as_slice());
+        }
+        other => panic!("expected NormalChunk, got {other:?}"),
+    }
+
+    // Wide tree (4 entries > max_rows = 3) flushes pending normal chunk first, emits WideTree,
+    // then emits subsequent parent in its own NormalChunk.
+    let wide_tree_inputs = [
+        (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+        (t_wide.as_slice(), wide_entries.as_slice()),
+        (t_parent.as_slice(), parent_entries.as_slice()),
+    ];
+    let wide_steps =
+        plan_tree_batch_steps_with_limits("proj", &wide_tree_inputs, 3, 1024 * 1024).unwrap();
+    assert_eq!(wide_steps.len(), 3);
+    assert!(matches!(
+        &wide_steps[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf1.as_slice()
+    ));
+    assert!(matches!(
+        &wide_steps[1],
+        SpannerTreeBatchStep::WideTree(id, entries)
+            if *id == t_wide.as_slice() && entries.len() == wide_entries.len()
+    ));
+    assert!(matches!(
+        &wide_steps[2],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_parent.as_slice()
+    ));
+
+    // Oversized entry name rejected upfront (including on duplicate tree_id occurrences).
+    let bad_entries = vec![file_entry(
+        &"x".repeat(MAX_SPANNER_TREE_ENTRY_NAME_BYTES + 1),
+    )];
+    assert!(matches!(
+        plan_tree_batch_steps_with_limits(
+            "proj",
+            &[(t_leaf1.as_slice(), bad_entries.as_slice())],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        plan_tree_batch_steps_with_limits(
+            "proj",
+            &[
+                (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+                (t_leaf1.as_slice(), bad_entries.as_slice()),
+            ],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    // Duplicate tree_id uses first-writer-wins deduplication.
+    let dup_tree_inputs = [
+        (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+        (t_leaf1.as_slice(), wide_entries.as_slice()),
+        (t_leaf2.as_slice(), leaf2_entries.as_slice()),
+    ];
+    let dup_tree_steps =
+        plan_tree_batch_steps_with_limits("proj", &dup_tree_inputs, 10, 1024 * 1024).unwrap();
+    assert_eq!(dup_tree_steps.len(), 1);
+    match &dup_tree_steps[0] {
+        SpannerTreeBatchStep::NormalChunk(chunk) => {
+            assert_eq!(chunk.len(), 2);
+            assert_eq!(chunk[0].0, t_leaf1.as_slice());
+            assert_eq!(chunk[0].1, leaf1_entries.as_slice());
+            assert_eq!(chunk[1].0, t_leaf2.as_slice());
+            assert_eq!(chunk[1].1, leaf2_entries.as_slice());
+        }
+        other => panic!("expected deduplicated NormalChunk, got {other:?}"),
+    }
+
+    // Multi-tree byte-cap splitting between two normal trees: exact sum packs together, -1 splits.
+    let leaf1_bytes = estimate_tree_parent_mutation_bytes("proj", &t_leaf1)
+        + estimate_tree_entry_mutation_bytes("proj", &t_leaf1, &leaf1_entries[0]);
+    let leaf2_bytes = estimate_tree_parent_mutation_bytes("proj", &t_leaf2)
+        + estimate_tree_entry_mutation_bytes("proj", &t_leaf2, &leaf2_entries[0]);
+    let tree_byte_fit = plan_tree_batch_steps_with_limits(
+        "proj",
+        &row_capped_inputs,
+        10,
+        leaf1_bytes + leaf2_bytes,
+    )
+    .unwrap();
+    assert_eq!(tree_byte_fit.len(), 1);
+    assert!(matches!(
+        &tree_byte_fit[0],
+        SpannerTreeBatchStep::NormalChunk(chunk) if chunk.len() == 2
+    ));
+    let tree_byte_split = plan_tree_batch_steps_with_limits(
+        "proj",
+        &row_capped_inputs,
+        10,
+        leaf1_bytes + leaf2_bytes - 1,
+    )
+    .unwrap();
+    assert_eq!(tree_byte_split.len(), 2);
+    assert!(matches!(
+        &tree_byte_split[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf1.as_slice()
+    ));
+    assert!(matches!(
+        &tree_byte_split[1],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf2.as_slice()
+    ));
+
+    // A byte-triggered WideTree (row count well within max_rows) flushes any non-empty pending
+    // NormalChunk first before emitting WideTree.
+    let two_entries = vec![file_entry("alpha"), file_entry("beta")];
+    let two_tree_bytes = estimate_tree_parent_mutation_bytes("proj", &t_wide)
+        + two_entries
+            .iter()
+            .map(|e| estimate_tree_entry_mutation_bytes("proj", &t_wide, e))
+            .sum::<usize>();
+    assert!(two_tree_bytes > leaf1_bytes);
+    let byte_wide_inputs = [
+        (t_leaf1.as_slice(), leaf1_entries.as_slice()),
+        (t_wide.as_slice(), two_entries.as_slice()),
+    ];
+    let byte_wide_steps =
+        plan_tree_batch_steps_with_limits("proj", &byte_wide_inputs, 10, two_tree_bytes - 1)
+            .unwrap();
+    assert_eq!(byte_wide_steps.len(), 2);
+    assert!(matches!(
+        &byte_wide_steps[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == t_leaf1.as_slice()
+    ));
+    assert!(matches!(
+        &byte_wide_steps[1],
+        SpannerTreeBatchStep::WideTree(id, entries)
+            if *id == t_wide.as_slice() && entries.len() == 2
+    ));
+
+    // Empty input and max_rows = 0 clamping for trees.
+    assert!(
+        plan_tree_batch_steps_with_limits("proj", &[], 10, 1024)
+            .unwrap()
+            .is_empty()
+    );
+    let tree_zero_cap =
+        plan_tree_batch_steps_with_limits("proj", &row_capped_inputs, 0, 1024 * 1024).unwrap();
+    assert_eq!(tree_zero_cap.len(), 2);
+    let wide_zero_inputs = [(t_wide.as_slice(), two_entries.as_slice())];
+    let wide_zero_cap =
+        plan_tree_batch_steps_with_limits("proj", &wide_zero_inputs, 0, 1024 * 1024).unwrap();
+    assert_eq!(wide_zero_cap.len(), 1);
+    assert!(matches!(
+        &wide_zero_cap[0],
+        SpannerTreeBatchStep::WideTree(id, _) if *id == t_wide.as_slice()
+    ));
+
+    // 3. Symlink & blob planners enforce deduplication, merging, count caps, and byte caps.
+    let s1_id = [0x31; 20];
+    let s2_id = [0x32; 20];
+    let sym_inputs = [
+        (s1_id.as_slice(), "target-1"),
+        (s1_id.as_slice(), "dup"),
+        (s2_id.as_slice(), "target-2"),
+    ];
+    let sym_batches = plan_symlink_batches_with_limits("proj", &sym_inputs, 1, 1024 * 1024);
+    assert_eq!(
+        sym_batches,
+        vec![
+            vec![(s1_id.as_slice(), "target-1")],
+            vec![(s2_id.as_slice(), "target-2")],
+        ]
+    );
+
+    // Byte-cap split in symlink planner with high count cap: exact sum fits both, -1 splits.
+    let s1_bytes = estimate_symlink_mutation_bytes("proj", &s1_id, "target-1");
+    let s2_bytes = estimate_symlink_mutation_bytes("proj", &s2_id, "target-2");
+    let sym_byte_fit =
+        plan_symlink_batches_with_limits("proj", &sym_inputs, 10, s1_bytes + s2_bytes);
+    assert_eq!(
+        sym_byte_fit,
+        vec![vec![
+            (s1_id.as_slice(), "target-1"),
+            (s2_id.as_slice(), "target-2"),
+        ]]
+    );
+    let sym_byte_split =
+        plan_symlink_batches_with_limits("proj", &sym_inputs, 10, s1_bytes + s2_bytes - 1);
+    assert_eq!(
+        sym_byte_split,
+        vec![
+            vec![(s1_id.as_slice(), "target-1")],
+            vec![(s2_id.as_slice(), "target-2")],
+        ]
+    );
+
+    assert!(plan_symlink_batches_with_limits("proj", &[], 10, 1024).is_empty());
+    assert_eq!(
+        plan_symlink_batches_with_limits("proj", &sym_inputs, 0, 1024 * 1024),
+        vec![
+            vec![(s1_id.as_slice(), "target-1")],
+            vec![(s2_id.as_slice(), "target-2")],
+        ]
+    );
+
+    let blob_inputs = [
+        BlobRecord {
+            blob_id: vec![0x42; 20],
+            content_size: 600,
+            inline_content: Some(bytes::Bytes::from(vec![b'a'; 600])),
+            primary_location: None,
+            replicated_locations: vec!["loc-b".to_string()],
+        },
+        BlobRecord {
+            blob_id: vec![0x42; 20],
+            content_size: 600,
+            inline_content: None,
+            primary_location: Some("loc-a".to_string()),
+            replicated_locations: vec!["loc-a".to_string()],
+        },
+        BlobRecord {
+            blob_id: vec![0x41; 20],
+            content_size: 600,
+            inline_content: Some(bytes::Bytes::from(vec![b'b'; 600])),
+            primary_location: None,
+            replicated_locations: Vec::new(),
+        },
+    ];
+    let blob_batches = plan_blob_batches_with_limits("proj", &blob_inputs, 10, 1_200).unwrap();
+    // Base64 of 600 bytes is 800 bytes + overhead > 600 each, so 2 blobs exceed 1,200 bytes.
+    assert_eq!(blob_batches.len(), 2);
+    assert_eq!(blob_batches[0][0].blob_id, vec![0x41; 20]);
+    assert_eq!(blob_batches[1][0].blob_id, vec![0x42; 20]);
+    assert_eq!(
+        blob_batches[1][0].primary_location.as_deref(),
+        Some("loc-a")
+    );
+    assert_eq!(
+        blob_batches[1][0].replicated_locations,
+        vec!["loc-a".to_string(), "loc-b".to_string()]
+    );
+
+    // Exact byte-cap boundary in blob planner: b1_bytes + b2_bytes packs together, -1 splits.
+    let b1 = blob_batches[0][0].clone();
+    let b2 = blob_batches[1][0].clone();
+    let b1_bytes = estimate_blob_mutation_bytes("proj", &b1);
+    let b2_bytes = estimate_blob_mutation_bytes("proj", &b2);
+    let b2_no_repl = BlobRecord {
+        replicated_locations: Vec::new(),
+        ..b2.clone()
+    };
+    let repl_raw_len: usize = b2.replicated_locations.iter().map(String::len).sum();
+    assert!(
+        b2_bytes > estimate_blob_mutation_bytes("proj", &b2_no_repl) + repl_raw_len,
+        "blob mutation byte estimate should include per-element replicated location framing overhead"
+    );
+    let blob_byte_fit =
+        plan_blob_batches_with_limits("proj", &blob_inputs, 10, b1_bytes + b2_bytes).unwrap();
+    assert_eq!(blob_byte_fit.len(), 1);
+    assert_eq!(blob_byte_fit[0].len(), 2);
+    let blob_byte_split =
+        plan_blob_batches_with_limits("proj", &blob_inputs, 10, b1_bytes + b2_bytes - 1).unwrap();
+    assert_eq!(blob_byte_split.len(), 2);
+    assert_eq!(blob_byte_split[0].len(), 1);
+    assert_eq!(blob_byte_split[0][0].blob_id, vec![0x41; 20]);
+    assert_eq!(blob_byte_split[1].len(), 1);
+    assert_eq!(blob_byte_split[1][0].blob_id, vec![0x42; 20]);
+
+    // Count-cap split and max_blobs = 0 clamping in blob planner with high byte cap.
+    let blob_count_batches =
+        plan_blob_batches_with_limits("proj", &blob_inputs, 1, 1024 * 1024).unwrap();
+    assert_eq!(blob_count_batches.len(), 2);
+    assert_eq!(blob_count_batches[0].len(), 1);
+    assert_eq!(blob_count_batches[0][0].blob_id, vec![0x41; 20]);
+    assert_eq!(blob_count_batches[1].len(), 1);
+    assert_eq!(blob_count_batches[1][0].blob_id, vec![0x42; 20]);
+
+    assert!(
+        plan_blob_batches_with_limits("proj", &[], 10, 1024)
+            .unwrap()
+            .is_empty()
+    );
+    let blob_zero_cap =
+        plan_blob_batches_with_limits("proj", &blob_inputs, 0, 1024 * 1024).unwrap();
+    assert_eq!(blob_zero_cap.len(), 2);
+    assert_eq!(blob_zero_cap[0].len(), 1);
+    assert_eq!(blob_zero_cap[1].len(), 1);
+
+    // Blob content_size > i64::MAX rejected upfront (including on duplicate blob_id entries).
+    assert!(matches!(
+        plan_blob_batches_with_limits(
+            "proj",
+            &[BlobRecord {
+                blob_id: vec![0x43; 20],
+                content_size: (i64::MAX as u64) + 1,
+                inline_content: None,
+                primary_location: Some("loc-a".to_string()),
+                replicated_locations: Vec::new(),
+            }],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        plan_blob_batches_with_limits(
+            "proj",
+            &[
+                BlobRecord {
+                    blob_id: vec![0x43; 20],
+                    content_size: 10,
+                    inline_content: None,
+                    primary_location: Some("loc-a".to_string()),
+                    replicated_locations: Vec::new(),
+                },
+                BlobRecord {
+                    blob_id: vec![0x43; 20],
+                    content_size: (i64::MAX as u64) + 1,
+                    inline_content: None,
+                    primary_location: None,
+                    replicated_locations: vec!["loc-b".to_string()],
+                },
+            ],
+            10,
+            1024 * 1024,
+        ),
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    // 4. AlreadyExists batch contention retry gate continues while shrinking, up to cap,
+    //    and falls back immediately on zero progress or empty remaining.
+    for attempt in 0..MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES {
+        assert!(should_retry_batch_after_already_exists(attempt, 10, 9));
+    }
+    assert!(!should_retry_batch_after_already_exists(
+        MAX_BATCH_ALREADY_EXISTS_PROGRESS_RETRIES,
+        10,
+        9
+    ));
+    assert!(!should_retry_batch_after_already_exists(0, 10, 10));
+    assert!(!should_retry_batch_after_already_exists(0, 10, 0));
+}
+
+#[test]
+fn spanner_tree_batch_planner_accounts_for_parent_row_at_limits() {
+    let tree_id = vec![0x61; 20];
+    let file_entry = |name: &str| TreeEntry {
+        name: name.to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![0xbb; 20],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(1),
+            })),
+        }),
+        ..Default::default()
+    };
+
+    // Row ceiling boundary: with max_rows = 3, 2 distinct entries (1 parent + 2 entries = 3 rows)
+    // stay in a NormalChunk, while 3 distinct entries (entries.len() == max_rows -> 4 total rows)
+    // route to WideTree instead of emitting a max_rows + 1 NormalChunk.
+    let two_entries = vec![file_entry("e0"), file_entry("e1")];
+    let three_entries = vec![file_entry("e0"), file_entry("e1"), file_entry("e2")];
+    let dup_entries = vec![file_entry("e0"), file_entry("e1"), file_entry("e1")];
+
+    let two_inputs = [(tree_id.as_slice(), two_entries.as_slice())];
+    let dup_inputs = [(tree_id.as_slice(), dup_entries.as_slice())];
+    let three_inputs = [(tree_id.as_slice(), three_entries.as_slice())];
+
+    let exact_rows =
+        plan_tree_batch_steps_with_limits("proj", &two_inputs, 3, 1024 * 1024).unwrap();
+    assert_eq!(exact_rows.len(), 1);
+    assert!(matches!(
+        &exact_rows[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == tree_id.as_slice()
+    ));
+
+    let dedup_exact_rows =
+        plan_tree_batch_steps_with_limits("proj", &dup_inputs, 3, 1024 * 1024).unwrap();
+    assert_eq!(dedup_exact_rows.len(), 1);
+    assert!(matches!(
+        &dedup_exact_rows[0],
+        SpannerTreeBatchStep::NormalChunk(chunk)
+            if chunk.len() == 1 && chunk[0].0 == tree_id.as_slice()
+    ));
+
+    let over_rows =
+        plan_tree_batch_steps_with_limits("proj", &three_inputs, 3, 1024 * 1024).unwrap();
+    assert_eq!(over_rows.len(), 1);
+    assert!(matches!(
+        &over_rows[0],
+        SpannerTreeBatchStep::WideTree(id, entries)
+            if *id == tree_id.as_slice() && entries.len() == 3
+    ));
+
+    // Byte ceiling boundary: include the parent Trees row mutation bytes alongside entry bytes.
+    let parent_bytes = estimate_tree_parent_mutation_bytes("proj", &tree_id);
+    let entries_bytes: usize = two_entries
+        .iter()
+        .map(|entry| estimate_tree_entry_mutation_bytes("proj", &tree_id, entry))
+        .sum();
+    let exact_total_bytes = parent_bytes + entries_bytes;
+    assert!(exact_total_bytes > entries_bytes);
+
+    let fits_bytes =
+        plan_tree_batch_steps_with_limits("proj", &two_inputs, 10, exact_total_bytes).unwrap();
+    assert_eq!(fits_bytes.len(), 1);
+    assert!(matches!(
+        &fits_bytes[0],
+        SpannerTreeBatchStep::NormalChunk(_)
+    ));
+
+    let over_bytes =
+        plan_tree_batch_steps_with_limits("proj", &two_inputs, 10, exact_total_bytes - 1).unwrap();
+    assert_eq!(over_bytes.len(), 1);
+    assert!(matches!(
+        &over_bytes[0],
+        SpannerTreeBatchStep::WideTree(id, _) if *id == tree_id.as_slice()
+    ));
+
+    // A single-entry tree cannot be split further, so it stays a NormalChunk even at tight limits.
+    let one_entry = vec![file_entry("only")];
+    let one_inputs = [(tree_id.as_slice(), one_entry.as_slice())];
+    let indivisible = plan_tree_batch_steps_with_limits("proj", &one_inputs, 1, 1).unwrap();
+    assert_eq!(indivisible.len(), 1);
+    assert!(matches!(
+        &indivisible[0],
+        SpannerTreeBatchStep::NormalChunk(_)
+    ));
+}
+
+#[tokio::test]
+async fn spanner_batch_trees_recover_unready_child_before_parent_emulator() {
+    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+        return;
+    };
+    if emulator_host.trim().is_empty() {
+        return;
+    }
+    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!(
+        "projects/test-project/instances/test-instance/databases/batch_rec_{}",
+        &db_suffix[..12]
+    );
+    let cfg = SpannerConnectConfig {
+        database,
+        endpoint: Some(emulator_host),
+        admin_endpoint: emulator_rest,
+        auto_migrate: true,
+        emulator: true,
+        ..Default::default()
+    };
+    let store = SpannerMetadataStore::connect(&cfg).await.unwrap();
+    let project_id = "proj-spanner-batch-rec";
+    store.register_project(project_id, None).await.unwrap();
+
+    let child_id = vec![0x71; jj_server_common::TREE_ID_LENGTH];
+    let sibling_id = vec![0x72; jj_server_common::TREE_ID_LENGTH];
+    let parent_id = vec![0x73; jj_server_common::TREE_ID_LENGTH];
+    let file_entry = |name: &str, fill: u8| TreeEntry {
+        name: name.to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![fill; jj_server_common::FILE_ID_LENGTH],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(7),
+            })),
+        }),
+        ..Default::default()
+    };
+    let child_entries = vec![file_entry("a.txt", 0x11), file_entry("b.txt", 0x22)];
+    let sibling_entries = vec![file_entry("s.txt", 0x33)];
+    let parent_entries = vec![
+        TreeEntry {
+            name: "child".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(child_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "sibling".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(sibling_id.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    // Pre-stage child as Ready = FALSE with only one of its two entries committed.
+    store
+        .db_client
+        .write_only_transaction()
+        .build()
+        .write(vec![
+            build_tree_insert_mutation(project_id, &child_id, false),
+            build_tree_entry_insert_mutation(project_id, &child_id, &child_entries[0]),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_tree(project_id, &child_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Batch write [child, sibling, parent]: must recover Ready=FALSE child, persist sibling
+    // despite AlreadyExists on child, and only then persist parent.
+    store
+        .put_trees_batch(
+            project_id,
+            &[
+                (child_id.as_slice(), child_entries.as_slice()),
+                (sibling_id.as_slice(), sibling_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_tree(project_id, &child_id).await.unwrap(),
+        Some(child_entries)
+    );
+    assert_eq!(
+        store.get_tree(project_id, &sibling_id).await.unwrap(),
+        Some(sibling_entries)
+    );
+    assert_eq!(
+        store.get_tree(project_id, &parent_id).await.unwrap(),
+        Some(parent_entries)
+    );
+}
+
+#[tokio::test]
+async fn spanner_batch_trees_wide_tree_end_to_end_emulator() {
+    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+        return;
+    };
+    if emulator_host.trim().is_empty() {
+        return;
+    }
+    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database = format!(
+        "projects/test-project/instances/test-instance/databases/batch_wide_{}",
+        &db_suffix[..12]
+    );
+    let cfg = SpannerConnectConfig {
+        database,
+        endpoint: Some(emulator_host),
+        admin_endpoint: emulator_rest,
+        auto_migrate: true,
+        emulator: true,
+        ..Default::default()
+    };
+    let store = SpannerMetadataStore::connect(&cfg).await.unwrap();
+    let project_id = "proj-spanner-batch-wide";
+    store.register_project(project_id, None).await.unwrap();
+
+    let make_file_entries = |count: usize, fill: u8, size: u64| -> Vec<TreeEntry> {
+        (0..count)
+            .map(|i| TreeEntry {
+                name: format!("wide-{i:05}"),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: vec![fill; jj_server_common::FILE_ID_LENGTH],
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: Some(size),
+                    })),
+                }),
+                ..Default::default()
+            })
+            .collect()
+    };
+
+    let leaf_id = vec![0x81; jj_server_common::TREE_ID_LENGTH];
+    let wide_id = vec![0x82; jj_server_common::TREE_ID_LENGTH];
+    let parent_id = vec![0x83; jj_server_common::TREE_ID_LENGTH];
+    let leaf_entries = make_file_entries(2, 0x11, 5);
+    // Exceeds MAX_TREE_ENTRIES_PER_BATCH so put_trees_batch exercises SpannerTreeBatchStep::WideTree.
+    let wide_entries = make_file_entries(MAX_TREE_ENTRIES_PER_BATCH + 100, 0x22, 13);
+    let parent_entries = vec![
+        TreeEntry {
+            name: "leaf".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(leaf_id.clone())),
+            }),
+            ..Default::default()
+        },
+        TreeEntry {
+            name: "wide".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(wide_id.clone())),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    store
+        .put_trees_batch(
+            project_id,
+            &[
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+                (wide_id.as_slice(), wide_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_tree(project_id, &leaf_id).await.unwrap(),
+        Some(leaf_entries.clone())
+    );
+    assert_eq!(
+        store.get_tree(project_id, &wide_id).await.unwrap(),
+        Some(wide_entries.clone())
+    );
+    assert_eq!(
+        store.get_tree(project_id, &parent_id).await.unwrap(),
+        Some(parent_entries.clone())
+    );
+
+    // Replaying with modified entries preserves first-writer-wins on Ready=TRUE wide trees.
+    let alt_wide_entries = make_file_entries(MAX_TREE_ENTRIES_PER_BATCH + 100, 0xee, 999);
+    store
+        .put_trees_batch(
+            project_id,
+            &[
+                (leaf_id.as_slice(), leaf_entries.as_slice()),
+                (wide_id.as_slice(), alt_wide_entries.as_slice()),
+                (parent_id.as_slice(), parent_entries.as_slice()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_tree(project_id, &wide_id).await.unwrap(),
+        Some(wide_entries)
+    );
+
+    // Interrupted Ready=FALSE wide tree recovers cleanly via put_trees_batch before its parent.
+    let staged_wide_id = vec![0x84; jj_server_common::TREE_ID_LENGTH];
+    let staged_parent_id = vec![0x85; jj_server_common::TREE_ID_LENGTH];
+    let staged_wide_entries = make_file_entries(MAX_TREE_ENTRIES_PER_BATCH + 50, 0x44, 21);
+    let staged_parent_entries = vec![TreeEntry {
+        name: "staged_wide".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(staged_wide_id.clone())),
+        }),
+        ..Default::default()
+    }];
+    let mut partial = Vec::with_capacity(51);
+    partial.push(build_tree_insert_mutation(
+        project_id,
+        &staged_wide_id,
+        false,
+    ));
+    for entry in &staged_wide_entries[..50] {
+        partial.push(build_tree_entry_insert_mutation(
+            project_id,
+            &staged_wide_id,
+            entry,
+        ));
+    }
+    store
+        .db_client
+        .write_only_transaction()
+        .build()
+        .write(partial)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_tree(project_id, &staged_wide_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    store
+        .put_trees_batch(
+            project_id,
+            &[
+                (staged_wide_id.as_slice(), staged_wide_entries.as_slice()),
+                (
+                    staged_parent_id.as_slice(),
+                    staged_parent_entries.as_slice(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_tree(project_id, &staged_wide_id).await.unwrap(),
+        Some(staged_wide_entries)
+    );
+    assert_eq!(
+        store.get_tree(project_id, &staged_parent_id).await.unwrap(),
+        Some(staged_parent_entries)
+    );
 }

@@ -24,7 +24,8 @@
 //! [`WriteAccess`] handles (reads plus policy-checked mutations). [`AuthorizedStoreFactory::authorize_write`]
 //! denies `worker-for-actor` callers as defense-in-depth, every repository-scoped write method
 //! unconditionally enforces OIDC actor `repo_id` suffix policy, and [`AuthorizedStore::put_commit`]
-//! unconditionally stamps server-verified actor attribution before canonical digest validation.
+//! / [`AuthorizedStore::prepare_commit`] unconditionally stamp verified actor attribution before
+//! canonical digest validation.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Extracts [`CallerIdentity`] exclusively from `tonic::Request` extensions populated by
@@ -62,6 +63,30 @@ pub struct ReadAccess;
 /// Compile-time capability marker permitting reads and policy-enforced mutations.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteAccess;
+
+/// A commit that has already had client-supplied `actor-sub`/`actor-uid` keys stripped,
+/// server-verified caller attribution stamped, and its canonical Git SHA-1 `commit_id`
+/// verified or computed via [`AuthorizedStore::prepare_commit`].
+///
+/// Fields remain private and bind the prepared commit to the creating [`AuthorizedStore`]'s
+/// [`CallerIdentity`], so callers outside `auth` cannot forge unattributed commits or pass
+/// commits prepared for one caller to another caller's [`AuthorizedStore::put_commits_batch`].
+#[derive(Clone, Debug)]
+pub struct PreparedCommit {
+    commit_id: Vec<u8>,
+    commit: Commit,
+    caller_identity: Option<CallerIdentity>,
+}
+
+impl PreparedCommit {
+    pub fn commit_id(&self) -> &[u8] {
+        &self.commit_id
+    }
+
+    pub fn commit(&self) -> &Commit {
+        &self.commit
+    }
+}
 
 /// Factory holding `Arc<CompositeStore>` privately and vending request-scoped
 /// [`AuthorizedStore`] handles to gRPC service implementations.
@@ -917,14 +942,25 @@ impl AuthorizedStore<'_, WriteAccess> {
         Ok(existed)
     }
 
-    /// Strips client-supplied actor keys, stamps verified caller attribution, and validates or
-    /// computes the canonical commit digest without persisting the commit yet.
-    pub fn prepare_commit(&self, commit: &mut Commit) -> Result<Vec<u8>, Status> {
+    fn prepare_commit_in_place(&self, commit: &mut Commit) -> Result<Vec<u8>, Status> {
         apply_commit_actor_attribution(self.identity.as_ref(), commit);
         let commit_id =
             verify_or_compute_git_commit_hash(commit).map_err(Status::invalid_argument)?;
         commit.commit_id = commit_id.clone();
         Ok(commit_id)
+    }
+
+    /// Strips client-supplied actor keys, stamps verified caller attribution, and validates or
+    /// computes the canonical commit digest, returning a [`PreparedCommit`] bound to this
+    /// handle's [`CallerIdentity`] that can be passed to [`AuthorizedStore::put_commits_batch`]
+    /// without re-hashing or re-stamping.
+    pub fn prepare_commit(&self, mut commit: Commit) -> Result<PreparedCommit, Status> {
+        let commit_id = self.prepare_commit_in_place(&mut commit)?;
+        Ok(PreparedCommit {
+            commit_id,
+            commit,
+            caller_identity: self.identity.clone(),
+        })
     }
 
     /// Stamps server-verified `actor-sub` and optional `actor-uid` attribution onto `commit`,
@@ -943,7 +979,7 @@ impl AuthorizedStore<'_, WriteAccess> {
         let target = self
             .resolve_authorized_namespace(namespace_id, "writing commits")
             .await?;
-        let commit_id = self.prepare_commit(commit)?;
+        let commit_id = self.prepare_commit_in_place(commit)?;
         info!(
             "Writing commit {} for project {}",
             hex::encode(&commit_id),
@@ -951,6 +987,58 @@ impl AuthorizedStore<'_, WriteAccess> {
         );
         self.store.put_commit(&target, &commit_id, commit).await?;
         Ok(commit_id)
+    }
+
+    fn ensure_prepared_commits_match_caller(
+        &self,
+        commits: &[PreparedCommit],
+    ) -> Result<(), Status> {
+        if commits.iter().any(|c| c.caller_identity != self.identity) {
+            return Err(Status::permission_denied(
+                "PreparedCommit was prepared for a different caller identity",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persists a parent-first batch of [`PreparedCommit`]s after resolving and authorizing
+    /// `namespace_id` once.
+    pub async fn put_commits_batch(
+        &self,
+        namespace_id: &str,
+        commits: &[PreparedCommit],
+    ) -> Result<(), Status> {
+        self.ensure_prepared_commits_match_caller(commits)?;
+        let project_id = self
+            .resolve_checked_project_namespace(namespace_id, "writing commits")
+            .await?;
+        self.put_commits_batch_for_project(&project_id, commits)
+            .await
+    }
+
+    pub(crate) async fn put_commits_batch_for_project(
+        &self,
+        project_id: &str,
+        commits: &[PreparedCommit],
+    ) -> Result<(), Status> {
+        self.check_project_access(project_id)?;
+        self.ensure_prepared_commits_match_caller(commits)?;
+        if commits.is_empty() {
+            return Ok(());
+        }
+        info!(
+            "Writing {} commits for project {}",
+            commits.len(),
+            project_id
+        );
+        let refs: Vec<(&[u8], &Commit)> = commits
+            .iter()
+            .map(|c| (c.commit_id.as_slice(), &c.commit))
+            .collect();
+        self.store
+            .put_commits_batch_in_project(project_id, &refs)
+            .await?;
+        Ok(())
     }
 
     pub async fn put_tree(
@@ -966,6 +1054,30 @@ impl AuthorizedStore<'_, WriteAccess> {
         Ok(())
     }
 
+    /// Persists a leaf-first batch of trees after resolving and authorizing `namespace_id` once.
+    pub async fn put_trees_batch(
+        &self,
+        namespace_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> Result<(), Status> {
+        let project_id = self
+            .resolve_checked_project_namespace(namespace_id, "writing trees")
+            .await?;
+        self.put_trees_batch_for_project(&project_id, trees).await
+    }
+
+    pub(crate) async fn put_trees_batch_for_project(
+        &self,
+        project_id: &str,
+        trees: &[(&[u8], &[TreeEntry])],
+    ) -> Result<(), Status> {
+        self.check_project_access(project_id)?;
+        self.store
+            .put_trees_batch_in_project(project_id, trees)
+            .await?;
+        Ok(())
+    }
+
     pub async fn put_file(
         &self,
         namespace_id: &str,
@@ -976,6 +1088,30 @@ impl AuthorizedStore<'_, WriteAccess> {
             .resolve_authorized_namespace(namespace_id, "writing files")
             .await?;
         self.store.put_file(&target, file_id, content).await?;
+        Ok(())
+    }
+
+    /// Persists a batch of files after resolving and authorizing `namespace_id` once.
+    pub async fn put_files_batch(
+        &self,
+        namespace_id: &str,
+        files: &[(&[u8], Bytes)],
+    ) -> Result<(), Status> {
+        let project_id = self
+            .resolve_checked_project_namespace(namespace_id, "writing files")
+            .await?;
+        self.put_files_batch_for_project(&project_id, files).await
+    }
+
+    pub(crate) async fn put_files_batch_for_project(
+        &self,
+        project_id: &str,
+        files: &[(&[u8], Bytes)],
+    ) -> Result<(), Status> {
+        self.check_project_access(project_id)?;
+        self.store
+            .put_files_batch_in_project(project_id, files)
+            .await?;
         Ok(())
     }
 
@@ -1006,6 +1142,31 @@ impl AuthorizedStore<'_, WriteAccess> {
             .await?;
         self.store
             .put_symlink(&namespace, symlink_id, target)
+            .await?;
+        Ok(())
+    }
+
+    /// Persists a batch of symlinks after resolving and authorizing `namespace_id` once.
+    pub async fn put_symlinks_batch(
+        &self,
+        namespace_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> Result<(), Status> {
+        let project_id = self
+            .resolve_checked_project_namespace(namespace_id, "writing symlinks")
+            .await?;
+        self.put_symlinks_batch_for_project(&project_id, symlinks)
+            .await
+    }
+
+    pub(crate) async fn put_symlinks_batch_for_project(
+        &self,
+        project_id: &str,
+        symlinks: &[(&[u8], &str)],
+    ) -> Result<(), Status> {
+        self.check_project_access(project_id)?;
+        self.store
+            .put_symlinks_batch_in_project(project_id, symlinks)
             .await?;
         Ok(())
     }

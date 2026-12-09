@@ -302,118 +302,75 @@ fn parse_jj_trees_header_enforces_strict_sha1_odd_tree_list() {
 }
 
 #[tokio::test]
-async fn import_tree_recursive_rejects_cyclic_git_trees() {
+async fn collect_git_graph_rejects_cyclic_git_trees() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = gix::init_bare(dir.path()).unwrap();
 
     let self_oid =
         gix::hash::ObjectId::from_hex(b"cccccccccccccccccccccccccccccccccccccccc").unwrap();
     let a_oid = gix::hash::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
     let b_oid = gix::hash::ObjectId::from_hex(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
 
-    write_crafted_loose_tree(dir.path(), self_oid, "loop", self_oid);
-    write_crafted_loose_tree(dir.path(), a_oid, "b", b_oid);
-    write_crafted_loose_tree(dir.path(), b_oid, "a", a_oid);
-
-    let backend = MockBackendService {
-        commits: HashMap::new(),
-        trees: HashMap::new(),
-        files: HashMap::new(),
+    let make_commit_pointing_at = |repo_dir: &Path, tree_oid: gix::hash::ObjectId| {
+        let repo = gix::init_bare(repo_dir).unwrap();
+        let commit_obj = gix::objs::Commit {
+            tree: tree_oid,
+            parents: Default::default(),
+            author: gix::actor::Signature {
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                time: gix::date::Time::new(1_730_000_000, 0),
+            },
+            committer: gix::actor::Signature {
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                time: gix::date::Time::new(1_730_000_000, 0),
+            },
+            encoding: None,
+            extra_headers: Vec::new(),
+            message: "cyclic tree commit\n".into(),
+        };
+        let mut commit_buf = Vec::new();
+        commit_obj.write_to(&mut commit_buf).unwrap();
+        let commit_oid = repo
+            .objects
+            .write_buf(gix::objs::Kind::Commit, &commit_buf)
+            .unwrap();
+        write_test_git_refs(
+            &repo,
+            vec![(
+                "refs/heads/main".try_into().unwrap(),
+                gix::refs::Target::Object(commit_oid),
+            )],
+        )
+        .unwrap();
+        repo.into_sync()
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let incoming = futures::stream::unfold(listener, |listener| async move {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(
-                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
-                    backend,
-                ),
-            )
-            .serve_with_incoming(incoming),
-    );
 
-    let ts_repo = repo.into_sync();
-    let mut backend_client = connect_backend_client(url).await.unwrap();
-    let mut tree_cache = HashSet::new();
-    let mut in_progress = HashSet::new();
-
-    let self_err = import_tree_recursive(
-        &ts_repo,
-        self_oid,
-        &mut backend_client,
-        "proj",
-        &mut tree_cache,
-        &mut in_progress,
-    )
-    .await
-    .expect_err("self-cyclic Git tree must fail");
+    // Self-cyclic tree `C -> C`.
+    let self_dir = dir.path().join("self_cycle.git");
+    let self_ts = make_commit_pointing_at(&self_dir, self_oid);
+    write_crafted_loose_tree(&self_dir, self_oid, "loop", self_oid);
+    let self_err = match collect_git_graph(&self_ts, &self_dir, &self_dir, false).await {
+        Ok(_) => panic!("collect_git_graph must reject self-cyclic Git tree"),
+        Err(err) => err,
+    };
     assert!(
         self_err.to_string().contains("Cycle detected"),
         "unexpected error: {self_err}"
     );
-    assert!(in_progress.is_empty());
 
-    let two_err = import_tree_recursive(
-        &ts_repo,
-        a_oid,
-        &mut backend_client,
-        "proj",
-        &mut tree_cache,
-        &mut in_progress,
-    )
-    .await
-    .expect_err("A -> B -> A Git tree cycle must fail");
-    assert!(
-        two_err.to_string().contains("Cycle detected"),
-        "unexpected error: {two_err}"
-    );
-    assert!(in_progress.is_empty());
-
-    // `collect_git_graph` must also reject commits whose root tree contains a cycle before
-    // issuing any uploads.
-    let repo = ts_repo.to_thread_local();
-    let commit_obj = gix::objs::Commit {
-        tree: a_oid,
-        parents: Default::default(),
-        author: gix::actor::Signature {
-            name: "Test".into(),
-            email: "test@example.com".into(),
-            time: gix::date::Time::new(1_730_000_000, 0),
-        },
-        committer: gix::actor::Signature {
-            name: "Test".into(),
-            email: "test@example.com".into(),
-            time: gix::date::Time::new(1_730_000_000, 0),
-        },
-        encoding: None,
-        extra_headers: Vec::new(),
-        message: "cyclic tree commit\n".into(),
-    };
-    let mut commit_buf = Vec::new();
-    commit_obj.write_to(&mut commit_buf).unwrap();
-    let commit_oid = repo
-        .objects
-        .write_buf(gix::objs::Kind::Commit, &commit_buf)
-        .unwrap();
-    write_test_git_refs(
-        &repo,
-        vec![(
-            "refs/heads/main".try_into().unwrap(),
-            gix::refs::Target::Object(commit_oid),
-        )],
-    )
-    .unwrap();
-    let ts_repo = repo.into_sync();
-    let collect_err = match collect_git_graph(&ts_repo, dir.path(), dir.path(), false).await {
-        Ok(_) => panic!("collect_git_graph must reject cyclic Git trees"),
+    // Two-tree cycle `A -> B -> A`.
+    let two_dir = dir.path().join("two_cycle.git");
+    let two_ts = make_commit_pointing_at(&two_dir, a_oid);
+    write_crafted_loose_tree(&two_dir, a_oid, "b", b_oid);
+    write_crafted_loose_tree(&two_dir, b_oid, "a", a_oid);
+    let two_err = match collect_git_graph(&two_ts, &two_dir, &two_dir, false).await {
+        Ok(_) => panic!("collect_git_graph must reject A -> B -> A Git tree cycle"),
         Err(err) => err,
     };
     assert!(
-        collect_err.to_string().contains("Cycle detected"),
-        "unexpected error: {collect_err}"
+        two_err.to_string().contains("Cycle detected"),
+        "unexpected error: {two_err}"
     );
 }
 
@@ -1591,23 +1548,104 @@ async fn collect_git_graph_preflight_validates_commit_metadata_object_kinds_syml
         "unexpected error: {err}"
     );
 
-    // Non-canonical / unsupported Git tree entry mode (`100664`) fails preflight.
-    let (p_mode, ts_mode) = run_raw_tree_case(
-        "bad_mode.git",
-        &make_raw_entry(b"100664", b"legacy.txt", ok_blob_oid),
+    // Historical non-canonical Git tree entry modes (`100664`, `100775`, `100645`, `040000`,
+    // `0100644`, `120777`) and `treeNotSorted` entry order pass preflight cleanly.
+    let ok_link_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"target.txt")
+            .unwrap();
+    let legacy_sub_body = make_raw_entry(b"100664", b"inner.txt", ok_blob_oid);
+    let legacy_sub_oid = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &legacy_sub_body,
+    )
+    .unwrap();
+    let legacy_root_body = [
+        make_raw_entry(b"040000", b"foo", legacy_sub_oid),
+        make_raw_entry(b"100664", b"foo-bar", ok_blob_oid),
+        make_raw_entry(b"100775", b"exec.sh", ok_blob_oid),
+        make_raw_entry(b"100645", b"other.txt", ok_blob_oid),
+        make_raw_entry(b"0100644", b"padded.txt", ok_blob_oid),
+        make_raw_entry(b"120777", b"sym", ok_link_oid),
+    ]
+    .concat();
+    let (p_legacy, ts_legacy) = run_raw_tree_case(
+        "legacy_modes_and_unsorted.git",
+        &legacy_root_body,
         Some(&|r: &gix::Repository| {
             r.objects.write_buf(gix::objs::Kind::Blob, b"ok").unwrap();
+            r.objects
+                .write_buf(gix::objs::Kind::Blob, b"target.txt")
+                .unwrap();
+            r.objects
+                .write_buf(gix::objs::Kind::Tree, &legacy_sub_body)
+                .unwrap();
         }),
     );
-    let err = match collect_git_graph(&ts_mode, &p_mode, &p_mode, false).await {
-        Ok(_) => panic!("unsupported tree mode 100664 must fail preflight"),
+    let collected_legacy = collect_git_graph(&ts_legacy, &p_legacy, &p_legacy, false)
+        .await
+        .expect("historical Git modes and treeNotSorted trees must pass preflight");
+    assert_eq!(collected_legacy.blob_oids, vec![ok_blob_oid]);
+    assert_eq!(
+        collected_legacy.symlinks,
+        vec![(ok_link_oid, "target.txt".to_string())]
+    );
+
+    // Unsupported special file modes (FIFO, socket, setuid, dir/submodule-with-perms, non-octal)
+    // still fail preflight, and a legacy `120777` symlink named `.gitmodules` still trips symlink
+    // filename validation.
+    for (idx, bad_mode, expected_substr) in [
+        (0, b"010644".as_slice(), "Unsupported Git tree entry mode"),
+        (1, b"140755", "Unsupported Git tree entry mode"),
+        (2, b"104755", "Unsupported Git tree entry mode"),
+        (3, b"040755", "Unsupported Git tree entry mode"),
+        (4, b"100844", "Failed to parse Git tree"),
+        (5, b"160755", "Unsupported Git tree entry mode"),
+    ] {
+        let (p_mode, ts_mode) = run_raw_tree_case(
+            &format!("bad_mode_{idx}.git"),
+            &make_raw_entry(bad_mode, b"bad.txt", ok_blob_oid),
+            Some(&|r: &gix::Repository| {
+                r.objects.write_buf(gix::objs::Kind::Blob, b"ok").unwrap();
+            }),
+        );
+        let err = match collect_git_graph(&ts_mode, &p_mode, &p_mode, false).await {
+            Ok(_) => panic!(
+                "unsupported tree mode {:?} must fail preflight",
+                String::from_utf8_lossy(bad_mode)
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains(expected_substr),
+            "mode {:?}: unexpected error: {err}",
+            String::from_utf8_lossy(bad_mode)
+        );
+    }
+
+    let (p_legacy_gitmodules, ts_legacy_gitmodules) = run_raw_tree_case(
+        "legacy_symlink_gitmodules.git",
+        &make_raw_entry(b"120777", b".gitmodules", ok_link_oid),
+        Some(&|r: &gix::Repository| {
+            r.objects
+                .write_buf(gix::objs::Kind::Blob, b"target.txt")
+                .unwrap();
+        }),
+    );
+    let err = match collect_git_graph(
+        &ts_legacy_gitmodules,
+        &p_legacy_gitmodules,
+        &p_legacy_gitmodules,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("120777 symlink named .gitmodules must fail preflight"),
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains("Unsupported Git tree entry mode")
-            && err.to_string().contains("canonical SHA-1")
-            && err.to_string().contains("100644"),
-        "unexpected error: {err}"
+        err.to_string().contains("Invalid filename"),
+        "unexpected error for 120777 .gitmodules symlink: {err}"
     );
 
     // Empty `gpgsig` header fails in `collect_git_graph` preflight with commit OID before
@@ -2007,34 +2045,14 @@ async fn op_store_digest_length_and_read_view_id_validation() {
     }
 }
 
-#[tokio::test]
-async fn import_tree_recursive_rejects_dot_git_entry_names() {
+#[test]
+fn build_git_tree_entries_rejects_dot_git_entry_names() {
     let dir = tempfile::tempdir().unwrap();
     let repo = gix::init_bare(dir.path()).unwrap();
     let blob_oid = repo
         .objects
         .write_buf(gix::objs::Kind::Blob, b"ok")
         .unwrap();
-
-    let backend = MockBackendService {
-        commits: HashMap::new(),
-        trees: HashMap::new(),
-        files: HashMap::new(),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let incoming = futures::stream::unfold(listener, |listener| async move {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(
-                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
-                    backend,
-                ),
-            )
-            .serve_with_incoming(incoming),
-    );
 
     let mut tree_oids = Vec::new();
     for bad_name in [b".git".as_slice(), b".GIT", b".Git"] {
@@ -2050,27 +2068,14 @@ async fn import_tree_recursive_rejects_dot_git_entry_names() {
         tree_oids.push((bad_name, tree_oid));
     }
 
-    let ts_repo = repo.into_sync();
-    let mut backend_client = connect_backend_client(url).await.unwrap();
-    let mut tree_cache = HashSet::new();
-    let mut in_progress = HashSet::new();
     for (bad_name, tree_oid) in tree_oids {
-        let err = import_tree_recursive(
-            &ts_repo,
-            tree_oid,
-            &mut backend_client,
-            "proj",
-            &mut tree_cache,
-            &mut in_progress,
-        )
-        .await
-        .expect_err("import_tree_recursive must reject .git case-insensitively");
+        let err = build_git_tree_entries(&repo, tree_oid)
+            .expect_err("build_git_tree_entries must reject .git case-insensitively");
         assert!(
             err.to_string().contains("Invalid filename"),
             "bad name {:?}: unexpected error: {err}",
             gix::bstr::BStr::new(bad_name)
         );
-        assert!(in_progress.is_empty());
     }
 }
 
@@ -2968,5 +2973,2164 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
     assert_eq!(
         view.local_bookmarks["main"].adds[0].commit_id,
         commit_oid.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn collect_git_graph_verifies_tree_sha1_in_post_order_after_cycle_detection() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let make_raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(mode);
+        out.push(b' ');
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend_from_slice(oid.as_bytes());
+        out
+    };
+    let write_commit_for_tree = |repo: &gix::Repository, tree_oid: gix::hash::ObjectId| {
+        let commit_bytes = format!(
+            "tree {tree_oid}\nauthor T <t@e> 1730000000 +0000\ncommitter T <t@e> 1730000000 +0000\n\nmsg\n"
+        );
+        let commit_oid = repo
+            .objects
+            .write_buf(gix::objs::Kind::Commit, commit_bytes.as_bytes())
+            .unwrap();
+        write_test_git_refs(
+            repo,
+            vec![(
+                "refs/heads/main".try_into().unwrap(),
+                gix::refs::Target::Object(commit_oid),
+            )],
+        )
+        .unwrap();
+    };
+
+    // 1) Acyclic root tree whose raw bytes do not hash to `tree_oid` fails post-order SHA-1 check.
+    let root_mismatch_dir = dir.path().join("root_tree_sha1_mismatch.git");
+    let root_mismatch_repo = gix::init_bare(&root_mismatch_dir).unwrap();
+    let blob_oid = root_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"hello\n")
+        .unwrap();
+    let raw_tree_body = make_raw_entry(b"100644", b"hello.txt", blob_oid);
+    let actual_root_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &raw_tree_body)
+            .unwrap();
+    let fake_root_oid =
+        gix::hash::ObjectId::from_hex(b"dddddddddddddddddddddddddddddddddddddddd").unwrap();
+    assert_ne!(actual_root_oid, fake_root_oid);
+    write_crafted_loose_object(&root_mismatch_dir, fake_root_oid, "tree", &raw_tree_body);
+    write_commit_for_tree(&root_mismatch_repo, fake_root_oid);
+    let ts_root_mismatch = root_mismatch_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_root_mismatch,
+        &root_mismatch_dir,
+        &root_mismatch_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt root tree with mismatched SHA-1 must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Git tree SHA-1 mismatch")
+            && err_msg.contains(&fake_root_oid.to_string())
+            && err_msg.contains(&actual_root_oid.to_string()),
+        "unexpected error for corrupt root tree: {err_msg}"
+    );
+
+    // 2) Valid root tree referencing a nested corrupt subtree fails with the subtree's SHA-1 mismatch.
+    let sub_mismatch_dir = dir.path().join("sub_tree_sha1_mismatch.git");
+    let sub_mismatch_repo = gix::init_bare(&sub_mismatch_dir).unwrap();
+    let sub_blob_oid = sub_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"nested\n")
+        .unwrap();
+    let sub_body = make_raw_entry(b"100664", b"nested.txt", sub_blob_oid);
+    let actual_sub_oid =
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &sub_body).unwrap();
+    let fake_sub_oid =
+        gix::hash::ObjectId::from_hex(b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+    assert_ne!(actual_sub_oid, fake_sub_oid);
+    write_crafted_loose_object(&sub_mismatch_dir, fake_sub_oid, "tree", &sub_body);
+    let valid_root_body = make_raw_entry(b"40000", b"sub", fake_sub_oid);
+    let valid_root_oid = sub_mismatch_repo
+        .objects
+        .write_buf(gix::objs::Kind::Tree, &valid_root_body)
+        .unwrap();
+    write_commit_for_tree(&sub_mismatch_repo, valid_root_oid);
+    let ts_sub_mismatch = sub_mismatch_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_sub_mismatch,
+        &sub_mismatch_dir,
+        &sub_mismatch_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt subtree with mismatched SHA-1 must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Git tree SHA-1 mismatch")
+            && err_msg.contains(&fake_sub_oid.to_string())
+            && err_msg.contains(&actual_sub_oid.to_string()),
+        "unexpected error for corrupt subtree: {err_msg}"
+    );
+
+    // 3) Cycle errors take precedence over post-order SHA-1 mismatches, even when an ancestor
+    // tree also has a mismatched SHA-1.
+    let self_cycle_dir = dir.path().join("self_cycle_precedence.git");
+    let self_cycle_repo = gix::init_bare(&self_cycle_dir).unwrap();
+    let self_oid =
+        gix::hash::ObjectId::from_hex(b"cccccccccccccccccccccccccccccccccccccccc").unwrap();
+    write_crafted_loose_tree(&self_cycle_dir, self_oid, "loop", self_oid);
+    write_commit_for_tree(&self_cycle_repo, self_oid);
+    let ts_self_cycle = self_cycle_repo.into_sync();
+    let err = match collect_git_graph(&ts_self_cycle, &self_cycle_dir, &self_cycle_dir, false).await
+    {
+        Ok(_) => panic!("self-cyclic tree must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("Cycle detected in Git tree graph"),
+        "expected cycle error before SHA-1 mismatch for self-cycle, got: {err}"
+    );
+
+    let nested_cycle_dir = dir.path().join("corrupt_parent_nested_cycle.git");
+    let nested_cycle_repo = gix::init_bare(&nested_cycle_dir).unwrap();
+    let bad_parent_oid =
+        gix::hash::ObjectId::from_hex(b"9999999999999999999999999999999999999999").unwrap();
+    let a_oid = gix::hash::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let b_oid = gix::hash::ObjectId::from_hex(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    write_crafted_loose_tree(&nested_cycle_dir, bad_parent_oid, "child", a_oid);
+    write_crafted_loose_tree(&nested_cycle_dir, a_oid, "b", b_oid);
+    write_crafted_loose_tree(&nested_cycle_dir, b_oid, "a", a_oid);
+    write_commit_for_tree(&nested_cycle_repo, bad_parent_oid);
+    let ts_nested_cycle = nested_cycle_repo.into_sync();
+    let err = match collect_git_graph(
+        &ts_nested_cycle,
+        &nested_cycle_dir,
+        &nested_cycle_dir,
+        false,
+    )
+    .await
+    {
+        Ok(_) => panic!("corrupt parent pointing to cyclic subtree must fail collect_git_graph"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("Cycle detected in Git tree graph"),
+        "expected cycle error before parent SHA-1 mismatch, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn collect_git_graph_groups_dag_shared_subtrees_by_bottom_up_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("dag_heights.git");
+    let repo = gix::init_bare(&repo_dir).unwrap();
+
+    let raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(mode);
+        b.push(b' ');
+        b.extend_from_slice(name);
+        b.push(0);
+        b.extend_from_slice(oid.as_bytes());
+        b
+    };
+    let write_tree = |entries: &[(&[u8], &[u8], gix::hash::ObjectId)]| -> gix::hash::ObjectId {
+        let mut body = Vec::new();
+        for (m, n, oid) in entries {
+            body.extend_from_slice(&raw_entry(m, n, *oid));
+        }
+        repo.objects
+            .write_buf(gix::objs::Kind::Tree, &body)
+            .unwrap()
+    };
+    let empty_tree_oid = repo.objects.write_buf(gix::objs::Kind::Tree, &[]).unwrap();
+    assert_eq!(empty_tree_oid.as_bytes(), EMPTY_TREE_ID_BYTES);
+
+    let blob_a = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"leaf a\n")
+        .unwrap();
+    let blob_b = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"leaf b\n")
+        .unwrap();
+
+    // Leaf `L` (height 0): contains a blob and an empty subtree (empty subtree must not raise height).
+    let leaf_l = write_tree(&[
+        (b"100644", b"a.txt", blob_a),
+        (b"40000", b"empty_sub", empty_tree_oid),
+    ]);
+    // Shared subtree `S` (height 1): contains `L`.
+    let shared_s = write_tree(&[(b"40000", b"leaf", leaf_l)]);
+    // Commit 1 places `S` at depth 2: `R1 -> p1 -> S -> L` (`p1=2, R1=3`).
+    let p1 = write_tree(&[(b"40000", b"shared_p1", shared_s)]);
+    let r1 = write_tree(&[(b"40000", b"dir", p1)]);
+
+    // Commit 2 places the SAME `S` at depth 5: `R2 -> a -> b -> c -> d -> S -> L`
+    // (`d=2, c=3, b=4, a=5, R2=6`) alongside a shallow leaf `L2` (`L2=0`).
+    let leaf_l2 = write_tree(&[(b"100644", b"b.txt", blob_b)]);
+    let d_tree = write_tree(&[(b"40000", b"shared_d", shared_s)]);
+    let c_tree = write_tree(&[(b"40000", b"d", d_tree)]);
+    let b_tree = write_tree(&[(b"40000", b"c", c_tree)]);
+    let a_tree = write_tree(&[(b"40000", b"b", b_tree)]);
+    let r2 = write_tree(&[(b"40000", b"a", a_tree), (b"40000", b"l2", leaf_l2)]);
+
+    // Commit 3 is a `jj:trees` conflicted commit with 3 trees (`t_conf_a`, `t_conf_b`, empty)
+    // and a distinct synthetic `.jjconflict` tree in the commit's `tree` header.
+    let conf_a = write_tree(&[(b"100644", b"ca.txt", blob_a)]);
+    let conf_b = write_tree(&[(b"100644", b"cb.txt", blob_b)]);
+    let conf_synthetic = write_tree(&[(b"40000", b"side_a", conf_a)]);
+
+    let write_commit = |tree: gix::hash::ObjectId,
+                        parents: &[gix::hash::ObjectId],
+                        extra: &[(&str, String)],
+                        msg: &str| {
+        let mut raw = format!("tree {tree}\n");
+        for p in parents {
+            raw.push_str(&format!("parent {p}\n"));
+        }
+        raw.push_str(
+            "author Test <test@example.com> 1730000000 +0000\n\
+             committer Test <test@example.com> 1730000000 +0000\n",
+        );
+        for (k, v) in extra {
+            raw.push_str(&format!("{k} {v}\n"));
+        }
+        raw.push('\n');
+        raw.push_str(msg);
+        repo.objects
+            .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+            .unwrap()
+    };
+
+    let c1 = write_commit(r1, &[], &[], "c1\n");
+    let c2 = write_commit(r2, &[c1], &[], "c2\n");
+    let c3 = write_commit(
+        conf_synthetic,
+        &[c2],
+        &[("jj:trees", format!("{conf_a} {conf_b} {empty_tree_oid}"))],
+        "c3 conflict\n",
+    );
+
+    write_test_git_refs(
+        &repo,
+        vec![(
+            "refs/heads/main".try_into().unwrap(),
+            gix::refs::Target::Object(c3),
+        )],
+    )
+    .unwrap();
+
+    let ts_repo = repo.into_sync();
+    let collected = collect_git_graph(&ts_repo, &repo_dir, &repo_dir, false)
+        .await
+        .expect("DAG with shared subtrees and jj:trees conflict must collect cleanly");
+
+    assert_eq!(collected.topo_commits, vec![c1, c2, c3]);
+    assert_eq!(collected.topo_trees_by_height.len(), 7);
+
+    let wave_sets: Vec<HashSet<gix::hash::ObjectId>> = collected
+        .topo_trees_by_height
+        .iter()
+        .map(|w| w.iter().copied().collect())
+        .collect();
+    assert_eq!(
+        wave_sets[0],
+        HashSet::from([leaf_l, leaf_l2, conf_a, conf_b])
+    );
+    assert_eq!(wave_sets[1], HashSet::from([shared_s, conf_synthetic]));
+    assert_eq!(wave_sets[2], HashSet::from([p1, d_tree]));
+    assert_eq!(wave_sets[3], HashSet::from([r1, c_tree]));
+    assert_eq!(wave_sets[4], HashSet::from([b_tree]));
+    assert_eq!(wave_sets[5], HashSet::from([a_tree]));
+    assert_eq!(wave_sets[6], HashSet::from([r2]));
+
+    // Every non-empty tree appears once across all waves, and EMPTY_TREE_ID_BYTES never appears.
+    let mut tree_wave_idx = HashMap::new();
+    for (h, wave) in collected.topo_trees_by_height.iter().enumerate() {
+        for &oid in wave {
+            assert_ne!(oid.as_bytes(), EMPTY_TREE_ID_BYTES);
+            assert!(
+                tree_wave_idx.insert(oid, h).is_none(),
+                "tree {oid} appeared in multiple height waves"
+            );
+        }
+    }
+    assert_eq!(tree_wave_idx.len(), 13);
+
+    // Verify bottom-up height invariant: every non-empty child subtree lives strictly below its
+    // parent, and every wave `h > 0` tree has at least one child at `h - 1`.
+    let repo = ts_repo.to_thread_local();
+    for (&tree_oid, &height) in &tree_wave_idx {
+        let obj = repo.find_object(tree_oid).unwrap();
+        let raw_entries = jj_server_common::parse_raw_git_tree_bytes(&obj.data).unwrap();
+        let mut max_child_height: Option<usize> = None;
+        for entry in raw_entries {
+            let (kind, _) = jj_server_common::classify_raw_git_mode(entry.mode).unwrap();
+            if matches!(kind, jj_server_common::ParsedGitTreeMode::Tree)
+                && *entry.oid != EMPTY_TREE_ID_BYTES
+            {
+                let child_oid = gix::hash::ObjectId::try_from(entry.oid.as_slice()).unwrap();
+                let child_h = tree_wave_idx[&child_oid];
+                assert!(
+                    child_h < height,
+                    "child {child_oid} (wave {child_h}) must precede parent {tree_oid} (wave {height})"
+                );
+                max_child_height = Some(max_child_height.map_or(child_h, |m| m.max(child_h)));
+            }
+        }
+        assert_eq!(
+            height,
+            max_child_height.map_or(0, |m| m + 1),
+            "tree {tree_oid} wave height mismatch"
+        );
+    }
+}
+
+#[test]
+fn import_blob_and_symlink_batch_packers_enforce_limits_and_wire_size_parity() {
+    use jj_server_common::backend::{BatchSymlinkItem, BatchWriteRequest};
+    use prost::Message as _;
+
+    assert_eq!(INLINE_BATCH_FILE_MAX_BYTES, 1024 * 1024);
+    assert_eq!(IMPORT_WRITE_FILES_MAX_BYTES, 8 * 1024 * 1024);
+    assert_eq!(IMPORT_BATCH_SYMLINK_MAX_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_BATCH_REQUEST_ENCODED_BYTES, 56 * 1024 * 1024);
+
+    let make_oid = |tag: u8| gix::hash::ObjectId::try_from([tag; 20].as_slice()).unwrap();
+
+    // 1. BlobBatchPacker: eagerly flushes on max_files, splits on raw byte cap, handles 0-byte,
+    //    exact-cap, and oversized singles.
+    {
+        let mut packer = BlobBatchPacker::new(3, 100);
+        assert_eq!(packer.push(make_oid(1), 0), [None, None]);
+        assert_eq!(packer.push(make_oid(2), 0), [None, None]);
+        // Hitting `max_files = 3` flushes immediately without waiting for the next blob or finish().
+        assert_eq!(
+            packer.push(make_oid(3), 0),
+            [None, Some(vec![make_oid(1), make_oid(2), make_oid(3)])]
+        );
+
+        let mut batches = vec![vec![make_oid(1), make_oid(2), make_oid(3)]];
+        for (tag, sz) in [(4, 60), (5, 40), (6, 1), (7, 100)] {
+            batches.extend(packer.push(make_oid(tag), sz).into_iter().flatten());
+        }
+        // Oversized single flushes prior accumulated batch and emits itself eagerly.
+        assert_eq!(
+            packer.push(make_oid(8), 120),
+            [Some(vec![make_oid(7)]), Some(vec![make_oid(8)])]
+        );
+        batches.push(vec![make_oid(7)]);
+        batches.push(vec![make_oid(8)]);
+        assert_eq!(packer.finish(), None);
+
+        assert_eq!(
+            batches,
+            vec![
+                vec![make_oid(1), make_oid(2), make_oid(3)],
+                vec![make_oid(4), make_oid(5)],
+                vec![make_oid(6)],
+                vec![make_oid(7)],
+                vec![make_oid(8)],
+            ]
+        );
+    }
+
+    // 2. SymlinkBatchPacker: exact encoded-len parity (including empty `""` targets exercising the
+    //    proto3 empty-string omission branch), count/byte caps, and oversized fallback.
+    {
+        let mut packer = SymlinkBatchPacker::new("proj-sym", 2, 20, 40, 200);
+        let mut batches = Vec::new();
+        for (tag, target) in [
+            (1, ""),                // 0B -> exercises proto3 `target.is_empty()` branch (paired)
+            (2, "aaaaaaaaaa"),      // 10B -> hits count cap 2 (raw 10B)
+            (3, "bbbbbbbbbb"),      // 10B
+            (4, "ccccccccccccccc"), // 15B -> 25B > 20B splits
+            (5, &"d".repeat(30)),   // 30B > 20B, <= 40B -> solo batch, force_unary=false
+            (6, &"e".repeat(45)),   // 45B > 40B -> solo batch, force_unary=true
+            (7, ""),                // 0B -> solo empty target flushed via finish()
+        ] {
+            batches.extend(
+                packer
+                    .push(make_oid(tag), target.to_string())
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if let Some(b) = packer.finish() {
+            batches.push(b);
+        }
+        assert_eq!(batches.len(), 6);
+        assert_eq!(batches[0].entries.len(), 2);
+        assert_eq!(batches[0].entries[0].1, "");
+        assert!(!batches[0].force_unary);
+        assert_eq!(batches[1].entries.len(), 1);
+        assert_eq!(batches[2].entries.len(), 1);
+        assert_eq!(batches[3].entries.len(), 1);
+        assert!(!batches[3].force_unary);
+        assert_eq!(batches[4].entries.len(), 1);
+        assert!(batches[4].force_unary);
+        assert_eq!(batches[5].entries.len(), 1);
+        assert_eq!(batches[5].entries[0].1, "");
+        assert!(!batches[5].force_unary);
+
+        for batch in &batches {
+            let req = BatchWriteRequest {
+                project_id: "proj-sym".to_string(),
+                symlinks: batch
+                    .entries
+                    .iter()
+                    .map(|(oid, target)| BatchSymlinkItem {
+                        target: target.clone(),
+                        path: String::new(),
+                        expected_symlink_id: Some(oid.as_bytes().to_vec()),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+
+        // Encoded-byte cap forces unary even when raw bytes stay under `server_max_raw_bytes`.
+        let mut tight_packer = SymlinkBatchPacker::new("proj-sym", 4, 100, 100, 40);
+        let emitted: Vec<_> = tight_packer
+            .push(make_oid(9), "twenty-byte-symlink!".to_string())
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].force_unary);
+        let req = BatchWriteRequest {
+            project_id: "proj-sym".to_string(),
+            symlinks: vec![BatchSymlinkItem {
+                target: "twenty-byte-symlink!".to_string(),
+                path: String::new(),
+                expected_symlink_id: Some(make_oid(9).as_bytes().to_vec()),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(emitted[0].encoded_bytes, req.encoded_len());
+        assert!(emitted[0].encoded_bytes > 40);
+    }
+}
+
+#[test]
+fn import_tree_and_commit_batch_packers_enforce_limits_and_wire_size_parity() {
+    use jj_server_common::backend::{
+        BatchTreeItem, BatchWriteRequest, File, TreeValue, tree_value,
+    };
+    use prost::Message as _;
+
+    assert_eq!(IMPORT_BATCH_ENCODED_MAX_BYTES, 16 * 1024 * 1024);
+    assert_eq!(IMPORT_BATCH_TREE_MAX_ENTRIES, 20_000);
+    assert_eq!(IMPORT_BATCH_MAX_COMMITS, 200);
+    const {
+        assert!(IMPORT_BATCH_MAX_COMMITS <= jj_server_common::MAX_BATCH_OBJECTS);
+    }
+    assert_eq!(MAX_BATCH_REQUEST_ENCODED_BYTES, 56 * 1024 * 1024);
+
+    let make_oid = |tag: u8| gix::hash::ObjectId::try_from([tag; 20].as_slice()).unwrap();
+
+    // 1. TreeBatchPacker: count cap, entry cap, encoded-byte cap, single oversized tree (batch vs
+    //    unary), and exact encoded-byte accounting.
+    {
+        let make_tree_item = |tag: u8, n_entries: usize, name_pad: usize| -> BatchTreeItem {
+            let entries = (0..n_entries)
+                .map(|i| TreeEntry {
+                    name: format!("f{i:04}_{}", "x".repeat(name_pad)),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::File(File {
+                            id: vec![tag; 20],
+                            executable: false,
+                            copy_id: Vec::new(),
+                            size_bytes: None,
+                        })),
+                    }),
+                    raw_git_mode: None,
+                    raw_git_order: None,
+                })
+                .collect();
+            BatchTreeItem {
+                path: String::new(),
+                entries,
+                expected_tree_id: Some(vec![tag; 20]),
+            }
+        };
+
+        let mut packer = TreeBatchPacker::new("proj-tree", 3, 5, 400, 900);
+        let mut batches = Vec::new();
+        let inputs = vec![
+            (make_oid(1), make_tree_item(1, 2, 1)),   // 2 entries (~100B)
+            (make_oid(2), make_tree_item(2, 2, 1)),   // +2=4 entries (~180B), fits with #1
+            (make_oid(3), make_tree_item(3, 2, 1)),   // +2=6 > max_entries(5) -> flushes [1,2]
+            (make_oid(4), make_tree_item(4, 7, 1)), // single > max_entries(5), <= 900B -> solo batch, force_unary=false
+            (make_oid(5), make_tree_item(5, 1, 200)), // ~260B, fits alone
+            (make_oid(6), make_tree_item(6, 1, 200)), // +260B > 400B -> flushes [5]
+            (make_oid(7), make_tree_item(7, 1, 500)), // single > 400B, <= 900B -> solo batch, force_unary=false
+            (make_oid(8), make_tree_item(8, 1, 950)), // single > 900B -> solo batch, force_unary=true
+        ];
+        for (oid, item) in inputs {
+            batches.extend(packer.push(oid, item).into_iter().flatten());
+        }
+        if let Some(b) = packer.finish() {
+            batches.push(b);
+        }
+
+        assert_eq!(batches.len(), 7);
+        assert_eq!(batches[0].oids, vec![make_oid(1), make_oid(2)]);
+        assert_eq!(batches[0].total_entries, 4);
+        assert!(!batches[0].force_unary);
+
+        assert_eq!(batches[1].oids, vec![make_oid(3)]);
+        assert!(!batches[1].force_unary);
+
+        assert_eq!(batches[2].oids, vec![make_oid(4)]);
+        assert_eq!(batches[2].total_entries, 7);
+        assert!(!batches[2].force_unary);
+
+        assert_eq!(batches[3].oids, vec![make_oid(5)]);
+        assert!(!batches[3].force_unary);
+
+        assert_eq!(batches[4].oids, vec![make_oid(6)]);
+        assert!(!batches[4].force_unary);
+
+        assert_eq!(batches[5].oids, vec![make_oid(7)]);
+        assert!(!batches[5].force_unary);
+
+        assert_eq!(batches[6].oids, vec![make_oid(8)]);
+        assert!(batches[6].force_unary);
+
+        for batch in &batches {
+            let req = BatchWriteRequest {
+                project_id: "proj-tree".to_string(),
+                trees: batch.items.clone(),
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+
+        // Directly exercise the `max_trees` count cap and eager `[None, Some(batch)]` flush.
+        let mut count_packer = TreeBatchPacker::new("proj-tree", 3, 10, 2000, 4000);
+        let [p1, f1] = count_packer.push(make_oid(11), make_tree_item(11, 1, 1));
+        assert!(p1.is_none() && f1.is_none());
+        let [p2, f2] = count_packer.push(make_oid(12), make_tree_item(12, 1, 1));
+        assert!(p2.is_none() && f2.is_none());
+        let [p3, f3] = count_packer.push(make_oid(13), make_tree_item(13, 1, 1));
+        assert!(p3.is_none());
+        let flushed = f3.expect("3rd tree must eagerly flush at max_trees = 3");
+        assert_eq!(flushed.oids, vec![make_oid(11), make_oid(12), make_oid(13)]);
+        assert_eq!(flushed.total_entries, 3);
+        assert!(!flushed.force_unary);
+        let req = BatchWriteRequest {
+            project_id: "proj-tree".to_string(),
+            trees: flushed.items,
+            ..Default::default()
+        };
+        assert_eq!(flushed.encoded_bytes, req.encoded_len());
+        assert!(count_packer.finish().is_none());
+    }
+
+    // 2. CommitBatchPacker: preserves strict sequential order across count, byte, oversized-batch,
+    //    and oversized-unary boundaries with exact encoded-len parity.
+    {
+        let make_commit = |tag: u8, payload_len: usize| Commit {
+            commit_id: vec![tag; 20],
+            change_id: vec![tag; 16],
+            parent_commit_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+            description: "m".repeat(payload_len),
+            raw_git_commit: vec![b'a'; payload_len],
+            ..Default::default()
+        };
+
+        let mut packer = CommitBatchPacker::new("proj-commit", 2, 300, 700);
+        let mut batches = Vec::new();
+        let expected_order = vec![
+            make_oid(1),
+            make_oid(2),
+            make_oid(3),
+            make_oid(4),
+            make_oid(5),
+        ];
+        let [p1, f1] = packer.push(make_oid(1), make_commit(1, 10));
+        assert!(p1.is_none() && f1.is_none());
+        let [p2, f2] = packer.push(make_oid(2), make_commit(2, 10));
+        assert!(p2.is_none());
+        batches.push(f2.expect("2nd commit must eagerly flush at max_commits = 2"));
+        for (oid, payload) in [
+            (make_oid(3), 10),  // small
+            (make_oid(4), 200), // single ~480B > 300B, <= 700B -> flushes [3], then solo [4] force_unary=false
+            (make_oid(5), 400), // single ~880B > 700B -> solo [5] force_unary=true
+        ] {
+            batches.extend(
+                packer
+                    .push(oid, make_commit(oid.as_bytes()[0], payload))
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if let Some(b) = packer.finish() {
+            batches.push(b);
+        }
+
+        assert_eq!(batches.len(), 4);
+        assert_eq!(batches[0].oids, vec![make_oid(1), make_oid(2)]);
+        assert!(!batches[0].force_unary);
+        assert_eq!(batches[1].oids, vec![make_oid(3)]);
+        assert!(!batches[1].force_unary);
+        assert_eq!(batches[2].oids, vec![make_oid(4)]);
+        assert!(!batches[2].force_unary);
+        assert_eq!(batches[3].oids, vec![make_oid(5)]);
+        assert!(batches[3].force_unary);
+
+        let flattened: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.oids.iter().copied())
+            .collect();
+        assert_eq!(flattened, expected_order);
+
+        for batch in &batches {
+            let req = BatchWriteRequest {
+                project_id: "proj-commit".to_string(),
+                commits: batch.items.clone(),
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+
+        // Directly exercise the accumulated `max_batch_encoded_bytes` split branch: each commit
+        // fits alone under 300 B, but two together exceed 300 B and split via `[Some(first), None]`.
+        let mut byte_split_packer = CommitBatchPacker::new("proj-commit", 3, 300, 700);
+        let [p1, f1] = byte_split_packer.push(make_oid(21), make_commit(21, 50));
+        assert!(p1.is_none() && f1.is_none());
+        let [p2, f2] = byte_split_packer.push(make_oid(22), make_commit(22, 50));
+        let first =
+            p2.expect("2nd commit exceeding accumulated max_batch_encoded_bytes must split");
+        assert!(f2.is_none());
+        assert_eq!(first.oids, vec![make_oid(21)]);
+        assert!(!first.force_unary);
+        assert!(first.encoded_bytes <= 300);
+        let second = byte_split_packer
+            .finish()
+            .expect("2nd commit must remain buffered until finish()");
+        assert_eq!(second.oids, vec![make_oid(22)]);
+        assert!(!second.force_unary);
+        assert!(second.encoded_bytes <= 300);
+        for batch in [first, second] {
+            let req = BatchWriteRequest {
+                project_id: "proj-commit".to_string(),
+                commits: batch.items,
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+
+        // Verify CommitBatchPacker flushes at IMPORT_BATCH_MAX_COMMITS (200) under production caps.
+        let mut prod_packer = CommitBatchPacker::new(
+            "proj-commit",
+            IMPORT_BATCH_MAX_COMMITS.min(jj_server_common::MAX_BATCH_OBJECTS),
+            IMPORT_BATCH_ENCODED_MAX_BYTES,
+            MAX_BATCH_REQUEST_ENCODED_BYTES,
+        );
+        let total_commits = IMPORT_BATCH_MAX_COMMITS + 5;
+        let mut prod_expected_order = Vec::with_capacity(total_commits);
+        let mut prod_batches = Vec::new();
+        for idx in 0..total_commits {
+            let mut oid_bytes = [0u8; 20];
+            oid_bytes[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            let oid = gix::hash::ObjectId::try_from(oid_bytes.as_slice()).unwrap();
+            prod_expected_order.push(oid);
+            let commit = Commit {
+                commit_id: oid_bytes.to_vec(),
+                change_id: oid_bytes[..16].to_vec(),
+                parent_commit_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
+                root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                description: format!("commit {idx}\n"),
+                raw_git_commit: format!("raw {idx}\n").into_bytes(),
+                ..Default::default()
+            };
+            prod_batches.extend(prod_packer.push(oid, commit).into_iter().flatten());
+        }
+        if let Some(b) = prod_packer.finish() {
+            prod_batches.push(b);
+        }
+        assert_eq!(prod_batches.len(), 2);
+        assert_eq!(prod_batches[0].oids.len(), IMPORT_BATCH_MAX_COMMITS);
+        assert!(!prod_batches[0].force_unary);
+        assert_eq!(prod_batches[1].oids.len(), 5);
+        assert!(!prod_batches[1].force_unary);
+        let prod_flattened: Vec<_> = prod_batches
+            .iter()
+            .flat_map(|b| b.oids.iter().copied())
+            .collect();
+        assert_eq!(prod_flattened, prod_expected_order);
+        for batch in &prod_batches {
+            let req = BatchWriteRequest {
+                project_id: "proj-commit".to_string(),
+                commits: batch.items.clone(),
+                ..Default::default()
+            };
+            assert_eq!(batch.encoded_bytes, req.encoded_len());
+        }
+    }
+}
+
+#[test]
+fn verify_oid_list_rejects_length_and_digest_mismatches() {
+    let oid_a = gix::hash::ObjectId::try_from([0x11; 20].as_slice()).unwrap();
+    let oid_b = gix::hash::ObjectId::try_from([0x22; 20].as_slice()).unwrap();
+    let oid_c = gix::hash::ObjectId::try_from([0x33; 20].as_slice()).unwrap();
+
+    verify_oid_list(
+        "WriteFiles",
+        "file_ids",
+        &[oid_a.as_bytes().to_vec(), oid_b.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect("matching 1:1 list must succeed");
+
+    let len_err = verify_oid_list(
+        "WriteFiles",
+        "file_ids",
+        &[oid_a.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect_err("truncated response list must fail");
+    assert!(len_err.to_string().contains("returned 1 file_ids for 2"));
+
+    let digest_err = verify_oid_list(
+        "BatchWrite",
+        "symlink_ids",
+        &[oid_a.as_bytes().to_vec(), oid_c.as_bytes().to_vec()],
+        &[oid_a, oid_b],
+    )
+    .expect_err("mismatched digest must fail");
+    assert!(
+        digest_err
+            .to_string()
+            .contains("symlink_ids[1] SHA-1 mismatch")
+    );
+}
+
+#[test]
+fn verify_batch_write_response_rejects_unexpected_fields_and_publish() {
+    use jj_server_common::backend::BatchWriteResponse;
+
+    let oid_a = gix::hash::ObjectId::try_from([0x11; 20].as_slice()).unwrap();
+    let oid_b = gix::hash::ObjectId::try_from([0x22; 20].as_slice()).unwrap();
+
+    // Exact tree-only and commit-only responses pass.
+    verify_batch_write_response(
+        &BatchWriteResponse {
+            tree_ids: vec![oid_a.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[oid_a],
+        &[],
+    )
+    .expect("matching tree-only BatchWriteResponse must succeed");
+    verify_batch_write_response(
+        &BatchWriteResponse {
+            commit_ids: vec![oid_b.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[],
+        &[oid_b],
+    )
+    .expect("matching commit-only BatchWriteResponse must succeed");
+
+    // Unexpected sibling fields or `publish` payload must be rejected.
+    let err_files = verify_batch_write_response(
+        &BatchWriteResponse {
+            file_ids: vec![oid_b.as_bytes().to_vec()],
+            tree_ids: vec![oid_a.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[oid_a],
+        &[],
+    )
+    .expect_err("unexpected file_ids on tree batch must fail");
+    assert!(err_files.to_string().contains("returned 1 file_ids for 0"));
+
+    let err_syms = verify_batch_write_response(
+        &BatchWriteResponse {
+            symlink_ids: vec![oid_b.as_bytes().to_vec()],
+            tree_ids: vec![oid_a.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[oid_a],
+        &[],
+    )
+    .expect_err("unexpected symlink_ids on tree batch must fail");
+    assert!(
+        err_syms
+            .to_string()
+            .contains("returned 1 symlink_ids for 0")
+    );
+
+    let err_trees = verify_batch_write_response(
+        &BatchWriteResponse {
+            tree_ids: vec![oid_a.as_bytes().to_vec()],
+            commit_ids: vec![oid_b.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[],
+        &[oid_b],
+    )
+    .expect_err("unexpected tree_ids on commit batch must fail");
+    assert!(err_trees.to_string().contains("returned 1 tree_ids for 0"));
+
+    let err_commits = verify_batch_write_response(
+        &BatchWriteResponse {
+            tree_ids: vec![oid_a.as_bytes().to_vec()],
+            commit_ids: vec![oid_b.as_bytes().to_vec()],
+            ..Default::default()
+        },
+        &[],
+        &[oid_a],
+        &[],
+    )
+    .expect_err("unexpected commit_ids on tree batch must fail");
+    assert!(
+        err_commits
+            .to_string()
+            .contains("returned 1 commit_ids for 0")
+    );
+
+    let err_publish = verify_batch_write_response(
+        &BatchWriteResponse {
+            commit_ids: vec![oid_b.as_bytes().to_vec()],
+            publish: Some(PublishOperationResponse::default()),
+            ..Default::default()
+        },
+        &[],
+        &[],
+        &[oid_b],
+    )
+    .expect_err("unexpected publish payload must fail");
+    assert!(
+        err_publish
+            .to_string()
+            .contains("unexpected publish payload")
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct StrictOrderServerMode {
+    write_files_unimplemented: bool,
+    write_file_stream_unimplemented: bool,
+    batch_write_unimplemented: bool,
+    fail_write_files_resource_exhausted: bool,
+    fail_batch_write_resource_exhausted: bool,
+    fail_batch_write_trees_resource_exhausted: bool,
+    fail_batch_write_commits_resource_exhausted: bool,
+    corrupt_write_files_response: bool,
+    corrupt_batch_write_symlink_response: bool,
+    corrupt_batch_write_tree_response: bool,
+    corrupt_batch_write_commit_response: bool,
+}
+
+#[derive(Default)]
+struct StrictOrderStoredObjects {
+    files: HashSet<Vec<u8>>,
+    symlinks: HashSet<Vec<u8>>,
+    trees: HashSet<Vec<u8>>,
+    commits: HashSet<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct StrictOrderRpcCounts {
+    write_files: std::sync::atomic::AtomicUsize,
+    write_file_stream: std::sync::atomic::AtomicUsize,
+    write_file: std::sync::atomic::AtomicUsize,
+    batch_write_symlinks: std::sync::atomic::AtomicUsize,
+    batch_write_trees: std::sync::atomic::AtomicUsize,
+    batch_write_commits: std::sync::atomic::AtomicUsize,
+    max_commits_in_batch: std::sync::atomic::AtomicUsize,
+    write_symlink: std::sync::atomic::AtomicUsize,
+    write_tree: std::sync::atomic::AtomicUsize,
+    write_commit: std::sync::atomic::AtomicUsize,
+}
+
+struct StrictOrderMockBackend {
+    mode: StrictOrderServerMode,
+    stored: Arc<std::sync::Mutex<StrictOrderStoredObjects>>,
+    counts: Arc<StrictOrderRpcCounts>,
+}
+
+impl StrictOrderMockBackend {
+    fn verify_tree_deps(
+        stored: &StrictOrderStoredObjects,
+        entries: &[TreeEntry],
+    ) -> Result<(), Status> {
+        use jj_server_common::backend::tree_value;
+
+        for entry in entries {
+            match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(tree_value::Value::File(f)) => {
+                    if !stored.files.contains(&f.id) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing blob dependency {}",
+                            hex::encode(&f.id)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::SymlinkId(sid)) => {
+                    if !stored.symlinks.contains(sid) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing symlink dependency {}",
+                            hex::encode(sid)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::TreeId(tid)) => {
+                    if tid.as_slice() != EMPTY_TREE_ID_BYTES && !stored.trees.contains(tid) {
+                        return Err(Status::failed_precondition(format!(
+                            "missing child tree dependency {}",
+                            hex::encode(tid)
+                        )));
+                    }
+                }
+                Some(tree_value::Value::GitSubmoduleId(_)) => {}
+                other => {
+                    return Err(Status::invalid_argument(format!(
+                        "unexpected tree entry value: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_commit_deps(
+        stored: &StrictOrderStoredObjects,
+        in_batch_commits: &HashSet<Vec<u8>>,
+        commit: &Commit,
+    ) -> Result<(), Status> {
+        for tid in &commit.root_tree_id {
+            if tid.as_slice() != EMPTY_TREE_ID_BYTES && !stored.trees.contains(tid) {
+                return Err(Status::failed_precondition(format!(
+                    "missing commit root tree {}",
+                    hex::encode(tid)
+                )));
+            }
+        }
+        for pid in &commit.parent_commit_ids {
+            if pid.as_slice() != ROOT_COMMIT_ID_BYTES
+                && !stored.commits.contains(pid)
+                && !in_batch_commits.contains(pid)
+            {
+                return Err(Status::failed_precondition(format!(
+                    "missing parent commit {}",
+                    hex::encode(pid)
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl jj_server_common::backend::backend_service_server::BackendService for StrictOrderMockBackend {
+    type ReadFileStream = futures::stream::Iter<
+        std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
+    >;
+
+    async fn register_project(
+        &self,
+        _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
+        Err(Status::unimplemented("register_project"))
+    }
+
+    async fn register_repository(
+        &self,
+        request: Request<RegisterRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(
+            jj_server_common::backend::RegisterRepositoryResponse {
+                repo_id: req.repo_id.unwrap_or_else(|| "repo".to_string()),
+                project_id: req.project_id,
+            },
+        ))
+    }
+
+    async fn delete_repository(
+        &self,
+        _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
+        Err(Status::unimplemented("delete_repository"))
+    }
+
+    async fn read_commit(
+        &self,
+        _request: Request<ReadCommitRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
+        Err(Status::not_found("not found"))
+    }
+
+    async fn write_commit(
+        &self,
+        request: Request<WriteCommitRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
+        self.counts.write_commit.fetch_add(1, Ordering::SeqCst);
+        let commit = request
+            .into_inner()
+            .commit
+            .ok_or_else(|| Status::invalid_argument("missing commit"))?;
+        let oid = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Commit,
+            &commit.raw_git_commit,
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let cid = oid.as_bytes().to_vec();
+        if commit.commit_id != cid {
+            return Err(Status::invalid_argument("commit_id mismatch"));
+        }
+        let mut stored = self.stored.lock().unwrap();
+        Self::verify_commit_deps(&stored, &HashSet::new(), &commit)?;
+        stored.commits.insert(cid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteCommitResponse { commit_id: cid },
+        ))
+    }
+
+    async fn list_commits(
+        &self,
+        _request: Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
+        Err(Status::unimplemented("list_commits"))
+    }
+
+    async fn resolve_commit_prefix(
+        &self,
+        _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status> {
+        Err(Status::unimplemented("resolve_commit_prefix"))
+    }
+
+    async fn resolve_change_prefix(
+        &self,
+        _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status> {
+        Err(Status::unimplemented("resolve_change_prefix"))
+    }
+
+    async fn read_tree(
+        &self,
+        _request: Request<ReadTreeRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
+        Err(Status::unimplemented("read_tree"))
+    }
+
+    async fn write_tree(
+        &self,
+        request: Request<WriteTreeRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
+        self.counts.write_tree.fetch_add(1, Ordering::SeqCst);
+        let req = request.into_inner();
+        let serialized = jj_server_common::validate_and_serialize_git_tree_bytes(&req.entries)
+            .map_err(Status::invalid_argument)?;
+        let tid =
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &serialized)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?
+                .as_bytes()
+                .to_vec();
+        let mut stored = self.stored.lock().unwrap();
+        Self::verify_tree_deps(&stored, &req.entries)?;
+        stored.trees.insert(tid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteTreeResponse { tree_id: tid },
+        ))
+    }
+
+    async fn read_file(
+        &self,
+        _request: Request<ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        Err(Status::unimplemented("read_file"))
+    }
+
+    async fn write_file(
+        &self,
+        request: Request<WriteFileRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
+        self.counts.write_file.fetch_add(1, Ordering::SeqCst);
+        let content = request.into_inner().content;
+        let fid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &content)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+        self.stored.lock().unwrap().files.insert(fid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteFileResponse { file_id: fid },
+        ))
+    }
+
+    async fn write_file_stream(
+        &self,
+        request: Request<tonic::Streaming<WriteFileChunk>>,
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
+        use futures::StreamExt as _;
+
+        self.counts.write_file_stream.fetch_add(1, Ordering::SeqCst);
+        if self.mode.write_file_stream_unimplemented {
+            return Err(Status::unimplemented("write_file_stream disabled"));
+        }
+        let mut stream = request.into_inner();
+        let mut buf = Vec::new();
+        let mut expected = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if expected.is_none() {
+                expected = chunk.expected_file_id;
+            }
+            buf.extend_from_slice(&chunk.chunk);
+        }
+        let fid = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+        if let Some(exp) = expected
+            && exp != fid
+        {
+            return Err(Status::invalid_argument("expected_file_id mismatch"));
+        }
+        self.stored.lock().unwrap().files.insert(fid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteFileResponse { file_id: fid },
+        ))
+    }
+
+    async fn read_symlink(
+        &self,
+        _request: Request<ReadSymlinkRequest>,
+    ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
+        Err(Status::unimplemented("read_symlink"))
+    }
+
+    async fn write_symlink(
+        &self,
+        request: Request<WriteSymlinkRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
+        self.counts.write_symlink.fetch_add(1, Ordering::SeqCst);
+        let target = request.into_inner().target;
+        let sid = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            target.as_bytes(),
+        )
+        .map_err(|e| Status::invalid_argument(e.to_string()))?
+        .as_bytes()
+        .to_vec();
+        self.stored.lock().unwrap().symlinks.insert(sid.clone());
+        Ok(Response::new(
+            jj_server_common::backend::WriteSymlinkResponse { symlink_id: sid },
+        ))
+    }
+
+    async fn write_files(
+        &self,
+        request: Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<Response<jj_server_common::backend::WriteFilesResponse>, Status> {
+        self.counts.write_files.fetch_add(1, Ordering::SeqCst);
+        if self.mode.fail_write_files_resource_exhausted {
+            return Err(Status::resource_exhausted("injected quota failure"));
+        }
+        if self.mode.write_files_unimplemented {
+            return Err(Status::unimplemented("write_files disabled"));
+        }
+        let req = request.into_inner();
+        let mut file_ids = Vec::with_capacity(req.files.len());
+        let mut stored = self.stored.lock().unwrap();
+        for item in req.files {
+            let fid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                &item.content,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+            let exp = item
+                .expected_file_id
+                .ok_or_else(|| Status::invalid_argument("expected_file_id must be set"))?;
+            if exp != fid {
+                return Err(Status::invalid_argument("expected_file_id mismatch"));
+            }
+            stored.files.insert(fid.clone());
+            file_ids.push(fid);
+        }
+        if self.mode.corrupt_write_files_response
+            && let Some(first) = file_ids.first_mut()
+            && let Some(byte) = first.first_mut()
+        {
+            *byte ^= 0xff;
+        }
+        Ok(Response::new(
+            jj_server_common::backend::WriteFilesResponse { file_ids },
+        ))
+    }
+
+    async fn batch_write(
+        &self,
+        request: Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<Response<jj_server_common::backend::BatchWriteResponse>, Status> {
+        let req = request.into_inner();
+        if !req.files.is_empty() || req.publish.is_some() {
+            return Err(Status::invalid_argument(
+                "unexpected files or publish in importer BatchWrite",
+            ));
+        }
+        let non_empty_kinds = usize::from(!req.symlinks.is_empty())
+            + usize::from(!req.trees.is_empty())
+            + usize::from(!req.commits.is_empty());
+        if non_empty_kinds > 1 {
+            return Err(Status::invalid_argument(
+                "importer BatchWrite must send one object kind per request",
+            ));
+        }
+        if !req.symlinks.is_empty() {
+            self.counts
+                .batch_write_symlinks
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        if !req.trees.is_empty() {
+            self.counts.batch_write_trees.fetch_add(1, Ordering::SeqCst);
+        }
+        if !req.commits.is_empty() {
+            self.counts
+                .batch_write_commits
+                .fetch_add(1, Ordering::SeqCst);
+            self.counts
+                .max_commits_in_batch
+                .fetch_max(req.commits.len(), Ordering::SeqCst);
+        }
+        if self.mode.fail_batch_write_resource_exhausted
+            || (self.mode.fail_batch_write_trees_resource_exhausted && !req.trees.is_empty())
+            || (self.mode.fail_batch_write_commits_resource_exhausted && !req.commits.is_empty())
+        {
+            return Err(Status::resource_exhausted("injected batch quota failure"));
+        }
+        if self.mode.batch_write_unimplemented {
+            return Err(Status::unimplemented("batch_write disabled"));
+        }
+
+        let mut stored = self.stored.lock().unwrap();
+        let mut symlink_ids = Vec::with_capacity(req.symlinks.len());
+        for item in req.symlinks {
+            let sid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                item.target.as_bytes(),
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+            let exp = item
+                .expected_symlink_id
+                .ok_or_else(|| Status::invalid_argument("expected_symlink_id must be set"))?;
+            if exp != sid {
+                return Err(Status::invalid_argument("expected_symlink_id mismatch"));
+            }
+            stored.symlinks.insert(sid.clone());
+            symlink_ids.push(sid);
+        }
+        if self.mode.corrupt_batch_write_symlink_response {
+            symlink_ids.pop();
+        }
+
+        // Strictly validate EVERY tree against previously persisted trees (no in-batch
+        // parent-child dependency is allowed within a single bottom-up height wave!).
+        let mut tree_ids = Vec::with_capacity(req.trees.len());
+        for item in &req.trees {
+            Self::verify_tree_deps(&stored, &item.entries)?;
+            let serialized = jj_server_common::validate_and_serialize_git_tree_bytes(&item.entries)
+                .map_err(Status::invalid_argument)?;
+            let tid =
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &serialized)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+                    .as_bytes()
+                    .to_vec();
+            let exp = item
+                .expected_tree_id
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("expected_tree_id must be set"))?;
+            if exp != &tid {
+                return Err(Status::invalid_argument("expected_tree_id mismatch"));
+            }
+            tree_ids.push(tid);
+        }
+        for tid in &tree_ids {
+            stored.trees.insert(tid.clone());
+        }
+        if self.mode.corrupt_batch_write_tree_response
+            && let Some(first) = tree_ids.first_mut()
+            && let Some(byte) = first.first_mut()
+        {
+            *byte ^= 0xff;
+        }
+
+        let mut commit_ids = Vec::with_capacity(req.commits.len());
+        let mut in_batch_commits = HashSet::new();
+        for item in req.commits {
+            let commit = item
+                .commit
+                .ok_or_else(|| Status::invalid_argument("missing commit"))?;
+            let cid = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Commit,
+                &commit.raw_git_commit,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+            if commit.commit_id != cid {
+                return Err(Status::invalid_argument("commit_id mismatch"));
+            }
+            Self::verify_commit_deps(&stored, &in_batch_commits, &commit)?;
+            in_batch_commits.insert(cid.clone());
+            commit_ids.push(cid);
+        }
+        for cid in &commit_ids {
+            stored.commits.insert(cid.clone());
+        }
+        if self.mode.corrupt_batch_write_commit_response {
+            commit_ids.pop();
+        }
+
+        Ok(Response::new(
+            jj_server_common::backend::BatchWriteResponse {
+                file_ids: Vec::new(),
+                symlink_ids,
+                tree_ids,
+                commit_ids,
+                publish: None,
+            },
+        ))
+    }
+}
+
+struct StrictOrderImportOutcome {
+    result: Result<crate::git_bridge::GitImportReport, Box<dyn std::error::Error + Send + Sync>>,
+    stored: Arc<std::sync::Mutex<StrictOrderStoredObjects>>,
+    counts: Arc<StrictOrderRpcCounts>,
+    published_view: Arc<std::sync::Mutex<Option<jj_server_common::op_store::View>>>,
+}
+
+async fn run_strict_order_import(
+    repo_dir: std::path::PathBuf,
+    mode: StrictOrderServerMode,
+    batch_enabled: bool,
+) -> StrictOrderImportOutcome {
+    let stored = Arc::new(std::sync::Mutex::new(StrictOrderStoredObjects::default()));
+    let counts = Arc::new(StrictOrderRpcCounts::default());
+    let backend = StrictOrderMockBackend {
+        mode,
+        stored: Arc::clone(&stored),
+        counts: Arc::clone(&counts),
+    };
+    let published_view = Arc::new(std::sync::Mutex::new(None));
+    let op_store = MockOpStoreService {
+        initial_view: jj_server_common::op_store::View::default(),
+        published_view: Arc::clone(&published_view),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(OpStoreServiceServer::new(op_store))
+            .add_service(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
+            )
+            .serve_with_incoming(incoming),
+    );
+    let result = GitImporter::new(GitImportOptions {
+        git_dir: repo_dir,
+        server_url: url,
+        project_id: Some("proj-batch".to_string()),
+        repo_id: Some("repo-batch".to_string()),
+        create_repo: true,
+    })
+    .run_with_batch_enabled(batch_enabled)
+    .await;
+    StrictOrderImportOutcome {
+        result,
+        stored,
+        counts,
+        published_view,
+    }
+}
+
+/// Builds a bare Git repo exercising DAG-shared subtrees (depth 2 vs depth 5), mixed small
+/// (0B, small, exact 1 MiB) and large (1 MiB + 1024) blobs, symlinks, submodule, legacy
+/// `100664` + `treeNotSorted` tree, and a `jj:trees` conflicted commit.
+fn build_mixed_batched_test_repo(repo_dir: &Path) {
+    let repo = gix::init_bare(repo_dir).unwrap();
+
+    let raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(mode);
+        b.push(b' ');
+        b.extend_from_slice(name);
+        b.push(0);
+        b.extend_from_slice(oid.as_bytes());
+        b
+    };
+    let write_tree = |entries: &[(&[u8], &[u8], gix::hash::ObjectId)]| -> gix::hash::ObjectId {
+        let mut body = Vec::new();
+        for (m, n, oid) in entries {
+            body.extend_from_slice(&raw_entry(m, n, *oid));
+        }
+        repo.objects
+            .write_buf(gix::objs::Kind::Tree, &body)
+            .unwrap()
+    };
+
+    let blob_empty = repo.objects.write_buf(gix::objs::Kind::Blob, b"").unwrap();
+    let blob_small = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"hello batched import\n")
+        .unwrap();
+    let exact_1mib = vec![0x5au8; INLINE_BATCH_FILE_MAX_BYTES];
+    let blob_1mib = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, &exact_1mib)
+        .unwrap();
+    let over_1mib = vec![0xa5u8; INLINE_BATCH_FILE_MAX_BYTES + 1024];
+    let blob_large = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, &over_1mib)
+        .unwrap();
+    let sym_1 = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"../small.txt")
+        .unwrap();
+    let sym_2 = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"empty.txt")
+        .unwrap();
+    let submod_oid =
+        gix::hash::ObjectId::from_hex(b"1234567890abcdef1234567890abcdef12345678").unwrap();
+
+    // Shared leaf `L` (height 0) with legacy `100664` + `treeNotSorted` order (`z` before `a`).
+    let leaf_l = write_tree(&[
+        (b"100664", b"z.txt", blob_small),
+        (b"100644", b"a.txt", blob_empty),
+        (b"120000", b"link1", sym_1),
+    ]);
+    // Shared subtree `S` (height 1).
+    let shared_s = write_tree(&[(b"40000", b"leaf", leaf_l)]);
+    // Commit 1: `S` at depth 2 (`R1 -> p1 -> S -> L`) + exact 1 MiB blob + submodule.
+    let p1 = write_tree(&[(b"40000", b"s_shallow", shared_s)]);
+    let r1 = write_tree(&[
+        (b"100644", b"boundary.bin", blob_1mib),
+        (b"40000", b"p1", p1),
+        (b"160000", b"vendor", submod_oid),
+    ]);
+
+    // Commit 2: `S` at depth 5 (`R2 -> a -> b -> c -> d -> S -> L`) + large >1 MiB blob + symlink.
+    let d_tree = write_tree(&[(b"40000", b"s_deep", shared_s)]);
+    let c_tree = write_tree(&[(b"40000", b"d", d_tree)]);
+    let b_tree = write_tree(&[(b"40000", b"c", c_tree)]);
+    let a_tree = write_tree(&[(b"40000", b"b", b_tree)]);
+    let r2 = write_tree(&[
+        (b"40000", b"a", a_tree),
+        (b"100644", b"large.bin", blob_large),
+        (b"120000", b"link2", sym_2),
+    ]);
+
+    // Commit 3: `jj:trees` conflicted commit with synthetic `.jjconflict` tree.
+    let conf_t1 = write_tree(&[(b"100644", b"side1.txt", blob_small)]);
+    let conf_t2 = write_tree(&[(b"100644", b"side2.txt", blob_empty)]);
+    let conf_t3 = write_tree(&[(b"100644", b"side3.txt", blob_1mib)]);
+    let conf_synth = write_tree(&[(b"40000", b"conflict_dir", conf_t1)]);
+
+    let write_commit = |tree: gix::hash::ObjectId,
+                        parents: &[gix::hash::ObjectId],
+                        extra: &[(&str, String)],
+                        msg: &str| {
+        let mut raw = format!("tree {tree}\n");
+        for p in parents {
+            raw.push_str(&format!("parent {p}\n"));
+        }
+        raw.push_str(
+            "author Test <test@example.com> 1730000000 +0000\n\
+             committer Test <test@example.com> 1730000000 +0000\n",
+        );
+        for (k, v) in extra {
+            raw.push_str(&format!("{k} {v}\n"));
+        }
+        raw.push('\n');
+        raw.push_str(msg);
+        repo.objects
+            .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+            .unwrap()
+    };
+
+    let c1 = write_commit(r1, &[], &[], "c1\n");
+    let c2 = write_commit(r2, &[c1], &[], "c2\n");
+    let c3 = write_commit(
+        conf_synth,
+        &[c1, c2],
+        &[("jj:trees", format!("{conf_t1} {conf_t2} {conf_t3}"))],
+        "c3 merge conflict\n",
+    );
+    write_test_git_refs(
+        &repo,
+        vec![(
+            "refs/heads/main".try_into().unwrap(),
+            gix::refs::Target::Object(c3),
+        )],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn git_importer_uses_batched_rpcs_with_strict_wave_order_and_falls_back_on_unimplemented() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("batched_src.git");
+    build_mixed_batched_test_repo(&repo_dir);
+
+    // Profile 1: Full batched support (`WriteFiles` + `WriteFileStream` + `BatchWrite`).
+    let outcome =
+        run_strict_order_import(repo_dir.clone(), StrictOrderServerMode::default(), true).await;
+    let report = outcome.result.expect("full batched import must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(report.symlinks_imported, 2);
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 7);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 0);
+
+    // Profile 2: `WriteFiles` returns UNIMPLEMENTED, `WriteFileStream` + `BatchWrite` work.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("WriteFiles UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(outcome.stored.lock().unwrap().files.len(), 4);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 7);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 0);
+
+    // Profile 3: `WriteFiles` and `BatchWrite` return UNIMPLEMENTED, `WriteFileStream` works.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("WriteFiles + BatchWrite UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    // `BatchWrite` fails once on symlinks and stays disabled for trees and commits!
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 4: `WriteFiles`, `WriteFileStream`, and `BatchWrite` ALL return UNIMPLEMENTED.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            write_files_unimplemented: true,
+            write_file_stream_unimplemented: true,
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    outcome.result.expect("full unary fallback must succeed");
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // Profile 5: Real non-UNIMPLEMENTED errors (`RESOURCE_EXHAUSTED`) must NOT trigger fallback
+    // and must NOT publish a View across blobs, symlinks, trees, and commits.
+    let outcome_wf = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_write_files_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_wf = outcome_wf
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from WriteFiles must fail");
+    assert!(err_wf.to_string().contains("injected quota failure"));
+    assert_eq!(
+        outcome_wf.counts.write_file_stream.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome_wf.counts.batch_write_trees.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_wf.published_view.lock().unwrap().is_none());
+
+    let outcome_bw = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_batch_write_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw = outcome_bw
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from BatchWrite must fail");
+    assert!(err_bw.to_string().contains("injected batch quota failure"));
+    assert_eq!(outcome_bw.counts.write_symlink.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome_bw.counts.batch_write_trees.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_bw.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_bw.published_view.lock().unwrap().is_none());
+
+    let outcome_bw_trees = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_batch_write_trees_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw_trees = outcome_bw_trees
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from tree BatchWrite must fail");
+    assert!(
+        err_bw_trees
+            .to_string()
+            .contains("injected batch quota failure")
+    );
+    assert_eq!(outcome_bw_trees.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome_bw_trees
+            .counts
+            .batch_write_commits
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(outcome_bw_trees.published_view.lock().unwrap().is_none());
+
+    let outcome_bw_commits = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            fail_batch_write_commits_resource_exhausted: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw_commits = outcome_bw_commits
+        .result
+        .expect_err("RESOURCE_EXHAUSTED from commit BatchWrite must fail");
+    assert!(
+        err_bw_commits
+            .to_string()
+            .contains("injected batch quota failure")
+    );
+    assert_eq!(
+        outcome_bw_commits
+            .counts
+            .write_commit
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(outcome_bw_commits.published_view.lock().unwrap().is_none());
+
+    // Profile 6: Mismatched or truncated batched responses must fail verification without
+    // fallback and without publishing a View across blobs, symlinks, trees, and commits.
+    let outcome_wf_bad = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            corrupt_write_files_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_wf_bad = outcome_wf_bad
+        .result
+        .expect_err("mismatched WriteFiles file_ids must fail");
+    assert!(err_wf_bad.to_string().contains("SHA-1 mismatch"));
+    assert_eq!(
+        outcome_wf_bad
+            .counts
+            .write_file_stream
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf_bad.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome_wf_bad
+            .counts
+            .batch_write_trees
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_wf_bad.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_wf_bad.published_view.lock().unwrap().is_none());
+
+    let outcome_bw_bad = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            corrupt_batch_write_symlink_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_bw_bad = outcome_bw_bad
+        .result
+        .expect_err("truncated BatchWrite symlink_ids must fail");
+    assert!(
+        err_bw_bad
+            .to_string()
+            .contains("returned 1 symlink_ids for 2")
+    );
+    assert_eq!(
+        outcome_bw_bad.counts.write_symlink.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        outcome_bw_bad
+            .counts
+            .batch_write_trees
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome_bw_bad.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert!(outcome_bw_bad.published_view.lock().unwrap().is_none());
+
+    let outcome_tree_bad = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            corrupt_batch_write_tree_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_tree_bad = outcome_tree_bad
+        .result
+        .expect_err("mismatched BatchWrite tree_ids must fail");
+    assert!(
+        err_tree_bad
+            .to_string()
+            .contains("tree_ids[0] SHA-1 mismatch")
+    );
+    assert_eq!(outcome_tree_bad.counts.write_tree.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome_tree_bad
+            .counts
+            .batch_write_commits
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(outcome_tree_bad.published_view.lock().unwrap().is_none());
+
+    let outcome_commit_bad = run_strict_order_import(
+        repo_dir,
+        StrictOrderServerMode {
+            corrupt_batch_write_commit_response: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let err_commit_bad = outcome_commit_bad
+        .result
+        .expect_err("truncated BatchWrite commit_ids must fail");
+    assert!(
+        err_commit_bad
+            .to_string()
+            .contains("returned 2 commit_ids for 3")
+    );
+    assert_eq!(
+        outcome_commit_bad
+            .counts
+            .write_commit
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(outcome_commit_bad.published_view.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn git_importer_batch_disabled_opt_out_skips_write_files_and_batch_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("batch_disabled_src.git");
+    build_mixed_batched_test_repo(&repo_dir);
+
+    // With batching disabled (`JJ_SERVER_BATCH_WRITES=0`), neither `WriteFiles` nor `BatchWrite`
+    // is called even though the server supports both; blobs still prefer `WriteFileStream`.
+    let outcome =
+        run_strict_order_import(repo_dir.clone(), StrictOrderServerMode::default(), false).await;
+    let report = outcome
+        .result
+        .expect("import with batching disabled must succeed");
+    assert_eq!(report.blobs_imported, 4);
+    assert_eq!(report.symlinks_imported, 2);
+    assert_eq!(report.trees_imported, 13);
+    assert_eq!(report.commits_imported, 3);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert_eq!(s.symlinks.len(), 2);
+        assert_eq!(s.trees.len(), 13);
+        assert_eq!(s.commits.len(), 3);
+    }
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_file_stream.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+
+    // When `WriteFileStream` is also UNIMPLEMENTED, opt-out still degrades cleanly to `WriteFile`.
+    let outcome = run_strict_order_import(
+        repo_dir,
+        StrictOrderServerMode {
+            write_file_stream_unimplemented: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    outcome
+        .result
+        .expect("batch-disabled import with unary WriteFile fallback must succeed");
+    assert_eq!(outcome.stored.lock().unwrap().files.len(), 4);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_file.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_symlink.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 13);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn git_importer_tree_batch_write_unimplemented_falls_back_to_write_tree() {
+    // Symlink-free repo so `upload_trees_by_height` is the first caller to hit
+    // `BatchWrite -> UNIMPLEMENTED` and directly exercises `upload_trees_unary_oids`.
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("no_symlinks.git");
+    let repo = gix::init_bare(&repo_dir).unwrap();
+
+    let raw_entry = |mode: &[u8], name: &[u8], oid: gix::hash::ObjectId| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(mode);
+        b.push(b' ');
+        b.extend_from_slice(name);
+        b.push(0);
+        b.extend_from_slice(oid.as_bytes());
+        b
+    };
+    let write_tree = |entries: &[(&[u8], &[u8], gix::hash::ObjectId)]| -> gix::hash::ObjectId {
+        let mut body = Vec::new();
+        for (m, n, oid) in entries {
+            body.extend_from_slice(&raw_entry(m, n, *oid));
+        }
+        repo.objects
+            .write_buf(gix::objs::Kind::Tree, &body)
+            .unwrap()
+    };
+
+    let blob_a = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"alpha\n")
+        .unwrap();
+    let blob_b = repo
+        .objects
+        .write_buf(gix::objs::Kind::Blob, b"beta\n")
+        .unwrap();
+
+    // Height 0: two leaf trees (one with legacy `100664` + unsorted entry order).
+    let leaf_a = write_tree(&[(b"100664", b"z.txt", blob_a), (b"100644", b"a.txt", blob_b)]);
+    let leaf_b = write_tree(&[(b"100644", b"b.txt", blob_b)]);
+    // Height 1 and Height 2 parent trees so subsequent waves also see `batch_write_supported = false`.
+    let mid = write_tree(&[(b"40000", b"la", leaf_a), (b"40000", b"lb", leaf_b)]);
+    let root = write_tree(&[(b"100644", b"top.txt", blob_a), (b"40000", b"mid", mid)]);
+
+    let write_commit =
+        |tree: gix::hash::ObjectId, parent: Option<gix::hash::ObjectId>, msg: &str| {
+            let mut raw = format!("tree {tree}\n");
+            if let Some(p) = parent {
+                raw.push_str(&format!("parent {p}\n"));
+            }
+            raw.push_str(
+                "author Test <test@example.com> 1730000000 +0000\n\
+             committer Test <test@example.com> 1730000000 +0000\n\n",
+            );
+            raw.push_str(msg);
+            repo.objects
+                .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+                .unwrap()
+        };
+    let c1 = write_commit(leaf_a, None, "c1\n");
+    let c2 = write_commit(root, Some(c1), "c2\n");
+    write_test_git_refs(
+        &repo,
+        vec![(
+            "refs/heads/main".try_into().unwrap(),
+            gix::refs::Target::Object(c2),
+        )],
+    )
+    .unwrap();
+    drop(repo);
+
+    let outcome = run_strict_order_import(
+        repo_dir,
+        StrictOrderServerMode {
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("tree BatchWrite UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.blobs_imported, 2);
+    assert_eq!(report.symlinks_imported, 0);
+    assert_eq!(report.trees_imported, 4);
+    assert_eq!(report.commits_imported, 2);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    {
+        let s = outcome.stored.lock().unwrap();
+        assert_eq!(s.files.len(), 2);
+        assert!(s.symlinks.is_empty());
+        assert_eq!(s.trees.len(), 4);
+        assert_eq!(s.commits.len(), 2);
+    }
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.write_tree.load(Ordering::SeqCst), 4);
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn git_importer_commit_batch_write_cap_and_unimplemented_fallback() {
+    // Empty-tree commit chain (no blobs, no symlinks, no non-empty trees) so
+    // `upload_commits_batched` is the first caller to invoke `BatchWrite`.
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("empty_tree_commits.git");
+    let repo = gix::init_bare(&repo_dir).unwrap();
+    let empty_tree = repo.objects.write_buf(gix::objs::Kind::Tree, &[]).unwrap();
+    assert_eq!(empty_tree.as_bytes(), EMPTY_TREE_ID_BYTES);
+
+    let total_commits = IMPORT_BATCH_MAX_COMMITS + 5;
+    let mut prev: Option<gix::hash::ObjectId> = None;
+    for i in 0..total_commits {
+        let mut raw = format!("tree {empty_tree}\n");
+        if let Some(p) = prev {
+            raw.push_str(&format!("parent {p}\n"));
+        }
+        raw.push_str(&format!(
+            "author Test <test@example.com> {} +0000\n\
+             committer Test <test@example.com> {} +0000\n\n\
+             empty commit {i}\n",
+            1_730_000_000 + i as u64,
+            1_730_000_000 + i as u64,
+        ));
+        prev = Some(
+            repo.objects
+                .write_buf(gix::objs::Kind::Commit, raw.as_bytes())
+                .unwrap(),
+        );
+    }
+    let tip = prev.expect("at least one commit");
+    write_test_git_refs(
+        &repo,
+        vec![(
+            "refs/heads/main".try_into().unwrap(),
+            gix::refs::Target::Object(tip),
+        )],
+    )
+    .unwrap();
+    drop(repo);
+
+    // 1. Batched path: linear commit chain splits cleanly at `IMPORT_BATCH_MAX_COMMITS` (200).
+    let outcome =
+        run_strict_order_import(repo_dir.clone(), StrictOrderServerMode::default(), true).await;
+    let report = outcome
+        .result
+        .expect("batched empty-tree commit import must succeed");
+    assert_eq!(report.blobs_imported, 0);
+    assert_eq!(report.symlinks_imported, 0);
+    assert_eq!(report.trees_imported, 0);
+    assert_eq!(report.commits_imported, total_commits);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.stored.lock().unwrap().commits.len(), total_commits);
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        outcome.counts.max_commits_in_batch.load(Ordering::SeqCst),
+        IMPORT_BATCH_MAX_COMMITS
+    );
+    assert_eq!(outcome.counts.write_commit.load(Ordering::SeqCst), 0);
+
+    // 2. Fallback path: `upload_commits_batched` is the first caller to hit
+    // `BatchWrite -> UNIMPLEMENTED`, re-reads and uploads the first batch via `write_commit_unary`,
+    // and routes the remaining batch directly to `write_commit_unary` without another `BatchWrite`.
+    let outcome = run_strict_order_import(
+        repo_dir.clone(),
+        StrictOrderServerMode {
+            batch_write_unimplemented: true,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let report = outcome
+        .result
+        .expect("commit BatchWrite UNIMPLEMENTED fallback must succeed");
+    assert_eq!(report.commits_imported, total_commits);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.stored.lock().unwrap().commits.len(), total_commits);
+    assert_eq!(outcome.counts.write_files.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.batch_write_symlinks.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(outcome.counts.batch_write_trees.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outcome.counts.write_commit.load(Ordering::SeqCst),
+        total_commits
+    );
+
+    // 3. Batch-disabled opt-out short-circuits directly to unary `WriteCommit` with zero `BatchWrite`.
+    let outcome = run_strict_order_import(repo_dir, StrictOrderServerMode::default(), false).await;
+    let report = outcome
+        .result
+        .expect("batch-disabled commit import must succeed");
+    assert_eq!(report.commits_imported, total_commits);
+    assert!(outcome.published_view.lock().unwrap().is_some());
+    assert_eq!(outcome.stored.lock().unwrap().commits.len(), total_commits);
+    assert_eq!(outcome.counts.batch_write_commits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome.counts.write_commit.load(Ordering::SeqCst),
+        total_commits
     );
 }

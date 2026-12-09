@@ -112,8 +112,8 @@ enum DiffFormatMode {
     GitUnified,
 }
 
-/// Validated `Query` command and arguments parsed once before indexing foreign commits or
-/// running against a repository snapshot.
+/// Validated `Query` command and arguments parsed once before commit-ID reference budget checks
+/// or running against a repository snapshot.
 pub(crate) struct ParsedQuery {
     max_bytes: usize,
     kind: ParsedQueryKind,
@@ -853,7 +853,7 @@ fn flag_name(arg: &str) -> &str {
 
 impl ParsedQuery {
     /// Parses and validates a `Query` command and its arguments before any repository load or
-    /// foreign-commit indexing runs.
+    /// commit-ID reference budget checks run.
     pub(crate) fn parse(
         command: &str,
         args: &[String],

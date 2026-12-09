@@ -42,17 +42,19 @@ mod index;
 mod op_heads;
 mod op_store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use backend::ServerBackend;
 pub use index::{
-    EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits,
-    MAX_ANCESTRY_WALK_COMMITS, MAX_RECONCILE_TOTAL_COMMIT_VISITS, ServerChangeIdIndex, ServerIndex,
-    ServerIndexStore,
+    EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind, IndexWalkLimits,
+    MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS, MAX_COMMIT_PREFIX_LOOKUPS,
+    MAX_RECONCILE_TOTAL_COMMIT_VISITS, ServerChangeIdIndex, ServerIndex, ServerIndexStore,
+    ServerMutableIndex, active_index_walk_budget, with_index_walk_budget,
 };
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
 pub use op_store::{
-    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerOpStore, with_op_walk_budget,
+    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerOpStore, active_op_walk_budget,
+    with_op_walk_budget,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -84,6 +86,11 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     #[cfg(test)]
     fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
     }
 
     fn insert(&mut self, key: K, value: V) {

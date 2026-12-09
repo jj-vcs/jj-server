@@ -1046,6 +1046,7 @@ async fn cross_scope_write_and_read_commit_or_tree_do_not_authorize_victim_share
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 }],
             },
             &url,
@@ -1092,12 +1093,14 @@ async fn cross_scope_write_and_read_commit_or_tree_do_not_authorize_victim_share
                                     size_bytes: None,
                                 })),
                             }),
+                            ..Default::default()
                         },
                         TreeEntry {
                             name: "stolen-tree".to_string(),
                             value: Some(TreeValue {
                                 value: Some(tree_value::Value::TreeId(victim_tree_id.clone())),
                             }),
+                            ..Default::default()
                         },
                         TreeEntry {
                             name: "stolen-link".to_string(),
@@ -1106,6 +1109,7 @@ async fn cross_scope_write_and_read_commit_or_tree_do_not_authorize_victim_share
                                     victim_symlink_id.clone(),
                                 )),
                             }),
+                            ..Default::default()
                         },
                     ],
                 },
@@ -1142,6 +1146,7 @@ async fn cross_scope_write_and_read_commit_or_tree_do_not_authorize_victim_share
                             value: Some(TreeValue {
                                 value: Some(tree_value::Value::TreeId(victim_tree_id.clone())),
                             }),
+                            ..Default::default()
                         },
                         TreeEntry {
                             name: "lnk".to_string(),
@@ -1150,6 +1155,7 @@ async fn cross_scope_write_and_read_commit_or_tree_do_not_authorize_victim_share
                                     victim_symlink_id.clone(),
                                 )),
                             }),
+                            ..Default::default()
                         },
                     ],
                 },
@@ -1634,7 +1640,19 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
     let symlink_target = "target/path".to_string();
     let symlink_id = super::git_blob_id(symlink_target.as_bytes());
     let commit_id = vec![0x42; 20];
-    let tree_id = vec![0x43; 20];
+    let tree_entries = vec![TreeEntry {
+        name: "hello.txt".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: Some(file_bytes.len() as u64),
+            })),
+        }),
+        ..Default::default()
+    }];
+    let tree_id = super::git_tree_id(&tree_entries);
     let view_id = vec![0x44; 16];
     let op_id = vec![0x45; 16];
     {
@@ -1686,17 +1704,7 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
             tree_id.clone(),
             vec![ReadTreeResponse {
                 tree_id: tree_id.clone(),
-                entries: vec![TreeEntry {
-                    name: "hello.txt".to_string(),
-                    value: Some(TreeValue {
-                        value: Some(tree_value::Value::File(File {
-                            id: file_id.clone(),
-                            executable: false,
-                            copy_id: Vec::new(),
-                            size_bytes: Some(file_bytes.len() as u64),
-                        })),
-                    }),
-                }],
+                entries: tree_entries,
                 next_page_token: String::new(),
             }],
         );

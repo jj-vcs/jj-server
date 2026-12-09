@@ -20,12 +20,18 @@
 //! (including cache hits via [`with_op_walk_budget`]), and keeps bounded decoded operation and
 //! view caches with explicit capacities (16,384 operations and 1,024 views per request by
 //! default, or tighter caller-supplied caps when cached across requests).
+//!
+//! # Concurrency and Merge Invariants
+//! Spawn-isolates `read_operation` storage fetches onto independent Tokio tasks behind a
+//! dedicated bounded global semaphore (`BACKEND_OP_READ_SLOTS`) and outer timeouts so paused
+//! or early-dropped `walk_predecessors` / `op_walk` streams cannot pin, starve, or evict
+//! pooled database connections.
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
@@ -37,12 +43,21 @@ use jj_server_lib::op_store::{
 };
 
 use super::BoundedCache;
+use super::backend::{IsolatedReadKind, ReadCancelToken, run_isolated_metadata_read};
 use crate::hash_utils::{hash_operation, hash_view};
 use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
 
 /// Maximum number of operation reads (including per-request cache hits) permitted during a
 /// single server-side reconciliation attempt before failing closed to client resolution.
 pub const MAX_OP_WALK_VISITED: usize = 10_000;
+
+/// Server-wide bound on concurrently executing detached `ServerOpStore::read_operation` tasks,
+/// kept separate from `BACKEND_TREE_READ_SLOTS` and `BACKEND_COMMIT_READ_SLOTS` so operation
+/// walks (`evolog -p`, `op log`) can never starve or deadlock tree or commit reads.
+const MAX_INFLIGHT_BACKEND_OP_READS: usize = 128;
+
+static BACKEND_OP_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_OP_READS)));
 
 const OPERATION_CACHE_CAPACITY: usize = 16_384;
 
@@ -60,6 +75,11 @@ pub async fn with_op_walk_budget<Fut: std::future::Future>(
     fut: Fut,
 ) -> Fut::Output {
     ACTIVE_OP_WALK_BUDGET.scope(budget, fut).await
+}
+
+/// Returns a clone of the active task-local [`OpWalkBudget`], if one is set on the current task.
+pub fn active_op_walk_budget() -> Option<OpWalkBudget> {
+    ACTIVE_OP_WALK_BUDGET.try_with(Clone::clone).ok()
 }
 
 /// Typed error returned inside `OpStoreError::Other` when operation reads exceed
@@ -111,12 +131,42 @@ impl OpWalkBudget {
         self.reads.load(AtomicOrdering::Relaxed)
     }
 
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.reads())
+    }
+
     pub fn record_read(&self) -> Result<(), OpWalkCapExceeded> {
         let prev = self.reads.fetch_add(1, AtomicOrdering::Relaxed);
         if prev >= self.limit {
             return Err(OpWalkCapExceeded { limit: self.limit });
         }
         Ok(())
+    }
+
+    /// Charges `count` operation reads consumed by a scoped sub-budget back to this budget,
+    /// saturating on overflow and returning [`OpWalkCapExceeded`] when the total exceeds `limit`.
+    pub fn charge_reads(&self, count: usize) -> Result<(), OpWalkCapExceeded> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut prev = self.reads.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = prev.saturating_add(count);
+            match self.reads.compare_exchange_weak(
+                prev,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if next > self.limit {
+                        return Err(OpWalkCapExceeded { limit: self.limit });
+                    }
+                    return Ok(());
+                }
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
 
@@ -218,13 +268,56 @@ fn validate_stored_view(
     Ok(())
 }
 
+async fn fetch_operation(
+    store: &CompositeStore,
+    repo_id: &str,
+    pinned_project_id: Option<&str>,
+    repo_verified: &OnceLock<()>,
+    id: &OperationId,
+    mut cancel: ReadCancelToken,
+) -> OpStoreResult<Option<jj_server_common::op_store::Operation>> {
+    match pinned_project_id {
+        Some(pid) => {
+            let op = store
+                .get_operation_for_project(repo_id, pid, id.as_bytes())
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?;
+            let _ = repo_verified.set(());
+            Ok(op)
+        }
+        None => {
+            if repo_verified.get().is_none() {
+                store
+                    .ensure_repo_registered(repo_id, "reading operations")
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?;
+                let _ = repo_verified.set(());
+                if cancel.is_cancelled() {
+                    return Err(OpStoreError::Other(
+                        StoreError::Unavailable(
+                            "operation read cancelled before fetching operation".to_string(),
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            store
+                .get_operation_in_repo(repo_id, id.as_bytes())
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))
+        }
+    }
+}
+
 pub struct ServerOpStore {
     store: Arc<CompositeStore>,
     repo_id: String,
     pinned_project_id: Option<String>,
     root_operation_id: OperationId,
     budget: OpWalkBudget,
-    repo_verified: OnceLock<()>,
+    repo_verified: Arc<OnceLock<()>>,
+    op_read_slots: Arc<tokio::sync::Semaphore>,
+    detached_read_timeout: Duration,
     operation_cache: Mutex<BoundedCache<OperationId, Operation>>,
     view_cache: Mutex<BoundedCache<ViewId, Arc<View>>>,
 }
@@ -251,7 +344,9 @@ impl ServerOpStore {
             pinned_project_id: None,
             root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
-            repo_verified: OnceLock::new(),
+            repo_verified: Arc::new(OnceLock::new()),
+            op_read_slots: Arc::clone(&BACKEND_OP_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
             view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
         }
@@ -295,7 +390,9 @@ impl ServerOpStore {
             pinned_project_id: Some(project_id),
             root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
-            repo_verified: OnceLock::new(),
+            repo_verified: Arc::new(OnceLock::new()),
+            op_read_slots: Arc::clone(&BACKEND_OP_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(operation_cache_capacity)),
             view_cache: Mutex::new(BoundedCache::with_capacity(view_cache_capacity)),
         }
@@ -316,6 +413,18 @@ impl ServerOpStore {
         (op_cap, view_cap)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_op_read_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.op_read_slots = slots;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_detached_read_timeout(mut self, timeout: Duration) -> Self {
+        self.detached_read_timeout = timeout;
+        self
+    }
+
     pub(crate) fn with_project_id_and_budget_verified(
         store: Arc<CompositeStore>,
         repo_id: String,
@@ -330,7 +439,9 @@ impl ServerOpStore {
             pinned_project_id: Some(project_id),
             root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
-            repo_verified: verified,
+            repo_verified: Arc::new(verified),
+            op_read_slots: Arc::clone(&BACKEND_OP_READ_SLOTS),
+            detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
             view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
         }
@@ -400,24 +511,30 @@ impl OpStore for ServerOpStore {
             return Ok(op);
         }
 
-        let stored_op = match &self.pinned_project_id {
-            Some(pid) => {
-                let op = self
-                    .store
-                    .get_operation_for_project(&self.repo_id, pid, id.as_bytes())
-                    .await
-                    .map_err(|e| OpStoreError::Other(e.into()))?;
-                let _ = self.repo_verified.set(());
-                op
-            }
-            None => {
-                self.ensure_repo_verified("reading operations").await?;
-                self.store
-                    .get_operation_in_repo(&self.repo_id, id.as_bytes())
-                    .await
-                    .map_err(|e| OpStoreError::Other(e.into()))?
-            }
-        };
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let pinned_project_id = self.pinned_project_id.clone();
+        let repo_verified = Arc::clone(&self.repo_verified);
+        let op_id = id.clone();
+        let stored_op = run_isolated_metadata_read(
+            IsolatedReadKind::Operation,
+            &self.op_read_slots,
+            false,
+            self.detached_read_timeout,
+            |e| OpStoreError::Other(e.into()),
+            move |cancel| async move {
+                fetch_operation(
+                    &store,
+                    &repo_id,
+                    pinned_project_id.as_deref(),
+                    &repo_verified,
+                    &op_id,
+                    cancel,
+                )
+                .await
+            },
+        )
+        .await?;
         if let Some(op) = stored_op {
             validate_stored_operation(id, &op).map_err(|e| OpStoreError::Other(e.into()))?;
             let converted = operation_from_proto(op)?;

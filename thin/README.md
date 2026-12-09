@@ -41,11 +41,16 @@ The `WriteChanges` RPC and `min_seq` fields on `jj_server.v1.Workspaces` exist o
 
 | Command | Wire RPC(s) | Purpose |
 | :--- | :--- | :--- |
-| `jj-server-thin open --server <URL> --project <P> --repo <R> [--base <REV>] [--force] [DIR]` | `OpenWorkspace`, `Checkout` | Open or reopen a server-held workspace and materialize its base tree (`--force` overwrites dirty edits when remote `@` moved) |
+| `jj-server-thin open --server <URL> --project <P> --repo <R> [--base <REV>] [--force] [DIR]` | `OpenWorkspace`, `Checkout` | Open or reopen a server-held workspace and materialize its base tree (`--force` overwrites tracked local modifications and deletions to resync disk with remote `@` while preserving untracked local files; conflicts with `--no-checkout`) |
 | `jj-server-thin sync` | `RunActions(inline_changes, actions=[])` | Snapshot dirty local changes durably into `@` without creating a new commit |
 | `jj-server-thin commit -m <MSG> [PATHS...]` | `RunActions(inline_changes, Commit)` | Snapshot dirty files, finalize `@`, and print the 40-char commit ID |
 | `jj-server-thin describe -m <MSG> [-r <REV>]` | `RunActions(inline_changes, Describe)` | Update a commit's description |
 | `jj-server-thin new [PARENTS...] [-m <MSG>] [--no-edit]` | `RunActions(inline_changes, New)` | Create a new empty commit and materialize tree changes |
+| `jj-server-thin edit <REV>` | `RunActions(inline_changes, Edit)` | Switch `@` to `<REV>` and materialize its tree (also reattaches from detached read-only mode) |
+| `jj-server-thin squash [-f <SRC>...] [-t <DEST>] [-m <MSG>] [-k] [PATHS...]` | `RunActions(inline_changes, Squash)` | Move changes from source revisions into a destination (`@` into `@-` by default, or into `@` when `--from` is set) |
+| `jj-server-thin abandon [REVS...]` | `RunActions(inline_changes, Abandon)` | Abandon revisions (`@` by default), rebase descendants, and materialize working-copy changes |
+| `jj-server-thin restore [-f <SRC>] [-t <DEST>] [PATHS...]` | `RunActions(inline_changes, Restore)` | Restore file contents from `<SRC>` into `<DEST>` (`@-` into `@` by default, or from `@` when only `--to` is set) |
+| `jj-server-thin bookmark set <NAME> [-r <REV>] [-B]` | `RunActions(inline_changes, BookmarkSet)` | Create or move a local bookmark (`-B` allows backwards or sideways moves) |
 | `jj-server-thin status` | `Query(inline_changes, "status")` | Show workspace status |
 | `jj-server-thin diff [-r <REV>] [--name-only\|--summary\|--stat]` | `Query(inline_changes, "diff")` | Show changed paths, summary, diffstat, or unified patch |
 | `jj-server-thin log [-r <REVSET>] [-n <N>] [--no-graph] [-T <TMPL>]` | `Query(inline_changes, "log")` | Query commit history |
@@ -55,7 +60,7 @@ The `WriteChanges` RPC and `min_seq` fields on `jj_server.v1.Workspaces` exist o
 | `jj-server-thin merge <P1> <P2>... [-m <MSG>] [--bookmark <B>]` | `RunActions(inline_changes, Merge)` | Create a multi-parent merge commit and materialize working-copy changes |
 | `jj-server-thin close` | `CloseWorkspace` | Close the workspace on the server and remove `.jj-server-thin/state.json` |
 
-With `checkout --read-only <TARGET>`, the workspace enters detached read-only mode: read queries continue to work without snapshotting detached files onto `@`, mutating commands are blocked, and `checkout <REV>` or `open` reattaches to `@`.
+With `checkout --read-only <TARGET>`, the workspace enters detached read-only mode: read queries continue to work without snapshotting detached files onto `@`, mutating commands are blocked, and `edit <REV>`, `checkout <REV>`, or `open` reattaches to `@`.
 
 Global flags:
 

@@ -62,8 +62,9 @@ use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store as JjStore;
 
+pub(crate) use self::errors::ReconcileError;
 use self::errors::{
-    ReconcileError, is_op_walk_cap_exceeded_in_op_store, is_walk_budget_exceeded_in_index,
+    is_op_walk_cap_exceeded_in_op_store, is_walk_budget_exceeded_in_index,
     is_walk_budget_exceeded_in_repo_loader,
 };
 use crate::jj_lib_adapters::{
@@ -911,8 +912,8 @@ async fn collect_exclusive_commits(
             continue;
         }
         if visited.len() > MAX_COMMIT_WALK_VISITED
-            || index.walk_budget().check_walk_count(visited.len()).is_err()
-            || index.walk_budget().record_aggregate_visit().is_err()
+            || index.check_active_walk_count(visited.len()).is_err()
+            || index.record_active_aggregate_visit().is_err()
         {
             return Ok(None);
         }
@@ -1646,7 +1647,7 @@ async fn branch_conflicts_with_sibling(
 /// Returns `true` when divergent operation branches contain commit rewrites, abandonments,
 /// missing `commit_predecessors` metadata, or walks exceeding safety caps that require
 /// `DefaultIndexStore` descendant rebasing on the client.
-async fn requires_client_rewrite_resolution(
+pub(crate) async fn requires_client_rewrite_resolution(
     store: &CompositeStore,
     repo_id: &str,
     project_id: &str,

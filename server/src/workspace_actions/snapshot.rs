@@ -43,6 +43,10 @@ use crate::store::CompositeStore;
 /// Maximum number of `ChangeEntry` records materialized by a single `diff_trees_to_changes` call.
 pub(crate) const MAX_DIFF_CHANGE_ENTRIES: usize = 100_000;
 
+/// Maximum number of diff entries buffered per chunk in `diff_trees_to_changes` so file-size
+/// metadata lookups are issued in batched queries instead of once per file.
+pub(crate) const DIFF_SIZE_BATCH_ENTRIES: usize = 256;
+
 /// Maximum combined uncompressed bytes read across all sides of a single file conflict before
 /// materialization fails fast with `RESOURCE_EXHAUSTED`.
 const MAX_CONFLICT_INPUT_BYTES: u64 = jj_server_common::MAX_GRPC_MESSAGE_BYTES as u64;
@@ -100,6 +104,33 @@ fn diff_size_exceeded(max_bytes: usize) -> tonic::Status {
     tonic::Status::resource_exhausted(format!(
         "tree diff payload exceeded maximum size of {max_bytes} bytes"
     ))
+}
+
+fn check_conflict_blob_sizes(
+    ids: &Merge<Option<FileId>>,
+    sizes: &HashMap<FileId, u64>,
+    remaining: usize,
+    max_bytes: usize,
+) -> Result<u64, tonic::Status> {
+    let max_conflict_input = (remaining as u64)
+        .saturating_mul(3)
+        .min(MAX_CONFLICT_INPUT_BYTES);
+    if sizes.is_empty() {
+        return Ok(max_conflict_input);
+    }
+    let mut sum_side_bytes = 0u64;
+    for fid in ids.iter().flatten() {
+        if let Some(&sz) = sizes.get(fid) {
+            if sz > remaining as u64 {
+                return Err(diff_size_exceeded(max_bytes));
+            }
+            sum_side_bytes = sum_side_bytes.saturating_add(sz);
+            if sum_side_bytes > max_conflict_input {
+                return Err(diff_size_exceeded(max_bytes));
+            }
+        }
+    }
+    Ok(max_conflict_input)
 }
 
 fn charge_diff_bytes(
@@ -397,11 +428,33 @@ pub(crate) async fn apply_inline_changes_to_tree(
     builder.write_tree().await.map_err(backend_err)
 }
 
+enum PendingDiffAfter {
+    Delete,
+    File {
+        id: FileId,
+        executable: bool,
+    },
+    Symlink(SymlinkId),
+    FileConflict {
+        labels: jj_lib::conflict_labels::ConflictLabels,
+        ids: Merge<Option<FileId>>,
+        executable_bits: Merge<Option<bool>>,
+    },
+    OtherConflict(MergedTreeValue),
+}
+
+struct PendingDiffEntry {
+    path: RepoPathBuf,
+    path_str: String,
+    after: PendingDiffAfter,
+}
+
 /// Computes the `ChangeEntry` list that transforms `from_tree` into `to_tree` on a filesystem:
 /// deletes first (deepest paths first) so file/directory replacements never collide, then
 /// writes sorted by path. Conflicted files materialize with conflict markers. Fails fast with
 /// `RESOURCE_EXHAUSTED` once total materialized bytes exceed `max_bytes` or emitted entries
-/// exceed `max_entries`, checking blob sizes before reading so oversized blobs are never buffered.
+/// exceed `max_entries`, checking blob sizes in batched chunks before reading so oversized blobs
+/// are never buffered.
 pub(crate) async fn diff_trees_to_changes(
     store: &Arc<JjStore>,
     from_tree: &MergedTree,
@@ -435,176 +488,242 @@ pub(crate) async fn diff_trees_to_changes(
     let mut total_bytes = 0usize;
     let mut total_entries = 0usize;
     let mut stream = from_tree.diff_for_file_system(to_tree, &EverythingMatcher);
-    while let Some(diff_entry) = stream.next().await {
-        let path_str = diff_entry.path.as_internal_file_string().to_string();
-        let values = diff_entry.values.map_err(backend_err)?;
-        match values.after.into_resolved() {
-            Ok(Some(TreeValue::GitSubmodule(_) | TreeValue::Tree(_))) => continue,
-            resolved_or_conflict => {
-                total_entries += 1;
-                if total_entries > max_entries {
-                    return Err(tonic::Status::resource_exhausted(format!(
-                        "tree diff exceeded maximum entry count of {max_entries}"
-                    )));
+    let mut chunk = Vec::with_capacity(DIFF_SIZE_BATCH_ENTRIES.min(max_entries));
+    let mut stream_done = false;
+
+    while !stream_done {
+        chunk.clear();
+        let mut projected_path_bytes = total_bytes;
+        while chunk.len() < DIFF_SIZE_BATCH_ENTRIES {
+            let Some(diff_entry) = stream.next().await else {
+                stream_done = true;
+                break;
+            };
+            let path_str = diff_entry.path.as_internal_file_string().to_string();
+            let values = diff_entry.values.map_err(backend_err)?;
+            let after = match values.after.into_resolved() {
+                Ok(Some(TreeValue::GitSubmodule(_) | TreeValue::Tree(_))) => continue,
+                Ok(None) => PendingDiffAfter::Delete,
+                Ok(Some(TreeValue::File { id, executable, .. })) => {
+                    PendingDiffAfter::File { id, executable }
                 }
-                charge_diff_bytes(&mut total_bytes, path_str.len(), max_bytes)?;
-                let remaining = max_bytes.saturating_sub(total_bytes);
-                match resolved_or_conflict {
-                    Ok(None) => {
-                        deletes.push(entry(
-                            path_str,
-                            ChangeKind::Delete,
-                            Vec::new(),
-                            String::new(),
-                            false,
-                        ));
+                Ok(Some(TreeValue::Symlink(id))) => PendingDiffAfter::Symlink(id),
+                Err(conflict) => {
+                    if let (Some(unsimplified_ids), Some(executable_bits)) =
+                        (conflict.to_file_id_merge(), conflict.to_executable_merge())
+                    {
+                        let (labels, ids) = to_tree.labels().simplify_with(&unsimplified_ids);
+                        PendingDiffAfter::FileConflict {
+                            labels,
+                            ids,
+                            executable_bits,
+                        }
+                    } else {
+                        PendingDiffAfter::OtherConflict(conflict)
                     }
-                    Ok(Some(TreeValue::File { id, executable, .. })) => {
-                        if let Some(sb) = server_backend {
-                            let sizes = sb
-                                .get_file_sizes(std::slice::from_ref(&id))
-                                .await
-                                .map_err(backend_err)?;
-                            if sizes.get(&id).is_some_and(|&sz| sz > remaining as u64) {
-                                return Err(diff_size_exceeded(max_bytes));
+                }
+            };
+            total_entries += 1;
+            if total_entries > max_entries {
+                return Err(tonic::Status::resource_exhausted(format!(
+                    "tree diff exceeded maximum entry count of {max_entries}"
+                )));
+            }
+            charge_diff_bytes(&mut projected_path_bytes, path_str.len(), max_bytes)?;
+            chunk.push(PendingDiffEntry {
+                path: diff_entry.path,
+                path_str,
+                after,
+            });
+        }
+        if chunk.is_empty() {
+            break;
+        }
+
+        let sizes = if let Some(sb) = server_backend {
+            let mut seen: HashSet<&FileId> = HashSet::new();
+            let mut unique_ids = Vec::new();
+            for item in &chunk {
+                match &item.after {
+                    PendingDiffAfter::File { id, .. } => {
+                        if seen.insert(id) {
+                            unique_ids.push(id.clone());
+                        }
+                    }
+                    PendingDiffAfter::FileConflict { ids, .. } => {
+                        for fid in ids.iter().flatten() {
+                            if seen.insert(fid) {
+                                unique_ids.push(fid.clone());
                             }
                         }
-                        let Some(content) =
-                            read_file_bounded(store, &diff_entry.path, &id, remaining).await?
-                        else {
-                            return Err(diff_size_exceeded(max_bytes));
-                        };
-                        charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
-                        let kind = if executable {
-                            ChangeKind::Executable
-                        } else {
-                            ChangeKind::File
-                        };
-                        writes.push(entry(path_str, kind, content, String::new(), executable));
                     }
-                    Ok(Some(TreeValue::Symlink(id))) => {
-                        let target = match store.read_symlink(&diff_entry.path, &id).await {
-                            Ok(t) => t,
-                            Err(BackendError::ReadAccessDenied { source, .. }) => {
-                                return Err(tonic::Status::permission_denied(format!(
-                                    "access denied reading {path_str}: {source}"
-                                )));
+                    PendingDiffAfter::Delete
+                    | PendingDiffAfter::Symlink(_)
+                    | PendingDiffAfter::OtherConflict(_) => {}
+                }
+            }
+            let mut sizes = HashMap::new();
+            for id_chunk in unique_ids.chunks(DIFF_SIZE_BATCH_ENTRIES) {
+                let batch = sb.get_file_sizes(id_chunk).await.map_err(backend_err)?;
+                if sizes.is_empty() {
+                    sizes = batch;
+                } else {
+                    sizes.extend(batch);
+                }
+            }
+            sizes
+        } else {
+            HashMap::new()
+        };
+
+        // Pre-validate known blob sizes across the chunk before reading any blobs so an oversized
+        // file or cumulative overrun fails fast without buffering earlier blobs in the batch.
+        if !sizes.is_empty() {
+            let mut projected = total_bytes;
+            for item in &chunk {
+                charge_diff_bytes(&mut projected, item.path_str.len(), max_bytes)?;
+                let rem = max_bytes.saturating_sub(projected);
+                match &item.after {
+                    PendingDiffAfter::File { id, .. } => {
+                        if let Some(&sz) = sizes.get(id) {
+                            if sz > rem as u64 {
+                                return Err(diff_size_exceeded(max_bytes));
                             }
-                            Err(err) => return Err(backend_err(err)),
-                        };
-                        charge_diff_bytes(&mut total_bytes, target.len(), max_bytes)?;
-                        writes.push(entry(
-                            path_str,
-                            ChangeKind::Symlink,
-                            Vec::new(),
-                            target,
-                            false,
-                        ));
+                            projected =
+                                projected.saturating_add(usize::try_from(sz).unwrap_or(usize::MAX));
+                        }
                     }
-                    Err(conflict) => {
-                        if let (Some(unsimplified_ids), Some(executable_bits)) =
-                            (conflict.to_file_id_merge(), conflict.to_executable_merge())
-                        {
-                            let (labels, ids) = to_tree.labels().simplify_with(&unsimplified_ids);
-                            let max_conflict_input = (remaining as u64)
-                                .saturating_mul(3)
-                                .min(MAX_CONFLICT_INPUT_BYTES);
-                            if let Some(sb) = server_backend {
-                                let mut seen = HashSet::new();
-                                let unique_ids: Vec<FileId> = ids
-                                    .iter()
-                                    .flatten()
-                                    .filter(|id| seen.insert((*id).clone()))
-                                    .cloned()
-                                    .collect();
-                                let sizes =
-                                    sb.get_file_sizes(&unique_ids).await.map_err(backend_err)?;
-                                let mut sum_side_bytes = 0u64;
-                                for fid in ids.iter().flatten() {
-                                    if let Some(&sz) = sizes.get(fid) {
-                                        if sz > remaining as u64 {
-                                            return Err(diff_size_exceeded(max_bytes));
-                                        }
-                                        sum_side_bytes = sum_side_bytes.saturating_add(sz);
-                                        if sum_side_bytes > max_conflict_input {
-                                            return Err(diff_size_exceeded(max_bytes));
-                                        }
-                                    }
-                                }
-                            }
-                            let mut read_so_far = 0u64;
-                            let mut side_contents = Vec::with_capacity(ids.as_slice().len());
-                            for term in ids.as_slice() {
-                                match term {
-                                    Some(fid) => {
-                                        let rem_conflict =
-                                            max_conflict_input.saturating_sub(read_so_far);
-                                        let side_limit =
-                                            usize::try_from(rem_conflict.min(remaining as u64))
-                                                .unwrap_or(remaining);
-                                        let Some(bytes) = read_file_bounded(
-                                            store,
-                                            &diff_entry.path,
-                                            fid,
-                                            side_limit,
-                                        )
-                                        .await?
-                                        else {
-                                            return Err(diff_size_exceeded(max_bytes));
-                                        };
-                                        read_so_far =
-                                            read_so_far.saturating_add(bytes.len() as u64);
-                                        side_contents.push(bytes);
-                                    }
-                                    None => side_contents.push(Vec::new()),
-                                }
-                            }
-                            let contents = Merge::from_vec(side_contents);
-                            let mut writer = BoundedVecWriter::new(remaining);
-                            match materialize_merge_result(
-                                &contents,
-                                &labels,
-                                &mut writer,
-                                &materialize_opts,
-                            ) {
-                                Ok(()) => {
-                                    let _ = writer.flush();
-                                }
-                                Err(_) if writer.exceeded => {
+                    PendingDiffAfter::FileConflict { ids, .. } => {
+                        check_conflict_blob_sizes(ids, &sizes, rem, max_bytes)?;
+                    }
+                    PendingDiffAfter::Delete
+                    | PendingDiffAfter::Symlink(_)
+                    | PendingDiffAfter::OtherConflict(_) => {}
+                }
+            }
+        }
+
+        for item in chunk.drain(..) {
+            let PendingDiffEntry {
+                path,
+                path_str,
+                after,
+            } = item;
+            charge_diff_bytes(&mut total_bytes, path_str.len(), max_bytes)?;
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            match after {
+                PendingDiffAfter::Delete => {
+                    deletes.push(entry(
+                        path_str,
+                        ChangeKind::Delete,
+                        Vec::new(),
+                        String::new(),
+                        false,
+                    ));
+                }
+                PendingDiffAfter::File { id, executable } => {
+                    if sizes.get(&id).is_some_and(|&sz| sz > remaining as u64) {
+                        return Err(diff_size_exceeded(max_bytes));
+                    }
+                    let Some(content) = read_file_bounded(store, &path, &id, remaining).await?
+                    else {
+                        return Err(diff_size_exceeded(max_bytes));
+                    };
+                    charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
+                    let kind = if executable {
+                        ChangeKind::Executable
+                    } else {
+                        ChangeKind::File
+                    };
+                    writes.push(entry(path_str, kind, content, String::new(), executable));
+                }
+                PendingDiffAfter::Symlink(id) => {
+                    let target = match store.read_symlink(&path, &id).await {
+                        Ok(t) => t,
+                        Err(BackendError::ReadAccessDenied { source, .. }) => {
+                            return Err(tonic::Status::permission_denied(format!(
+                                "access denied reading {path_str}: {source}"
+                            )));
+                        }
+                        Err(err) => return Err(backend_err(err)),
+                    };
+                    charge_diff_bytes(&mut total_bytes, target.len(), max_bytes)?;
+                    writes.push(entry(
+                        path_str,
+                        ChangeKind::Symlink,
+                        Vec::new(),
+                        target,
+                        false,
+                    ));
+                }
+                PendingDiffAfter::FileConflict {
+                    labels,
+                    ids,
+                    executable_bits,
+                } => {
+                    let max_conflict_input =
+                        check_conflict_blob_sizes(&ids, &sizes, remaining, max_bytes)?;
+                    let mut read_so_far = 0u64;
+                    let mut side_contents = Vec::with_capacity(ids.as_slice().len());
+                    for term in ids.as_slice() {
+                        match term {
+                            Some(fid) => {
+                                let rem_conflict = max_conflict_input.saturating_sub(read_so_far);
+                                let side_limit =
+                                    usize::try_from(rem_conflict.min(remaining as u64))
+                                        .unwrap_or(remaining);
+                                let Some(bytes) =
+                                    read_file_bounded(store, &path, fid, side_limit).await?
+                                else {
                                     return Err(diff_size_exceeded(max_bytes));
-                                }
-                                Err(err) => {
-                                    return Err(super::engine::backend_status(
-                                        "materialize file conflict",
-                                        err,
-                                    ));
-                                }
+                                };
+                                read_so_far = read_so_far.saturating_add(bytes.len() as u64);
+                                side_contents.push(bytes);
                             }
-                            let content = writer.buf;
-                            charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
-                            let executable =
-                                resolve_file_executable(&executable_bits).unwrap_or(false);
-                            let kind = if executable {
-                                ChangeKind::Executable
-                            } else {
-                                ChangeKind::File
-                            };
-                            writes.push(entry(path_str, kind, content, String::new(), executable));
-                        } else {
-                            let content = conflict.describe(to_tree.labels()).into_bytes();
-                            charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
-                            writes.push(entry(
-                                path_str,
-                                ChangeKind::File,
-                                content,
-                                String::new(),
-                                false,
+                            None => side_contents.push(Vec::new()),
+                        }
+                    }
+                    let contents = Merge::from_vec(side_contents);
+                    let mut writer = BoundedVecWriter::new(remaining);
+                    match materialize_merge_result(
+                        &contents,
+                        &labels,
+                        &mut writer,
+                        &materialize_opts,
+                    ) {
+                        Ok(()) => {
+                            let _ = writer.flush();
+                        }
+                        Err(_) if writer.exceeded => {
+                            return Err(diff_size_exceeded(max_bytes));
+                        }
+                        Err(err) => {
+                            return Err(super::engine::backend_status(
+                                "materialize file conflict",
+                                err,
                             ));
                         }
                     }
-                    Ok(Some(TreeValue::GitSubmodule(_) | TreeValue::Tree(_))) => {
-                        unreachable!("handled above")
-                    }
+                    let content = writer.buf;
+                    charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
+                    let executable = resolve_file_executable(&executable_bits).unwrap_or(false);
+                    let kind = if executable {
+                        ChangeKind::Executable
+                    } else {
+                        ChangeKind::File
+                    };
+                    writes.push(entry(path_str, kind, content, String::new(), executable));
+                }
+                PendingDiffAfter::OtherConflict(conflict) => {
+                    let content = conflict.describe(to_tree.labels()).into_bytes();
+                    charge_diff_bytes(&mut total_bytes, content.len(), max_bytes)?;
+                    writes.push(entry(
+                        path_str,
+                        ChangeKind::File,
+                        content,
+                        String::new(),
+                        false,
+                    ));
                 }
             }
         }

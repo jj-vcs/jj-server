@@ -39,7 +39,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use jj_server_common::backend::{Commit, ReadTreeResponse};
+use jj_server_common::backend::{Commit, ReadTreeResponse, TreeEntry};
 use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use sha1::{Digest, Sha1};
@@ -815,11 +815,28 @@ pub(super) fn matches_git_blob_id(id_bytes: &[u8], content: &[u8]) -> bool {
     hasher.finalize().as_slice() == id_bytes
 }
 
+/// Returns `false` only when `id_bytes` is a 20-byte SHA-1 that differs from the Git tree hash
+/// (`tree <len>\0<raw_entries>`) of `entries`, or when `entries` fail Git tree validation.
+/// Ids of other lengths are not checked.
+pub(crate) fn matches_git_tree_id(id_bytes: &[u8], entries: &[TreeEntry]) -> bool {
+    if id_bytes.len() != jj_server_common::TREE_ID_LENGTH {
+        return true;
+    }
+    let Ok(raw_bytes) = jj_server_common::validate_and_serialize_git_tree_bytes(entries) else {
+        return false;
+    };
+    let mut hasher = Sha1::new();
+    hasher.update(format!("tree {}\0", raw_bytes.len()).as_bytes());
+    hasher.update(&raw_bytes);
+    hasher.finalize().as_slice() == id_bytes
+}
+
 /// Rejects payloads that the daemon must never serve or store: empty payloads other than the
 /// empty blob, invalid or NUL-containing symlinks, undecodable protobufs, commits missing
 /// `change_id` or a valid odd-length `root_tree_id` or whose `commit_id` mismatches `id_bytes`,
-/// trees missing or mismatching `tree_id` or carrying a `next_page_token`, `View` snapshots with
-/// empty `head_ids`, and `Operation` records with an empty `view_id`.
+/// trees missing or mismatching `tree_id`, carrying a `next_page_token`, or failing 20-byte Git
+/// tree SHA-1 verification, `View` snapshots with empty `head_ids`, and `Operation` records with
+/// an empty `view_id`.
 pub(super) fn l2_payload_is_valid(kind: ObjectKind, id_bytes: &[u8], bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return matches!(kind, ObjectKind::File | ObjectKind::Symlink)
@@ -845,6 +862,7 @@ pub(super) fn l2_payload_is_valid(kind: ObjectKind, id_bytes: &[u8], bytes: &[u8
                 !tree.tree_id.is_empty()
                     && tree.tree_id == id_bytes
                     && tree.next_page_token.is_empty()
+                    && matches_git_tree_id(id_bytes, &tree.entries)
             })
             .unwrap_or(false),
         ObjectKind::View => View::decode(bytes)

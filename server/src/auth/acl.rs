@@ -480,6 +480,7 @@ mod tests {
                     size_bytes: Some(file_bytes.len() as u64),
                 })),
             }),
+            ..Default::default()
         }];
         let tree_id = compute_git_tree_hash(&tree_entries).unwrap();
         let sig = Some(Signature {
@@ -1334,6 +1335,9 @@ mod tests {
     impl crate::store::MetadataStore for TestAclMetadataStore {
         fn backend_name(&self) -> &'static str {
             self.inner.backend_name()
+        }
+        async fn ping(&self) -> crate::store::StoreResult<()> {
+            self.inner.ping().await
         }
         async fn register_project(
             &self,

@@ -88,6 +88,9 @@ impl MetadataStore for CountingMetadataStore {
     fn backend_name(&self) -> &'static str {
         "counting-memory"
     }
+    async fn ping(&self) -> crate::store::StoreResult<()> {
+        self.inner.ping().await
+    }
     async fn register_project(
         &self,
         project_id: &str,
@@ -1245,6 +1248,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 3,
                 max_total_walk_visits: 100,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1270,6 +1274,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 16,
                 max_total_walk_visits: 100,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1420,6 +1425,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 32,
                 max_total_walk_visits: 6,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -1440,6 +1446,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             IndexWalkLimits {
                 max_walk_commits: 32,
                 max_total_walk_visits: 200,
+                ..IndexWalkLimits::default()
             },
         )
         .await
@@ -3640,6 +3647,9 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
     impl MetadataStore for SwapProjectMidReconcileMeta {
         fn backend_name(&self) -> &'static str {
             "swap_mid_reconcile_memory"
+        }
+        async fn ping(&self) -> StoreResult<()> {
+            self.inner.ping().await
         }
         async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
             self.inner.register_project(project_id, name).await

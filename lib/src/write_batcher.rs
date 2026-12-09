@@ -2740,6 +2740,7 @@ mod tests {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 })
                 .collect()
         };
@@ -2870,6 +2871,7 @@ mod tests {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         }];
         let (view_id, view, op_id, op) = make_test_view_and_op(commit_id.clone(), "bad op");
 
@@ -2946,6 +2948,7 @@ mod tests {
                     size_bytes: None,
                 })),
             }),
+            ..Default::default()
         }];
         let (view_id, view, op_id, op) = make_test_view_and_op(commit_id.clone(), "bad op");
 
@@ -3461,6 +3464,7 @@ mod tests {
                         size_bytes: None,
                     })),
                 }),
+                ..Default::default()
             })
             .collect();
         let tree_est = estimate_tree_bytes("dir", &tree_entries);
@@ -3664,12 +3668,14 @@ mod tests {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "lnk".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                     }),
+                    ..Default::default()
                 },
             ],
         );
@@ -3896,12 +3902,14 @@ mod tests {
                             size_bytes: None,
                         })),
                     }),
+                    ..Default::default()
                 },
                 TreeEntry {
                     name: "lnk".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
                     }),
+                    ..Default::default()
                 },
             ],
         );

@@ -38,7 +38,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use futures::StreamExt as _;
-use gix::objs::WriteTo as _;
 use gix::prelude::{Header as _, Write as _};
 use jj_server_common::backend::{
     Commit, ReadCommitRequest, ReadFileRequest, ReadSymlinkRequest, ReadTreeRequest,
@@ -974,8 +973,15 @@ async fn export_tree_recursive_inner(
         page_token = resp.next_page_token;
     }
 
+    enum ExportChild {
+        Blob(gix::hash::ObjectId),
+        Symlink(gix::hash::ObjectId),
+        Tree(gix::hash::ObjectId),
+    }
+
     // Validate every entry name, uniqueness, value presence, and digest length before fetching
     // any child blobs, symlinks, or subtrees.
+    let mut children = Vec::with_capacity(entries.len());
     {
         let mut seen_names: HashSet<&str> = HashSet::with_capacity(entries.len());
         for entry in &entries {
@@ -1020,6 +1026,9 @@ async fn export_tree_recursive_inner(
                         )
                         .into());
                     }
+                    children.push(ExportChild::Blob(gix::hash::ObjectId::try_from(
+                        f.id.as_slice(),
+                    )?));
                 }
                 tree_value::Value::SymlinkId(id) => {
                     if id.len() != SYMLINK_ID_LENGTH {
@@ -1029,6 +1038,9 @@ async fn export_tree_recursive_inner(
                         )
                         .into());
                     }
+                    children.push(ExportChild::Symlink(gix::hash::ObjectId::try_from(
+                        id.as_slice(),
+                    )?));
                 }
                 tree_value::Value::TreeId(id) => {
                     if id.len() != TREE_ID_LENGTH {
@@ -1038,6 +1050,9 @@ async fn export_tree_recursive_inner(
                         )
                         .into());
                     }
+                    children.push(ExportChild::Tree(gix::hash::ObjectId::try_from(
+                        id.as_slice(),
+                    )?));
                 }
                 tree_value::Value::GitSubmoduleId(id) => {
                     if id.len() != COMMIT_ID_LENGTH {
@@ -1055,26 +1070,22 @@ async fn export_tree_recursive_inner(
         }
     }
 
-    let mut gix_entries = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(val) = entry.value.as_ref().and_then(|v| v.value.as_ref()) else {
-            return Err(format!(
-                "ReadTree entry {:?} in tree {tree_id_hex} is missing TreeValue",
-                entry.name
-            )
-            .into());
-        };
-        let (kind, oid_bytes) = match val {
-            tree_value::Value::File(f) => {
-                if !state.written_blobs.contains(&f.id) {
-                    let oid = gix::hash::ObjectId::try_from(f.id.as_slice())?;
+    let raw_tree_bytes = jj_server_common::validate_and_serialize_git_tree_bytes(&entries)
+        .map_err(|reason| format!("ReadTree returned invalid tree {tree_id_hex}: {reason}"))?;
+    drop(entries);
+
+    for child in children {
+        match child {
+            ExportChild::Blob(oid) => {
+                let id_bytes = oid.as_bytes();
+                if !state.written_blobs.contains(id_bytes) {
                     if probe_existing_odb_object(thread_safe_repo, oid, gix::object::Kind::Blob)? {
-                        state.written_blobs.insert(f.id.clone());
+                        state.written_blobs.insert(id_bytes.to_vec());
                     } else {
                         let bytes = read_file_with_max_bytes(
                             backend_client,
                             project_id,
-                            &f.id,
+                            id_bytes,
                             max_file_bytes,
                         )
                         .await?;
@@ -1083,10 +1094,9 @@ async fn export_tree_recursive_inner(
                             gix::objs::Kind::Blob,
                             &bytes,
                         )?;
-                        if computed.as_bytes() != f.id.as_slice() {
+                        if computed != oid {
                             return Err(format!(
-                                "Exported Git blob SHA-1 mismatch: expected {}, computed {computed}",
-                                hex::encode(&f.id)
+                                "Exported Git blob SHA-1 mismatch: expected {oid}, computed {computed}"
                             )
                             .into());
                         }
@@ -1094,29 +1104,23 @@ async fn export_tree_recursive_inner(
                             let git_repo = thread_safe_repo.to_thread_local();
                             git_repo.objects.write_buf(gix::objs::Kind::Blob, &bytes)?
                         };
-                        if written.as_bytes() != f.id.as_slice() {
+                        if written != oid {
                             return Err(format!(
-                                "Exported Git blob SHA-1 mismatch: expected {}, wrote {written}",
-                                hex::encode(&f.id)
+                                "Exported Git blob SHA-1 mismatch: expected {oid}, wrote {written}"
                             )
                             .into());
                         }
-                        state.written_blobs.insert(f.id.clone());
+                        state.written_blobs.insert(id_bytes.to_vec());
                     }
                 }
-                let mode = if f.executable {
-                    gix::objs::tree::EntryKind::BlobExecutable
-                } else {
-                    gix::objs::tree::EntryKind::Blob
-                };
-                (mode, f.id.clone())
             }
-            tree_value::Value::SymlinkId(sym_id) => {
+            ExportChild::Symlink(sym_oid) => {
+                let sym_id = sym_oid.as_bytes();
                 if !state.validated_symlinks.contains(sym_id) {
                     let target = backend_client
                         .read_symlink(ReadSymlinkRequest {
                             project_id: project_id.to_string(),
-                            symlink_id: sym_id.clone(),
+                            symlink_id: sym_id.to_vec(),
                             path: String::new(),
                         })
                         .await?
@@ -1124,8 +1128,7 @@ async fn export_tree_recursive_inner(
                         .target;
                     if target.as_bytes().contains(&0) {
                         return Err(format!(
-                            "ReadSymlink returned symlink target containing NUL byte for {}",
-                            hex::encode(sym_id)
+                            "ReadSymlink returned symlink target containing NUL byte for {sym_oid}"
                         )
                         .into());
                     }
@@ -1134,10 +1137,9 @@ async fn export_tree_recursive_inner(
                         gix::objs::Kind::Blob,
                         target.as_bytes(),
                     )?;
-                    if computed.as_bytes() != sym_id.as_slice() {
+                    if computed != sym_oid {
                         return Err(format!(
-                            "Exported Git symlink SHA-1 mismatch: expected {}, computed {computed}",
-                            hex::encode(sym_id)
+                            "Exported Git symlink SHA-1 mismatch: expected {sym_oid}, computed {computed}"
                         )
                         .into());
                     }
@@ -1148,55 +1150,36 @@ async fn export_tree_recursive_inner(
                                 .objects
                                 .write_buf(gix::objs::Kind::Blob, target.as_bytes())?
                         };
-                        if written.as_bytes() != sym_id.as_slice() {
+                        if written != sym_oid {
                             return Err(format!(
-                                "Exported Git symlink SHA-1 mismatch: expected {}, wrote {written}",
-                                hex::encode(sym_id)
+                                "Exported Git symlink SHA-1 mismatch: expected {sym_oid}, wrote {written}"
                             )
                             .into());
                         }
-                        state.written_blobs.insert(sym_id.clone());
+                        state.written_blobs.insert(sym_id.to_vec());
                     }
-                    state.validated_symlinks.insert(sym_id.clone());
+                    state.validated_symlinks.insert(sym_id.to_vec());
                 }
-                (gix::objs::tree::EntryKind::Link, sym_id.clone())
             }
-            tree_value::Value::TreeId(sub_id) => {
+            ExportChild::Tree(sub_oid) => {
                 Box::pin(export_tree_recursive_with_max_file_bytes(
                     thread_safe_repo,
                     backend_client,
                     project_id,
-                    sub_id,
+                    sub_oid.as_bytes(),
                     state,
                     max_file_bytes,
                 ))
                 .await?;
-                (gix::objs::tree::EntryKind::Tree, sub_id.clone())
             }
-            tree_value::Value::GitSubmoduleId(submod_cid) => {
-                (gix::objs::tree::EntryKind::Commit, submod_cid.clone())
-            }
-            tree_value::Value::ConflictId(_) => {
-                return Err("Cannot export unresolved conflict entry to native Git tree".into());
-            }
-        };
-
-        let oid = gix::hash::ObjectId::try_from(oid_bytes.as_slice())?;
-        gix_entries.push(gix::objs::tree::Entry {
-            mode: kind.into(),
-            filename: entry.name.as_bytes().into(),
-            oid,
-        });
+        }
     }
 
-    gix_entries.sort_unstable();
-    let gix_tree = gix::objs::Tree {
-        entries: gix_entries,
-    };
-    let mut buf = Vec::new();
-    gix_tree.write_to(&mut buf)?;
-    let computed_tree =
-        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &buf)?;
+    let computed_tree = gix::objs::compute_hash(
+        gix::hash::Kind::Sha1,
+        gix::objs::Kind::Tree,
+        &raw_tree_bytes,
+    )?;
     if computed_tree.as_bytes() != tree_id {
         return Err(format!(
             "Exported Git tree SHA-1 mismatch: expected {}, computed {computed_tree}",
@@ -1206,7 +1189,9 @@ async fn export_tree_recursive_inner(
     }
     let written_tree = {
         let git_repo = thread_safe_repo.to_thread_local();
-        git_repo.objects.write_buf(gix::objs::Kind::Tree, &buf)?
+        git_repo
+            .objects
+            .write_buf(gix::objs::Kind::Tree, &raw_tree_bytes)?
     };
     if written_tree.as_bytes() != tree_id {
         return Err(format!(
