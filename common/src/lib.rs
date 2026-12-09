@@ -57,7 +57,8 @@ pub mod workspace {
     tonic::include_proto!("jj_server.workspace");
 }
 
-/// Thin-client `jj_server.v1.Workspaces` and `jj_server.v1.Admin` service contracts.
+/// Thin-client `jj_server.v1.Workspaces`, `jj_server.v1.Admin`, and `jj_server.v1.Bookmarks`
+/// service contracts.
 #[allow(clippy::result_large_err)]
 pub mod v1 {
     tonic::include_proto!("jj_server.v1");

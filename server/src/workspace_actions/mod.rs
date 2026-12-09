@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Thin-client `jj_server.v1.Workspaces` and `jj_server.v1.Admin` services running `jj_lib`
-//! in-process against [`CompositeStore`].
+//! Thin-client `jj_server.v1.Workspaces`, `jj_server.v1.Bookmarks`, and `jj_server.v1.Admin`
+//! services running `jj_lib` in-process against [`CompositeStore`].
 //!
 //! # Authority and Crash-Safety Ordering
 //! A workspace's `@` is the View's `wc_commit_ids[name]`, and `MetadataStore`'s `Workspaces`
@@ -28,13 +28,16 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! All implemented RPCs (`OpenWorkspace`, `RunActions`, `Query`, `Checkout`, `CloseWorkspace`,
-//! `ReadTree`, `ReadBlob`, and `Admin`) are stateless across replicas; one-round-trip snapshots
-//! use `inline_changes`. `WriteChanges` and `min_seq > 0` exist only for legacy demo compatibility
-//! and return `UNIMPLEMENTED`. `ReadonlyRepo` is `!Send`, so `jj_lib` work runs on Tokio's
-//! blocking pool behind a bounded semaphore.
+//! `ReadTree`, `ReadBlob`, `Bookmarks`, and `Admin`) are stateless across replicas;
+//! one-round-trip snapshots use `inline_changes`. `WriteChanges` and `min_seq > 0` exist only
+//! for legacy demo compatibility and return `UNIMPLEMENTED`. `ReadonlyRepo` is `!Send`, so
+//! `jj_lib` work runs on Tokio's blocking pool behind a bounded semaphore.
 
 mod actions;
 mod admin;
+mod bookmarks;
+#[cfg(test)]
+mod bookmarks_tests;
 mod engine;
 mod query;
 mod revset_eval;
@@ -43,6 +46,7 @@ mod snapshot;
 mod tests;
 
 pub use admin::JjServerAdminService;
+pub use bookmarks::JjServerBookmarksService;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -1068,6 +1072,11 @@ impl JjServerWorkspacesService {
     /// Returns the `jj_server.v1.Admin` service sharing this service's caches.
     pub fn admin_service(&self) -> JjServerAdminService {
         JjServerAdminService::new(self.inner.clone())
+    }
+
+    /// Returns the `jj_server.v1.Bookmarks` service sharing this service's auth and locks.
+    pub fn bookmarks_service(&self) -> JjServerBookmarksService {
+        JjServerBookmarksService::new(self.inner.clone())
     }
 
     /// Returns a cleanup handle so `BackendService::delete_repository` can synchronize with

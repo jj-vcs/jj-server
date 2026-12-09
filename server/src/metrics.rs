@@ -27,9 +27,10 @@
 //! bursts execute at most one bounded backend ping at a time without exhausting DB pools.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
-//! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and
-//! `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*` probes, unknown paths, and
+//! [`MetricsLayer`] measures authenticated gRPC calls on the six JJ Server services
+//! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`,
+//! `jj_server.v1.Bookmarks`, and `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*`
+//! probes, unknown paths, and
 //! `UNAUTHENTICATED` rejections (`grpc-status: 16`). `/readyz` propagates its timeout into
 //! [`crate::resilience::with_rpc_deadline`] and returns static `"ok\n"` (`200`) or
 //! `"not ready\n"` (`503`), logging backend errors internally without echoing them over HTTP.
@@ -68,11 +69,12 @@ const COMMIT_BUCKET_COUNT_MASK: u64 = (1 << 24) - 1;
 const LATENCY_WINDOW_CAPACITY: usize = 4_096;
 const MAX_TRACKED_WORKSPACES: usize = 100_000;
 const GRPC_STATUS_UNAUTHENTICATED: &[u8] = b"16";
-const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 5] = [
+const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 6] = [
     "/jj_server.backend.BackendService/",
     "/jj_server.op_store.OpStoreService/",
     "/jj_server.workspace.WorkspaceService/",
     "/jj_server.v1.Workspaces/",
+    "/jj_server.v1.Bookmarks/",
     "/jj_server.v1.Admin/",
 ];
 
@@ -1669,9 +1671,13 @@ mod tests {
             "/jj_server.backend.BackendService/",
             "/jj_server.op_store.OpStoreService/",
             "/jj_server.workspace.WorkspaceService/",
+            "/jj_server.v1.Workspaces/",
+            "/jj_server.v1.Bookmarks/",
+            "/jj_server.v1.Admin/",
             "/jj_server.backend.BackendService/Unauth",
             "/jj_server.op_store.OpStoreService/Unauth",
             "/jj_server.workspace.WorkspaceService/Unauth",
+            "/jj_server.v1.Bookmarks/Unauth",
         ] {
             let req = http::Request::builder().uri(uri).body(()).unwrap();
             svc.call(req).await.unwrap();
@@ -1687,6 +1693,10 @@ mod tests {
             "/jj_server.backend.BackendService/Ok",
             "/jj_server.op_store.OpStoreService/NotFound",
             "/jj_server.workspace.WorkspaceService/Ok",
+            "/jj_server.v1.Workspaces/Ok",
+            "/jj_server.v1.Bookmarks/GetProjectMain",
+            "/jj_server.v1.Bookmarks/NotFound",
+            "/jj_server.v1.Admin/GetStats",
         ] {
             let req = http::Request::builder().uri(uri).body(()).unwrap();
             svc.call(req).await.unwrap();
@@ -1694,7 +1704,7 @@ mod tests {
         assert!(
             metrics
                 .render_prometheus()
-                .contains("jj_server_rpc_duration_seconds_count 3\n"),
+                .contains("jj_server_rpc_duration_seconds_count 7\n"),
             "authenticated JJ Server service responses must be recorded"
         );
     }
