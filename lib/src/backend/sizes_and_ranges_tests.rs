@@ -470,6 +470,69 @@ fn test_sizes_of_the_empty_tree_need_no_call() {
     assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 0);
 }
 
+/// A historical Git tree, stored with its raw modes and entry order: `a.txt`
+/// as `100664` and `b` as `040000`, with `b` first (`treeNotSorted`). Returns
+/// the entries as the server stores them and the tree's Git id, hashed from
+/// the raw tree.
+fn legacy_tree() -> (Vec<TreeEntry>, Vec<u8>) {
+    let subtree_id = vec![0x11; jj_server_common::TREE_ID_LENGTH];
+    let mut file = file_entry("a.txt", b"sized", Some(5));
+    file.raw_git_mode = Some("100664".to_owned());
+    file.raw_git_order = Some(1);
+    let mut dir = other_entry("b", tree_value::Value::TreeId(subtree_id.clone()));
+    dir.raw_git_mode = Some("040000".to_owned());
+    dir.raw_git_order = Some(0);
+
+    let mut raw_tree = Vec::new();
+    for (mode, name, id) in [
+        ("040000", "b", subtree_id),
+        ("100664", "a.txt", git_blob_id(b"sized")),
+    ] {
+        raw_tree.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        raw_tree.extend_from_slice(&id);
+    }
+    let mut hasher = Sha1::new();
+    hasher.update(format!("tree {}\0", raw_tree.len()).as_bytes());
+    hasher.update(&raw_tree);
+    (vec![file, dir], hasher.finalize().to_vec())
+}
+
+/// A historical tree is verified against its raw modes and order, not the
+/// canonical ones `Tree` has.
+#[test]
+fn test_sizes_of_a_legacy_tree_are_returned() {
+    let (entries, tree_id) = legacy_tree();
+    let (backend, _fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), vec![entries])]),
+        ..FakeServer::default()
+    });
+
+    let sizes =
+        block_on(backend.read_tree_file_sizes(RepoPath::root(), &TreeId::new(tree_id))).unwrap();
+
+    assert_eq!(
+        sizes,
+        HashMap::from([(FileId::new(git_blob_id(b"sized")), 5)])
+    );
+}
+
+/// The raw mode is part of the digest: a server that answers with another one
+/// is refused.
+#[test]
+fn test_sizes_of_a_legacy_tree_with_another_raw_mode_are_refused() {
+    let (mut entries, tree_id) = legacy_tree();
+    entries[0].raw_git_mode = Some("100666".to_owned());
+    let (backend, _fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), vec![entries])]),
+        ..FakeServer::default()
+    });
+
+    let err = block_on(backend.read_tree_file_sizes(RepoPath::root(), &TreeId::new(tree_id)))
+        .unwrap_err();
+
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+}
+
 /// A tree written but not yet flushed is answered from the write batcher,
 /// with the sizes of the files staged with it.
 #[test]
