@@ -17,15 +17,16 @@
 //! # Authority and Crash-Safety Ordering
 //! Validates persisted operation and view digests on read, persists new views and
 //! operations through [`CompositeStore`], enforces [`OpWalkBudget`] on every operation read
-//! (including cache hits via [`with_op_walk_budget`]), and keeps bounded decoded operation and
-//! view caches with explicit capacities (16,384 operations and 1,024 views per request by
-//! default, or tighter caller-supplied caps when cached across requests).
+//! (including cache hits via [`with_op_walk_budget`]) and operation ID prefix lookup, and keeps
+//! bounded decoded operation and view caches with explicit capacities (16,384 operations and
+//! 1,024 views per request by default, or tighter caller-supplied caps when cached across
+//! requests).
 //!
 //! # Concurrency and Merge Invariants
-//! Spawn-isolates `read_operation` storage fetches onto independent Tokio tasks behind a
-//! dedicated bounded global semaphore (`BACKEND_OP_READ_SLOTS`) and outer timeouts so paused
-//! or early-dropped `walk_predecessors` / `op_walk` streams cannot pin, starve, or evict
-//! pooled database connections.
+//! Spawn-isolates `read_operation` and `resolve_operation_id_prefix` storage fetches onto
+//! independent Tokio tasks behind a dedicated bounded global semaphore (`BACKEND_OP_READ_SLOTS`)
+//! and outer timeouts so paused or early-dropped `walk_predecessors` / `op_walk` streams cannot
+//! pin, starve, or evict pooled database connections.
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
@@ -51,9 +52,10 @@ use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
 /// single server-side reconciliation attempt before failing closed to client resolution.
 pub const MAX_OP_WALK_VISITED: usize = 10_000;
 
-/// Server-wide bound on concurrently executing detached `ServerOpStore::read_operation` tasks,
-/// kept separate from `BACKEND_TREE_READ_SLOTS` and `BACKEND_COMMIT_READ_SLOTS` so operation
-/// walks (`evolog -p`, `op log`) can never starve or deadlock tree or commit reads.
+/// Server-wide bound on concurrently executing detached `ServerOpStore::read_operation` and
+/// `resolve_operation_id_prefix` tasks, kept separate from `BACKEND_TREE_READ_SLOTS` and
+/// `BACKEND_COMMIT_READ_SLOTS` so operation walks (`evolog -p`, `op log`) can never starve or
+/// deadlock tree or commit reads.
 const MAX_INFLIGHT_BACKEND_OP_READS: usize = 128;
 
 static BACKEND_OP_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -102,7 +104,7 @@ impl fmt::Display for OpWalkCapExceeded {
 impl std::error::Error for OpWalkCapExceeded {}
 
 /// Shared per-request operation read budget enforced on every [`ServerOpStore::read_operation`]
-/// call (including per-request cache hits).
+/// call (including per-request cache hits) and every operation ID prefix lookup.
 #[derive(Debug, Clone)]
 pub struct OpWalkBudget {
     limit: usize,
@@ -463,6 +465,14 @@ impl ServerOpStore {
         Ok(())
     }
 
+    /// Charges one read to the active per-request [`OpWalkBudget`], or to the embedded one.
+    fn record_op_read(&self) -> OpStoreResult<()> {
+        ACTIVE_OP_WALK_BUDGET
+            .try_with(OpWalkBudget::record_read)
+            .unwrap_or_else(|_| self.budget.record_read())
+            .map_err(|e| OpStoreError::Other(Box::new(e)))
+    }
+
     async fn ensure_repo_verified(&self, action: &str) -> OpStoreResult<()> {
         if self.repo_verified.get().is_some() {
             return Ok(());
@@ -496,10 +506,7 @@ impl OpStore for ServerOpStore {
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
         Self::check_rpc_deadline()?;
-        ACTIVE_OP_WALK_BUDGET
-            .try_with(OpWalkBudget::record_read)
-            .unwrap_or_else(|_| self.budget.record_read())
-            .map_err(|e| OpStoreError::Other(Box::new(e)))?;
+        self.record_op_read()?;
 
         if let Some(op) = self
             .operation_cache
@@ -697,19 +704,32 @@ impl OpStore for ServerOpStore {
         prefix: &HexPrefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
         Self::check_rpc_deadline()?;
+        // jj-lib resolves every `at_operation()` target of a revset concurrently, so charge
+        // each prefix lookup like an operation read and run it behind the same read slots.
+        self.record_op_read()?;
+        let store = Arc::clone(&self.store);
+        let repo_id = self.repo_id.clone();
+        let pinned_project_id = self.pinned_project_id.clone();
         let hex_str = prefix.hex();
-        let res = match &self.pinned_project_id {
-            Some(pid) => self
-                .store
-                .resolve_operation_prefix_for_project(&self.repo_id, pid, &hex_str)
-                .await
-                .map_err(|e| OpStoreError::Other(e.into()))?,
-            None => self
-                .store
-                .resolve_operation_prefix(&self.repo_id, &hex_str)
-                .await
-                .map_err(|e| OpStoreError::Other(e.into()))?,
-        };
+        let res = run_isolated_metadata_read(
+            IsolatedReadKind::OperationPrefix,
+            &self.op_read_slots,
+            false,
+            self.detached_read_timeout,
+            |e| OpStoreError::Other(e.into()),
+            move |_cancel| async move {
+                match &pinned_project_id {
+                    Some(pid) => {
+                        store
+                            .resolve_operation_prefix_for_project(&repo_id, pid, &hex_str)
+                            .await
+                    }
+                    None => store.resolve_operation_prefix(&repo_id, &hex_str).await,
+                }
+                .map_err(|e| OpStoreError::Other(e.into()))
+            },
+        )
+        .await?;
         Ok(match res {
             IdPrefixResolution::NoMatch => PrefixResolution::NoMatch,
             IdPrefixResolution::SingleMatch(id) => {
