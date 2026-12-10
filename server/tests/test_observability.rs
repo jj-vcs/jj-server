@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use jj_server::auth::ServerAuthLayer;
 use jj_server::backend::JjServerBackendService;
 use jj_server::metrics::{
     MetricsLayer, ReadinessProbe, ServerMetrics, StatzSnapshot, bind_and_serve_metrics,
@@ -100,6 +101,25 @@ fn sample_commit(desc: &str, change_byte: u8) -> Commit {
     }
 }
 
+/// Sums the samples of one series name over all its label sets whose labels end with
+/// `labels_suffix` (pass `""` for all of them).
+fn sum_series(samples: &HashMap<String, f64>, name: &str, labels_suffix: &str) -> f64 {
+    samples
+        .iter()
+        .filter(|(key, _)| {
+            key.strip_prefix(name).is_some_and(|labels| {
+                (labels.is_empty() && labels_suffix.is_empty())
+                    || (labels.starts_with('{') && labels.ends_with(&format!("{labels_suffix}}}")))
+            })
+        })
+        .map(|(_, value)| value)
+        .sum()
+}
+
+/// The pre-created `rpc_requests_total` series of successful `WriteCommit` calls.
+const WRITE_COMMIT_OK: &str = "jj_server_rpc_requests_total{grpc_service=\"jj_server.backend.BackendService\",\
+                               grpc_method=\"WriteCommit\",grpc_code=\"OK\"}";
+
 fn parse_prometheus_samples(body: &str) -> HashMap<String, f64> {
     assert!(
         body.ends_with('\n'),
@@ -171,6 +191,9 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .layer(MetricsLayer::new(grpc_metrics))
+            // Lets every call through, as with no credentials configured, and opens the gate
+            // `MetricsLayer` records behind.
+            .layer(ServerAuthLayer::disabled())
             .add_service(health_service)
             .add_service(BackendServiceServer::new(backend_svc))
             .add_service(OpStoreServiceServer::new(op_store_svc))
@@ -206,9 +229,20 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     let (_, _, prom_after_health) = http_get(metrics_addr, "/metrics").await;
     let samples_after_health = parse_prometheus_samples(&prom_after_health);
     assert_eq!(
-        samples_after_health.get("jj_server_rpc_duration_seconds_count"),
-        Some(&0.0),
+        sum_series(
+            &samples_after_health,
+            "jj_server_rpc_duration_seconds_count",
+            ""
+        ),
+        0.0,
         "gRPC health checks must be excluded from RPC latency metrics"
+    );
+    // The zero check above is only meaningful while the series exist: the pre-created counter
+    // of a known method is exported at 0.
+    assert_eq!(
+        samples_after_health.get(WRITE_COMMIT_OK),
+        Some(&0.0),
+        "missing pre-created series in {samples_after_health:?}"
     );
 
     let mut backend = BackendServiceClient::new(channel.clone());
@@ -489,22 +523,33 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     );
     assert_eq!(samples.get("jj_server_panics_total"), Some(&0.0));
 
-    let rpc_count = *samples
-        .get("jj_server_rpc_duration_seconds_count")
-        .expect("rpc histogram count");
+    let rpc_count = sum_series(&samples, "jj_server_rpc_duration_seconds_count", "");
     assert!(
         rpc_count >= 14.0,
         "expected >= 14 recorded RPCs, got {rpc_count}"
     );
     assert_eq!(
-        samples.get("jj_server_rpc_duration_seconds_bucket{le=\"+Inf\"}"),
-        Some(&rpc_count)
+        sum_series(
+            &samples,
+            "jj_server_rpc_duration_seconds_bucket",
+            "le=\"+Inf\""
+        ),
+        rpc_count
+    );
+    assert!(sum_series(&samples, "jj_server_rpc_duration_seconds_sum", "") >= 0.0);
+    // Every recorded call has finished, so each one also has a status.
+    assert_eq!(
+        sum_series(&samples, "jj_server_rpc_requests_total", ""),
+        rpc_count
     );
     assert!(
-        *samples
-            .get("jj_server_rpc_duration_seconds_sum")
-            .expect("rpc histogram sum")
-            >= 0.0
+        samples
+            .get(
+                "jj_server_rpc_requests_total{grpc_service=\"jj_server.backend.BackendService\",\
+                 grpc_method=\"WriteCommit\",grpc_code=\"OK\"}"
+            )
+            .is_some_and(|count| *count >= 1.0),
+        "missing WriteCommit OK series in {samples:?}"
     );
 
     let mut prev_bucket = 0.0;
@@ -512,11 +557,12 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
         "+Inf",
     ] {
-        let key = format!("jj_server_rpc_duration_seconds_bucket{{le=\"{le}\"}}");
-        let val = *samples
-            .get(&key)
-            .unwrap_or_else(|| panic!("missing bucket {key}"));
-        assert!(val >= prev_bucket, "histogram bucket {key} decreased");
+        let val = sum_series(
+            &samples,
+            "jj_server_rpc_duration_seconds_bucket",
+            &format!("le=\"{le}\""),
+        );
+        assert!(val >= prev_bucket, "histogram bucket le={le} decreased");
         prev_bucket = val;
     }
 
@@ -661,9 +707,15 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     assert_eq!(unauth_status, 200);
     let unauth_samples = parse_prometheus_samples(&unauth_body);
     assert_eq!(
-        unauth_samples.get("jj_server_rpc_duration_seconds_count"),
-        Some(&0.0),
+        sum_series(&unauth_samples, "jj_server_rpc_duration_seconds_count", "")
+            + sum_series(&unauth_samples, "jj_server_rpc_requests_total", ""),
+        0.0,
         "UNAUTHENTICATED rejections and unknown paths must not be recorded in RPC duration metrics"
+    );
+    assert_eq!(
+        unauth_samples.get(WRITE_COMMIT_OK),
+        Some(&0.0),
+        "missing pre-created series in {unauth_samples:?}"
     );
 
     // Authenticated RegisterRepository + WriteCommit increments /statz and /metrics.
@@ -706,6 +758,31 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     assert_eq!(m_status, 200);
     let samples = parse_prometheus_samples(&m_body);
     assert_eq!(samples.get("jj_server_commits_total"), Some(&1.0));
+
+    // The real binary, with a static token, records the authenticated calls (so its
+    // `ServerAuthLayer` opens the gate `MetricsLayer` records behind) and nothing for the
+    // rejected one.
+    let register_ok = "jj_server_rpc_requests_total{grpc_service=\"jj_server.backend.BackendService\",\
+                       grpc_method=\"RegisterRepository\",grpc_code=\"OK\"}";
+    let register_unauth = "jj_server_rpc_requests_total{grpc_service=\"jj_server.backend.BackendService\",\
+                           grpc_method=\"RegisterRepository\",grpc_code=\"UNAUTHENTICATED\"}";
+    let mut samples = samples;
+    for _ in 0..20 {
+        if samples.get(WRITE_COMMIT_OK) == Some(&1.0) && samples.get(register_ok) == Some(&1.0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (_, _, body) = http_get(metrics_addr, "/metrics").await;
+        samples = parse_prometheus_samples(&body);
+    }
+    assert_eq!(samples.get(WRITE_COMMIT_OK), Some(&1.0), "{samples:?}");
+    assert_eq!(samples.get(register_ok), Some(&1.0), "{samples:?}");
+    assert_eq!(samples.get(register_unauth), None, "{samples:?}");
+    assert_eq!(
+        sum_series(&samples, "jj_server_rpc_requests_total", ""),
+        2.0,
+        "{samples:?}"
+    );
 }
 
 #[tokio::test]

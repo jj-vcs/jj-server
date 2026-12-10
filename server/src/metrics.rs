@@ -18,31 +18,30 @@
 //! `/metrics`, with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
 //!
 //! # Concurrency and Merge Invariants
-//! Counters and sliding-window commit-rate buckets update via lock-free atomics; the
-//! `prometheus_client` latency histogram takes a short mutex per observation, so a scrape never
-//! sees its buckets, sum, and count out of step. `/metrics` reads values that other components own,
-//! and sums of disjoint counters, at scrape time (`ScrapeTimeMetrics`), the same way as `/statz`.
-//! Percentile sampling uses a fixed 4,096-entry ring buffer and active workspace tracking a bounded
-//! key set, so memory stays O(1) under load; `/perfz` snapshots drop the phase lock before sorting
-//! and swap the map in O(1) on reset. `/readyz` coalesces concurrent probes behind a singleflight
-//! gate with a brief result TTL, so unauthenticated bursts run at most one bounded backend ping at
-//! a time without exhausting DB pools.
+//! Counters and commit-rate buckets use lock-free atomics; each RPC latency histogram (one per
+//! service and method, in a `prometheus_client` `Family`) takes a short mutex per observation, so a
+//! scrape never sees its buckets, sum, and count out of step. `/metrics` and `/statz` read values
+//! that other components own, and sums of disjoint counters, at scrape time (`ScrapeTimeMetrics`).
+//! The 4,096-entry percentile ring and the active workspace key set are bounded, so memory stays
+//! O(1); `/perfz` snapshots drop the phase lock before sorting. `/readyz` coalesces concurrent
+//! probes behind a singleflight gate with a brief result TTL.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
-//! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and
-//! `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*` probes, unknown paths, and
-//! `UNAUTHENTICATED` rejections (`grpc-status: 16`). `/readyz` propagates its timeout into
-//! [`crate::resilience::with_rpc_deadline`] and returns static `"ok\n"` (`200`) or
-//! `"not ready\n"` (`503`), logging backend errors internally without echoing them over HTTP.
-//! [`bind_and_serve_metrics`] and its variants bind TCP before returning, enable `TCP_NODELAY`,
-//! and serve HTTP/1.1 + h2c with bounded streams and [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`].
+//! [`MetricsLayer`] must wrap `ResilienceLayer`. It records calls on the five JJ Server services:
+//! latency at the response headers, and the final status from the headers or the trailers
+//! (`CANCELLED` if the client goes away first). It skips health probes, unknown paths, and every
+//! call that `ServerAuthLayer` did not let through (see [`AuthGate`]). `/readyz` runs under
+//! [`crate::resilience::with_rpc_deadline`] and returns a static `200` or `503` without echoing
+//! backend errors. [`bind_and_serve_metrics`] and its variants bind TCP before returning, enable
+//! `TCP_NODELAY`, and serve HTTP/1.1 + h2c with bounded streams and
+//! [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`]; wrap gRPC routes there in [`Http2GrpcOnlyLayer`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -53,9 +52,12 @@ use axum::{Json, Router};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Either};
 use prometheus_client::collector::Collector;
-use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric, prometheus_text};
+use prometheus_client::encoding::{
+    DescriptorEncoder, EncodeLabelSet, EncodeMetric, prometheus_text,
+};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::counter::{ConstCounter, Counter};
+use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
@@ -75,13 +77,79 @@ const COMMIT_RATE_WINDOW_SECS: usize = 10;
 const COMMIT_BUCKET_COUNT_MASK: u64 = (1 << 24) - 1;
 const LATENCY_WINDOW_CAPACITY: usize = 4_096;
 const MAX_TRACKED_WORKSPACES: usize = 100_000;
-const GRPC_STATUS_UNAUTHENTICATED: &[u8] = b"16";
-const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 5] = [
-    "/jj_server.backend.BackendService/",
-    "/jj_server.op_store.OpStoreService/",
-    "/jj_server.workspace.WorkspaceService/",
-    "/jj_server.v1.Workspaces/",
-    "/jj_server.v1.Admin/",
+/// The gRPC services whose calls [`MetricsLayer`] records, each with the methods it declares in
+/// `common/proto`. A call to any other method of these services is labelled `unknown`, so a
+/// client cannot add series by inventing method names. A test keeps this list equal to the
+/// protos.
+const RECORDED_GRPC_SERVICES: [(&str, &[&str]); 5] = [
+    (
+        "jj_server.backend.BackendService",
+        &[
+            "RegisterProject",
+            "RegisterRepository",
+            "DeleteRepository",
+            "ReadCommit",
+            "WriteCommit",
+            "ListCommits",
+            "ResolveCommitPrefix",
+            "ResolveChangePrefix",
+            "ReadTree",
+            "WriteTree",
+            "ReadFile",
+            "WriteFile",
+            "WriteFileStream",
+            "ReadSymlink",
+            "WriteSymlink",
+            "WriteFiles",
+            "BatchWrite",
+        ],
+    ),
+    (
+        "jj_server.op_store.OpStoreService",
+        &[
+            "ReadOperation",
+            "WriteOperation",
+            "ResolveOperationPrefix",
+            "ReadView",
+            "WriteView",
+            "GetOpHeads",
+            "UpdateOpHeads",
+            "ReconcileOpHeads",
+            "PublishOperation",
+        ],
+    ),
+    (
+        "jj_server.workspace.WorkspaceService",
+        &[
+            "GetWorkspace",
+            "UpdateWorkspace",
+            "ListWorkspaces",
+            "CheckWorkingCopyChanges",
+            "DeleteWorkspace",
+        ],
+    ),
+    (
+        "jj_server.v1.Workspaces",
+        &[
+            "OpenWorkspace",
+            "WriteChanges",
+            "RunActions",
+            "Query",
+            "Checkout",
+            "CloseWorkspace",
+            "ReadTree",
+            "ReadBlob",
+        ],
+    ),
+    (
+        "jj_server.v1.Admin",
+        &[
+            "RegisterProject",
+            "DeleteRepository",
+            "MirrorTree",
+            "GetStats",
+        ],
+    ),
 ];
 
 const HISTOGRAM_BOUNDS_SECS: [f64; 12] = [
@@ -333,7 +401,8 @@ struct ServerMetricsInner {
     phases: Mutex<HashMap<&'static str, PhaseWindow>>,
     commits: Counter,
     active_workspaces: Gauge,
-    rpc_duration: Histogram,
+    rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram>,
+    rpc_requests: Family<RpcCodeLabels, Counter>,
     panics: Counter,
     scrape_time: Arc<ScrapeTimeState>,
     /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
@@ -597,7 +666,26 @@ impl ServerMetrics {
     pub fn new() -> Self {
         let commits = Counter::default();
         let active_workspaces = Gauge::default();
-        let rpc_duration = Histogram::new(HISTOGRAM_BOUNDS_SECS);
+        let rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram> =
+            Family::new_with_constructor(rpc_duration_histogram);
+        let rpc_requests = Family::<RpcCodeLabels, Counter>::default();
+        // Every counter of a known method exists from startup at 0. Prometheus `rate()` and
+        // Managed Service for Prometheus take the first sample of a new series as its baseline,
+        // so the calls a lazy series counts before its first scrape would be lost, and with them
+        // the first error of each kind after a restart. UNAUTHENTICATED is left out: the
+        // rejections of `ServerAuthLayer` are not recorded. The `unknown` method and the
+        // histograms stay lazy, since losing their first calls changes nothing that matters.
+        for (service, methods) in RECORDED_GRPC_SERVICES {
+            for &method in methods {
+                for code in precreated_grpc_codes() {
+                    let _ = rpc_requests.get_or_create(&RpcCodeLabels {
+                        grpc_service: service,
+                        grpc_method: method,
+                        grpc_code: grpc_code_label(code),
+                    });
+                }
+            }
+        }
         let panics = Counter::default();
         let scrape_time = Arc::new(ScrapeTimeState::default());
         // The registry adds `_total` to counter names and a period to each help text.
@@ -614,8 +702,13 @@ impl ServerMetrics {
         );
         registry.register(
             "jj_server_rpc_duration_seconds",
-            "Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections)",
+            "Authenticated JJ Server gRPC request latency in seconds, by service and method (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and calls that did not pass authentication, such as UNAUTHENTICATED rejections and requests whose deadline expired before it)",
             rpc_duration.clone(),
+        );
+        registry.register(
+            "jj_server_rpc_requests",
+            "Finished authenticated JJ Server gRPC requests, by service, method, and final gRPC status code (CANCELLED when the client goes away first; excludes health probes, unknown paths, and calls that did not pass authentication, such as UNAUTHENTICATED rejections and requests whose deadline expired before it)",
+            rpc_requests.clone(),
         );
         registry.register(
             "jj_server_panics",
@@ -633,6 +726,7 @@ impl ServerMetrics {
                 commits,
                 active_workspaces,
                 rpc_duration,
+                rpc_requests,
                 panics,
                 scrape_time,
                 registry,
@@ -828,14 +922,25 @@ impl ServerMetrics {
         self.inner.panics.inc();
     }
 
-    pub fn record_rpc_duration(&self, duration: Duration) {
+    fn record_rpc_duration(&self, rpc: &RpcLabels, duration: Duration) {
         let secs = duration.as_secs_f64();
-        self.inner.rpc_duration.observe(secs);
+        self.inner.rpc_duration.get_or_create(rpc).observe(secs);
         self.inner
             .latency_ring
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record(secs * 1000.0);
+    }
+
+    fn record_rpc_completion(&self, rpc: &RpcLabels, code: tonic::Code) {
+        self.inner
+            .rpc_requests
+            .get_or_create(&RpcCodeLabels {
+                grpc_service: rpc.grpc_service,
+                grpc_method: rpc.grpc_method,
+                grpc_code: grpc_code_label(code),
+            })
+            .inc();
     }
 
     pub fn snapshot(&self) -> StatzSnapshot {
@@ -893,14 +998,22 @@ impl ServerMetrics {
     }
 }
 
-/// Tower layer that records per-RPC durations into [`ServerMetrics`] only for the
-/// authenticated JJ Server services (`/jj_server.backend.BackendService/*`,
-/// `/jj_server.op_store.OpStoreService/*`, `/jj_server.workspace.WorkspaceService/*`),
-/// skipping gRPC health check probes, unknown gRPC/HTTP paths that bypass per-service auth,
-/// and `UNAUTHENTICATED` rejections (`grpc-status: 16`) so readiness polling or
-/// unauthenticated request floods cannot skew latency percentiles. For server-streaming RPCs
-/// (such as `ReadFile`), the recorded duration covers time until response headers are returned
-/// rather than full stream transfer.
+/// Tower layer that records each call to the five JJ Server services
+/// (`jj_server.backend.BackendService`, `jj_server.op_store.OpStoreService`,
+/// `jj_server.workspace.WorkspaceService`, `jj_server.v1.Workspaces`, and `jj_server.v1.Admin`):
+/// its latency in `jj_server_rpc_duration_seconds{grpc_service,grpc_method}` and its final gRPC
+/// status in `jj_server_rpc_requests_total{grpc_service,grpc_method,grpc_code}`. It skips gRPC
+/// health check probes, unknown gRPC/HTTP paths that bypass per-service auth, and every call that
+/// does not pass `ServerAuthLayer` (see [`AuthGate`]), so readiness polling and callers without
+/// a valid credential cannot add samples.
+///
+/// The latency covers time until the response headers, also for server-streaming RPCs (such as
+/// `ReadFile`). The status comes from the response headers for trailers-only responses and from
+/// the trailers otherwise, so a streaming RPC that fails midway is counted with its real code;
+/// a call whose client goes away first is counted as `CANCELLED`. Install it outside
+/// `ResilienceLayer`, so that the deadline and panic responses that layer synthesizes are
+/// counted with the code the client sees, and outside `ServerAuthLayer`, which opens the
+/// [`AuthGate`] of the calls it lets through.
 #[derive(Clone)]
 pub struct MetricsLayer {
     metrics: ServerMetrics,
@@ -929,29 +1042,205 @@ pub struct MetricsService<S> {
     metrics: ServerMetrics,
 }
 
-struct RpcDurationGuard {
-    metrics: ServerMetrics,
-    started: Instant,
-    armed: bool,
-}
+/// Request extension that [`MetricsLayer`] adds to each call it may record. `ServerAuthLayer`
+/// opens it, through [`mark_authenticated`], once the call's credential is valid (or at once
+/// with auth disabled), and [`MetricsLayer`] records only calls whose gate is open. So nothing a
+/// caller without a valid credential can cause is recorded: no failed authentication
+/// (`UNAUTHENTICATED`, or `DEADLINE_EXCEEDED` and `UNAVAILABLE` from a token verifier), no
+/// deadline that expires before or during authentication, and no call cancelled before
+/// authentication finished. A `PERMISSION_DENIED` for a valid but restricted credential is
+/// recorded.
+#[derive(Clone, Debug, Default)]
+pub struct AuthGate(Arc<AtomicBool>);
 
-impl RpcDurationGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
+impl AuthGate {
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 
-impl Drop for RpcDurationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.metrics.record_rpc_duration(self.started.elapsed());
+/// Opens the [`AuthGate`] of `req`, if [`MetricsLayer`] gave it one. `ServerAuthLayer` calls it
+/// once a request's credential is valid, or for every request with auth disabled.
+pub fn mark_authenticated<B>(req: &http::Request<B>) {
+    if let Some(gate) = req.extensions().get::<AuthGate>() {
+        gate.0.store(true, Ordering::Release);
+    }
+}
+
+/// Labels of `jj_server_rpc_duration_seconds`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct RpcLabels {
+    grpc_service: &'static str,
+    grpc_method: &'static str,
+}
+
+impl RpcLabels {
+    /// Returns the labels of a gRPC path on a recorded service, or `None` for any other path.
+    /// Like Tonic's `/{service}/*rest` routes, it needs a non-empty method, so trailing-slash
+    /// roots that bypass `InterceptedService` auth are not recorded.
+    fn from_path(path: &str) -> Option<Self> {
+        let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+        if method.is_empty() {
+            return None;
+        }
+        let (service, methods) = RECORDED_GRPC_SERVICES
+            .iter()
+            .find(|(name, _)| *name == service)?;
+        let method = methods
+            .iter()
+            .find(|known| **known == method)
+            .copied()
+            .unwrap_or("unknown");
+        Some(Self {
+            grpc_service: service,
+            grpc_method: method,
+        })
+    }
+}
+
+/// Labels of `jj_server_rpc_requests_total`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct RpcCodeLabels {
+    grpc_service: &'static str,
+    grpc_method: &'static str,
+    grpc_code: &'static str,
+}
+
+/// The status codes whose `jj_server_rpc_requests_total` series [`ServerMetrics::new`] creates
+/// for every known method: all but UNAUTHENTICATED.
+fn precreated_grpc_codes() -> impl Iterator<Item = tonic::Code> {
+    (0..=16)
+        .map(tonic::Code::from_i32)
+        .filter(|code| *code != tonic::Code::Unauthenticated)
+}
+
+fn rpc_duration_histogram() -> Histogram {
+    Histogram::new(HISTOGRAM_BOUNDS_SECS)
+}
+
+/// The canonical name of a gRPC status code, as in the gRPC specification.
+fn grpc_code_label(code: tonic::Code) -> &'static str {
+    use tonic::Code;
+    match code {
+        Code::Ok => "OK",
+        Code::Cancelled => "CANCELLED",
+        Code::Unknown => "UNKNOWN",
+        Code::InvalidArgument => "INVALID_ARGUMENT",
+        Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        Code::NotFound => "NOT_FOUND",
+        Code::AlreadyExists => "ALREADY_EXISTS",
+        Code::PermissionDenied => "PERMISSION_DENIED",
+        Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        Code::FailedPrecondition => "FAILED_PRECONDITION",
+        Code::Aborted => "ABORTED",
+        Code::OutOfRange => "OUT_OF_RANGE",
+        Code::Unimplemented => "UNIMPLEMENTED",
+        Code::Internal => "INTERNAL",
+        Code::Unavailable => "UNAVAILABLE",
+        Code::DataLoss => "DATA_LOSS",
+        Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+/// Reads `grpc-status` from response headers or trailers; returns `None` if it is absent.
+fn grpc_status_of(headers: &http::HeaderMap) -> Option<tonic::Code> {
+    headers
+        .get("grpc-status")
+        .map(|value| tonic::Code::from_bytes(value.as_bytes()))
+}
+
+/// Records one RPC: its latency once the response headers are ready, and its final status once
+/// known. If it is dropped before that, the call was cancelled: it records the latency so far
+/// and the code `CANCELLED`. It records nothing while its [`AuthGate`] is closed.
+struct RpcCallGuard {
+    metrics: ServerMetrics,
+    rpc: RpcLabels,
+    gate: AuthGate,
+    started: Instant,
+    duration_recorded: bool,
+    completed: bool,
+}
+
+impl RpcCallGuard {
+    fn new(metrics: ServerMetrics, rpc: RpcLabels, gate: AuthGate) -> Self {
+        Self {
+            metrics,
+            rpc,
+            gate,
+            started: Instant::now(),
+            duration_recorded: false,
+            completed: false,
+        }
+    }
+
+    fn record_duration(&mut self) {
+        if !self.duration_recorded && self.gate.is_open() {
+            self.duration_recorded = true;
+            self.metrics
+                .record_rpc_duration(&self.rpc, self.started.elapsed());
+        }
+    }
+
+    fn complete(&mut self, code: tonic::Code) {
+        self.record_duration();
+        if !self.completed && self.gate.is_open() {
+            self.completed = true;
+            self.metrics.record_rpc_completion(&self.rpc, code);
         }
     }
 }
 
-impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for MetricsService<S>
+impl Drop for RpcCallGuard {
+    fn drop(&mut self) {
+        self.complete(tonic::Code::Cancelled);
+    }
+}
+
+/// Response body that records the RPC's status from its trailers. A body error counts as
+/// `INTERNAL`, a body that ends without trailers as `UNKNOWN` (Tonic's encoder produces neither),
+/// and a body dropped before its end as `CANCELLED`.
+struct MetricsBody {
+    inner: tonic::body::BoxBody,
+    guard: RpcCallGuard,
+}
+
+impl http_body::Body for MetricsBody {
+    type Data = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    this.guard
+                        .complete(grpc_status_of(trailers).unwrap_or(tonic::Code::Unknown));
+                }
+            }
+            // hyper resets the stream on a body error, which the client sees as `INTERNAL`.
+            Poll::Ready(Some(Err(_))) => this.guard.complete(tonic::Code::Internal),
+            Poll::Ready(None) => this.guard.complete(tonic::Code::Unknown),
+            Poll::Pending => {}
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl<S, ReqBody> Service<http::Request<ReqBody>> for MetricsService<S>
 where
-    S: Service<http::Request<ReqBody>, Response = http::Response<ResBody>>,
+    S: Service<http::Request<ReqBody>, Response = http::Response<tonic::body::BoxBody>>,
     S::Future: Send + 'static,
 {
     type Response = S::Response;
@@ -962,32 +1251,37 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: http::Request<ReqBody>) -> Self::Future {
-        let path = req.uri().path();
-        // Match Tonic's `/{service}/*rest` catch-all routes (which require a non-empty method
-        // suffix) so trailing-slash roots that bypass `InterceptedService` auth are not recorded.
-        let should_record = RECORDED_GRPC_SERVICE_PREFIXES.iter().any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|method| !method.is_empty())
-        });
-        let mut guard = should_record.then(|| RpcDurationGuard {
-            metrics: self.metrics.clone(),
-            started: Instant::now(),
-            armed: true,
+    fn call(&mut self, mut req: http::Request<ReqBody>) -> Self::Future {
+        let guard = RpcLabels::from_path(req.uri().path()).map(|rpc| {
+            let gate = AuthGate::default();
+            req.extensions_mut().insert(gate.clone());
+            RpcCallGuard::new(self.metrics.clone(), rpc, gate)
         });
         let fut = self.inner.call(req);
         Box::pin(async move {
+            // Dropping this future before the response drops the guard, which records the call
+            // as cancelled.
             let res = fut.await;
-            if let Ok(ref response) = res
-                && response
-                    .headers()
-                    .get("grpc-status")
-                    .is_some_and(|v| v.as_bytes() == GRPC_STATUS_UNAUTHENTICATED)
-                && let Some(g) = guard.as_mut()
-            {
-                g.disarm();
+            let Some(mut guard) = guard else {
+                return res;
+            };
+            match res {
+                Ok(response) => match grpc_status_of(response.headers()) {
+                    Some(code) => {
+                        guard.complete(code);
+                        Ok(response)
+                    }
+                    None => {
+                        guard.record_duration();
+                        Ok(response
+                            .map(|inner| tonic::body::BoxBody::new(MetricsBody { inner, guard })))
+                    }
+                },
+                Err(err) => {
+                    guard.complete(tonic::Code::Unknown);
+                    Err(err)
+                }
             }
-            res
         })
     }
 }
@@ -1512,6 +1806,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -1554,74 +1850,260 @@ mod tests {
         assert_eq!(metrics.snapshot().active_workspaces, 0);
     }
 
+    const READ_COMMIT: RpcLabels = RpcLabels {
+        grpc_service: "jj_server.backend.BackendService",
+        grpc_method: "ReadCommit",
+    };
+
+    /// The value of one sample line of a `/metrics` body, by its exact series name and labels.
+    fn sample(prom: &str, series: &str) -> Option<f64> {
+        prom.lines().find_map(|line| {
+            let value = line.strip_prefix(series)?.strip_prefix(' ')?;
+            value.parse().ok()
+        })
+    }
+
+    /// The `jj_server_rpc_requests_total` lines of a `/metrics` body whose value is not 0.
+    fn nonzero_rpc_requests(prom: &str) -> Vec<&str> {
+        prom.lines()
+            .filter(|line| line.starts_with("jj_server_rpc_requests_total{"))
+            .filter(|line| !line.ends_with("} 0"))
+            .collect()
+    }
+
     #[test]
     fn rpc_percentiles_and_prometheus_histogram_remain_consistent() {
         let metrics = ServerMetrics::new();
         for ms in 1..=100u64 {
-            metrics.record_rpc_duration(Duration::from_millis(ms));
+            metrics.record_rpc_duration(&READ_COMMIT, Duration::from_millis(ms));
         }
         let snap = metrics.snapshot();
         assert!((snap.rpc_p50_ms - 50.0).abs() < 1e-6);
         assert!((snap.rpc_p95_ms - 95.0).abs() < 1e-6);
 
         let prom = metrics.render_prometheus();
-        assert!(prom.contains("jj_server_rpc_duration_seconds_count 100\n"));
-        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"+Inf\"} 100\n"));
-        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.05\"} 50\n"));
-        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.1\"} 100\n"));
-        let sum: f64 = prom
-            .lines()
-            .find_map(|line| line.strip_prefix("jj_server_rpc_duration_seconds_sum "))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let labels = r#"grpc_service="jj_server.backend.BackendService",grpc_method="ReadCommit""#;
+        let series = |suffix: &str, extra: &str| {
+            format!("jj_server_rpc_duration_seconds_{suffix}{{{labels}{extra}}}")
+        };
+        assert_eq!(sample(&prom, &series("count", "")), Some(100.0), "{prom}");
+        assert_eq!(
+            sample(&prom, &series("bucket", r#",le="+Inf""#)),
+            Some(100.0)
+        );
+        assert_eq!(
+            sample(&prom, &series("bucket", r#",le="0.05""#)),
+            Some(50.0)
+        );
+        assert_eq!(
+            sample(&prom, &series("bucket", r#",le="0.1""#)),
+            Some(100.0)
+        );
+        let sum = sample(&prom, &series("sum", "")).unwrap();
         assert!((sum - 5.05).abs() < 1e-9, "sum {sum}");
     }
 
+    /// An [`AuthGate`] that `ServerAuthLayer` has opened.
+    fn open_gate() -> AuthGate {
+        let gate = AuthGate::default();
+        let mut req = http::Request::new(());
+        req.extensions_mut().insert(gate.clone());
+        mark_authenticated(&req);
+        gate
+    }
+
     #[test]
-    fn rpc_duration_drop_guard_records_cancelled_calls() {
+    fn rpc_call_guard_records_nothing_before_authentication() {
         let metrics = ServerMetrics::new();
-        {
-            let _guard = RpcDurationGuard {
-                metrics: metrics.clone(),
-                started: Instant::now(),
-                armed: true,
-            };
-        }
+        let mut guard = RpcCallGuard::new(metrics.clone(), READ_COMMIT, AuthGate::default());
+        guard.complete(tonic::Code::DeadlineExceeded);
+        drop(guard);
+        drop(RpcCallGuard::new(
+            metrics.clone(),
+            READ_COMMIT,
+            AuthGate::default(),
+        ));
         let prom = metrics.render_prometheus();
-        assert!(prom.contains("jj_server_rpc_duration_seconds_count 1\n"));
+        assert!(
+            !prom.contains("jj_server_rpc_duration_seconds_count")
+                && nonzero_rpc_requests(&prom).is_empty(),
+            "calls that did not pass authentication must not be recorded:\n{prom}"
+        );
+    }
+
+    #[test]
+    fn rpc_call_guard_records_cancelled_calls() {
+        let metrics = ServerMetrics::new();
+        drop(RpcCallGuard::new(metrics.clone(), READ_COMMIT, open_gate()));
+        let prom = metrics.render_prometheus();
+        let labels = r#"grpc_service="jj_server.backend.BackendService",grpc_method="ReadCommit""#;
+        assert_eq!(
+            sample(
+                &prom,
+                &format!("jj_server_rpc_duration_seconds_count{{{labels}}}")
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            sample(
+                &prom,
+                &format!(r#"jj_server_rpc_requests_total{{{labels},grpc_code="CANCELLED"}}"#)
+            ),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn rpc_labels_come_from_the_known_methods_only() {
+        assert_eq!(
+            RpcLabels::from_path("/jj_server.backend.BackendService/ReadCommit"),
+            Some(READ_COMMIT)
+        );
+        assert_eq!(
+            RpcLabels::from_path("/jj_server.v1.Admin/NoSuchMethod"),
+            Some(RpcLabels {
+                grpc_service: "jj_server.v1.Admin",
+                grpc_method: "unknown",
+            })
+        );
+        for path in [
+            "/grpc.health.v1.Health/Check",
+            "/",
+            "",
+            "/jj_server.backend.BackendService/",
+            "/jj_server.backend.BackendService",
+            "/unknown.Service/ReadCommit",
+            "jj_server.backend.BackendService/ReadCommit",
+        ] {
+            assert_eq!(RpcLabels::from_path(path), None, "{path:?}");
+        }
+    }
+
+    /// `RECORDED_GRPC_SERVICES` lists exactly the services and methods of `common/proto`.
+    #[test]
+    fn recorded_grpc_services_match_the_protos() {
+        let proto_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../common/proto");
+        let mut protos = Vec::new();
+        let mut dirs = vec![proto_dir];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "proto") {
+                    protos.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut from_protos: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for proto in &protos {
+            let mut package = String::new();
+            let mut service = None;
+            for line in proto.lines().map(str::trim) {
+                if let Some(rest) = line.strip_prefix("package ") {
+                    package = rest.trim_end_matches(';').trim().to_owned();
+                } else if let Some(rest) = line.strip_prefix("service ") {
+                    let name = rest.split_whitespace().next().unwrap();
+                    let full = format!("{package}.{name}");
+                    from_protos.entry(full.clone()).or_default();
+                    service = Some(full);
+                } else if let Some(rest) = line.strip_prefix("rpc ") {
+                    let method = rest.split(['(', ' ']).next().unwrap().to_owned();
+                    from_protos
+                        .get_mut(service.as_ref().expect("rpc outside a service"))
+                        .unwrap()
+                        .push(method);
+                }
+            }
+        }
+        let recorded: BTreeMap<String, Vec<String>> = RECORDED_GRPC_SERVICES
+            .iter()
+            .map(|(service, methods)| {
+                (
+                    service.to_string(),
+                    methods.iter().map(|m| m.to_string()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(recorded, from_protos);
+    }
+
+    /// A response body that yields its frames one by one.
+    struct FramesBody(std::collections::VecDeque<http_body::Frame<bytes::Bytes>>);
+
+    impl http_body::Body for FramesBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front().map(Ok))
+        }
+    }
+
+    fn trailers(code: &str) -> http_body::Frame<bytes::Bytes> {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", code.parse().unwrap());
+        http_body::Frame::trailers(trailers)
+    }
+
+    /// Answers every call the way the method name says: `Status<n>` with a trailers-only
+    /// response of status `n`, and anything else with a streamed body that ends in the trailers
+    /// `Trailers<n>` gives (or `OK` for other names).
+    #[derive(Clone)]
+    struct StubGrpcService;
+
+    impl Service<http::Request<()>> for StubGrpcService {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: http::Request<()>) -> Self::Future {
+            let method = req.uri().path().rsplit('/').next().unwrap_or("").to_owned();
+            // `Rejected<code>` answers like `ServerAuthLayer` rejecting the call; every other
+            // method passes authentication first.
+            if !method.starts_with("Rejected") {
+                mark_authenticated(&req);
+            }
+            Box::pin(async move {
+                let resp = http::Response::builder().status(200);
+                let status = method
+                    .strip_prefix("Status")
+                    .or_else(|| method.strip_prefix("Rejected"));
+                Ok(if let Some(code) = status {
+                    resp.header("grpc-status", code)
+                        .body(tonic::body::empty_body())
+                        .unwrap()
+                } else {
+                    let code = method.strip_prefix("Trailers").unwrap_or("0");
+                    let frames = [
+                        http_body::Frame::data(bytes::Bytes::from_static(b"chunk")),
+                        trailers(code),
+                    ];
+                    resp.body(tonic::body::BoxBody::new(FramesBody(frames.into())))
+                        .unwrap()
+                })
+            })
+        }
+    }
+
+    async fn drain(body: tonic::body::BoxBody) {
+        use http_body::Body as _;
+        let mut body = std::pin::pin!(body);
+        while futures::future::poll_fn(|cx| body.as_mut().poll_frame(cx))
+            .await
+            .is_some()
+        {}
     }
 
     #[tokio::test]
-    async fn metrics_layer_skips_unauthenticated_rejections_and_health_probes() {
-        #[derive(Clone)]
-        struct StubGrpcService;
-
-        impl Service<http::Request<()>> for StubGrpcService {
-            type Response = http::Response<()>;
-            type Error = std::convert::Infallible;
-            type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, req: http::Request<()>) -> Self::Future {
-                let path = req.uri().path().to_string();
-                Box::pin(async move {
-                    let mut resp = http::Response::builder().status(200);
-                    if path.ends_with("/Unauth") {
-                        resp = resp.header("grpc-status", "16");
-                    } else if path.ends_with("/NotFound") {
-                        resp = resp.header("grpc-status", "5");
-                    } else {
-                        resp = resp.header("grpc-status", "0");
-                    }
-                    Ok(resp.body(()).unwrap())
-                })
-            }
-        }
-
+    async fn metrics_layer_skips_calls_rejected_by_auth_and_health_probes() {
         let metrics = ServerMetrics::new();
         let mut svc = MetricsLayer::new(metrics.clone()).layer(StubGrpcService);
 
@@ -1633,34 +2115,231 @@ mod tests {
             "/jj_server.backend.BackendService/",
             "/jj_server.op_store.OpStoreService/",
             "/jj_server.workspace.WorkspaceService/",
-            "/jj_server.backend.BackendService/Unauth",
-            "/jj_server.op_store.OpStoreService/Unauth",
-            "/jj_server.workspace.WorkspaceService/Unauth",
+            "/jj_server.backend.BackendService/Rejected16",
+            "/jj_server.op_store.OpStoreService/Rejected16",
+            "/jj_server.workspace.WorkspaceService/Rejected16",
+            // Any status returned before the gate opens, such as a token verifier that runs
+            // out of time or cannot reach its backend.
+            "/jj_server.backend.BackendService/Rejected4",
+            "/jj_server.v1.Admin/Rejected14",
+            "/jj_server.v1.Workspaces/Rejected7",
         ] {
             let req = http::Request::builder().uri(uri).body(()).unwrap();
-            svc.call(req).await.unwrap();
+            drain(svc.call(req).await.unwrap().into_body()).await;
         }
+        let prom = metrics.render_prometheus();
         assert!(
-            metrics
-                .render_prometheus()
-                .contains("jj_server_rpc_duration_seconds_count 0\n"),
-            "health probes, unknown paths, and UNAUTHENTICATED responses must not be recorded"
+            !prom.contains("jj_server_rpc_duration_seconds_count")
+                && nonzero_rpc_requests(&prom).is_empty(),
+            "health probes, unknown paths, and auth rejections must not be recorded:\n{prom}"
         );
+    }
 
-        for uri in [
-            "/jj_server.backend.BackendService/Ok",
-            "/jj_server.op_store.OpStoreService/NotFound",
-            "/jj_server.workspace.WorkspaceService/Ok",
+    #[tokio::test]
+    async fn metrics_layer_records_the_final_status_of_each_call() {
+        let metrics = ServerMetrics::new();
+        let mut svc = MetricsLayer::new(metrics.clone()).layer(StubGrpcService);
+        let call = |svc: &mut MetricsService<StubGrpcService>, uri: &str| {
+            svc.call(http::Request::builder().uri(uri).body(()).unwrap())
+        };
+
+        // Trailers-only responses carry the status in their headers.
+        drain(
+            call(&mut svc, "/jj_server.backend.BackendService/Status0")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        drain(
+            call(&mut svc, "/jj_server.op_store.OpStoreService/Status5")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        // Streamed responses carry it in their trailers.
+        drain(
+            call(&mut svc, "/jj_server.v1.Workspaces/Stream")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        drain(
+            call(&mut svc, "/jj_server.v1.Workspaces/Trailers4")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        drain(
+            call(&mut svc, "/jj_server.v1.Workspaces/Trailers4")
+                .await
+                .unwrap()
+                .into_body(),
+        )
+        .await;
+        // A body dropped before its trailers, and a call dropped before its response, were
+        // cancelled by the client.
+        drop(call(&mut svc, "/jj_server.v1.Admin/Stream").await.unwrap());
+        drop(call(&mut svc, "/jj_server.v1.Admin/Stream"));
+
+        let prom = metrics.render_prometheus();
+        for (labels, code, count) in [
+            (
+                r#"grpc_service="jj_server.backend.BackendService",grpc_method="unknown""#,
+                "OK",
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.op_store.OpStoreService",grpc_method="unknown""#,
+                "NOT_FOUND",
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Workspaces",grpc_method="unknown""#,
+                "OK",
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Workspaces",grpc_method="unknown""#,
+                "DEADLINE_EXCEEDED",
+                2.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Admin",grpc_method="unknown""#,
+                "CANCELLED",
+                2.0,
+            ),
         ] {
-            let req = http::Request::builder().uri(uri).body(()).unwrap();
-            svc.call(req).await.unwrap();
+            let series = format!(r#"jj_server_rpc_requests_total{{{labels},grpc_code="{code}"}}"#);
+            assert_eq!(sample(&prom, &series), Some(count), "{series} in:\n{prom}");
         }
-        assert!(
-            metrics
-                .render_prometheus()
-                .contains("jj_server_rpc_duration_seconds_count 3\n"),
-            "authenticated JJ Server service responses must be recorded"
+        for (labels, count) in [
+            (
+                r#"grpc_service="jj_server.backend.BackendService",grpc_method="unknown""#,
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.op_store.OpStoreService",grpc_method="unknown""#,
+                1.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Workspaces",grpc_method="unknown""#,
+                3.0,
+            ),
+            (
+                r#"grpc_service="jj_server.v1.Admin",grpc_method="unknown""#,
+                2.0,
+            ),
+        ] {
+            let series = format!("jj_server_rpc_duration_seconds_count{{{labels}}}");
+            assert_eq!(sample(&prom, &series), Some(count), "{series} in:\n{prom}");
+        }
+    }
+
+    /// With `MetricsLayer` outside `ResilienceLayer`, the responses `ResilienceLayer` makes for a
+    /// panic and a deadline are counted with the code the client sees, and a request rejected
+    /// for an expired deadline before authentication, or whose deadline expires while it is
+    /// being authenticated, is not recorded at all.
+    #[tokio::test]
+    async fn metrics_layer_counts_the_responses_of_resilience_layer() {
+        /// A body that never yields a frame.
+        struct StalledBody;
+
+        impl http_body::Body for StalledBody {
+            type Data = bytes::Bytes;
+            type Error = tonic::Status;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+        }
+
+        /// Panics in `ReadCommit`, stalls the body of `ReadFile`, and takes longer than the
+        /// deadline to authenticate `ReadTree`. It authenticates the others at once.
+        #[derive(Clone)]
+        struct Handler;
+
+        impl Service<http::Request<()>> for Handler {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = std::convert::Infallible;
+            type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<()>) -> Self::Future {
+                let path = req.uri().path().to_owned();
+                Box::pin(async move {
+                    if path.ends_with("/ReadTree") {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    mark_authenticated(&req);
+                    if path.ends_with("/ReadCommit") {
+                        panic!("handler panic for the test");
+                    }
+                    let body = if path.ends_with("/ReadFile") {
+                        tonic::body::BoxBody::new(StalledBody)
+                    } else {
+                        tonic::body::BoxBody::new(FramesBody([trailers("0")].into()))
+                    };
+                    Ok(http::Response::builder().status(200).body(body).unwrap())
+                })
+            }
+        }
+
+        let metrics = ServerMetrics::new();
+        let timeout = Some(Duration::from_millis(50));
+        let mut svc = MetricsLayer::new(metrics.clone()).layer(
+            crate::resilience::ResilienceLayer::new(metrics.clone())
+                .with_default_timeouts(timeout, timeout)
+                .layer(Handler),
         );
+        for (method, grpc_timeout) in [
+            ("ReadCommit", None),
+            ("ReadFile", None),
+            ("ReadTree", None),
+            ("WriteCommit", Some("0n")),
+        ] {
+            let mut req =
+                http::Request::builder().uri(format!("/jj_server.backend.BackendService/{method}"));
+            if let Some(grpc_timeout) = grpc_timeout {
+                req = req.header("grpc-timeout", grpc_timeout);
+            }
+            let resp = svc.call(req.body(()).unwrap()).await.unwrap();
+            drain(resp.into_body()).await;
+        }
+
+        let prom = metrics.render_prometheus();
+        let service = r#"grpc_service="jj_server.backend.BackendService""#;
+        for (method, code) in [
+            ("ReadCommit", "INTERNAL"),
+            ("ReadFile", "DEADLINE_EXCEEDED"),
+        ] {
+            let series = format!(
+                r#"jj_server_rpc_requests_total{{{service},grpc_method="{method}",grpc_code="{code}"}}"#
+            );
+            assert_eq!(sample(&prom, &series), Some(1.0), "{series} in:\n{prom}");
+        }
+        assert_eq!(
+            nonzero_rpc_requests(&prom).len(),
+            2,
+            "deadlines that expire before or during authentication must not be recorded:\n{prom}"
+        );
+        for method in ["WriteCommit", "ReadTree"] {
+            assert!(
+                !prom.contains(&format!(
+                    "jj_server_rpc_duration_seconds_count{{{service},grpc_method=\"{method}\"}}"
+                )),
+                "deadlines that expire before or during authentication must not be recorded:\n{prom}"
+            );
+        }
     }
 
     #[test]
@@ -1809,9 +2488,10 @@ mod tests {
     }
 
     /// The whole `/metrics` body of a fresh server, so a `prometheus_client` upgrade cannot change
-    /// names, help texts, label or bucket formatting unnoticed. Before the move to
-    /// `prometheus_client` the body had the same lines in another family order, with the
-    /// histogram sum in whole microseconds and six decimals (a zero sum was `0.000000`).
+    /// names, help texts, or label formatting unnoticed. The RPC histograms have no series until
+    /// the first call, so they are absent here; the tests above pin their format. The zero
+    /// `jj_server_rpc_requests_total` series, one per known method and pre-created code, come in
+    /// no fixed order, so they are checked apart from the rest of the body.
     #[test]
     fn fresh_server_prometheus_body_is_stable() {
         let expected = r#"# HELP jj_server_commits_total Total number of commits written via WriteCommit.
@@ -1820,23 +2500,8 @@ jj_server_commits_total 0
 # HELP jj_server_active_workspaces Best-effort count of active workspaces observed by this server instance since startup.
 # TYPE jj_server_active_workspaces gauge
 jj_server_active_workspaces 0
-# HELP jj_server_rpc_duration_seconds Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections).
-# TYPE jj_server_rpc_duration_seconds histogram
-jj_server_rpc_duration_seconds_bucket{le="0.001"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.005"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.01"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.025"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.05"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.1"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.25"} 0
-jj_server_rpc_duration_seconds_bucket{le="0.5"} 0
-jj_server_rpc_duration_seconds_bucket{le="1"} 0
-jj_server_rpc_duration_seconds_bucket{le="2.5"} 0
-jj_server_rpc_duration_seconds_bucket{le="5"} 0
-jj_server_rpc_duration_seconds_bucket{le="10"} 0
-jj_server_rpc_duration_seconds_bucket{le="+Inf"} 0
-jj_server_rpc_duration_seconds_sum 0.0
-jj_server_rpc_duration_seconds_count 0
+# HELP jj_server_rpc_requests_total Finished authenticated JJ Server gRPC requests, by service, method, and final gRPC status code (CANCELLED when the client goes away first; excludes health probes, unknown paths, and calls that did not pass authentication, such as UNAUTHENTICATED rejections and requests whose deadline expired before it).
+# TYPE jj_server_rpc_requests_total counter
 # HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
 # TYPE jj_server_panics_total counter
 jj_server_panics_total 0
@@ -1884,7 +2549,27 @@ jj_server_blob_visibility_lag_retries_total 0
 # TYPE jj_server_blob_singleflight_coalesced_total counter
 jj_server_blob_singleflight_coalesced_total 0
 "#;
-        assert_eq!(ServerMetrics::new().render_prometheus(), expected);
+        let prom = ServerMetrics::new().render_prometheus();
+        let (requests, rest): (Vec<&str>, Vec<&str>) = prom
+            .split_inclusive('\n')
+            .partition(|line| line.starts_with("jj_server_rpc_requests_total{"));
+        assert_eq!(rest.concat(), expected);
+
+        let methods: usize = RECORDED_GRPC_SERVICES.iter().map(|(_, m)| m.len()).sum();
+        let codes: BTreeSet<&str> = precreated_grpc_codes().map(grpc_code_label).collect();
+        assert_eq!(codes.len(), 16);
+        assert!(!codes.contains("UNAUTHENTICATED"));
+        assert_eq!(requests.len(), methods * codes.len());
+        for (service, methods) in RECORDED_GRPC_SERVICES {
+            for method in methods {
+                for code in &codes {
+                    let line = format!(
+                        "jj_server_rpc_requests_total{{grpc_service=\"{service}\",grpc_method=\"{method}\",grpc_code=\"{code}\"}} 0\n"
+                    );
+                    assert!(requests.contains(&line.as_str()), "missing {line:?}");
+                }
+            }
+        }
     }
 
     #[test]

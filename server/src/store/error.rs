@@ -149,7 +149,7 @@ impl From<StoreError> for tonic::Status {
             StoreError::Unauthenticated(detail) => {
                 // Server-side storage credential failures must not emit client-facing
                 // `UNAUTHENTICATED` (`grpc-status: 16`), which misleads callers about their
-                // own token and suppresses `MetricsLayer` latency recording.
+                // own token.
                 tracing::error!(error = %detail, "Storage backend authentication failed");
                 tonic::Status::internal("storage backend error")
             }
@@ -185,7 +185,7 @@ mod tests {
             ),
             (StoreError::AccessDenied("x".into()), Code::PermissionDenied),
             // Backend auth errors map to INTERNAL so clients do not misread them as caller
-            // token rejections and `MetricsLayer` still records RPC latency.
+            // token rejections.
             (StoreError::Unauthenticated("x".into()), Code::Internal),
             (StoreError::CasConflict("x".into()), Code::Aborted),
             (
