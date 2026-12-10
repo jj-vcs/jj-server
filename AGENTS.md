@@ -2,9 +2,10 @@
 
 Follow these rules in [jj-server](https://github.com/jj-vcs/jj-server). Also follow scoped instructions when editing those subtrees: [docs/AGENTS.md](docs/AGENTS.md) (for [docs/](docs/) and [README.md](README.md)), [server/AGENTS.md](server/AGENTS.md), and [daemon/AGENTS.md](daemon/AGENTS.md).
 
-## Target Branch Until 9 December 2026
+## Target Branch
 
-* **Open Pull Requests Against `develop`, Not `main`:** Until 9 December 2026, base every pull request on `develop`, and never push or merge to `main`. `develop` is merged into `main` after that date. Start new work from `develop@origin`, pass `--base develop` to `gh pr create`, and check the base branch before submitting. Retarget an open pull request that still points at `main` with `gh pr edit <number> --base develop`.
+* **Open Pull Requests Against `main`:** Base every pull request on `main`, and land changes on `main` only through a pull request. `develop` is retired, so don't push to it. Start new work from `main@origin`, pass `--base main` to `gh pr create`, and check the base branch before submitting.
+* **Retarget Pull Requests Still Based on `develop`:** `develop` landed on `main` as rewritten commits, so such a pull request carries them under their old IDs. Rebase its own commits onto `main@origin` (for example `jj rebase -s <first commit of the pull request> -d main@origin`), push, then run `gh pr edit <number> --base main`.
 
 ## Architectural Invariants (Do Not Drift)
 
