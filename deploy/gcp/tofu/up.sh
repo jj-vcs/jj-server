@@ -33,6 +33,7 @@ main() {
   apply_setup            # everything except a new VM
   apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
   create_token_once      # openssl -> Secret Manager
+  create_grafana_password_once # GKE only: openssl -> Secret Manager
   connect_kubectl        # GKE only: kubectl for the cluster, and the image it runs
   deploy_image           # given, deployed, newest built, or built now
   ensure_server_running  # VM only: wait for a new boot, or restart a VM left not running
@@ -58,8 +59,8 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
                         deployed, else 0); 0 deletes them. On GKE they reach the server through
                         an internal load balancer
   --stop                stop the server, keeping everything else (start it again with up.sh):
-                        on a VM, stop the VM; on GKE, scale the server to 0 pods; and stop the
-                        client VMs
+                        on a VM, stop the VM; on GKE, scale the server and Grafana to 0 pods;
+                        and stop the client VMs
   -y, --yes             apply without asking
 
 Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform;
@@ -239,13 +240,23 @@ apply_schema() {
 
 # Generates the bearer token if there is none. It goes straight from openssl to Secret Manager.
 create_token_once() {
-  local secret versions
-  secret="$(tofu_run output -raw auth_token_secret)"
-  versions="$(gcloud secrets versions list "$secret" --project="$PROJECT" \
+  create_secret_once "$(tofu_run output -raw auth_token_secret)" "the bearer token"
+}
+
+# GKE: generates the password of Grafana's admin user if there is none, the same way.
+create_grafana_password_once() {
+  [ "$PLATFORM" = gke ] || return 0
+  create_secret_once "$(tofu_run output -raw grafana_admin_secret)" "Grafana's admin password"
+}
+
+# Adds a random value to the secret $1 if it has no enabled version; $2 names it for the user.
+create_secret_once() {
+  local versions
+  versions="$(gcloud secrets versions list "$1" --project="$PROJECT" \
     --filter='state:ENABLED' --format='value(name)')"
   if [ -z "$versions" ]; then
-    step "Generating the bearer token in Secret Manager ($secret)"
-    openssl rand -hex 32 | gcloud secrets versions add "$secret" --project="$PROJECT" --data-file=-
+    step "Generating $2 in Secret Manager ($1)"
+    openssl rand -hex 32 | gcloud secrets versions add "$1" --project="$PROJECT" --data-file=-
   fi
 }
 
@@ -287,10 +298,12 @@ deploy_image() {
 }
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
-# migration Job for the image, then the server and its PodMonitoring (with client VMs, also its
-# internal load balancer), and waits for the server pods and the load balancer to be ready. A
-# failed migration stops here, before the server changes. kubectl apply changes only what
-# differs, and a Job that already succeeded for this image stays done, so this is safe to repeat.
+# migration Job for the image, then the server and its PodMonitoring, and Grafana with the
+# dashboard (with client VMs, also the server's internal load balancer), and waits for the server
+# pods, the load balancer, and Grafana to be ready. A failed migration stops here, before the
+# server changes. Grafana that does not get ready only warns, since the server runs without it.
+# kubectl apply changes only what differs, and a Job that already succeeded for this image stays
+# done, so this is safe to repeat.
 deploy_to_gke() {
   local namespace manifest replicas=2
   namespace="$(tofu_run output -raw k8s_namespace)"
@@ -309,6 +322,12 @@ deploy_to_gke() {
   if ! kubectl --namespace="$namespace" rollout status deployment/jj-server --timeout=10m; then
     kubectl --namespace="$namespace" get pods -o wide >&2 || true
     die "the server pods are not ready; see: kubectl --namespace=$namespace describe pods"
+  fi
+  step "Waiting for Grafana (up to 5 minutes)"
+  if ! kubectl --namespace="$namespace" rollout status deployment/grafana --timeout=5m; then
+    kubectl --namespace="$namespace" get pods -l app=grafana -o wide >&2 || true
+    echo "warning: Grafana is not ready; the server is. See:" \
+      "kubectl --namespace=$namespace describe pods -l app=grafana" >&2
   fi
 }
 
@@ -386,8 +405,8 @@ ensure_server_running() {
 print_next_steps() {
   if [ "$running" = false ]; then
     if [ "$PLATFORM" = gke ]; then
-      echo "The server has 0 pods and any client VMs are stopped; Spanner, the buckets and the"
-      echo "cluster stay (and keep billing)."
+      echo "The server and Grafana have 0 pods and any client VMs are stopped; Spanner, the"
+      echo "buckets and the cluster stay (and keep billing)."
     else
       echo "The VM and any client VMs are stopped; Spanner and the buckets keep their data (and"
       echo "Spanner keeps billing)."
@@ -439,7 +458,7 @@ SUMMARY
 }
 
 print_next_steps_gke() {
-  local cluster instance database bucket credentials forward token
+  local cluster instance database bucket credentials forward token grafana_forward password
   cluster="$(tofu_run output -raw cluster_name)"
   instance="$(tofu_run output -raw spanner_instance)"
   database="$(tofu_run output -raw spanner_database)"
@@ -447,6 +466,8 @@ print_next_steps_gke() {
   credentials="$(tofu_run output -raw kube_credentials_command)"
   forward="$(tofu_run output -raw port_forward_command)"
   token="$(tofu_run output -raw token_command)"
+  grafana_forward="$(tofu_run output -raw grafana_port_forward_command)"
+  password="$(tofu_run output -raw grafana_password_command)"
   cat <<SUMMARY
 
 jj-server runs on the GKE Autopilot cluster $cluster ($REGION), with Cloud Spanner
@@ -459,6 +480,10 @@ $instance/$database and $bucket.
      export SERVER=http://127.0.0.1:8080 JJ_SERVER_USE_DAEMON=0
      export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)"
      cargo xtask smoke --server "\$SERVER" --jj-bin target/release/jj
+3. For the dashboard, forward a local port to Grafana, open http://127.0.0.1:3000, and sign in
+   as admin with the password from the second command:
+     $grafana_forward
+     $password
 
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and platform:
   Scale to 0 pods:  deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
@@ -527,11 +552,13 @@ job_state() {
     | grep -m1 -x -E 'Complete|Failed' || true
 }
 
-# The Kubernetes objects for GKE, with $1 server pods: k8s.yaml.tmpl with its placeholders filled
-# in from the OpenTofu outputs. Plain string replacement, so no value is read as a pattern.
-# Without client VMs, the part of the template that only they need is left out.
+# The Kubernetes objects for GKE, with $1 server pods (and Grafana's pod, unless $1 is 0):
+# k8s.yaml.tmpl with its placeholders filled in from the OpenTofu outputs, and the ConfigMap with
+# the dashboard. Plain string replacement, so no value is read as a pattern. Without client VMs,
+# the part of the template that only they need is left out.
 gke_manifest() {
-  local text
+  local text grafana_replicas=1
+  [ "$1" -gt 0 ] || grafana_replicas=0
   shopt -u patsub_replacement 2>/dev/null || true # bash 5.2: '&' in a value stays literal
   text="$(<"$TOFU_DIR/k8s.yaml.tmpl")"
   if [ "$clients" -gt 0 ]; then
@@ -550,10 +577,47 @@ gke_manifest() {
   text="${text//__REPLICAS__/$1}"
   text="${text//__IMAGE__/$image}"
   text="${text//__MIGRATION_JOB__/$(migration_job)}"
+  text="${text//__GRAFANA_K8S_SERVICE_ACCOUNT__/grafana}"
+  text="${text//__GRAFANA_SERVICE_ACCOUNT__/$(tofu_run output -raw grafana_service_account)}"
+  text="${text//__GRAFANA_ADMIN_SECRET__/$(tofu_run output -raw grafana_admin_secret)}"
+  text="${text//__GRAFANA_REPLICAS__/$grafana_replicas}"
+  text="${text//__DOCKER_HUB__/$(tofu_run output -raw docker_hub_repository)}"
+  # Grafana reads its data source only at start, so a change to it restarts the pod.
+  text="${text//__GRAFANA_CONFIG_HASH__/$(grafana_config_hash "$text")}"
   if [[ "$text" =~ __[A-Z0-9_]+__ ]]; then
     die "k8s.yaml.tmpl has a name up.sh does not fill in: ${BASH_REMATCH[0]}"
   fi
-  printf '%s\n' "$text"
+  printf '%s\n---\n' "$text"
+  dashboards_config_map
+}
+
+# A hash of the ConfigMap grafana-provisioning in the manifest text $1.
+grafana_config_hash() {
+  local config="${1#*$'\n'  name: grafana-provisioning$'\n'}"
+  printf '%s' "${config%%$'\n'---*}" | openssl dgst -sha256 -r | cut -c1-16
+}
+
+# The ConfigMap grafana-dashboards, with the dashboards in deploy/grafana. Their namespace
+# variable starts on this setup's namespace (the placeholder __NAMESPACE__ in the JSON).
+# kubectl apply keeps a copy of the ConfigMap in an annotation, which holds at most 256 KiB, so
+# the dashboards together must stay below that.
+dashboards_config_map() {
+  local namespace file name json dir
+  namespace="$(tofu_run output -raw k8s_namespace)"
+  dir="$(mktemp -d)"
+  for file in "$REPO_ROOT"/deploy/grafana/*.json; do
+    name="$(basename "$file")"
+    json="$(<"$file")"
+    json="${json//__NAMESPACE__/$namespace}"
+    if [[ "$json" =~ __[A-Z0-9_]+__ ]]; then
+      rm -rf "$dir"
+      die "$file has a name up.sh does not fill in: ${BASH_REMATCH[0]}"
+    fi
+    printf '%s\n' "$json" >"$dir/$name"
+  done
+  kubectl create configmap grafana-dashboards --namespace="$namespace" --dry-run=client \
+    -o yaml --from-file="$dir" | kubectl label --local -f - jj-server/step=serve -o yaml
+  rm -rf "$dir"
 }
 
 main "$@"

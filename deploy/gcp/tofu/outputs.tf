@@ -128,3 +128,28 @@ output "client_ip_range" {
   description = "The client VMs' subnet, the only source the GKE internal load balancer admits, or empty."
   value       = try(google_compute_subnetwork.client[0].ip_cidr_range, "")
 }
+
+output "grafana_service_account" {
+  description = "The account Grafana's pod acts as through Workload Identity (platform gke), or empty."
+  value       = local.gke ? google_service_account.grafana[0].email : ""
+}
+
+output "grafana_admin_secret" {
+  description = "The Secret Manager secret with Grafana's admin password (platform gke), or empty."
+  value       = local.gke ? google_secret_manager_secret.grafana_admin[0].secret_id : ""
+}
+
+output "docker_hub_repository" {
+  description = "Docker Hub through Artifact Registry, where the nodes pull Grafana from (platform gke), or empty."
+  value       = local.gke ? "${var.region}-docker.pkg.dev/${var.project}/${google_artifact_registry_repository.docker_hub[0].repository_id}" : ""
+}
+
+output "grafana_port_forward_command" {
+  description = "Forwards 127.0.0.1:3000 to Grafana on GKE (platform gke)."
+  value       = local.gke ? "kubectl --context=gke_${var.project}_${var.region}_${local.p} --namespace=${local.k8s_namespace} port-forward service/grafana 3000:3000" : ""
+}
+
+output "grafana_password_command" {
+  description = "Prints the password of Grafana's admin user (platform gke)."
+  value       = local.gke ? "gcloud secrets versions access latest --secret=${google_secret_manager_secret.grafana_admin[0].secret_id} --project=${var.project}" : ""
+}
