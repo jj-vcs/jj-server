@@ -148,6 +148,7 @@ const RECORDED_GRPC_SERVICES: [(&str, &[&str]); 5] = [
             "DeleteRepository",
             "MirrorTree",
             "GetStats",
+            "GetServerInfo",
         ],
     ),
 ];

@@ -2827,3 +2827,46 @@ async fn test_server_exits_cleanly_on_sigterm() {
         "server should exit with status 0, got {status}"
     );
 }
+
+/// `Admin.GetServerInfo` reports the build commit to an authenticated caller and, like
+/// every other Admin RPC, rejects a call without a valid Bearer token.
+#[tokio::test]
+async fn test_get_server_info_reports_build_commit_and_requires_auth() {
+    use jj_server_common::v1::GetServerInfoRequest;
+    use jj_server_common::v1::admin_client::AdminClient;
+
+    let server =
+        testutils::spawn_server_with_env(&[("JJ_SERVER_AUTH_TOKEN", "info-secret")], &[]).await;
+    let mut admin = AdminClient::connect(server.url().to_string())
+        .await
+        .expect("connect succeeded");
+
+    for (token, what) in [
+        (None, "no token"),
+        (Some("Bearer wrong-token"), "a wrong token"),
+    ] {
+        let mut req = Request::new(GetServerInfoRequest {});
+        if let Some(token) = token {
+            req.metadata_mut()
+                .insert("authorization", token.parse().unwrap());
+        }
+        let err = admin
+            .get_server_info(req)
+            .await
+            .expect_err("GetServerInfo must require a valid token");
+        assert_eq!(err.code(), Code::Unauthenticated, "with {what}");
+    }
+
+    let mut req = Request::new(GetServerInfoRequest {});
+    req.metadata_mut()
+        .insert("authorization", "Bearer info-secret".parse().unwrap());
+    let reply = admin
+        .get_server_info(req)
+        .await
+        .expect("GetServerInfo should succeed with a valid token")
+        .into_inner();
+    // testutils builds the spawned binary with the same JJ_SERVER_BUILD_COMMIT as this test.
+    // Without that variable both sides are "unknown"; set it to check a real commit id.
+    assert!(!reply.build_commit.is_empty());
+    assert_eq!(reply.build_commit, jj_server::BUILD_COMMIT);
+}

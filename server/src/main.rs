@@ -731,7 +731,7 @@ fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retr
 
 /// Refuses to bind `--metrics-listen` to a non-loopback interface without authentication unless
 /// `--allow-unauthenticated` is set, because `--metrics-listen` also serves `jj_server.v1.Admin`
-/// gRPC (`RegisterProject`, `DeleteRepository`, `MirrorTree`, `GetStats`).
+/// gRPC (`RegisterProject`, `DeleteRepository`, `MirrorTree`, `GetStats`, `GetServerInfo`).
 fn enforce_metrics_listen_auth_policy(
     metrics_listen_addr: Option<std::net::SocketAddr>,
     auth_enabled: bool,
@@ -1299,6 +1299,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut args = Args::parse();
+    // Logged before any setup, so a replica that fails during setup still names its build.
+    info!("jj-server build commit: {}", jj_server::BUILD_COMMIT);
     let commit_token_secret = ScrubOnDrop(args.commit_token_secret.take());
     if cli_postgres_url_has_embedded_password(std::env::args_os()) {
         warn!(

@@ -13,16 +13,17 @@
 // limitations under the License.
 
 //! `jj_server.v1.Admin` control-plane service mapped onto existing project registration,
-//! repository deletion, and the `/statz` metrics snapshot. `MirrorTree` is UNIMPLEMENTED
-//! because jj-server has no remote execution CAS mirror.
+//! repository deletion, the `/statz` metrics snapshot, and the build commit compiled into
+//! the binary. `MirrorTree` is UNIMPLEMENTED because jj-server has no remote execution CAS
+//! mirror.
 
 use std::sync::Arc;
 
 use jj_server_common::v1::admin_server::Admin;
 use jj_server_common::v1::{
-    DeleteRepositoryRequest, DeleteRepositoryResponse, GetStatsRequest, GetStatsResponse,
-    MirrorTreeRequest, MirrorTreeResponse, ObjectFormat, RegisterProjectRequest,
-    RegisterProjectResponse,
+    DeleteRepositoryRequest, DeleteRepositoryResponse, GetServerInfoRequest, GetServerInfoResponse,
+    GetStatsRequest, GetStatsResponse, MirrorTreeRequest, MirrorTreeResponse, ObjectFormat,
+    RegisterProjectRequest, RegisterProjectResponse,
 };
 
 use super::Inner;
@@ -217,6 +218,16 @@ impl Admin for JjServerAdminService {
             rpc_p50_ms: snap.rpc_p50_ms,
             rpc_p95_ms: snap.rpc_p95_ms,
             cas_mirror_dropped_total: snap.cas_mirror_dropped_total,
+        }))
+    }
+
+    async fn get_server_info(
+        &self,
+        request: tonic::Request<GetServerInfoRequest>,
+    ) -> Result<tonic::Response<GetServerInfoResponse>, tonic::Status> {
+        super::reject_commit_scoped(&request)?;
+        Ok(tonic::Response::new(GetServerInfoResponse {
+            build_commit: crate::BUILD_COMMIT.to_string(),
         }))
     }
 }

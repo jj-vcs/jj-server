@@ -48,6 +48,13 @@ service Admin {
   // and RPC latency percentiles (the same values as `GET /statz`). Counters are
   // per process, not aggregated across replicas.
   rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+
+  // GetServerInfo describes the binary serving the call, so a deployment check
+  // can confirm which build a replica runs. Authenticated like every Admin RPC;
+  // commit-scoped tokens get PERMISSION_DENIED. Read-only and idempotent: every
+  // call to the same process returns the same reply. Servers built before this
+  // RPC existed return UNIMPLEMENTED.
+  rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
 }
 
 message RegisterProjectRequest {
@@ -112,4 +119,14 @@ message GetStatsResponse {
   double rpc_p95_ms = 5;
   // Reserved compatibility counter; always 0.
   int64 cas_mirror_dropped_total = 6;
+}
+
+message GetServerInfoRequest {}
+
+message GetServerInfoResponse {
+  // Source commit id the binary was built from, taken from the
+  // JJ_SERVER_BUILD_COMMIT environment variable at compile time (the container
+  // image sets it from its BUILD_COMMIT build argument). "unknown" for builds
+  // that did not set it, such as a local `cargo build`.
+  string build_commit = 1;
 }

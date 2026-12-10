@@ -1,0 +1,89 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Deploy probe for a running jj-server: reads `Admin.GetServerInfo` and optionally requires
+//! a build commit.
+//!
+//! ```text
+//! JJ_SERVER_CLIENT_AUTH_TOKEN=... cargo run -p jj-server --example probe -- \
+//!     https://jj-server.example.com --expect-commit <full commit id>
+//! ```
+//!
+//! # Cross-Process and RPC Boundaries
+//! Connects and authenticates like the jj client: TLS for `https://` URLs, and the Bearer
+//! token from `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` or `JJ_SERVER_CLIENT_AUTH_TOKEN`. A
+//! successful call also shows that the server is up, so the probe runs no separate health
+//! check. Exits non-zero if connecting or the call fails or times out (10 seconds each), or
+//! if the commit differs.
+
+use std::time::Duration;
+
+use clap::Parser;
+use jj_server_common::v1::GetServerInfoRequest;
+use jj_server_common::v1::admin_client::AdminClient;
+use jj_server_lib::util::{ClientInterceptor, connect_channel};
+
+#[derive(Parser)]
+#[command(about = "Check which build commit a running jj-server reports")]
+struct Args {
+    /// Server URL, e.g. http://127.0.0.1:8080
+    url: String,
+
+    /// Fail unless GetServerInfo reports exactly this build commit
+    #[arg(long)]
+    expect_commit: Option<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run(Args::parse()).await {
+        eprintln!("probe failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let channel = connect_channel(args.url.as_str())
+        .await
+        .map_err(|e| format!("cannot connect to {}: {e}", args.url))?;
+    let mut request = tonic::Request::new(GetServerInfoRequest {});
+    request.set_timeout(Duration::from_secs(10));
+    let info = AdminClient::with_interceptor(channel, ClientInterceptor::direct())
+        .get_server_info(request)
+        .await
+        .map_err(|e| match e.code() {
+            tonic::Code::Unimplemented => "server does not implement Admin.GetServerInfo: it was \
+                 built before that RPC existed; deploy an image built from a newer commit"
+                .to_string(),
+            code => format!("GetServerInfo failed: {code:?}: {}", e.message()),
+        })?
+        .into_inner();
+    println!("build_commit: {}", info.build_commit);
+    if let Some(expected) = args.expect_commit
+        && info.build_commit != expected
+    {
+        if info.build_commit == "unknown" {
+            return Err(format!(
+                "server was built without BUILD_COMMIT, so it cannot confirm {expected}"
+            )
+            .into());
+        }
+        return Err(format!(
+            "server reports build commit {}, expected {expected}",
+            info.build_commit
+        )
+        .into());
+    }
+    Ok(())
+}

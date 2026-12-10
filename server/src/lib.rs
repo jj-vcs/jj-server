@@ -44,3 +44,29 @@ pub mod resilience;
 pub mod store;
 pub mod workspace;
 pub mod workspace_actions;
+
+/// Source commit the binary was built from, or `"unknown"` when the build did not set
+/// `JJ_SERVER_BUILD_COMMIT`. Cargo rebuilds when that variable changes, so the value
+/// cannot drift from the binary that reports it.
+pub const BUILD_COMMIT: &str = build_commit_or_unknown(option_env!("JJ_SERVER_BUILD_COMMIT"));
+
+/// Treats an empty `JJ_SERVER_BUILD_COMMIT` like an unset one, so a build that exports the
+/// variable without a value (`docker build` with no `BUILD_COMMIT`) reports `"unknown"`.
+const fn build_commit_or_unknown(commit: Option<&'static str>) -> &'static str {
+    match commit {
+        Some(commit) if !commit.is_empty() => commit,
+        _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_commit_or_unknown;
+
+    #[test]
+    fn build_commit_falls_back_to_unknown() {
+        assert_eq!(build_commit_or_unknown(None), "unknown");
+        assert_eq!(build_commit_or_unknown(Some("")), "unknown");
+        assert_eq!(build_commit_or_unknown(Some("abc123")), "abc123");
+    }
+}

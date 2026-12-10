@@ -27,6 +27,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../common/src/");
     println!("cargo:rerun-if-changed=../common/Cargo.toml");
     println!("cargo:rerun-if-changed=../common/proto/");
+    // jj-server compiles this into `Admin.GetServerInfo`; the nested build below inherits it.
+    println!("cargo:rerun-if-env-changed=JJ_SERVER_BUILD_COMMIT");
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
