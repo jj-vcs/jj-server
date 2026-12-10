@@ -68,6 +68,7 @@ use jj_server::store::s3blob::{
     DEFAULT_S3_REGION, normalize_s3_bucket, parse_s3_peer_spec, redact_s3_peer_spec,
     validate_s3_endpoint, validate_s3_location_id,
 };
+use jj_server::store::timed::{TimedBlobStore, TimedMetadataStore};
 use jj_server::store::{
     BlobStore, CompositeStore, CompositeStoreConfig, DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
     GcsBlobStore, GcsConnectConfig, LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore,
@@ -841,6 +842,18 @@ enum ResolvedBlobStore {
     Local(PathBuf),
     Gcs,
     S3,
+}
+
+impl ResolvedBlobStore {
+    /// The `backend` label of the blob store's `jj_server_storage_duration_seconds` series.
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Local(_) => "local",
+            Self::Gcs => "gcs",
+            Self::S3 => "s3",
+        }
+    }
 }
 
 fn resolve_blob_store(
@@ -1913,6 +1926,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("{warning}");
     }
 
+    let mut blob_backend = resolved_blob_store.backend_name();
     let primary_blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
         ResolvedBlobStore::Memory => match &args.blob_location_id {
             Some(loc) => Arc::new(MemoryBlobStore::with_location(loc.clone())),
@@ -2019,6 +2033,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let stream_spill_budget_bytes = args.stream_spill_budget_mb * 1024 * 1024;
 
+    // jj_server_storage_duration_seconds: every metadata call, from CompositeStore and from the
+    // replication layer alike.
+    let metadata_store: Arc<dyn MetadataStore> =
+        Arc::new(TimedMetadataStore::new(metadata_store, metrics.clone()));
+
     // The replication layer serves multi-bucket deployments; a single blob store reads directly
     // (including native ranged reads) unless an opt-in cache or retry window is requested.
     // Cross-request blob caching stays disabled (`0` bytes) by default even with peers.
@@ -2040,10 +2059,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
             );
             metrics.attach_replication_stats(replicated.stats().clone());
+            blob_backend = "replicated";
             Arc::new(replicated)
         } else {
             primary_blob_store
         };
+
+    // jj_server_storage_duration_seconds: every call CompositeStore makes to its blob store.
+    let blob_store: Arc<dyn BlobStore> = Arc::new(TimedBlobStore::new(
+        blob_store,
+        blob_backend,
+        metrics.clone(),
+    ));
 
     // The flag's range keeps this within the semaphore's permit range.
     let stream_memory_budget_bytes = (args.stream_memory_budget_mb * 1024 * 1024) as usize;
