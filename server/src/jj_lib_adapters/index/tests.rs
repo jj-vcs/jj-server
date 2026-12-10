@@ -13381,3 +13381,77 @@ async fn test_mutable_repo_revset_with_many_change_ids_builds_change_id_index_on
         "{COMMITS} change-ID symbols on a cold cache must share one change-ID index build"
     );
 }
+
+/// jj-lib 0.48 resolves every distinct `at_operation()` target in a scope concurrently, and each
+/// one starts with `ServerOpStore::resolve_operation_id_prefix`. Those prefix lookups must be
+/// charged to the per-request operation budget and run behind the operation read slots, like
+/// `read_operation`, so one revset can't fan out unbounded concurrent store queries.
+#[tokio::test]
+async fn test_many_at_operation_targets_are_budgeted_and_gated_by_op_read_slots() {
+    use crate::jj_lib_adapters::tests::PooledMetadataStore;
+    use crate::jj_lib_adapters::{OpWalkBudget, with_op_walk_budget};
+
+    const TARGETS: usize = 16;
+    const OP_BUDGET: usize = 8;
+    const OP_SLOTS: usize = 2;
+
+    let meta = Arc::new(PooledMetadataStore::new(
+        TARGETS,
+        std::time::Duration::from_millis(5),
+    ));
+    let composite = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    composite
+        .register_repo_in_project("atop-repo", Some("atop-proj"), None)
+        .await
+        .unwrap();
+    let op_store = ServerOpStore::with_project_id(
+        composite.clone(),
+        "atop-repo".to_string(),
+        "atop-proj".to_string(),
+    )
+    .with_op_read_slots(Arc::new(tokio::sync::Semaphore::new(OP_SLOTS)));
+    let loader = RepoLoader::new(
+        test_user_settings(),
+        make_jj_store(&composite, "atop-repo", "atop-proj"),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(op_store),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "atop-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "atop-repo".to_string(),
+            "atop-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo = loader.load_at_head(None).await.unwrap();
+
+    let revset = (0..TARGETS)
+        .map(|i| {
+            format!(
+                "present(at_operation({:08x}, root()))",
+                0xdead_0000_u32 + i as u32
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let budget = OpWalkBudget::new(OP_BUDGET);
+    let _ = with_op_walk_budget(budget.clone(), eval_revset_str(&repo, &revset)).await;
+
+    let (lookups, max_active) = (
+        meta.op_prefix_lookups(),
+        meta.max_active_op_prefix_lookups(),
+    );
+    // Equality, not just an upper bound: the lookups must actually run and contend for the
+    // slots, or a jj-lib change that stops reaching the prefix lookup would pass unnoticed.
+    assert!(
+        lookups == OP_BUDGET && max_active == OP_SLOTS,
+        "{lookups} operation prefix lookups ran (budget {OP_BUDGET}), {max_active} at once \
+         ({OP_SLOTS} operation read slots)"
+    );
+}

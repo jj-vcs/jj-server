@@ -2386,6 +2386,9 @@ pub(crate) struct PooledMetadataStore {
     blob_record_calls: std::sync::atomic::AtomicUsize,
     blob_size_calls: std::sync::atomic::AtomicUsize,
     blob_size_batch_lens: std::sync::Mutex<Vec<usize>>,
+    op_prefix_lookups: std::sync::atomic::AtomicUsize,
+    active_op_prefix_lookups: std::sync::atomic::AtomicUsize,
+    max_active_op_prefix_lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl PooledMetadataStore {
@@ -2432,6 +2435,9 @@ impl PooledMetadataStore {
             blob_record_calls: std::sync::atomic::AtomicUsize::new(0),
             blob_size_calls: std::sync::atomic::AtomicUsize::new(0),
             blob_size_batch_lens: std::sync::Mutex::new(Vec::new()),
+            op_prefix_lookups: std::sync::atomic::AtomicUsize::new(0),
+            active_op_prefix_lookups: std::sync::atomic::AtomicUsize::new(0),
+            max_active_op_prefix_lookups: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2460,6 +2466,16 @@ impl PooledMetadataStore {
         self.blob_size_batch_lens.lock().unwrap().clear();
         self.observed_deadlines.lock().unwrap().clear();
         self.observed_metrics_present.lock().unwrap().clear();
+    }
+
+    pub(crate) fn op_prefix_lookups(&self) -> usize {
+        self.op_prefix_lookups
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_active_op_prefix_lookups(&self) -> usize {
+        self.max_active_op_prefix_lookups
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn pool_available_permits(&self) -> usize {
@@ -3048,9 +3064,18 @@ impl MetadataStore for PooledMetadataStore {
         min: &[u8],
         max: &[u8],
     ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
-        self.inner
+        use std::sync::atomic::Ordering;
+        self.op_prefix_lookups.fetch_add(1, Ordering::SeqCst);
+        let active = self.active_op_prefix_lookups.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active_op_prefix_lookups
+            .fetch_max(active, Ordering::SeqCst);
+        self.simulate_pooled_read_io().await;
+        let res = self
+            .inner
             .resolve_operation_id_prefix_for_project(r, p, min, max)
-            .await
+            .await;
+        self.active_op_prefix_lookups.fetch_sub(1, Ordering::SeqCst);
+        res
     }
     async fn get_view(&self, r: &str, id: &[u8]) -> crate::store::StoreResult<Option<ProtoView>> {
         let _permit = self.acquire_pool_permit().await?;

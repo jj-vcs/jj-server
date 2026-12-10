@@ -111,6 +111,7 @@ pub(super) enum IsolatedReadKind {
     File,
     Symlink,
     Operation,
+    OperationPrefix,
     Index,
 }
 
@@ -122,6 +123,7 @@ impl IsolatedReadKind {
             Self::File => "file",
             Self::Symlink => "symlink",
             Self::Operation => "operation",
+            Self::OperationPrefix => "operation prefix",
             Self::Index => "index",
         }
     }
@@ -133,6 +135,7 @@ impl IsolatedReadKind {
             Self::File => "server backend read_file",
             Self::Symlink => "server backend read_symlink",
             Self::Operation => "server op_store read_operation",
+            Self::OperationPrefix => "server op_store resolve_operation_id_prefix",
             Self::Index => "server index read_commit_node",
         }
     }
