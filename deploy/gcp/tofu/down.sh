@@ -60,12 +60,14 @@ read_current_setup() {
   PLATFORM="$(platform_in_state)"
   PLATFORM="${PLATFORM:-vm}"
 
+  # Empty if a destroy that stopped partway left them out of the state: a destroy needs neither
+  # (OpenTofu does not check the VMs' zone preconditions for VMs it deletes).
   local deployed_image=""
   if in_state 'google_compute_instance.server[0]'; then
-    deployed_image="$(tofu_run output -raw server_image)"
+    deployed_image="$(output_in_state server_image)"
   fi
   if in_state 'google_compute_instance.server[0]' || [ "$(clients_in_state)" -gt 0 ]; then
-    ZONE="$(tofu_run output -raw zone)"
+    ZONE="$(output_in_state zone)"
   fi
   set_tofu_vars
   TOFU_VARS+=(-var "image=$deployed_image" -var "protect_data=false"
@@ -102,19 +104,26 @@ remove_deletion_protection() {
 # balancer outlives this, OpenTofu cannot release its address, and the warning says what to do.
 delete_internal_lb_or_warn() {
   in_state 'google_compute_address.server_internal[0]' || return 0
-  local cluster ip
-  cluster="$(tofu_run output -raw cluster_name)"
-  ip="$(tofu_run output -raw server_internal_ip)"
-  if in_state 'google_container_cluster.cc[0]' \
+  # A run or a destroy that stopped partway can leave these outputs out of the state, also with
+  # the cluster in it (a failed create keeps it, tainted), so without them, still warn.
+  local cluster="" ip lookup filter
+  if in_state 'google_container_cluster.cc[0]'; then
+    cluster="$(output_in_state cluster_name)"
+  fi
+  ip="$(output_in_state server_internal_ip)"
+  lookup="\$(gcloud compute addresses describe $PREFIX-server-internal --region=$REGION"
+  lookup+=" --project=$PROJECT --format='value(address)')"
+  filter="IPAddress=${ip:-$lookup}"
+  if [ -n "$cluster" ] \
     && gcloud container clusters describe "$cluster" --region="$REGION" --project="$PROJECT" \
       --format='value(name)' >/dev/null \
     && (delete_internal_lb); then
     return 0
   fi
   echo "warning: could not delete the client VMs' internal load balancer in the cluster" \
-    "'$cluster'. If releasing the address $ip fails below, delete the forwarding rule that uses" \
-    "it by hand (gcloud compute forwarding-rules list --project=$PROJECT" \
-    "--filter=IPAddress=$ip), then run down.sh again." >&2
+    "'${cluster:-$PREFIX}'. If releasing the address $PREFIX-server-internal fails below, delete" \
+    "the forwarding rule that uses it by hand (gcloud compute forwarding-rules list" \
+    "--project=$PROJECT --filter=\"$filter\"), then run down.sh again." >&2
 }
 
 destroy_setup() {

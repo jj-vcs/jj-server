@@ -105,6 +105,26 @@ clients_in_state() {
   grep -cE '^google_compute_instance\.client\[[0-9]+\]$' <<<"$STATE_RESOURCES" || true
 }
 
+# The value of the output $1 in the setup's state, or "" if the state does not have it: a run or
+# a destroy that stopped partway can leave outputs out of the state. Stops the script on any
+# other error. Reads -json because with no outputs at all, -raw prints a warning on stdout and
+# succeeds, while -json reports the output as not found. Only for string outputs whose values
+# need no JSON escaping, since it strips the quotes rather than decoding.
+output_in_state() {
+  local out errors
+  errors="$(mktemp)"
+  if out="$(tofu_run output -no-color -json "$1" 2>"$errors")"; then
+    rm -f "$errors"
+    echo "${out//\"/}"
+  elif grep -q "Output \"$1\" not found" "$errors"; then
+    rm -f "$errors"
+  else
+    out="$(<"$errors")"
+    rm -f "$errors"
+    die "cannot read the output $1 from the setup's state: $out"
+  fi
+}
+
 # The platform of the setup in the state read by read_state: vm or gke, or "" for an empty state.
 # Setups made before the platform switch have no platform output; they are all on a VM. A
 # state without the output but with GKE resources is from a GKE run that stopped early. (One
@@ -112,22 +132,14 @@ clients_in_state() {
 # even when an apply fails, so this needs an interrupted first run.)
 platform_in_state() {
   [ -n "$STATE_RESOURCES" ] || return 0
-  local out errors
-  errors="$(mktemp)"
-  if out="$(tofu_run output -no-color -raw platform 2>"$errors")"; then
-    rm -f "$errors"
-    echo "$out"
-  elif grep -q 'Output "platform" not found' "$errors"; then
-    rm -f "$errors"
-    if in_state 'google_container_cluster.cc[0]' || in_state 'google_service_account.node[0]'; then
-      echo gke
-    else
-      echo vm
-    fi
+  local platform
+  platform="$(output_in_state platform)" || return
+  if [ -n "$platform" ]; then
+    echo "$platform"
+  elif in_state 'google_container_cluster.cc[0]' || in_state 'google_service_account.node[0]'; then
+    echo gke
   else
-    out="$(<"$errors")"
-    rm -f "$errors"
-    die "cannot read the setup's platform from its state: $out"
+    echo vm
   fi
 }
 
