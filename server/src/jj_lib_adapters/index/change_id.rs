@@ -46,8 +46,14 @@ pub const MAX_CHANGE_ID_INDEX_COMMITS: usize = 4_096;
 const CHANGE_ID_INDEX_CACHE_CAPACITY: usize = 16;
 const CHANGE_ID_FRONTIER_BATCH_SIZE: usize = 64;
 
-pub(super) type ChangeIdIndexCache =
-    Arc<Mutex<BoundedCache<(Vec<CommitId>, u64), Arc<BuiltChangeIdIndex>>>>;
+/// Builds keyed by `(sorted_heads, overlay_version)`. Each entry is a shared cell, so concurrent
+/// lookups for the same key wait for one build instead of each walking the commit graph
+/// (jj-lib resolves the symbols of a revset concurrently, and `MutableRepo` creates a fresh
+/// [`ServerChangeIdIndex`] per change-ID symbol).
+pub(super) type ChangeIdIndexCache = Arc<Mutex<BoundedCache<ChangeIdCacheKey, SharedBuild>>>;
+
+type ChangeIdCacheKey = (Vec<CommitId>, u64);
+type SharedBuild = Arc<OnceCell<Arc<BuiltChangeIdIndex>>>;
 
 pub(super) fn new_change_id_index_cache() -> ChangeIdIndexCache {
     Arc::new(Mutex::new(BoundedCache::with_capacity(
@@ -144,29 +150,36 @@ impl ServerChangeIdIndex {
         }
         let prefetch_ceiling = self.prefetch_ceiling();
         let init_fut = self.built.get_or_try_init(|| async {
+            if !self.use_cache {
+                return Ok::<Arc<BuiltChangeIdIndex>, IndexError>(Arc::new(
+                    self.build_index(prefetch_ceiling).await?,
+                ));
+            }
             let cache_key = (self.heads.clone(), self.index.overlay_version());
-            if self.use_cache
-                && let Some(hit) = self
-                    .index
-                    .change_id_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                    .cloned()
-                && !(hit.truncated && hit.prefetch_ceiling < prefetch_ceiling)
-            {
-                return Ok::<Arc<BuiltChangeIdIndex>, IndexError>(hit);
+            let built = self
+                .shared_build(&cache_key)
+                .get_or_try_init(|| async {
+                    Ok::<_, IndexError>(Arc::new(self.build_index(prefetch_ceiling).await?))
+                })
+                .await
+                .map(Arc::clone)?;
+            if !(built.truncated && built.prefetch_ceiling < prefetch_ceiling) {
+                return Ok(built);
             }
-
-            let built = Arc::new(self.build_index(prefetch_ceiling).await?);
-            if self.use_cache {
-                self.index
-                    .change_id_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&built));
-            }
-            Ok(built)
+            // Truncated under a lower prefetch ceiling than ours: rebuild and replace the entry.
+            // This rebuild is not single-flighted. The ceiling comes from the active walk
+            // budget, and callers sharing an entry run under one request's budget, so their
+            // ceilings match and they never reach this branch together.
+            let rebuilt = Arc::new(self.build_index(prefetch_ceiling).await?);
+            self.index
+                .change_id_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    cache_key,
+                    Arc::new(OnceCell::new_with(Some(Arc::clone(&rebuilt)))),
+                );
+            Ok(rebuilt)
         });
         let built = match crate::resilience::remaining_rpc_deadline() {
             Some(remaining) => {
@@ -201,6 +214,21 @@ impl ServerChangeIdIndex {
             None => init_fut.await?,
         };
         Ok(Arc::clone(built))
+    }
+
+    /// Returns the shared build cell for `key`, inserting an empty one if there is none yet.
+    fn shared_build(&self, key: &ChangeIdCacheKey) -> SharedBuild {
+        let mut cache = self
+            .index
+            .change_id_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = cache.get(key) {
+            return Arc::clone(shared);
+        }
+        let shared = SharedBuild::default();
+        cache.insert(key.clone(), Arc::clone(&shared));
+        shared
     }
 
     async fn build_index(&self, prefetch_ceiling: usize) -> IndexResult<BuiltChangeIdIndex> {

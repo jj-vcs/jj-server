@@ -3614,6 +3614,21 @@ async fn eval_revset_str_with_email(
     revset_str: &str,
     user_email: &str,
 ) -> Result<Box<dyn Revset>, String> {
+    eval_revset_in_repo_with_email(repo, revset_str, user_email).await
+}
+
+async fn eval_revset_in_repo(
+    repo: &dyn jj_lib::repo::Repo,
+    revset_str: &str,
+) -> Result<Box<dyn Revset>, String> {
+    eval_revset_in_repo_with_email(repo, revset_str, "test@example.com").await
+}
+
+async fn eval_revset_in_repo_with_email(
+    repo: &dyn jj_lib::repo::Repo,
+    revset_str: &str,
+    user_email: &str,
+) -> Result<Box<dyn Revset>, String> {
     let aliases_map = RevsetAliasesMap::new();
     let path_converter = RepoPathUiConverter::Fs {
         cwd: std::path::PathBuf::from("/"),
@@ -13282,5 +13297,87 @@ async fn test_flush_persisted_overlay_into_cache_promotes_multilayer_overlay() {
         counting_meta.commit_reads(),
         0,
         "all flushed multi-layer overlay commits must resolve from commit_graph_cache with 0 DB reads"
+    );
+}
+
+/// jj-lib 0.48 resolves every symbol in a revset concurrently, and `MutableRepo` asks the index
+/// for a fresh `ServerChangeIdIndex` per change-ID symbol. Concurrent cold lookups for the same
+/// `(heads, overlay_version)` must share one build (and its walk-budget charge) instead of each
+/// walking the commit graph.
+#[tokio::test]
+async fn test_mutable_repo_revset_with_many_change_ids_builds_change_id_index_once() {
+    const COMMITS: usize = 8;
+
+    let composite = Arc::new(CompositeStore::new(
+        Arc::new(MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    composite
+        .register_repo_in_project("cid-repo", Some("cid-proj"), None)
+        .await
+        .unwrap();
+    let loader = RepoLoader::new(
+        test_user_settings(),
+        make_jj_store(&composite, "cid-repo", "cid-proj"),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "cid-repo".to_string(),
+            "cid-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "cid-repo".to_string(),
+        )),
+        // No commit-graph cache, so every build reads the store and yields, like a cold index.
+        Arc::new(ServerIndexStore::with_project_id_and_cache_capacity(
+            composite.clone(),
+            "cid-repo".to_string(),
+            "cid-proj".to_string(),
+            0,
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo0 = loader.load_at_head(None).await.unwrap();
+
+    let mut tx = repo0.start_transaction();
+    let empty_tree = MergedTree::resolved(
+        tx.repo().store().clone(),
+        tx.repo().store().empty_tree_id().clone(),
+    );
+    let mut parent = tx.repo().store().root_commit_id().clone();
+    let mut change_ids = Vec::with_capacity(COMMITS);
+    for i in 0..COMMITS {
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![parent], empty_tree.clone())
+            .set_description(format!("commit {i}\n"))
+            .write()
+            .await
+            .unwrap();
+        change_ids.push(commit.change_id().reverse_hex());
+        parent = commit.id().clone();
+    }
+    let repo1 = tx.commit("seed").await.unwrap();
+
+    // Each evaluation runs on a fresh transaction, so its `change_id_cache` starts cold.
+    async fn visits_for(repo: &Arc<ReadonlyRepo>, revset: &str) -> usize {
+        let tx = repo.start_transaction();
+        let budget = IndexWalkBudget::new(IndexWalkLimits::default());
+        with_index_walk_budget(budget.clone(), eval_revset_in_repo(tx.repo(), revset))
+            .await
+            .unwrap();
+        budget.total_visits()
+    }
+
+    let one_symbol = visits_for(&repo1, &change_ids[0]).await;
+    assert!(
+        one_symbol > 0,
+        "a cold change-ID lookup must walk the graph"
+    );
+    let all_symbols = visits_for(&repo1, &change_ids.join(" | ")).await;
+    assert_eq!(
+        all_symbols, one_symbol,
+        "{COMMITS} change-ID symbols on a cold cache must share one change-ID index build"
     );
 }
