@@ -403,6 +403,7 @@ struct ServerMetricsInner {
     active_workspaces: Gauge,
     rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram>,
     rpc_requests: Family<RpcCodeLabels, Counter>,
+    storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram>,
     panics: Counter,
     scrape_time: Arc<ScrapeTimeState>,
     /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
@@ -667,7 +668,7 @@ impl ServerMetrics {
         let commits = Counter::default();
         let active_workspaces = Gauge::default();
         let rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram> =
-            Family::new_with_constructor(rpc_duration_histogram);
+            Family::new_with_constructor(duration_histogram);
         let rpc_requests = Family::<RpcCodeLabels, Counter>::default();
         // Every counter of a known method exists from startup at 0. Prometheus `rate()` and
         // Managed Service for Prometheus take the first sample of a new series as its baseline,
@@ -686,6 +687,8 @@ impl ServerMetrics {
                 }
             }
         }
+        let storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram> =
+            Family::new_with_constructor(duration_histogram);
         let panics = Counter::default();
         let scrape_time = Arc::new(ScrapeTimeState::default());
         // The registry adds `_total` to counter names and a period to each help text.
@@ -711,6 +714,11 @@ impl ServerMetrics {
             rpc_requests.clone(),
         );
         registry.register(
+            "jj_server_storage_duration_seconds",
+            "Duration of MetadataStore and BlobStore calls in seconds, by backend and trait method (until the stream is ready for get_blob_range_stream; cancelled calls count until they are dropped)",
+            storage_duration.clone(),
+        );
+        registry.register(
             "jj_server_panics",
             "Total number of caught panics in gRPC request handlers",
             panics.clone(),
@@ -727,6 +735,7 @@ impl ServerMetrics {
                 active_workspaces,
                 rpc_duration,
                 rpc_requests,
+                storage_duration,
                 panics,
                 scrape_time,
                 registry,
@@ -932,6 +941,19 @@ impl ServerMetrics {
             .record(secs * 1000.0);
     }
 
+    /// Records one `MetadataStore` or `BlobStore` call; see [`crate::store::timed`].
+    pub(crate) fn record_storage_duration(
+        &self,
+        backend: &'static str,
+        op: &'static str,
+        duration: Duration,
+    ) {
+        self.inner
+            .storage_duration
+            .get_or_create(&StorageLabels { backend, op })
+            .observe(duration.as_secs_f64());
+    }
+
     fn record_rpc_completion(&self, rpc: &RpcLabels, code: tonic::Code) {
         self.inner
             .rpc_requests
@@ -1098,6 +1120,14 @@ impl RpcLabels {
     }
 }
 
+/// Labels of `jj_server_storage_duration_seconds`: the store's backend name and the trait method,
+/// both from fixed lists in the code.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StorageLabels {
+    backend: &'static str,
+    op: &'static str,
+}
+
 /// Labels of `jj_server_rpc_requests_total`.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RpcCodeLabels {
@@ -1114,7 +1144,7 @@ fn precreated_grpc_codes() -> impl Iterator<Item = tonic::Code> {
         .filter(|code| *code != tonic::Code::Unauthenticated)
 }
 
-fn rpc_duration_histogram() -> Histogram {
+fn duration_histogram() -> Histogram {
     Histogram::new(HISTOGRAM_BOUNDS_SECS)
 }
 

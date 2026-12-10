@@ -61,6 +61,7 @@ pub mod spannerstore;
 pub mod sqlitestore;
 #[cfg(test)]
 pub(crate) mod tests;
+pub mod timed;
 
 #[cfg(test)]
 use composite::BoundedNamespaceCache;

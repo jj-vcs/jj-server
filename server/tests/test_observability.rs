@@ -783,6 +783,14 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
         2.0,
         "{samples:?}"
     );
+
+    // The binary times its in-memory metadata store: WriteCommit stored one commit.
+    assert!(
+        samples
+            .get("jj_server_storage_duration_seconds_count{backend=\"memory\",op=\"put_commit\"}")
+            .is_some_and(|count| *count >= 1.0),
+        "no timed put_commit in {samples:?}"
+    );
 }
 
 #[tokio::test]
