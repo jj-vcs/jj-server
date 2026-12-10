@@ -5,8 +5,8 @@
 jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LISTEN`) HTTP/h2c listener, implemented in [server/src/metrics.rs](../server/src/metrics.rs). [Prometheus](https://prometheus.io/) scrapes `/metrics`. `/statz` and `/perfz` are JSON views for people and scripts.
 
 * **Per instance:** every replica keeps its own counters in memory, starting from zero at process start. Aggregate replicas in queries (`sum by`, `rate`, `increase`).
-* **RPC latency:** one histogram covers every RPC on the five JJ Server services, successful or not, except `UNAUTHENTICATED` rejections. Health probes and requests to unknown paths outside these services stay out of it as well. It has no method or status label.
-* **Not measured:** RPC error counts (failed RPCs land in the latency histogram), storage backend latency, connection pools, and process resources. The `/perfz` phase timings have no Prometheus counterpart.
+* **RPCs:** every call to the five JJ Server services is recorded by service and method: its latency in a histogram and its final gRPC status code in a counter. Only calls that pass authentication are recorded: no rejection by the authentication layer (`UNAUTHENTICATED`, or `DEADLINE_EXCEEDED` and `UNAVAILABLE` from a token verifier), and no call whose deadline expires or whose client goes away before authentication finishes. That includes requests that arrive with their deadline already expired, from authenticated callers too, so the absence of `DEADLINE_EXCEEDED` does not mean that no client ran out of time. A `PERMISSION_DENIED` for a valid credential whose scope does not cover the call (a commit-scoped token, or a worker acting for an actor on a write) is recorded. Health probes and requests to unknown paths outside these services are not recorded. A method missing from the protos is labelled `unknown`, so clients cannot create series.
+* **Not measured:** storage backend latency, connection pools, and process resources. The `/perfz` phase timings have no Prometheus counterpart.
 * **jj-server-daemon:** exposes no metrics endpoint. It writes cache counters to `daemon.stats.json` for local debugging.
 
 ## Endpoints
@@ -15,8 +15,8 @@ jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LIS
 |---|---|---|---|
 | `/healthz` | text `ok` | Unauthenticated | Liveness: 200 while the process serves HTTP |
 | `/readyz` | text `ok` or `not ready` | Unauthenticated | Readiness: 200 when a ping to the metadata store succeeds within 5 seconds, otherwise 503. Concurrent probes share one ping; a result is reused for 250 ms |
-| `/metrics` | Prometheus text 0.0.4 | Unauthenticated | The counters, gauges, and histogram listed below |
-| `/statz` | JSON (`StatzSnapshot`) | Unauthenticated | The counters and gauges from `/metrics` under JSON keys, plus a 10-second commit rate and RPC p50 and p95 |
+| `/metrics` | Prometheus text 0.0.4 | Unauthenticated | The counters, gauges, and histograms listed below |
+| `/statz` | JSON (`StatzSnapshot`) | Unauthenticated | Most counters and gauges from `/metrics` under JSON keys, plus a 10-second commit rate and RPC p50 and p95 |
 | `/perfz` | JSON, phase name to `PhaseSummary` | Unauthenticated | Phase latency of the `RunActions` and `Query` RPCs. `GET` reads without clearing |
 | `POST /perfz/reset` | JSON | Loopback binds only | Returns the phase summaries and clears them |
 | `jj_server.v1.Admin` gRPC | gRPC | Same authentication as the main gRPC port, none under `--allow-unauthenticated` | Administration RPCs on the same listener |
@@ -25,13 +25,14 @@ Binding `--metrics-listen` to a non-loopback address requires server authenticat
 
 ## Prometheus metrics
 
-All names carry the `jj_server_` prefix. Blob metrics refer to the primary blob store, which is a local directory, a Cloud Storage bucket, or an S3 bucket.
+All names carry the `jj_server_` prefix. Blob metrics refer to the primary blob store, which is a local directory, a Cloud Storage bucket, or an S3 bucket. `rpc_requests_total` has a series at 0 from startup for each known method and every code except `UNAUTHENTICATED`, 688 in all, so that `rate()` and Managed Service for Prometheus count the first error of each kind after a restart: both take the first sample of a new series as its baseline. `rpc_duration_seconds` has no series for a method until its first call. The RPC labels carry the `grpc_` prefix, as in [go-grpc-prometheus](https://github.com/grpc-ecosystem/go-grpc-prometheus), so they do not collide with the `service` target label that a prometheus-operator `ServiceMonitor` adds.
 
 | Metric | Type | Labels | Measures | Recorded in |
 |---|---|---|---|---|
 | `commits_total` | counter | | Commits written by `WriteCommit`, batch writes, and `RunActions`. Working-copy commits from `OpenWorkspace` and `Query` inline snapshots are not counted | [server/src/backend/mod.rs](../server/src/backend/mod.rs), [server/src/backend/batch.rs](../server/src/backend/batch.rs), [server/src/workspace_actions/mod.rs](../server/src/workspace_actions/mod.rs) |
 | `active_workspaces` | gauge | | Distinct workspaces this instance has seen updated (`UpdateWorkspace`) or opened (`OpenWorkspace`) and not deleted or closed since start, capped at 100,000 | `UpdateWorkspace` and `DeleteWorkspace`, `OpenWorkspace` and `CloseWorkspace`, repository deletion |
-| `rpc_duration_seconds` | histogram | `le` | Latency of RPCs on `BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and `jj_server.v1.Admin`. Buckets from 1 ms to 10 s. Streaming RPCs record the time to response headers | `MetricsLayer` in [server/src/metrics.rs](../server/src/metrics.rs) |
+| `rpc_duration_seconds` | histogram | `grpc_service`, `grpc_method`, `le` | Latency of RPCs on `jj_server.backend.BackendService`, `jj_server.op_store.OpStoreService`, `jj_server.workspace.WorkspaceService`, `jj_server.v1.Workspaces`, and `jj_server.v1.Admin`, successful or not. Buckets from 1 ms to 10 s. Streaming RPCs record the time to response headers | `MetricsLayer` in [server/src/metrics.rs](../server/src/metrics.rs) |
+| `rpc_requests_total` | counter | `grpc_service`, `grpc_method`, `grpc_code` | Finished RPCs on the same services, by final gRPC status code (`OK`, `NOT_FOUND`, ...). Streaming RPCs take the code from their trailers. `CANCELLED` also counts calls whose client went away first, and the `INTERNAL` and `DEADLINE_EXCEEDED` responses that `ResilienceLayer` makes for panics and deadlines are counted with their code. A client that sends its deadline usually gives up at about the moment the server's deadline fires, so many slow calls count as `CANCELLED` rather than `DEADLINE_EXCEEDED`: look at both codes for calls that took too long | `MetricsLayer` in [server/src/metrics.rs](../server/src/metrics.rs) |
 | `sql_tx_retries_total` | counter | | Metadata transaction retries on [Cloud Spanner](https://cloud.google.com/spanner) and [PostgreSQL](https://www.postgresql.org/). SQLite reports 0 | The Cloud Spanner and PostgreSQL metadata stores |
 | `reconcile_op_heads_total` | counter | `outcome` = `merged`, `client_fallback` | `ReconcileOpHeads` outcomes. `client_fallback` includes kill-switch bypasses | [server/src/reconcile_op_heads/mod.rs](../server/src/reconcile_op_heads/mod.rs) |
 | `reconcile_kill_switch_bypass_total` | counter | | `ReconcileOpHeads` calls bypassed by the per-repository kill switch, a subset of `client_fallback` | [server/src/reconcile_op_heads/mod.rs](../server/src/reconcile_op_heads/mod.rs) |
@@ -57,7 +58,7 @@ All names carry the `jj_server_` prefix. Blob metrics refer to the primary blob 
 
 ### /statz
 
-`/statz` holds the counters and gauges from `/metrics` in one JSON object, without the histogram. Some keys differ from the Prometheus names:
+`/statz` holds the counters and gauges from `/metrics` in one JSON object, without the RPC histograms and `rpc_requests_total`. Some keys differ from the Prometheus names:
 
 | `/statz` key | Prometheus series |
 |---|---|
@@ -72,7 +73,7 @@ All names carry the `jj_server_` prefix. Blob metrics refer to the primary blob 
 It adds two values that Prometheus computes from the raw series:
 
 * **`commits_per_second`:** commits over the last 10 seconds on this instance, divided by 10. `rate(jj_server_commits_total[1m])` gives a smoother 1-minute equivalent.
-* **`rpc_p50_ms` and `rpc_p95_ms`:** percentiles over the last 4,096 RPCs on this instance, across all methods. `histogram_quantile` over `jj_server_rpc_duration_seconds_bucket` gives comparable values.
+* **`rpc_p50_ms` and `rpc_p95_ms`:** percentiles over the last 4,096 RPCs on this instance, across all methods. `histogram_quantile(0.95, sum by (le) (rate(jj_server_rpc_duration_seconds_bucket[5m])))` gives comparable values; without `sum by (le)` it gives one quantile per method.
 
 `/statz` never resets. It fits a quick look at one replica, and Prometheus fits trends across replicas.
 

@@ -24,9 +24,9 @@
 //! are configured without local peer blob directories.
 //!
 //! # Security and Network Boundaries
-//! Wires [`ResilienceLayer`] outermost (panic unwind, `grpc-message` sanitization,
-//! `x-request-id` correlation, and client/server-default deadline propagation) outside
-//! [`MetricsLayer`] and [`ServerAuthLayer`] (static Bearer tokens, OIDC JWT verification,
+//! Wires [`MetricsLayer`] outermost, then [`ResilienceLayer`] (panic unwind, `grpc-message`
+//! sanitization, `x-request-id` correlation, and client/server-default deadline propagation),
+//! then [`ServerAuthLayer`] (static Bearer tokens, OIDC JWT verification,
 //! Kubernetes `TokenReview`). Fails closed on empty or partial auth specs and
 //! unauthenticated non-loopback `--host` and `--metrics-listen` binds (unless
 //! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/readyz`,
@@ -2144,15 +2144,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Also serve authenticated `jj_server.v1.Admin` gRPC on the metrics/admin listener so
         // callers targeting the admin port share the HTTP/1.1 + h2c listener with `/healthz`,
         // `/readyz`, `/statz`, `/perfz`, and `/metrics`. `Http2GrpcOnlyLayer` rejects HTTP/1.1,
-        // non-POST, and non-gRPC requests before auth, metrics, or handler dispatch.
+        // non-POST, and non-gRPC requests before auth, metrics, or handler dispatch. The other
+        // layers nest as on the main listener below.
         let admin_grpc = tower::ServiceBuilder::new()
             .map_response(|res: http::Response<_>| res.map(axum::body::Body::new))
             .layer(Http2GrpcOnlyLayer)
+            .layer(MetricsLayer::new(metrics.clone()))
             .layer(
                 ResilienceLayer::new(metrics.clone())
                     .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
             )
-            .layer(MetricsLayer::new(metrics.clone()))
             .layer(auth_layer.clone())
             .service(
                 AdminServer::new(admin_service.clone())
@@ -2215,23 +2216,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     // Layer ordering (outermost -> innermost):
-    // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
+    // 1. `MetricsLayer`: records latency and the final gRPC status of each call to the
+    //    JJ Server services that `ServerAuthLayer` lets through, ignoring health probes.
+    //    Being outermost, it counts the `INTERNAL` and `DEADLINE_EXCEEDED` responses that
+    //    `ResilienceLayer` synthesizes after authentication with the code the client sees.
+    // 2. `ResilienceLayer`: catches panics across auth and handlers, attaches
     //    `x-request-id` correlation spans/headers, enforces server default and client
     //    `grpc-timeout` deadlines via `RPC_DEADLINE` (leaving `Server::builder().timeout(...)`
     //    unset so Tonic's outer `GrpcTimeout` never races server defaults with `CANCELLED`),
     //    fails fast on already-expired deadlines before auth/DB work, and sanitizes every
     //    outgoing `grpc-message` header.
-    // 2. `MetricsLayer`: measures authenticated RPC latency while ignoring health probes and
-    //    `UNAUTHENTICATED` rejections returned by `ServerAuthLayer`.
-    // 3. `ServerAuthLayer`: validates credentials and injects `CallerIdentity` before services.
+    // 3. `ServerAuthLayer`: validates credentials, injects `CallerIdentity` before services,
+    //    and opens the `AuthGate` of the calls it lets through, for `MetricsLayer`.
     Server::builder()
         .tcp_nodelay(true)
         .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
+        .layer(MetricsLayer::new(metrics.clone()))
         .layer(
-            ResilienceLayer::new(metrics.clone())
+            ResilienceLayer::new(metrics)
                 .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
         )
-        .layer(MetricsLayer::new(metrics))
         .layer(auth_layer)
         .add_service(health_service)
         .add_service(

@@ -945,6 +945,8 @@ where
                     Err(status) => return Ok(status.into_http()),
                 };
                 drop(commit_tok);
+                // The credential is valid, so the outcome, even a scope rejection, is recorded.
+                crate::metrics::mark_authenticated(&req);
                 if !is_commit_scoped_allowed_path(path) {
                     return Ok(Status::permission_denied(
                         "commit-scoped credentials are restricted to single-commit read RPCs",
@@ -966,6 +968,7 @@ where
             }
 
             if !auth.is_enabled() {
+                crate::metrics::mark_authenticated(&req);
                 return inner.call(req).await;
             }
 
@@ -979,6 +982,9 @@ where
 
             match auth_res {
                 Ok(verified) => {
+                    // The credential is valid, so the outcome, even a scope rejection, is
+                    // recorded.
+                    crate::metrics::mark_authenticated(&req);
                     if verified.identity.is_worker_for_actor && !is_read_only_grpc_path(path) {
                         return Ok(Status::permission_denied(
                             "worker-for-actor credentials are restricted to read-only RPCs",

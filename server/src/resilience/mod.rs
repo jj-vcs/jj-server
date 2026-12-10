@@ -16,9 +16,9 @@
 //! request correlation IDs, and deadline enforcement/propagation into storage transactions.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`ResilienceLayer`] wraps the outermost Tonic `Server` stack (outside [`MetricsLayer`]
-//! and [`ServerAuthLayer`]) so panics anywhere in middleware, unary handlers, or
-//! server-streaming response bodies unwind into a clean HTTP/2 `INTERNAL` (`grpc-status: 13`)
+//! [`ResilienceLayer`] wraps the Tonic `Server` stack inside [`MetricsLayer`] and outside
+//! [`ServerAuthLayer`], so panics in auth, unary handlers, or server-streaming response bodies
+//! unwind into a clean HTTP/2 `INTERNAL` (`grpc-status: 13`)
 //! response/trailer instead of aborting connections or the process. Outgoing `grpc-message`
 //! headers and trailers are bounded to [`MAX_GRPC_ERROR_MESSAGE_BYTES`] valid UTF-8 bytes
 //! without ASCII control characters or raw spaces. Incoming `grpc-timeout` headers (trimmed
@@ -826,8 +826,9 @@ impl Body for ResilienceBody {
     }
 }
 
-/// Tower layer installed outermost on `jj-server` (outside [`MetricsLayer`] and
-/// [`ServerAuthLayer`]) to unwind handler/middleware/body panics into gRPC `INTERNAL`
+/// Tower layer installed on `jj-server` inside [`MetricsLayer`], which then counts the
+/// responses it synthesizes, and outside [`ServerAuthLayer`], to unwind auth, handler, and
+/// body panics into gRPC `INTERNAL`
 /// responses, sanitize outgoing `grpc-message` headers and trailers, attach `x-request-id`
 /// correlation IDs, and enforce/propagate `grpc-timeout` and server default deadlines into
 /// downstream storage transactions.
@@ -953,6 +954,8 @@ where
             ParsedDeadline::None => None,
             ParsedDeadline::Active(d) => Some(d),
             ParsedDeadline::Expired => {
+                // This rejection comes before authentication, so any client can cause it; the
+                // request never reaches `ServerAuthLayer`, and `MetricsLayer` leaves it out.
                 return Box::pin(
                     async move { Ok(deadline_exceeded_response(&req_id)) }.instrument(span),
                 );
