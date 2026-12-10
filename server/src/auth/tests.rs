@@ -250,6 +250,7 @@ fn grpc_path_classification_allows_only_known_read_only_and_health_paths() {
         "/jj_server.v1.Workspaces/Query",
         "/jj_server.v1.Workspaces/Checkout",
         "/jj_server.v1.Admin/GetStats",
+        "/jj_server.v1.Admin/GetServerInfo",
     ] {
         assert!(
             is_read_only_grpc_path(read_only),

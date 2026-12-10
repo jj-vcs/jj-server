@@ -19,9 +19,9 @@ use jj_server_common::v1::admin_server::Admin;
 use jj_server_common::v1::workspaces_server::Workspaces;
 use jj_server_common::v1::{
     Action, BookmarkSetAction, ChangeEntry, ChangeKind, CheckoutRequest, CloseWorkspaceRequest,
-    CommitAction, DeleteRepositoryRequest, DescribeAction, GetStatsRequest, MergeAction,
-    MirrorTreeRequest, NewAction, OpenWorkspaceRequest, OpenWorkspaceResponse, QueryRequest,
-    RebaseAction, RegisterProjectRequest, RunActionsRequest, RunActionsResponse,
+    CommitAction, DeleteRepositoryRequest, DescribeAction, GetServerInfoRequest, GetStatsRequest,
+    MergeAction, MirrorTreeRequest, NewAction, OpenWorkspaceRequest, OpenWorkspaceResponse,
+    QueryRequest, RebaseAction, RegisterProjectRequest, RunActionsRequest, RunActionsResponse,
     WriteChangesRequest, action,
 };
 use tonic::{Code, Request};
@@ -519,6 +519,13 @@ async fn admin_service_registers_deletes_and_reports_stats() {
         .into_inner();
     assert!(stats.total_commits >= 1);
     assert!(stats.active_workspaces >= 1);
+
+    let info = admin
+        .get_server_info(Request::new(GetServerInfoRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.build_commit, crate::BUILD_COMMIT);
 
     let mirror = admin
         .mirror_tree(Request::new(MirrorTreeRequest::default()))
@@ -1913,7 +1920,7 @@ async fn validation_rejects_control_chars_bad_merge_bookmark_and_invalid_checkou
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
+async fn commit_scoped_token_rejected_on_query_and_admin_get_stats_and_get_server_info() {
     use crate::auth::{CommitTokenAuthority, CommitTokenScope};
 
     let h = harness(Arc::new(CompositeStore::in_memory()));
@@ -1970,16 +1977,30 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
 
     // Admin.GetStats rejects both CommitTokenScope and CallerKind::CommitScoped.
     let mut s_scope = Request::new(GetStatsRequest::default());
-    s_scope.extensions_mut().insert(scope);
+    s_scope.extensions_mut().insert(scope.clone());
     assert_eq!(
         admin.get_stats(s_scope).await.unwrap_err().code(),
         Code::PermissionDenied
     );
 
     let mut s_ident = Request::new(GetStatsRequest::default());
-    s_ident.extensions_mut().insert(commit_identity);
+    s_ident.extensions_mut().insert(commit_identity.clone());
     assert_eq!(
         admin.get_stats(s_ident).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // So does Admin.GetServerInfo.
+    let mut i_scope = Request::new(GetServerInfoRequest::default());
+    i_scope.extensions_mut().insert(scope);
+    assert_eq!(
+        admin.get_server_info(i_scope).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let mut i_ident = Request::new(GetServerInfoRequest::default());
+    i_ident.extensions_mut().insert(commit_identity);
+    assert_eq!(
+        admin.get_server_info(i_ident).await.unwrap_err().code(),
         Code::PermissionDenied
     );
 }
@@ -4628,6 +4649,7 @@ async fn read_tree_and_read_blob_close_cross_project_oracle_and_edge_cases() {
     assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/ReadTree"));
     assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/ReadBlob"));
     assert!(is_read_only_grpc_path("/jj_server.v1.Admin/GetStats"));
+    assert!(is_read_only_grpc_path("/jj_server.v1.Admin/GetServerInfo"));
     assert!(!is_read_only_grpc_path(
         "/jj_server.v1.Workspaces/RunActions"
     ));

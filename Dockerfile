@@ -19,6 +19,11 @@
 # - `--target cli`: runtime image with custom `jj`, `jj-server-daemon`, and `xtask` for containerized workflows.
 # - `--target bins`: scratch export stage for extracting compiled Linux binaries (`--output ./bin`).
 #
+# Optional `--build-arg BUILD_COMMIT=<full commit id>` names the source commit: jj-server
+# reports it from `Admin.GetServerInfo`, and the server and cli images carry it in their
+# `org.opencontainers.image.revision` label. Without it they say "unknown". `COPY` sends
+# the files on disk, so pass it only when building a clean checkout of that commit.
+#
 # Base images are pinned by digest so two builds of the same commit use the same
 # inputs. To move to newer images, refresh the digests with
 #   docker buildx imagetools inspect <image> --format '{{.Manifest.Digest}}'
@@ -63,16 +68,20 @@ COPY testutils ./testutils
 COPY thin ./thin
 COPY xtask ./xtask
 
+# Declared after the dependency layer so a new commit id does not invalidate it.
+ARG BUILD_COMMIT=
 # common/build.rs falls back to vendored protoc, so external protobuf-compiler is optional.
 RUN mkdir -p /data \
     && chmod 0700 /data \
-    && cargo build --locked --release \
+    && JJ_SERVER_BUILD_COMMIT="${BUILD_COMMIT}" cargo build --locked --release \
     -p jj-server --bin jj-server \
     -p jj-server-daemon --bin jj-server-daemon \
     -p cli --bin jj \
     -p xtask --bin xtask
 
 FROM ${DEBIAN_IMAGE} AS cli
+ARG BUILD_COMMIT=
+LABEL org.opencontainers.image.revision="${BUILD_COMMIT:-unknown}"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
@@ -100,6 +109,8 @@ COPY --from=builder /app/target/release/jj-server-daemon /jj-server-daemon
 COPY --from=builder /app/target/release/jj /jj
 
 FROM ${DISTROLESS_IMAGE} AS server
+ARG BUILD_COMMIT=
+LABEL org.opencontainers.image.revision="${BUILD_COMMIT:-unknown}"
 COPY --from=builder --chown=65532:65532 --chmod=0700 /data /data
 COPY --from=builder /app/target/release/jj-server /usr/local/bin/jj-server
 
