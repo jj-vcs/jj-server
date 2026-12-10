@@ -57,8 +57,18 @@ readonly STAGE_NAMES=(
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 
+# finish() sets this so that its own messages cannot stop it before the summary
+# and the upload.
+say_best_effort=0
+stdout_broken=0
+
 say() {
-  printf '%s pipeline: %s\n' "$(date -u +%H:%M:%SZ)" "$*"
+  # stdout is often a pipe (`gcloud compute ssh --command=...`, `| tee`). If
+  # its reader is gone, the run must fail rather than end as if it passed.
+  if ! printf '%s pipeline: %s\n' "$(date -u +%H:%M:%SZ)" "$*" 2>/dev/null; then
+    stdout_broken=1
+    ((say_best_effort)) || exit 141
+  fi
 }
 
 usage() {
@@ -265,11 +275,14 @@ run_stage() {
   # The stage runs as a background job in its own process group (set -m), so
   # `wait` returns as soon as a signal arrives and finish() can stop the whole
   # stage, cargo and docker included, instead of waiting for it to end.
+  # The stage does not inherit the lock's fd 9: a process it leaves behind, such
+  # as a daemon a test starts in a process group of its own, would hold the lock
+  # and block every later run.
   set +e
   (
     set -euo pipefail
     "$fn"
-  ) </dev/null >>"$RUN_DIR/$log" 2>&1 &
+  ) 9>&- </dev/null >>"$RUN_DIR/$log" 2>&1 &
   stage_pid=$!
   wait "$stage_pid"
   rc=$?
@@ -364,13 +377,38 @@ stage_test() {
 
 # ------------------------------------------------------------------- finish
 
+# Stops the process group $1 of an interrupted stage and returns once it is
+# empty. `wait` returns when the stage's subshell exits, but cargo, rustc, test
+# binaries and docker can outlive it, and cleanup must not race them.
+stop_stage() {
+  local pgid=$1 i
+  kill -TERM -- "-$pgid" 2>/dev/null
+  wait "$pgid" 2>/dev/null
+  for ((i = 0; i < 20; i++)); do
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    sleep 0.5
+  done
+  say "stage processes still running 10s after SIGTERM; sending SIGKILL"
+  kill -KILL -- "-$pgid" 2>/dev/null
+  for ((i = 0; i < 20; i++)); do
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    sleep 0.5
+  done
+  say "stage processes survived SIGKILL; cleaning up anyway"
+}
+
 finish() {
   local rc=$? n status=passed now repo commit
   trap - EXIT INT TERM HUP
+  # Writes to a closed stdout now fail instead of killing the script, so the
+  # summary and the upload still happen.
+  trap '' PIPE
+  say_best_effort=1
+  # gcloud, like say, must not fail on a closed stdout or stderr.
+  ((stdout_broken)) && exec >/dev/null 2>&1
   set +e
   if [[ -n $stage_pid ]]; then
-    kill -TERM -- "-$stage_pid" 2>/dev/null
-    wait "$stage_pid" 2>/dev/null
+    stop_stage "$stage_pid"
   fi
   now=$(date -u +%s)
   if [[ -n $current_stage ]]; then
@@ -430,6 +468,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 # A dropped `gcloud compute ssh` session sends SIGHUP.
 trap 'exit 129' HUP
+# A closed stdout (the session dropped without a terminal, or an interrupted
+# `| tee`) sends SIGPIPE on the next message.
+trap 'stdout_broken=1; exit 141' PIPE
 
 say "version list: $(for r in "${REPOS[@]}"; do printf '%s=%s ' "$r" "${requested[$r]}"; done)"
 say "rust toolchain: $(rustc --version 2>&1)"
