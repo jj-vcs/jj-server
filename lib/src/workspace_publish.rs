@@ -37,7 +37,7 @@ use jj_lib::operation::Operation;
 use jj_server_common::op_store::{PublishOperationRequest, WorkspaceUpdate};
 use jj_server_common::workspace::WorkspaceState;
 
-use crate::op_store::{operation_to_proto, view_to_proto};
+use crate::op_store::{operation_to_proto, read_view_from_server};
 use crate::util::{JjServerConfig, connect_op_store_client, run_on_tokio};
 use crate::write_batcher::get_shared_write_batcher;
 
@@ -59,12 +59,15 @@ pub enum WorkspacePublish {
     PublishedRecordMoved,
 }
 
-/// Publishes `operation`, which must be written (its view too), and moves `workspace`'s record
-/// to it in the same server transaction, from `expected_operation_id` (empty: the record must
-/// not exist yet). `workspace.operation_id` must be `operation`'s id; an empty
-/// `workspace.commit_id` is taken from the view's working-copy commit for the workspace.
-/// The calls to the server (the flush of staged writes and the publish) must finish within
-/// `timeout`; after it, the outcome is unknown and a retry is safe.
+/// Publishes `operation`, which must be written to the server (its view too, or staged in the
+/// shared write batcher), and moves `workspace`'s record to it in the same server transaction,
+/// from `expected_operation_id` (empty: the record must not exist yet).
+/// `workspace.operation_id` must be `operation`'s id; an empty `workspace.commit_id` is taken
+/// from the view's working-copy commit for the workspace. The calls to the server (the read of
+/// the view if it isn't staged, the flush of staged writes, and the publish) must finish within
+/// `timeout` (the read and the publish carry the time left as their `grpc-timeout`). If the
+/// time runs out before the publish is sent, nothing was published; once it is sent, the
+/// outcome is unknown. Either way a retry is safe.
 pub async fn publish_operation_with_workspace(
     config: &JjServerConfig,
     operation: &Operation,
@@ -72,7 +75,7 @@ pub async fn publish_operation_with_workspace(
     expected_operation_id: Vec<u8>,
     timeout: std::time::Duration,
 ) -> Result<WorkspacePublish, Box<dyn std::error::Error + Send + Sync>> {
-    let view = view_to_proto(operation.view().await?.store_view())?;
+    let view_id = operation.view_id().clone();
     let operation_proto = operation_to_proto(operation.store_operation());
     let operation_id = operation.id().as_bytes().to_vec();
     let old_op_head_ids: Vec<Vec<u8>> = operation
@@ -84,15 +87,37 @@ pub async fn publish_operation_with_workspace(
     run_on_tokio(async move {
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, async move {
-            if let Some(batcher) = get_shared_write_batcher(
+            let batcher = get_shared_write_batcher(
                 &config.server_url,
                 config.effective_project_id(),
                 &config.repo_id,
-            ) && batcher.has_pending_writes()
+            );
+            let mut client = connect_op_store_client(config.server_url.clone()).await?;
+            // Read here rather than with `operation.view()`, whose `ReadView` (when the view
+            // isn't staged, as on a retry after a flush) would carry no deadline, and would
+            // run on in its own task after the timeout.
+            let staged_view = batcher
+                .as_ref()
+                .and_then(|batcher| batcher.get_staged_view(view_id.as_bytes()));
+            let view = match staged_view {
+                Some(view) => view,
+                None => read_view_from_server(
+                    &mut client,
+                    config.repo_id.clone(),
+                    &view_id,
+                    Some(deadline),
+                )
+                .await
+                .map_err(|err| match err.downcast_ref::<tonic::Status>() {
+                    Some(status) if is_deadline(status.code()) => timed_out(timeout).into(),
+                    _ => err,
+                })?,
+            };
+            if let Some(batcher) = &batcher
+                && batcher.has_pending_writes()
             {
                 batcher.flush_all().await?;
             }
-            let mut client = connect_op_store_client(config.server_url.clone()).await?;
             let mut request = tonic::Request::new(PublishOperationRequest {
                 repo_id: config.repo_id.clone(),
                 view: Some(view),
@@ -114,14 +139,7 @@ pub async fn publish_operation_with_workspace(
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
                     return Ok(WorkspacePublish::PublishedRecordMoved);
                 }
-                // The deadline ran out: the server answers `DEADLINE_EXCEEDED` (a little
-                // before it), or tonic gives up on the client with `CANCELLED`.
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
-                    ) =>
-                {
+                Err(status) if is_deadline(status.code()) => {
                     return Err(timed_out(timeout).into());
                 }
                 Err(status) => return Err(status.into()),
@@ -153,11 +171,18 @@ pub async fn publish_operation_with_workspace(
 }
 
 fn timed_out(timeout: std::time::Duration) -> String {
-    format!("PublishOperation didn't finish within {timeout:?}")
+    format!("the publish didn't finish within {timeout:?}")
+}
+
+/// Whether `code` says the deadline ran out: the server answers `DEADLINE_EXCEEDED` (a little
+/// before it), or tonic gives up on the client with `CANCELLED`.
+fn is_deadline(code: tonic::Code) -> bool {
+    matches!(code, tonic::Code::DeadlineExceeded | tonic::Code::Cancelled)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
@@ -171,7 +196,9 @@ mod tests {
     use tonic::{Request, Response, Status};
 
     use super::*;
+    use crate::op_store::{JjServerOpStore, view_to_proto};
     use crate::util::run_async;
+    use crate::write_batcher::{remove_shared_write_batcher, shared_write_batcher};
 
     /// How the mock server answers `PublishOperation`.
     #[derive(Clone)]
@@ -190,7 +217,24 @@ mod tests {
         EchoWithDeadline,
     }
 
-    struct MockServer(Answer);
+    /// How the mock server answers `ReadView`.
+    #[derive(Clone, Copy)]
+    enum ViewAnswer {
+        /// The view.
+        Serve,
+        /// Never.
+        Hang,
+        /// As `Serve` when the request carries a `grpc-timeout`, else `INVALID_ARGUMENT`.
+        ServeWithDeadline,
+    }
+
+    struct MockServer {
+        answer: Answer,
+        view_answer: ViewAnswer,
+        view: jj_server_common::op_store::View,
+        /// The id `WriteView` answers with, as the client computes it for `view`.
+        view_id: Vec<u8>,
+    }
 
     #[tonic::async_trait]
     impl OpStoreService for MockServer {
@@ -208,15 +252,32 @@ mod tests {
         }
         async fn read_view(
             &self,
-            _: Request<ReadViewRequest>,
+            request: Request<ReadViewRequest>,
         ) -> Result<Response<ReadViewResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            let has_deadline = request.metadata().contains_key("grpc-timeout");
+            match self.view_answer {
+                ViewAnswer::Hang => {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                ViewAnswer::ServeWithDeadline if !has_deadline => {
+                    Err(Status::invalid_argument("no grpc-timeout"))
+                }
+                ViewAnswer::Serve | ViewAnswer::ServeWithDeadline => {
+                    Ok(Response::new(ReadViewResponse {
+                        view_id: request.into_inner().view_id,
+                        view: Some(self.view.clone()),
+                    }))
+                }
+            }
         }
         async fn write_view(
             &self,
             _: Request<WriteViewRequest>,
         ) -> Result<Response<WriteViewResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            Ok(Response::new(WriteViewResponse {
+                view_id: self.view_id.clone(),
+            }))
         }
         async fn get_op_heads(
             &self,
@@ -250,7 +311,7 @@ mod tests {
             let request = request.into_inner();
             let operation_id = hash_operation_id(&request);
             let workspace = request.workspace.and_then(|update| update.workspace);
-            match &self.0 {
+            match &self.answer {
                 Answer::EchoWithDeadline => {
                     if !has_deadline {
                         return Err(Status::invalid_argument("no grpc-timeout"));
@@ -299,7 +360,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn serve(answer: Answer) -> String {
+    fn serve(server: MockServer) -> String {
         run_async(|| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -308,7 +369,7 @@ mod tests {
                     .map_err(|e| format!("incoming error: {e}"))?;
             tokio::spawn(
                 tonic::transport::Server::builder()
-                    .add_service(OpStoreServiceServer::new(MockServer(answer)))
+                    .add_service(OpStoreServiceServer::new(server))
                     .serve_with_incoming(incoming),
             );
             Ok(format!("http://{addr}"))
@@ -318,6 +379,43 @@ mod tests {
 
     /// Publishes a local repository's operation to a mock server answering `answer`.
     fn publish(answer: Answer) -> Result<WorkspacePublish, String> {
+        publish_with(answer, ViewAnswer::Serve, false)
+    }
+
+    /// Publishes a local repository's operation to a mock server that answers `ReadView` with
+    /// `view_answer` and `PublishOperation` with `answer`. With `staged`, the view is staged in
+    /// a shared write batcher, as on a first publish; without, nothing is staged.
+    ///
+    /// The publish runs on its own thread, so a publish that never returns fails the test
+    /// instead of hanging it.
+    fn publish_with(
+        answer: Answer,
+        view_answer: ViewAnswer,
+        staged: bool,
+    ) -> Result<WorkspacePublish, String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            sender
+                .send(publish_on_this_thread(answer, view_answer, staged))
+                .ok();
+        });
+        let limit = Duration::from_secs(5);
+        match receiver.recv_timeout(limit) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the publish didn't return within {limit:?}: its 500ms timeout didn't hold")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(thread.join().unwrap_err())
+            }
+        }
+    }
+
+    fn publish_on_this_thread(
+        answer: Answer,
+        view_answer: ViewAnswer,
+        staged: bool,
+    ) -> Result<WorkspacePublish, String> {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut config = StackedConfig::with_defaults();
         config.add_layer(
@@ -335,8 +433,29 @@ mod tests {
             jj_lib_gix_hash::Kind::Sha1,
         ))
         .unwrap();
+        let view = futures::executor::block_on(repo.operation().view()).unwrap();
+        let view_proto = view_to_proto(view.store_view()).unwrap();
+        let view_id = repo.operation().view_id().as_bytes().to_vec();
+        let server_url = serve(MockServer {
+            answer,
+            view_answer,
+            view: view_proto.clone(),
+            view_id: view_id.clone(),
+        });
+        let batcher = staged.then(|| {
+            let batcher = shared_write_batcher(&server_url, "repo", "repo");
+            batcher.stage_view(view_id, view_proto);
+            batcher
+        });
+        // The operation as the client has it: written to the server (or staged), its store
+        // with no write batcher of its own.
+        let operation = jj_lib::operation::Operation::new(
+            Arc::new(JjServerOpStore::new("repo".to_owned(), server_url.clone())),
+            repo.op_id().clone(),
+            repo.operation().store_operation().clone(),
+        );
         let config = JjServerConfig {
-            server_url: serve(answer),
+            server_url,
             repo_id: "repo".to_owned(),
             project_id: None,
         };
@@ -347,14 +466,22 @@ mod tests {
             operation_id: repo.op_id().as_bytes().to_vec(),
             ..Default::default()
         };
-        futures::executor::block_on(publish_operation_with_workspace(
+        let result = futures::executor::block_on(publish_operation_with_workspace(
             &config,
-            repo.operation(),
+            &operation,
             workspace,
             Vec::new(),
             Duration::from_millis(500),
         ))
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string());
+        if let Some(batcher) = batcher {
+            remove_shared_write_batcher(&config.server_url, "repo", "repo");
+            assert!(
+                result.is_err() || !batcher.has_pending_writes(),
+                "published without flushing the staged view"
+            );
+        }
+        result
     }
 
     #[test]
@@ -417,5 +544,32 @@ mod tests {
     fn test_a_server_that_never_answers_times_out() {
         let err = publish(Answer::Hang).unwrap_err();
         assert!(err.contains("didn't finish within"), "{err}");
+    }
+
+    /// The view isn't staged (a retry after a flush, or a call without a write batcher), and
+    /// `ReadView` never answers: the publish still ends within its timeout.
+    #[test]
+    fn test_a_view_read_that_never_answers_times_out() {
+        let err = publish_with(Answer::Echo, ViewAnswer::Hang, false).unwrap_err();
+        assert!(err.contains("didn't finish within"), "{err}");
+    }
+
+    #[test]
+    fn test_the_view_read_carries_a_deadline() {
+        assert!(matches!(
+            publish_with(Answer::Echo, ViewAnswer::ServeWithDeadline, false),
+            Ok(WorkspacePublish::Published { .. })
+        ));
+    }
+
+    /// On a first publish the view is staged in the shared write batcher: it is published from
+    /// there, with no `ReadView` (which here never answers), and flushed first.
+    #[test]
+    fn test_a_staged_view_is_published_without_reading_it() {
+        let result = publish_with(Answer::Echo, ViewAnswer::Hang, true);
+        assert!(
+            matches!(result, Ok(WorkspacePublish::Published { .. })),
+            "{result:?}"
+        );
     }
 }

@@ -203,6 +203,47 @@ fn parse_view_id(bytes: &[u8], field: &str) -> OpStoreResult<ViewId> {
     Ok(ViewId::from_bytes(bytes))
 }
 
+/// Reads view `id` with `ReadView`. A view the server doesn't have is
+/// [`OpStoreError::ObjectNotFound`]; other errors from the server are its [`tonic::Status`].
+/// With `deadline`, the request carries the time left as its `grpc-timeout`, so the server
+/// gives up at the deadline too.
+pub(crate) async fn read_view_from_server(
+    client: &mut crate::util::AuthOpStoreClient,
+    repo_id: String,
+    id: &ViewId,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<jj_server_common::op_store::View, Box<dyn std::error::Error + Send + Sync>> {
+    let mut request = tonic::Request::new(ReadViewRequest {
+        repo_id,
+        view_id: id.as_bytes().to_vec(),
+    });
+    if let Some(deadline) = deadline {
+        request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    }
+    let response = match client.read_view(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) if status.code() == tonic::Code::NotFound => {
+            return Err(Box::new(OpStoreError::ObjectNotFound {
+                object_type: "view".into(),
+                hash: id.hex(),
+                source: Some(status.into()),
+            }));
+        }
+        Err(status) => return Err(Box::new(status)),
+    };
+    if !response.view_id.is_empty() && response.view_id != id.as_bytes() {
+        return Err(format!(
+            "ReadView response view_id {} did not match requested {}",
+            hex::encode(&response.view_id),
+            id.hex(),
+        )
+        .into());
+    }
+    response
+        .view
+        .ok_or_else(|| "server response should have contained a view".into())
+}
+
 fn map_op_store_err(err: Box<dyn std::error::Error + Send + Sync>) -> OpStoreError {
     match err.downcast::<OpStoreError>() {
         Ok(op_err) => *op_err,
@@ -713,42 +754,11 @@ impl OpStore for JjServerOpStore {
 
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
-        let view_id_bytes = id.as_bytes().to_vec();
-        let view_id_hex = id.hex();
+        let id = id.clone();
 
         run_on_tokio(async move {
             let mut client = crate::util::connect_op_store_client(server_url).await?;
-            let response = match client
-                .read_view(ReadViewRequest {
-                    repo_id,
-                    view_id: view_id_bytes.clone(),
-                })
-                .await
-            {
-                Ok(r) => r,
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    return Err(Box::new(OpStoreError::ObjectNotFound {
-                        object_type: "view".into(),
-                        hash: view_id_hex,
-                        source: Some(status.into()),
-                    })
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                Err(status) => {
-                    return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-            let resp = response.into_inner();
-            if !resp.view_id.is_empty() && resp.view_id != view_id_bytes {
-                return Err(format!(
-                    "ReadView response view_id {} did not match requested {view_id_hex}",
-                    hex::encode(&resp.view_id),
-                )
-                .into());
-            }
-            let proto_view = resp
-                .view
-                .ok_or_else(|| "server response should have contained a view".to_string())?;
+            let proto_view = read_view_from_server(&mut client, repo_id, &id, None).await?;
             Ok(view_from_proto(proto_view)?)
         })
         .await
