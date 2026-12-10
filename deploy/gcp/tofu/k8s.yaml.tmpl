@@ -19,8 +19,10 @@
 # comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes Secret, so
 # it is never stored in the cluster, and that the server pods also listen on port 50052 for
 # /metrics, which Google Cloud Managed Service for Prometheus collects through the PodMonitoring
-# below. With client VMs, a second Service at the end gives them an internal load balancer; the
-# jj-server ClusterIP Service and kubectl port-forward stay.
+# below. Grafana runs next to the server, with the dashboard that up.sh adds as the ConfigMap
+# grafana-dashboards (deploy/grafana/jj-server.json). With client VMs, a second Service at the end
+# gives them an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward
+# stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -236,6 +238,240 @@ spec:
     - port: metrics
       path: /metrics
       interval: 30s
+---
+# Grafana, with the jj-server dashboard, reached only through kubectl port-forward. Its pod has
+# a second container, Google's Prometheus frontend proxy, which forwards Grafana's queries to
+# Managed Service for Prometheus and signs them as the grafana Google account (grafana.tf)
+# through Workload Identity. The proxy listens on the pod's loopback only, so nothing else in
+# the cluster can read metrics through it. Grafana keeps no state: the data source and the
+# dashboard come from the ConfigMaps below on every start, and its database is an emptyDir.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: __GRAFANA_K8S_SERVICE_ACCOUNT__
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: setup
+  annotations:
+    iam.gke.io/gcp-service-account: "__GRAFANA_SERVICE_ACCOUNT__"
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: grafana-admin
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: setup
+spec:
+  provider: gke
+  parameters:
+    secrets: |
+      - resourceName: "projects/__PROJECT__/secrets/__GRAFANA_ADMIN_SECRET__/versions/latest"
+        path: "password"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+data:
+  # The settings Google documents for Grafana on Managed Service for Prometheus: GET (its
+  # series API takes no POST), and the 2-minute query timeout of Cloud Monitoring.
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Managed Service for Prometheus
+        uid: gmp
+        type: prometheus
+        access: proxy
+        url: http://127.0.0.1:9090
+        isDefault: true
+        editable: false
+        jsonData:
+          httpMethod: GET
+          prometheusType: Prometheus
+          prometheusVersion: 2.40.0
+          timeInterval: 30s
+          timeout: 120
+          queryTimeout: 2m
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: jj-server
+        type: file
+        disableDeletion: true
+        allowUiUpdates: false
+        updateIntervalSeconds: 60
+        options:
+          path: /etc/grafana/dashboards
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: __NAMESPACE__
+  labels:
+    app: grafana
+    jj-server/step: serve
+spec:
+  replicas: __GRAFANA_REPLICAS__
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+      annotations:
+        jj-server/grafana-config: "__GRAFANA_CONFIG_HASH__"
+    spec:
+      serviceAccountName: __GRAFANA_K8S_SERVICE_ACCOUNT__
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: grafana
+          image: "__DOCKER_HUB__/grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD__FILE
+              value: /etc/grafana/admin/password
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_PATHS_DATA
+              value: /var/lib/grafana
+            - name: GF_PATHS_LOGS
+              value: /var/lib/grafana/logs
+            - name: GF_PATHS_PLUGINS
+              value: /var/lib/grafana/plugins
+            - name: GF_LOG_MODE
+              value: console
+            # The pod cannot reach the internet: no plugin downloads, update checks, or usage
+            # reports, which would only fail.
+            - name: GF_PLUGINS_PREINSTALL_DISABLED
+              value: "true"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES
+              value: "false"
+            - name: GF_NEWS_NEWS_FEED_ENABLED
+              value: "false"
+          ports:
+            - name: http
+              containerPort: 3000
+          # Each start migrates a new, empty database: up to 5 minutes before the other probes.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/grafana
+            # Grafana starts its backend plugins, the Prometheus data source among them, from
+            # copies it writes here.
+            - name: tmp
+              mountPath: /tmp
+            - name: admin-password
+              mountPath: /etc/grafana/admin
+              readOnly: true
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/datasources/datasources.yaml
+              subPath: datasources.yaml
+              readOnly: true
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml
+              subPath: dashboards.yaml
+              readOnly: true
+            - name: dashboards
+              mountPath: /etc/grafana/dashboards
+              readOnly: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+        # No probes: it listens on loopback only, where the kubelet cannot reach it. Grafana's
+        # data source fails visibly if it is down, and the container restarts when it exits.
+        - name: prometheus-frontend
+          image: "gke.gcr.io/prometheus-engine/frontend:v0.19.7-gke.0@sha256:0f9cd2bc67c361f6c338ee051a35444f3d87f59291230e4a7f2cdae1165c11d0"
+          args:
+            - "--web.listen-address=127.0.0.1:9090"
+            - "--query.project-id=__PROJECT__"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "64Mi"
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: admin-password
+          csi:
+            driver: secrets-store-gke.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: grafana-admin
+        - name: provisioning
+          configMap:
+            name: grafana-provisioning
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+spec:
+  type: ClusterIP
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
 # CLIENT VMS ONLY: up.sh drops everything from this line on unless the setup has client VMs.
 # The client VMs (clients.tf) are Compute Engine VMs outside the cluster, which cannot reach the
 # ClusterIP Service above. This Service gives them an internal passthrough Network Load Balancer

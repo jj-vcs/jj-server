@@ -88,6 +88,7 @@ The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for
 * runs a Job that applies the schema built into the image (the server with `MIGRATE_ONLY=true`) and waits for it before it changes the server. If the migration fails, `up.sh` prints the Job's logs and stops, and the running server stays as it was. Each image migrates once;
 * deploys the server as two pods behind the ClusterIP Service `jj-server` and waits until they are ready;
 * has [Managed Service for Prometheus](https://cloud.google.com/stackdriver/docs/managed-prometheus) collect each pod's `/metrics` every 30 seconds, through the `PodMonitoring` object `jj-server` ([See the Metrics](#see-the-metrics));
+* deploys Grafana with the jj-server dashboard, one pod behind the ClusterIP Service `grafana`, and waits until it is ready ([See the Dashboard](#see-the-dashboard));
 * with client VMs (`--clients`), also creates the Service `jj-server-internal`, an internal load balancer for them, and waits until it has its address ([Client VMs](#client-vms)).
 
 The pods reach Spanner and Cloud Storage as the server's service account through [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), with no service account keys. They read the token from Secret Manager through GKE's [Secret Manager add-on](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component), so it is never stored in a Kubernetes Secret or in the OpenTofu state. The cluster has private nodes and a public control plane endpoint that needs Google credentials and Kubernetes permissions.
@@ -271,6 +272,27 @@ The port-forward goes to a pod, since the `jj-server` Service does not expose po
 
 The VM setup starts the server without a metrics port.
 
+### See the Dashboard
+
+On GKE, `up.sh` also runs Grafana with the dashboard [deploy/grafana/jj-server.json](../../grafana/jj-server.json): requests per second, latency percentiles, panics, commits, active workspaces, transaction retries, op heads reconciliation, and the blob store. Grafana has no public address. Point kubectl at the cluster once (`up.sh` already did that for whoever ran it), forward a local port to Grafana and leave that command running, and sign in as `admin` with the password `up.sh` generated in Secret Manager:
+
+```bash
+gcloud container clusters get-credentials jj-gke --region=europe-west3 --project=YOUR_PROJECT
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke port-forward service/grafana 3000:3000
+gcloud secrets versions access latest --secret=jj-gke-grafana-admin --project=YOUR_PROJECT
+```
+
+Then open http://127.0.0.1:3000 and the dashboard jj-server. If another program uses port 3000 on your machine, forward another local port instead, such as `3300:3000`, and open that one. The dashboard's Namespace list starts on this setup and offers every setup in the project that reports metrics. Panels fill a minute or two after the first requests; run [the smoke test](#check-that-it-works-the-smoke-test) to see them move. The blob store panels stay empty or at 0 with the default flags ([docs/observability.md](../../../docs/observability.md#metrics-that-stay-at-zero)).
+
+A teammate who did not run `up.sh` needs two grants from whoever did. To read the password, run `up.sh` once more with `--token-reader user:THEIR_EMAIL`; this also lets them read the bearer token ([Connect](#connect)). To forward the port, they need the Kubernetes Engine Cluster Viewer role in the project and port-forward rights in the setup's namespace, the same as for connecting a client to the server on GKE ([Connect](#connect) lists them). Then they run the three commands above.
+
+How it fits together:
+
+* Grafana keeps no state. The data source and the dashboard come from ConfigMaps on every start, so changes made in its UI are lost when the pod restarts; change the JSON file and run `up.sh` instead, and Grafana picks it up within about two minutes. A change to the data source in [k8s.yaml.tmpl](k8s.yaml.tmpl) restarts Grafana's pod.
+* Grafana has no Google credential. Its pod runs Google's [Prometheus frontend proxy](https://cloud.google.com/stackdriver/docs/managed-prometheus/query-api-ui) next to it, which forwards each query to Managed Service for Prometheus as the account `PREFIX-grafana` through Workload Identity. That account may read every metric in the project (`roles/monitoring.viewer`), and the proxy listens on the pod's loopback only. Whoever may read the admin password (the token readers) and port-forward to Grafana can query all of them, and can add data sources. Google recommends its data source syncer instead for new setups; it would need a Grafana service account token, a job that refreshes Grafana's Google token every few minutes, and a disk for Grafana's database.
+* The nodes cannot reach Docker Hub, so they pull Grafana through the remote Artifact Registry repository `PREFIX-docker-hub`, which caches it.
+* The admin password is in Secret Manager, which GKE's Secret Manager add-on mounts into the pod, like the bearer token. Anonymous access and sign-up are off, and no Service outside the cluster exposes Grafana.
+
 ## What Works Today, and Its Limits
 
 The setup runs jj-server as it is on `main`; the [project status](../../../README.md#project-status) applies.
@@ -294,7 +316,7 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Managed Service for Prometheus bills per sample it ingests: about 35 series per pod every 30 seconds, some 6 million samples a month with two pods, and none while `--stop` keeps the server at 0 pods. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Managed Service for Prometheus bills per sample it ingests: about 35 series per pod every 30 seconds, some 6 million samples a month with two pods, and none while `--stop` keeps the server at 0 pods. Grafana's pod bills for its requested CPU and memory (0.15 vCPU and 576 MiB) while it runs; `--stop` scales it to 0 too. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
 * **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server to 0 pods and stops the client VMs; the cluster and the clients' internal load balancer stay, and they and Spanner keep billing.
 * **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database (with the backups Spanner takes of it daily) and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
