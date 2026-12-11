@@ -267,6 +267,8 @@ async fn delete_remote_workspace_records(
             .delete_workspace(jj_server_common::workspace::DeleteWorkspaceRequest {
                 repo_id,
                 workspace_name: ws_name_del,
+                // Sent once, never retried, so no request id.
+                request_id: Vec::new(),
             })
             .await;
         Ok(())

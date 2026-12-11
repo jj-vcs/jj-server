@@ -52,6 +52,9 @@ use crate::store::{StoreError, StoreResult};
 /// same interval: change both together (a test checks that they match).
 pub const REQUEST_RECEIPT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// The longest `request_id` a client may send.
+pub const MAX_REQUEST_ID_LEN: usize = 64;
+
 /// The byte in front of a client's request id in the input of its receipt key. A fingerprint's
 /// input starts with the method name's length as a big-endian `u64`, whose first byte is zero
 /// for any name shorter than 2^56 bytes, so no client key input equals a fingerprint input.
@@ -109,6 +112,25 @@ impl RequestReceipt {
             fingerprint: fingerprint(method, parts),
             max_age: REQUEST_RECEIPT_MAX_AGE,
         }
+    }
+
+    /// The receipt for a client-supplied `request_id`: `None` when it is empty (the client sent
+    /// none). Validates the id's length.
+    pub fn from_client(
+        request_id: &[u8],
+        method: &'static str,
+        parts: &[&[u8]],
+    ) -> StoreResult<Option<Self>> {
+        if request_id.is_empty() {
+            return Ok(None);
+        }
+        if request_id.len() > MAX_REQUEST_ID_LEN {
+            return Err(StoreError::InvalidArgument(format!(
+                "request_id must be at most {MAX_REQUEST_ID_LEN} bytes (got {} bytes)",
+                request_id.len()
+            )));
+        }
+        Ok(Some(Self::new(request_id.to_vec(), method, parts)))
     }
 
     /// The receipt's age limit in milliseconds, for SQL.
@@ -191,6 +213,20 @@ mod tests {
             ab.check_replay("N", &ab.fingerprint),
             Err(StoreError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn client_request_id_length_is_checked() {
+        assert_eq!(RequestReceipt::from_client(&[], "M", &[]).unwrap(), None);
+        assert!(matches!(
+            RequestReceipt::from_client(&[0; MAX_REQUEST_ID_LEN + 1], "M", &[]),
+            Err(StoreError::InvalidArgument(_))
+        ));
+        assert!(
+            RequestReceipt::from_client(&[0; MAX_REQUEST_ID_LEN], "M", &[])
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

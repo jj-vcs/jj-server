@@ -1763,7 +1763,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     );
     assert_eq!(
         writer
-            .delete_workspace(foreign_repo, "default")
+            .delete_workspace(foreign_repo, "default", None)
             .await
             .unwrap_err()
             .code(),
@@ -1828,7 +1828,13 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         .put_workspace_cas_for_project("shared-proj", &own_ws, None)
         .await
         .unwrap();
-    assert!(writer.delete_workspace(own_repo, "default").await.unwrap());
+    assert!(
+        writer
+            .delete_workspace(own_repo, "default", None)
+            .await
+            .unwrap()
+            .answer
+    );
     assert!(
         writer
             .delete_repository(own_repo, Some("shared-proj"))
@@ -2430,7 +2436,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     );
     assert_eq!(
         writer
-            .delete_workspace(other_actor_repo, "default")
+            .delete_workspace(other_actor_repo, "default", None)
             .await
             .unwrap_err()
             .code(),

@@ -437,7 +437,10 @@ impl jj_server_common::workspace::workspace_service_server::WorkspaceService
             .unwrap()
             .push(request.into_inner().workspace_name);
         Ok(tonic::Response::new(
-            jj_server_common::workspace::DeleteWorkspaceResponse { existed: true },
+            jj_server_common::workspace::DeleteWorkspaceResponse {
+                existed: true,
+                replayed: false,
+            },
         ))
     }
 }
@@ -997,6 +1000,7 @@ fn test_sync_from_ephemeral_tokio_runtime_does_not_poison_pooled_channel() {
                 .delete_workspace(DeleteWorkspaceRequest {
                     repo_id: "repo-ephemeral".to_string(),
                     workspace_name: "probe-ws".to_string(),
+                    request_id: Vec::new(),
                 })
                 .await?;
             Ok(())

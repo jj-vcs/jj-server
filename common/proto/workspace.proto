@@ -54,6 +54,11 @@ package jj_server.workspace;
 //   order.
 // - `DeleteWorkspace` is advisory and idempotent, returning `OK` with
 //   `existed = false` when `(repo_id, workspace_name)` or `repo_id` is absent.
+// - A retry after an unknown outcome can undo another client's change made in
+//   between (delete a workspace recreated since), as the server can't tell it
+//   from a new call. `DeleteWorkspace` takes an optional `request_id`: with
+//   it, a retry of a call that succeeded replays its answer and changes
+//   nothing.
 //
 // Status Codes:
 // - `UNAUTHENTICATED`: Server requires authentication (static Bearer token,
@@ -267,10 +272,22 @@ message DeleteWorkspaceRequest {
   reserved "user";
   string repo_id = 1;
   string workspace_name = 3;
+  // Optional idempotency key, up to 64 bytes (a random 16-byte UUID is
+  // typical). Send the same `request_id` on every retry of one call, and a
+  // new one for every new call. A call that succeeds stores a receipt for it
+  // in the same transaction, for 7 days; a retry that finds the receipt is a
+  // replay: it returns the first call's `existed` and deletes nothing, so a
+  // workspace that another client recreated since survives. The same
+  // `request_id` with another `workspace_name` is `INVALID_ARGUMENT`. Empty:
+  // no receipt, as before.
+  bytes request_id = 4;
 }
 
 message DeleteWorkspaceResponse {
   // `true` when an existing workspace record was deleted; `false` when the
   // workspace or repository did not exist.
   bool existed = 1;
+  // `true` when the call was a replay of an earlier call with the same
+  // `request_id`: it deleted nothing, and `existed` is that call's answer.
+  bool replayed = 2;
 }

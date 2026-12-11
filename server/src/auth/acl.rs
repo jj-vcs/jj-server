@@ -171,6 +171,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorized_store_delete_workspace_replays_with_and_without_project_policy() {
+        use std::sync::Arc;
+
+        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::store::CompositeStore;
+        use crate::store::receipts::{Receipted, RequestReceipt};
+
+        let composite = Arc::new(CompositeStore::in_memory());
+        composite
+            .register_repo_in_project("repo-a", Some("proj-a"), None)
+            .await
+            .unwrap();
+        let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
+        let factory =
+            AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
+        let caller = |subject: &str, kind| CallerIdentity {
+            subject: subject.into(),
+            actor_uid: None,
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: false,
+            kind,
+        };
+        // The service account goes through the project-checked branch, the OIDC user through
+        // the one without a policy.
+        let callers = [
+            caller(
+                "system:serviceaccount:ns1:sa-a",
+                CallerKind::K8sServiceAccount,
+            ),
+            caller("alice@example.com", CallerKind::OidcUser),
+        ];
+        for (n, identity) in callers.iter().enumerate() {
+            let name = format!("ws-{n}");
+            let store = factory.authorize_write_identity(Some(identity)).unwrap();
+            let receipt = RequestReceipt::new(
+                vec![0xd0 + n as u8; 16],
+                "DeleteWorkspace",
+                &[name.as_bytes()],
+            );
+            #[allow(deprecated)]
+            let ws = jj_server_common::workspace::WorkspaceState {
+                repo_id: "repo-a".to_string(),
+                user: "alice".to_string(),
+                workspace_name: name.clone(),
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+                tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                conflict_labels: Vec::new(),
+                sparse_patterns: vec![String::new()],
+                sparse_patterns_set: true,
+            };
+            composite.put_workspace_cas(&ws, None).await.unwrap();
+            assert_eq!(
+                store
+                    .delete_workspace("repo-a", &name, Some(&receipt))
+                    .await
+                    .unwrap(),
+                Receipted::fresh(true)
+            );
+            composite.put_workspace_cas(&ws, None).await.unwrap();
+            // The retry replays `true` and leaves the recreated workspace.
+            assert_eq!(
+                store
+                    .delete_workspace("repo-a", &name, Some(&receipt))
+                    .await
+                    .unwrap(),
+                Receipted::replay(true)
+            );
+            assert!(
+                composite
+                    .get_workspace("repo-a", &name)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // An unknown repository is `false`, as without a receipt.
+            assert_eq!(
+                store
+                    .delete_workspace("repo-none", &name, Some(&receipt))
+                    .await
+                    .unwrap(),
+                Receipted::fresh(false)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn authorized_store_enforces_project_sa_allowlist_without_masking_error() {
         use std::sync::Arc;
 
@@ -373,15 +462,16 @@ mod tests {
         // Deleting a workspace on an absent repo_id stays idempotent (`Ok(false)`) with ACL on.
         assert!(
             !write_a
-                .delete_workspace("absent-repo", "default")
+                .delete_workspace("absent-repo", "default", None)
                 .await
                 .unwrap()
+                .answer
         );
 
         // Deleting a workspace on an unauthorized existing repo fails with PermissionDenied
         // and omits the foreign project_id.
         let err = write_a
-            .delete_workspace("repo-b", "default")
+            .delete_workspace("repo-b", "default", None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
@@ -405,8 +495,20 @@ mod tests {
             .put_workspace_cas_for_project("proj-a", &ws, None)
             .await
             .unwrap();
-        assert!(write_a.delete_workspace("repo-a", "ws-1").await.unwrap());
-        assert!(!write_a.delete_workspace("repo-a", "ws-1").await.unwrap());
+        assert!(
+            write_a
+                .delete_workspace("repo-a", "ws-1", None)
+                .await
+                .unwrap()
+                .answer
+        );
+        assert!(
+            !write_a
+                .delete_workspace("repo-a", "ws-1", None)
+                .await
+                .unwrap()
+                .answer
+        );
     }
 
     #[tokio::test]
@@ -995,7 +1097,7 @@ mod tests {
         seed_stale_rebind().await;
         assert_blocked(
             write_a
-                .delete_workspace("repo-rebound", "ws-b")
+                .delete_workspace("repo-rebound", "ws-b", None)
                 .await
                 .unwrap_err(),
             "delete_workspace",

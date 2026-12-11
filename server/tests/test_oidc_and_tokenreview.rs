@@ -835,7 +835,10 @@ impl WorkspaceService for SpyServices {
             self.enforce_repo_suffix,
             &req.get_ref().repo_id,
         )?;
-        Ok(Response::new(DeleteWorkspaceResponse { existed: false }))
+        Ok(Response::new(DeleteWorkspaceResponse {
+            existed: false,
+            replayed: false,
+        }))
     }
 }
 
@@ -2144,6 +2147,7 @@ async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
             DeleteWorkspaceRequest {
                 repo_id: "1234abcd_oss-demo_coder-2".to_string(),
                 workspace_name: "default".to_string(),
+                request_id: Vec::new(),
             },
             &actor_jwt,
         ))
