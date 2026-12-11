@@ -43,8 +43,10 @@
 //! # Retention
 //! Receipts expire after [`REQUEST_RECEIPT_MAX_AGE`]: an older receipt is ignored (the call runs
 //! again). Spanner deletes it by its row deletion policy, whose interval must stay equal to
-//! [`REQUEST_RECEIPT_MAX_AGE`]. The other stores keep expired receipts until their repository is
-//! deleted. Receipts are deleted with their repository.
+//! [`REQUEST_RECEIPT_MAX_AGE`]. The other stores delete a few expired receipts in each later
+//! receipt-writing transaction of the same repository, so a repository that is no longer
+//! written keeps its expired receipts until it is deleted; a sweep across repositories would be
+//! the fix if that ever matters. Receipts are deleted with their repository.
 
 use std::time::Duration;
 
@@ -64,6 +66,10 @@ pub const MAX_REQUEST_ID_LEN: usize = 64;
 /// input starts with the method name's length as a big-endian `u64`, whose first byte is zero
 /// for any name shorter than 2^56 bytes, so no client key input equals a fingerprint input.
 const CLIENT_KEY_PREFIX: u8 = 0xff;
+
+/// How many expired receipts a receipt-writing transaction deletes on stores without a row
+/// deletion policy: more than one, so expired receipts shrink while the repository is written.
+pub(crate) const EXPIRED_RECEIPTS_PRUNED_PER_WRITE: i64 = 16;
 
 /// What a write with a receipt answers: its `answer`, and whether that is a replay of an earlier
 /// call's answer (the write changed nothing).

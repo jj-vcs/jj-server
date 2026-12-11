@@ -131,9 +131,10 @@ CREATE TABLE IF NOT EXISTS operations (
 
 -- Request receipts: a mutating workspace call (`UpdateWorkspace`, `DeleteWorkspace`,
 -- `PublishOperation` with a workspace) with `request_id` succeeded, so a retry of it replays
--- `response` instead of acting again. Expired rows (`created_at`) are ignored. `request_id` is
--- the 32-byte receipt key, not the client's id: SHA-256 of the client's id, or the call's
--- fingerprint for a `PublishOperation` sent without one (see `server/src/store/receipts.rs`).
+-- `response` instead of acting again. Expired rows (`created_at`) are ignored and pruned a few
+-- at a time by later receipt writes in the same repository. `request_id` is the 32-byte receipt
+-- key, not the client's id: SHA-256 of the client's id, or the call's fingerprint for a
+-- `PublishOperation` sent without one (see `server/src/store/receipts.rs`).
 CREATE TABLE IF NOT EXISTS request_receipts (
   repo_id TEXT NOT NULL REFERENCES repositories(repo_id) ON DELETE CASCADE,
   request_id BYTEA NOT NULL,
@@ -143,6 +144,8 @@ CREATE TABLE IF NOT EXISTS request_receipts (
   created_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (repo_id, request_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_request_receipts_age ON request_receipts (repo_id, created_at);
 
 CREATE TABLE IF NOT EXISTS workspaces (
   repo_id TEXT NOT NULL REFERENCES repositories(repo_id) ON DELETE CASCADE,
