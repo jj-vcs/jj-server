@@ -19,8 +19,9 @@
 # comes from Secret Manager through GKE's Secret Manager add-on instead of a Kubernetes Secret, so
 # it is never stored in the cluster, and that the server pods also listen on port 50052 for
 # /metrics, which Google Cloud Managed Service for Prometheus collects through the PodMonitoring
-# below. With client VMs, a second Service at the end gives them an internal load balancer; the
-# jj-server ClusterIP Service and kubectl port-forward stay.
+# below, and that a PodDisruptionBudget keeps one of the two pods serving while GKE moves them. With
+# client VMs, a second Service at the end gives them an internal load balancer; the jj-server
+# ClusterIP Service and kubectl port-forward stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -202,6 +203,22 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 2Gi
+---
+# Autopilot moves pods to pack its nodes, and drains nodes to upgrade them. This budget makes it
+# move the server pods one at a time, so one of two keeps serving. maxUnavailable: 1 lets a drain
+# go ahead when only one replica runs, which minAvailable: 1 would block.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: jj-server
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: jj-server
 ---
 apiVersion: v1
 kind: Service

@@ -86,7 +86,7 @@ The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for
 
 * applies the Kubernetes objects in [k8s.yaml.tmpl](k8s.yaml.tmpl) with kubectl, using its own kubeconfig under `deploy/gcp/tofu/.terraform/`, so your `~/.kube/config` stays as it is;
 * runs a Job that applies the schema built into the image (the server with `MIGRATE_ONLY=true`) and waits for it before it changes the server. If the migration fails, `up.sh` prints the Job's logs and stops, and the running server stays as it was. Each image migrates once;
-* deploys the server as two pods behind the ClusterIP Service `jj-server` and waits until they are ready;
+* deploys the server as two pods behind the ClusterIP Service `jj-server`, with a PodDisruptionBudget so that GKE moves them one at a time when it packs or upgrades its nodes, and waits until they are ready;
 * has [Managed Service for Prometheus](https://cloud.google.com/stackdriver/docs/managed-prometheus) collect each pod's `/metrics` every 30 seconds, through the `PodMonitoring` object `jj-server` ([See the Metrics](#see-the-metrics));
 * with client VMs (`--clients`), also creates the Service `jj-server-internal`, an internal load balancer for them, and waits until it has its address ([Client VMs](#client-vms)).
 
