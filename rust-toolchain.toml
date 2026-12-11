@@ -1,3 +1,5 @@
+# An exact version, so a new Rust release cannot turn CI red through new lints.
+# Bump it deliberately, together with RUST_IMAGE in the Dockerfile.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

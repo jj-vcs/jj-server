@@ -27,6 +27,7 @@
 # Base images are pinned by digest so two builds of the same commit use the same
 # inputs. To move to newer images, refresh the digests with
 #   docker buildx imagetools inspect <image> --format '{{.Manifest.Digest}}'
+# Rust 1.100.1, the version rust-toolchain.toml pins.
 ARG RUST_IMAGE=docker.io/library/rust:bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
 ARG DEBIAN_IMAGE=docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
@@ -34,9 +35,9 @@ ARG CARGO_CHEF_VERSION=0.1.78
 
 FROM ${RUST_IMAGE} AS chef
 ARG CARGO_CHEF_VERSION
-# Use the toolchain baked into the pinned image. Otherwise rust-toolchain.toml
-# (channel = "stable") makes rustup download whatever stable is current at build
-# time, plus rustfmt/clippy, which defeats the digest pin.
+# Use the toolchain baked into the pinned image. rust-toolchain.toml names the
+# same version, but would also make rustup download rustfmt and clippy, which the
+# image lacks and the build does not need. Bump RUST_IMAGE with that file.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 RUN cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}"
 WORKDIR /app

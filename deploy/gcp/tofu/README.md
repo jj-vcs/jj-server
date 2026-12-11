@@ -24,7 +24,7 @@ This page covers the setup, a smoke test that checks it end to end, hands-on sce
 * On your machine:
   * the [gcloud CLI](https://cloud.google.com/sdk/docs/install), signed in twice: `gcloud auth login` for gcloud, and `gcloud auth application-default login` for OpenTofu;
   * [OpenTofu](https://opentofu.org/docs/intro/install/) 1.6 or later, or Terraform 1.5 or later;
-  * a stable Rust toolchain from [rustup](https://rustup.rs) (this repository's [rust-toolchain.toml](../../../rust-toolchain.toml) selects it) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu);
+  * a Rust toolchain from [rustup](https://rustup.rs) (this repository's [rust-toolchain.toml](../../../rust-toolchain.toml) selects the version) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu);
   * bash 4.4 or later (macOS ships 3.2: `brew install bash`), `git` and `openssl`;
   * for `--platform gke` only: `kubectl` and `gke-gcloud-auth-plugin` (`gcloud components install kubectl gke-gcloud-auth-plugin`; with gcloud from Google's apt or yum repository, the packages `kubectl` and `google-cloud-cli-gke-gcloud-auth-plugin`).
 

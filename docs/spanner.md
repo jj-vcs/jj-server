@@ -14,7 +14,7 @@ Follow these steps to build the server and the jj CLI, create a database on Clou
 | git | any | |
 | curl | any | installs rustup; sets up the Spanner emulator |
 | C toolchain providing `cc` | any | the Rust build links with it; `sudo apt-get install build-essential` on Debian and Ubuntu, `gcc` on other distributions |
-| Rust toolchain via [rustup](https://rustup.rs) | 1.97.1 | `rustup override set 1.97.1` in the checkout; with Rust 1.100 and newer, some `cargo test` helper lookups fail |
+| Rust toolchain via [rustup](https://rustup.rs) | 1.100.1 | [rust-toolchain.toml](../rust-toolchain.toml) selects it, and rustup installs it on the first `cargo` command (or run `rustup toolchain install` in the checkout). If you set `rustup override set 1.97.1` for an earlier version of this guide, run `rustup override unset` there |
 | protoc | none needed | the build uses a vendored protoc unless `protoc` is on `PATH` or `PROTOC` is set |
 | [gcloud CLI](https://cloud.google.com/sdk/docs/install) | tested with 593.0.0 | Cloud Spanner only |
 | Docker or Podman | any | Spanner emulator only; image `gcr.io/cloud-spanner-emulator/emulator:1.5.59`, pinned by digest in the command below |
@@ -26,7 +26,6 @@ Build from the checkout that contains this file:
 ```sh
 git clone https://github.com/jj-vcs/jj-server
 cd jj-server
-rustup override set 1.97.1
 cargo build --release --bin jj-server --bin jj --bin jj-server-daemon
 export JJ_SERVER_SRC="$PWD"
 export PATH="$JJ_SERVER_SRC/target/release:$PATH"

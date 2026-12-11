@@ -52,7 +52,7 @@ Workspace members declared in [Cargo.toml](../Cargo.toml):
 
 ## Building and Running Tests
 
-[rust-toolchain.toml](../rust-toolchain.toml) sets `channel = "stable"`, with `jj-lib` 0.48 requiring MSRV `1.97.1`. The `common` crate compiles under Rust edition 2021, while the other workspace crates use edition 2024. [.cargo/config.toml](../.cargo/config.toml) registers the `cargo xtask` alias and Windows stack-size flags. [common/build.rs](../common/build.rs) falls back to a vendored `protoc` when none is installed on the host, and the multi-target [Dockerfile](../Dockerfile) builds server, CLI, and binary-export images.
+[rust-toolchain.toml](../rust-toolchain.toml) pins Rust `1.100.1`, the version in the [Dockerfile](../Dockerfile)'s Rust image, and rustup installs it on the first `cargo` command in the checkout (or run `rustup toolchain install` there). `jj-lib` 0.48 requires at least `1.97.1`. The `common` crate compiles under Rust edition 2021, while the other workspace crates use edition 2024. [.cargo/config.toml](../.cargo/config.toml) registers the `cargo xtask` alias and Windows stack-size flags. [common/build.rs](../common/build.rs) falls back to a vendored `protoc` when none is installed on the host, and the multi-target [Dockerfile](../Dockerfile) builds server, CLI, and binary-export images.
 
 ```bash
 # Host workspace build and full automated test suite:
