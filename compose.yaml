@@ -65,7 +65,7 @@ services:
           - jj-server
 
   postgres:
-    image: docker.io/library/postgres:17-alpine
+    image: docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     profiles: ["postgres"]
     environment:
       POSTGRES_USER: "jj"
@@ -137,14 +137,14 @@ services:
           - jj-server
 
   spanner-emulator:
-    image: gcr.io/cloud-spanner-emulator/emulator:1.5.59
+    image: gcr.io/cloud-spanner-emulator/emulator:1.5.59@sha256:5f71fecd6330211789b75065ade9587d67b3a6b4678e7e5408e42c22f778c63e
     profiles: ["spanner", "multiregion"]
     ports:
       - "127.0.0.1:9010:9010"
       - "127.0.0.1:9020:9020"
 
   gcs-emulator:
-    image: docker.io/fsouza/fake-gcs-server:1.56.1
+    image: docker.io/fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
     profiles: ["spanner", "multiregion"]
     command:
       - "-scheme"

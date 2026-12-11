@@ -17,7 +17,7 @@ Follow these steps to build the server and the jj CLI, create a database on Clou
 | Rust toolchain via [rustup](https://rustup.rs) | 1.97.1 | `rustup override set 1.97.1` in the checkout; with Rust 1.100 and newer, some `cargo test` helper lookups fail |
 | protoc | none needed | the build uses a vendored protoc unless `protoc` is on `PATH` or `PROTOC` is set |
 | [gcloud CLI](https://cloud.google.com/sdk/docs/install) | tested with 593.0.0 | Cloud Spanner only |
-| Docker or Podman | any | Spanner emulator only; image `gcr.io/cloud-spanner-emulator/emulator:1.5.59` |
+| Docker or Podman | any | Spanner emulator only; image `gcr.io/cloud-spanner-emulator/emulator:1.5.59`, pinned by digest in the command below |
 
 ## Build
 
@@ -81,7 +81,7 @@ Runs on your machine with no GCP account. Its data lives in memory and is gone w
 
 ```sh
 docker run -d --name spanner-emulator -p 9010:9010 -p 9020:9020 \
-    gcr.io/cloud-spanner-emulator/emulator:1.5.59
+    gcr.io/cloud-spanner-emulator/emulator:1.5.59@sha256:5f71fecd6330211789b75065ade9587d67b3a6b4678e7e5408e42c22f778c63e
 until curl -s -o /dev/null localhost:9020; do sleep 1; done
 curl -sS -X POST localhost:9020/v1/projects/test-project/instances \
     -d '{"instanceId":"test-instance","instance":{"config":"emulator-config","displayName":"test","nodeCount":1}}'

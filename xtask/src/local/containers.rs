@@ -28,10 +28,10 @@ use super::health::wait_until_healthy_with_containers;
 use super::{LocalMode, ensure_loopback_port_free, ensure_server_container_image};
 use crate::state::{AuthMode, BoxError, EnvState, save_state};
 
-pub(super) const POSTGRES_IMAGE: &str = "docker.io/library/postgres:17-alpine";
+pub(super) const POSTGRES_IMAGE: &str = "docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67";
 pub(super) const MINIO_IMAGE: &str = "cgr.dev/chainguard/minio@sha256:b288eaa709ba2f799a39e9a8ceda71a08fabf90109b12c90badba9afff29485c";
-pub(super) const SPANNER_EMULATOR_IMAGE: &str = "gcr.io/cloud-spanner-emulator/emulator:1.5.59";
-pub(super) const FAKE_GCS_SERVER_IMAGE: &str = "docker.io/fsouza/fake-gcs-server:1.56.1";
+pub(super) const SPANNER_EMULATOR_IMAGE: &str = "gcr.io/cloud-spanner-emulator/emulator:1.5.59@sha256:5f71fecd6330211789b75065ade9587d67b3a6b4678e7e5408e42c22f778c63e";
+pub(super) const FAKE_GCS_SERVER_IMAGE: &str = "docker.io/fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef";
 
 pub(super) async fn up_local_containers(
     root: &Path,
