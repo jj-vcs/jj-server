@@ -27,12 +27,12 @@ spec:
   restartPolicy: Always
   containers:
     - name: spanner-emulator
-      image: gcr.io/cloud-spanner-emulator/emulator:1.5.59
+      image: gcr.io/cloud-spanner-emulator/emulator:1.5.59@sha256:5f71fecd6330211789b75065ade9587d67b3a6b4678e7e5408e42c22f778c63e
       ports:
         - containerPort: 9010
         - containerPort: 9020
     - name: gcs-emulator
-      image: docker.io/fsouza/fake-gcs-server:1.56.1
+      image: docker.io/fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
       args:
         - "-scheme"
         - "http"

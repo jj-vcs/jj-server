@@ -412,14 +412,22 @@ fn third_party_container_images_are_pinned_across_xtask_compose_and_k8s_manifest
             !img.ends_with(":latest"),
             "third-party image must never use :latest: {img}"
         );
+        assert!(
+            img.contains("@sha256:"),
+            "third-party image must be pinned by digest: {img}"
+        );
     }
     assert_eq!(
         SPANNER_EMULATOR_IMAGE,
-        "gcr.io/cloud-spanner-emulator/emulator:1.5.59"
+        "gcr.io/cloud-spanner-emulator/emulator:1.5.59@sha256:5f71fecd6330211789b75065ade9587d67b3a6b4678e7e5408e42c22f778c63e"
     );
     assert_eq!(
         FAKE_GCS_SERVER_IMAGE,
-        "docker.io/fsouza/fake-gcs-server:1.56.1"
+        "docker.io/fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef"
+    );
+    assert_eq!(
+        POSTGRES_IMAGE,
+        "docker.io/library/postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
     );
     assert_eq!(
         MINIO_IMAGE,
