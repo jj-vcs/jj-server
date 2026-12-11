@@ -17,6 +17,7 @@
 
 use rusqlite::{OptionalExtension as _, params};
 
+use crate::store::receipts::EXPIRED_RECEIPTS_PRUNED_PER_WRITE;
 use crate::store::{RequestReceipt, StoreError, StoreResult};
 
 fn now_millis() -> i64 {
@@ -53,13 +54,23 @@ pub(super) fn find_receipt(
     Ok(Some(response))
 }
 
-/// Stores `receipt` with the call's `response`, replacing an expired receipt with the same id.
+/// Stores `receipt` with the call's `response` (replacing an expired receipt with the same
+/// id), and deletes a few of the repository's expired receipts.
 pub(super) fn store_receipt(
     tx: &rusqlite::Transaction<'_>,
     repo_id: &str,
     receipt: &RequestReceipt,
     response: &[u8],
 ) -> StoreResult<()> {
+    let cutoff = expiry_cutoff(receipt);
+    tx.execute(
+        "DELETE FROM request_receipts WHERE rowid IN (
+           SELECT rowid FROM request_receipts
+           WHERE repo_id = ?1 AND created_at_ms <= ?2
+           LIMIT ?3)",
+        params![repo_id, cutoff, EXPIRED_RECEIPTS_PRUNED_PER_WRITE],
+    )
+    .map_err(|e| StoreError::Backend(format!("SQLite prune request receipts failed: {e}")))?;
     tx.execute(
         "INSERT OR REPLACE INTO request_receipts
            (repo_id, request_id, method, fingerprint, response, created_at_ms)

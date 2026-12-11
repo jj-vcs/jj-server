@@ -2420,6 +2420,7 @@ pub(crate) async fn run_workspace_lost_reply_retry_contract_tests(meta: &dyn Met
     assert_eq!(record().await, Some(bob_create.clone()));
 
     // Receipts go with the repository: one registered again under the same id runs the call.
+    // This comes before the expiry case, whose pruning could delete receipt 0xa1 first.
     assert!(meta.delete_repository(&repo_id, None).await.unwrap());
     meta.register_repo_in_project(&repo_id, &proj_id, None)
         .await
