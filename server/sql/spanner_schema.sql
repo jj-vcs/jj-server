@@ -97,13 +97,15 @@ CREATE TABLE IF NOT EXISTS Operations(
   Published BOOL)
   PRIMARY KEY(RepoId, OperationId);
 
--- Request receipts: a mutating workspace call (`UpdateWorkspace`, `DeleteWorkspace`) with
--- `RequestId` succeeded, so a retry of it replays `Response` instead of acting again. Top-level
--- like `Operations`: one row per such call, kept for 7 days by the row deletion policy,
--- and drained with the repository. The interval must equal `REQUEST_RECEIPT_MAX_AGE` in
--- `server/src/store/receipts.rs` (a test checks it). `RequestId` is the 32-byte receipt key,
--- not the client's id: SHA-256 of the client's id (see `server/src/store/receipts.rs`). The
--- column keeps the schema's length-agile 64-byte key size, like the object and operation ids.
+-- Request receipts: a mutating workspace call (`UpdateWorkspace`, `DeleteWorkspace`,
+-- `PublishOperation` with a workspace) with `RequestId` succeeded, so a retry of it replays
+-- `Response` instead of acting again. Top-level like `Operations`: one row per such call, kept
+-- for 7 days by the row deletion policy, and drained with the repository. The interval must
+-- equal `REQUEST_RECEIPT_MAX_AGE` in `server/src/store/receipts.rs` (a test checks it).
+-- `RequestId` is the 32-byte receipt key, not the client's id: SHA-256 of the client's id, or
+-- the call's fingerprint for a `PublishOperation` sent without one (see
+-- `server/src/store/receipts.rs`). The column keeps the schema's length-agile 64-byte key
+-- size, like the object and operation ids.
 CREATE TABLE IF NOT EXISTS RequestReceipts(
   RepoId STRING(128) NOT NULL,
   RequestId BYTES(64) NOT NULL,

@@ -30,10 +30,15 @@
 //! ([`Receipted::replayed`]), and the RPC passes that on to the client.
 //!
 //! # Receipt Keys
-//! A receipt's key is one SHA-256 over [`CLIENT_KEY_PREFIX`] and the client's request id (see
-//! [`RequestReceipt::key`]), so keys are 32 bytes, whatever the request id's length. No
-//! fingerprint input starts with that prefix, which leaves keys equal to a call's fingerprint
-//! free for receipts that the server keys itself.
+//! Receipts of client request ids and receipts of ids the server derives from a call
+//! ([`RequestReceipt::derived`], for a `PublishOperation` sent without one) share one key space,
+//! `(repo_id, request_id)`. Stored raw, a client could send an id equal to a derived one and
+//! claim it first with another call, so that the real call would be refused as
+//! `INVALID_ARGUMENT` until the receipt expires. So every key is one SHA-256 over inputs that
+//! never coincide (see [`RequestReceipt::key`]): a derived key is the call's fingerprint, whose
+//! input starts with a zero byte, and a client key hashes the request id behind
+//! [`CLIENT_KEY_PREFIX`], which no fingerprint input starts with. Equal keys of the two kinds
+//! would take a SHA-256 collision. Keys are 32 bytes, whatever the request id's length.
 //!
 //! # Retention
 //! Receipts expire after [`REQUEST_RECEIPT_MAX_AGE`]: an older receipt is ignored (the call runs
@@ -92,8 +97,9 @@ impl<T> Receipted<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestReceipt {
     /// The key the receipt is stored under (the `request_id` column), 32 bytes: SHA-256 over
-    /// [`CLIENT_KEY_PREFIX`] and the client's request id. A client sends the same request id on
-    /// every retry of one call, so every retry finds the same key.
+    /// [`CLIENT_KEY_PREFIX`] and the client's request id, or for a derived receipt its
+    /// fingerprint. A client sends the same request id on every retry of one call, so every
+    /// retry finds the same key. See the module docs for why the two kinds never meet.
     pub key: Vec<u8>,
     /// The RPC method, such as `"UpdateWorkspace"`.
     pub method: &'static str,
@@ -110,6 +116,19 @@ impl RequestReceipt {
             key: client_key(&request_id),
             method,
             fingerprint: fingerprint(method, parts),
+            max_age: REQUEST_RECEIPT_MAX_AGE,
+        }
+    }
+
+    /// A receipt keyed by what the call writes (its fingerprint), for a call that only the
+    /// client that made it sends, such as publishing an operation the client created. No client
+    /// request id gives the same key: see the module docs.
+    pub fn derived(method: &'static str, parts: &[&[u8]]) -> Self {
+        let fingerprint = fingerprint(method, parts);
+        Self {
+            key: fingerprint.clone(),
+            method,
+            fingerprint,
             max_age: REQUEST_RECEIPT_MAX_AGE,
         }
     }
@@ -160,13 +179,13 @@ fn client_key(request_id: &[u8]) -> Vec<u8> {
 }
 
 /// SHA-256 over `method` and `parts`, each length-prefixed so that different splits never
-/// collide. The input starts with the method's length, so its first byte is zero (see
-/// [`CLIENT_KEY_PREFIX`]).
+/// collide. The input starts with the method's length, so its first byte is zero: derived
+/// receipt keys rely on that (see [`CLIENT_KEY_PREFIX`]).
 ///
 /// Stored receipts hold this value, so it must not change for the same call while receipts
 /// written before the change can still be replayed (up to [`REQUEST_RECEIPT_MAX_AGE`]): a retry
 /// across a server upgrade would otherwise be refused as `INVALID_ARGUMENT`. The parts include
-/// encoded, normalized records (`UpdateWorkspace`), so the same holds for
+/// encoded, normalized records (`UpdateWorkspace`, `PublishOperation`), so the same holds for
 /// their protobuf encoding and for `normalize_workspace_fields`. A test pins one value.
 fn fingerprint(method: &str, parts: &[&[u8]]) -> Vec<u8> {
     let mut hasher = Sha256::new();
@@ -242,6 +261,24 @@ mod tests {
             hex::encode(RequestReceipt::new(vec![1, 2, 3], "DeleteWorkspace", &[]).key),
             "aa47ddc54df323933dabee42b0b3cdd2272f67464dc818b2a1a9068b23f6c48b"
         );
+    }
+
+    #[test]
+    fn client_keys_never_equal_derived_keys() {
+        let parts: &[&[u8]] = &[b"op", b"record"];
+        let derived = RequestReceipt::derived("PublishOperation", parts);
+        assert_eq!(derived.key, derived.fingerprint);
+        // A client that sends the derived key as its request id gets another key.
+        let client = RequestReceipt::from_client(&derived.key, "PublishOperation", parts)
+            .unwrap()
+            .unwrap();
+        assert_ne!(client.key, derived.key);
+        assert_eq!(client.key.len(), derived.key.len());
+        // Nor can a client make its key's input equal a fingerprint's: that would take a request
+        // id that, behind `CLIENT_KEY_PREFIX`, spells the fingerprint input, but every
+        // fingerprint input starts with a zero byte.
+        assert_ne!(CLIENT_KEY_PREFIX, 0);
+        assert_eq!(("PublishOperation".len() as u64).to_be_bytes()[0], 0);
     }
 
     #[test]

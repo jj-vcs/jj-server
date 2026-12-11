@@ -14,6 +14,12 @@
 
 use super::super::*;
 
+/// The receipt that `PublishOperation` derives for a call without a request id.
+fn publish_receipt(op_id: &[u8], ws: &WorkspaceState) -> RequestReceipt {
+    use prost::Message as _;
+    RequestReceipt::derived("PublishOperation", &[op_id, &ws.encode_to_vec()])
+}
+
 #[tokio::test]
 async fn test_concurrent_op_heads_preserve_siblings_even_after_race() {
     let store = CompositeStore::in_memory();
@@ -1799,6 +1805,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
                 true,
                 &ws,
                 &expected,
+                &publish_receipt(&op_id, &ws),
             )
             .await
         }
@@ -1808,7 +1815,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
         .await
         .unwrap();
-    assert_eq!(heads, vec![op_a.clone()]);
+    assert_eq!(heads, Receipted::fresh(vec![op_a.clone()]));
     assert_eq!(
         meta.get_workspace(&repo_id, "ws").await.unwrap(),
         Some(make_ws(&op_a))
@@ -1817,7 +1824,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
         .await
         .unwrap();
-    assert_eq!(heads, vec![op_a.clone()]);
+    assert_eq!(heads, Receipted::replay(vec![op_a.clone()]));
 
     // A failed check publishes nothing and leaves the record.
     assert!(matches!(
@@ -1838,7 +1845,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_b, &op_b_msg, &op_a, &op_b, &op_a)
         .await
         .unwrap();
-    assert_eq!(heads, vec![op_b.clone()]);
+    assert_eq!(heads, Receipted::fresh(vec![op_b.clone()]));
     assert_eq!(
         meta.get_workspace(&repo_id, "ws").await.unwrap(),
         Some(make_ws(&op_b))
@@ -1872,6 +1879,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
             true,
             &make_ws(&op_c),
             &op_b,
+            &publish_receipt(&op_c, &make_ws(&op_c)),
         )
         .await
         .is_err()
@@ -1946,6 +1954,7 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
                 true,
                 &ws,
                 &expected,
+                &publish_receipt(&op_id(n), &ws),
             )
             .await
         }
@@ -2008,33 +2017,42 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
         vec![op_id(0x12)]
     );
 
+    // Published without a workspace (no receipt), and the check fails: the operation is in the
+    // log, so this is not "nothing was published".
+    assert!(matches!(
+        publish(0x12, &op_id(0x11), &op_id(0x11), "ws", &root_op).await,
+        Err(StoreError::PublishedWorkspaceMoved(_))
+    ));
+    assert_eq!(record_op("ws").await, Some(op_id(0x11)));
+
     // Already published, record behind it: only the record moves.
     assert_eq!(
         publish(0x12, &op_id(0x11), &op_id(0x11), "ws", &op_id(0x11))
             .await
             .unwrap(),
-        vec![op_id(0x12)]
+        Receipted::fresh(vec![op_id(0x12)])
     );
     assert_eq!(record_op("ws").await, Some(op_id(0x12)));
 
-    // A retry of 0x11's first publish, after the record moved on: the operation is published, so
-    // this is not "nothing was published".
-    assert!(matches!(
-        publish(0x11, &root_op, &root_op, "ws", &[]).await,
-        Err(StoreError::PublishedWorkspaceMoved(_))
-    ));
-    assert_eq!(heads().await, vec![op_id(0x12)]);
-    assert_eq!(record_op("ws").await, Some(op_id(0x12)));
+    // A retry of 0x11's first publish, after the record moved on: a replay (0x11's publish left a
+    // receipt for "ws"), which changes nothing, with or without a check that matches now.
+    for expected in [Vec::new(), op_id(0x12)] {
+        assert_eq!(
+            publish(0x11, &root_op, &root_op, "ws", &expected)
+                .await
+                .unwrap(),
+            Receipted::replay(vec![op_id(0x12)])
+        );
+        assert_eq!(heads().await, vec![op_id(0x12)]);
+        assert_eq!(record_op("ws").await, Some(op_id(0x12)));
+    }
 
-    // A superseded operation with a matching check moves the record, but doesn't come back as a
-    // head.
+    // A superseded operation moves another workspace's record, but doesn't come back as a head.
     assert_eq!(
-        publish(0x11, &root_op, &root_op, "ws", &op_id(0x12))
-            .await
-            .unwrap(),
-        vec![op_id(0x12)]
+        publish(0x11, &root_op, &root_op, "ws2", &[]).await.unwrap(),
+        Receipted::fresh(vec![op_id(0x12)])
     );
-    assert_eq!(record_op("ws").await, Some(op_id(0x11)));
+    assert_eq!(record_op("ws2").await, Some(op_id(0x11)));
 
     if meta.backend_name() == "spanner" {
         return;
@@ -2086,6 +2104,161 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
     let mut all_heads = heads().await;
     all_heads.sort();
     assert_eq!(all_heads, (0x41..0x49u8).map(op_id).collect::<Vec<_>>());
+}
+
+/// Replays of [`MetadataStore::publish_operation_with_workspace_for_project`] after the record's
+/// precondition holds again: a receipt for the earlier publish makes the replay change nothing,
+/// instead of moving (or recreating) a record that another client has moved (or deleted) since.
+pub(crate) async fn run_publish_with_workspace_replay_contract_tests(meta: &dyn MetadataStore) {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("ct-pubwsr-proj-{}", &tag[..8]);
+    let repo_id = format!("ct-pubwsr-repo-{}", &tag[..8]);
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let view_id = |n: u8| vec![n; jj_server_common::VIEW_ID_LENGTH];
+    let op_id = |n: u8| vec![n; jj_server_common::OPERATION_ID_LENGTH];
+    let make_ws = |op: &[u8]| {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.clone(),
+            user: "alice".to_string(),
+            workspace_name: "ws".to_string(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: op.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    };
+    // Publishes the operation `n` (view `n`, parent and replaced head `parent`) and moves "ws"'s
+    // record to it from `expected`, with `receipt` or else the derived one.
+    let publish_with = |n: u8, parent: &[u8], expected: &[u8], receipt: Option<RequestReceipt>| {
+        let op = Operation {
+            view_id: view_id(n),
+            parents: vec![parent.to_vec()],
+            metadata: Some(OperationMetadata {
+                description: format!("op {n}"),
+                ..Default::default()
+            }),
+            commit_predecessors: Vec::new(),
+            commit_predecessors_set: true,
+        };
+        let (ws, old, expected) = (make_ws(&op_id(n)), parent.to_vec(), expected.to_vec());
+        let (repo_id, proj_id, view) = (repo_id.clone(), proj_id.clone(), view.clone());
+        let receipt = receipt.unwrap_or_else(|| publish_receipt(&op_id(n), &ws));
+        async move {
+            meta.publish_operation_with_workspace_for_project(
+                &repo_id,
+                &proj_id,
+                &view_id(n),
+                &view,
+                &op_id(n),
+                &op,
+                &[old],
+                true,
+                &ws,
+                &expected,
+                &receipt,
+            )
+            .await
+        }
+    };
+    let publish = |n: u8, parent: &[u8], expected: &[u8]| publish_with(n, parent, expected, None);
+    let record = || async { meta.get_workspace(&repo_id, "ws").await.unwrap() };
+
+    // A create-only publish commits, and its answer is lost. Another client deletes the
+    // workspace. The retry must not recreate it.
+    assert_eq!(
+        publish(0x11, &root_op, &[]).await.unwrap(),
+        Receipted::fresh(vec![op_id(0x11)])
+    );
+    assert!(meta.delete_workspace(&repo_id, "ws").await.unwrap());
+    assert_eq!(
+        publish(0x11, &root_op, &[]).await.unwrap(),
+        Receipted::replay(vec![op_id(0x11)])
+    );
+    assert_eq!(record().await, None);
+
+    // The same for a move: 0x11 -> 0x12 commits, and its answer is lost. Another client moves
+    // the record back to 0x11. The retry must not move it again.
+    meta.put_workspace_cas(&make_ws(&op_id(0x11)), Some(&[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        publish(0x12, &op_id(0x11), &op_id(0x11)).await.unwrap(),
+        Receipted::fresh(vec![op_id(0x12)])
+    );
+    meta.put_workspace_cas(&make_ws(&op_id(0x11)), Some(&op_id(0x12)))
+        .await
+        .unwrap();
+    assert_eq!(
+        publish(0x12, &op_id(0x11), &op_id(0x11)).await.unwrap(),
+        Receipted::replay(vec![op_id(0x12)])
+    );
+    assert_eq!(record().await, Some(make_ws(&op_id(0x11))));
+
+    // A request id used for another call is refused when it comes with a publish of a new
+    // operation too, and the publish changes nothing. The other call's retry still replays.
+    let bob_at_11 = {
+        let mut ws = make_ws(&op_id(0x11));
+        ws.user = "bob".to_string();
+        ws
+    };
+    let update_id = RequestReceipt::new(
+        vec![0xb1; 16],
+        "UpdateWorkspace",
+        &[&prost::Message::encode_to_vec(&bob_at_11)],
+    );
+    meta.put_workspace_cas_for_project(&proj_id, &bob_at_11, None, false, Some(&update_id))
+        .await
+        .unwrap();
+    let reused_update_id = RequestReceipt::new(vec![0xb1; 16], "PublishOperation", &[&op_id(0x13)]);
+    assert!(matches!(
+        publish_with(0x13, &op_id(0x12), &op_id(0x11), Some(reused_update_id)).await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    let reused_publish_id = RequestReceipt {
+        fingerprint: vec![0x13; 32],
+        ..publish_receipt(&op_id(0x11), &make_ws(&op_id(0x11)))
+    };
+    assert!(matches!(
+        publish_with(0x13, &op_id(0x12), &op_id(0x11), Some(reused_publish_id)).await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert_eq!(record().await, Some(bob_at_11.clone()));
+    assert_eq!(
+        meta.get_op_heads(&repo_id).await.unwrap(),
+        Some(vec![op_id(0x12)])
+    );
+    meta.put_workspace_cas(&make_ws(&op_id(0x11)), None)
+        .await
+        .unwrap();
+    meta.put_workspace_cas_for_project(&proj_id, &bob_at_11, None, false, Some(&update_id))
+        .await
+        .unwrap();
+    assert_eq!(record().await, Some(make_ws(&op_id(0x11))));
+
+    // Receipts go with the repository: a repository registered again under the same id starts
+    // without them.
+    assert!(meta.delete_repository(&repo_id, None).await.unwrap());
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        publish(0x11, &root_op, &[]).await.unwrap(),
+        Receipted::fresh(vec![op_id(0x11)])
+    );
+    assert_eq!(record().await, Some(make_ws(&op_id(0x11))));
 }
 
 /// Lost-reply retries of `UpdateWorkspace` (`put_workspace_cas_for_project`) and

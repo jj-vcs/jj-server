@@ -502,6 +502,7 @@ impl JjServerBackendService {
                     view_id: pub_req.view_id,
                     operation_id: pub_req.op_id,
                     current_op_head_ids,
+                    replayed: false,
                 })
             }
             None => None,
