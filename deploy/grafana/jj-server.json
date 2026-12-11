@@ -239,6 +239,348 @@
     },
     {
       "type": "row",
+      "title": "RPCs by method",
+      "id": 17,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 18,
+      "title": "Requests per second by method",
+      "description": "Finished RPCs from jj_server_rpc_requests_total, by service and method. Methods without calls are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "label_replace(sum by (grpc_service, grpc_method) (rate(jj_server_rpc_requests_total{namespace=\"$namespace\"}[$__rate_interval])) > 0, \"service\", \"$1\", \"grpc_service\", \"(?:.*\\\\.)?([^.]+)\")",
+          "legendFormat": "{{service}}/{{grpc_method}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 19,
+      "title": "p95 latency by method",
+      "description": "95th percentile of the time to the response headers, by service and method, from jj_server_rpc_duration_seconds. Methods without calls are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "label_replace(histogram_quantile(0.95, sum by (grpc_service, grpc_method, le) (rate(jj_server_rpc_duration_seconds_bucket{namespace=\"$namespace\"}[$__rate_interval]))) >= 0, \"service\", \"$1\", \"grpc_service\", \"(?:.*\\\\.)?([^.]+)\")",
+          "legendFormat": "{{service}}/{{grpc_method}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 20,
+      "title": "Non-OK responses per second",
+      "description": "RPCs that ended with a code other than OK, by service, method and code. Some are routine: NOT_FOUND for lookups of objects a client does not have yet, ALREADY_EXISTS for repeated writes. INTERNAL and UNAVAILABLE point at the server or its storage. For calls that took too long, read DEADLINE_EXCEEDED and CANCELLED together: CANCELLED counts clients that went away, which includes many that gave up at their own deadline. Calls rejected before authentication finishes are not counted, so a token verifier outage does not show here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 10
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "label_replace(sum by (grpc_service, grpc_method, grpc_code) (rate(jj_server_rpc_requests_total{namespace=\"$namespace\",grpc_code!=\"OK\"}[$__rate_interval])) > 0, \"service\", \"$1\", \"grpc_service\", \"(?:.*\\\\.)?([^.]+)\")",
+          "legendFormat": "{{service}}/{{grpc_method}} {{grpc_code}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Storage",
+      "id": 21,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 22,
+      "title": "Storage calls per second",
+      "description": "Calls to the metadata store (spanner, postgres, sqlite, memory) and the blob store (gcs, s3, local, memory, replicated), from jj_server_storage_duration_seconds.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "sum by (backend) (rate(jj_server_storage_duration_seconds_count{namespace=\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{backend}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "title": "Slowest storage operations (p95)",
+      "description": "The ten store methods with the highest 95th percentile duration in each step, by backend and method. A cancelled call counts with the time it ran.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "topk(10, histogram_quantile(0.95, sum by (backend, op, le) (rate(jj_server_storage_duration_seconds_bucket{namespace=\"$namespace\"}[$__rate_interval]))) > 0)",
+          "legendFormat": "{{backend}} {{op}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "title": "Time spent in storage and in RPCs",
+      "description": "Seconds spent per second, summed over pods: in store calls by backend, and in RPCs up to their response headers. Storage close to the RPC line suggests that RPCs mostly wait on storage. Storage can exceed the RPC line: concurrent store calls within one RPC add up, and store calls outside RPCs (readiness probes, the replication layer) and after a streaming RPC's response headers count too.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "gmp"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "A",
+          "expr": "sum by (backend) (rate(jj_server_storage_duration_seconds_sum{namespace=\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{backend}}",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "gmp"
+          },
+          "refId": "B",
+          "expr": "sum(rate(jj_server_rpc_duration_seconds_sum{namespace=\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "all RPCs",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "row",
       "title": "Writes and workspaces",
       "id": 5,
       "collapsed": false,
@@ -246,7 +588,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 9
+        "y": 27
       },
       "panels": []
     },
@@ -263,7 +605,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 10
+        "y": 28
       },
       "fieldConfig": {
         "defaults": {
@@ -314,7 +656,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 10
+        "y": 28
       },
       "fieldConfig": {
         "defaults": {
@@ -365,7 +707,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 10
+        "y": 28
       },
       "fieldConfig": {
         "defaults": {
@@ -412,7 +754,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 18
+        "y": 36
       },
       "panels": []
     },
@@ -429,7 +771,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 19
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -480,7 +822,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 19
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -541,7 +883,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 19
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -588,7 +930,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 27
+        "y": 45
       },
       "panels": []
     },
@@ -605,7 +947,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 28
+        "y": 46
       },
       "fieldConfig": {
         "defaults": {
@@ -656,7 +998,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 28
+        "y": 46
       },
       "fieldConfig": {
         "defaults": {
@@ -727,7 +1069,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 28
+        "y": 46
       },
       "fieldConfig": {
         "defaults": {
