@@ -1008,9 +1008,10 @@ impl MetadataStore for FaultyCommitMeta {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> crate::store::StoreResult<bool> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<bool>> {
         self.inner
-            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
             .await
     }
 }
@@ -3246,8 +3247,9 @@ impl MetadataStore for PooledMetadataStore {
         r: &str,
         p: &str,
         w: &str,
-    ) -> crate::store::StoreResult<bool> {
-        self.inner.delete_workspace_for_project(r, p, w).await
+        rc: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<bool>> {
+        self.inner.delete_workspace_for_project(r, p, w, rc).await
     }
 }
 

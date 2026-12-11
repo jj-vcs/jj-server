@@ -52,7 +52,9 @@ use tokio_postgres::config::{SslMode as PgSslMode, SslNegotiation as PgSslNegoti
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{info, warn};
 
-use super::{BlobRecord, CommitId, MetadataStore, OpId, StoreError, StoreResult};
+use super::{
+    BlobRecord, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreError, StoreResult,
+};
 
 mod codec;
 mod commits;
@@ -60,6 +62,7 @@ mod dsn;
 mod objects;
 mod ops;
 mod pool;
+mod receipts;
 mod repo;
 mod schema;
 #[cfg(test)]
@@ -857,8 +860,14 @@ impl MetadataStore for PostgresMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
-        self.delete_workspace_for_project_impl(repo_id, expected_project_id, workspace_name)
-            .await
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        self.delete_workspace_for_project_impl(
+            repo_id,
+            expected_project_id,
+            workspace_name,
+            receipt,
+        )
+        .await
     }
 }

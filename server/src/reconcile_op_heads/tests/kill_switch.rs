@@ -761,10 +761,11 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> StoreResult<crate::store::Receipted<bool>> {
         self.record_write();
         self.inner
-            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
             .await
     }
 }

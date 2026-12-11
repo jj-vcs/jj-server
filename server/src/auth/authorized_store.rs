@@ -1390,8 +1390,9 @@ impl AuthorizedStore<'_, WriteAccess> {
             };
             let res = self
                 .store
-                .delete_workspace_for_project(repo_id, &project_id, workspace_name)
-                .await;
+                .delete_workspace_for_project(repo_id, &project_id, workspace_name, None)
+                .await
+                .map(|deleted| deleted.answer);
             let existed = self
                 .sanitize_repo_project_mismatch(repo_id, &project_id, res)
                 .await?;

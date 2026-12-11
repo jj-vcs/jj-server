@@ -288,6 +288,7 @@ impl SqliteMetadataStore {
 
             for sql in [
                 "DELETE FROM workspaces WHERE repo_id = ?1",
+                "DELETE FROM request_receipts WHERE repo_id = ?1",
                 "DELETE FROM operations WHERE repo_id = ?1",
                 "DELETE FROM views WHERE repo_id = ?1",
                 "DELETE FROM repositories WHERE repo_id = ?1",

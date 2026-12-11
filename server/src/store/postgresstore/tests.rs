@@ -1521,6 +1521,7 @@ fn postgres_schema_ddl_has_required_tables_collation_cascade_and_xid8_watermarks
         "CREATE TABLE IF NOT EXISTS project_blobs",
         "CREATE TABLE IF NOT EXISTS views",
         "CREATE TABLE IF NOT EXISTS operations",
+        "CREATE TABLE IF NOT EXISTS request_receipts",
         "CREATE TABLE IF NOT EXISTS workspaces",
         "\"user\" TEXT NOT NULL",
         "workspace_name TEXT COLLATE \"C\" NOT NULL",

@@ -310,6 +310,16 @@ fn parse_ddl_statements_strips_comments_and_parses_schema() {
                 && s.contains("INTERLEAVE IN PARENT Repositories")),
         "Workspaces must interleave in Repositories"
     );
+    // Request receipts are top-level and expire by row deletion policy.
+    assert!(
+        schema_stmts
+            .iter()
+            .any(|s| s.contains("CREATE TABLE IF NOT EXISTS RequestReceipts")
+                && s.contains("PRIMARY KEY(RepoId, RequestId)")
+                && s.contains("ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 7 DAY))")
+                && !s.contains("INTERLEAVE")),
+        "RequestReceipts must be top-level with a 7-day row deletion policy"
+    );
 }
 
 #[test]

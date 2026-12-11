@@ -47,6 +47,7 @@ pub(super) const EXPECTED_SCHEMA_RELATIONS: &[&str] = &[
     "project_blobs",
     "views",
     "operations",
+    "request_receipts",
     "workspaces",
 ];
 

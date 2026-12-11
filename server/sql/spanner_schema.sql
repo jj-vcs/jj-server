@@ -14,8 +14,9 @@
 
 -- GoogleSQL DDL for jj-server on Cloud Spanner and Spanner Omni.
 -- Unbounded object and history tables (Commits, Trees, Symlinks, ProjectBlobs, Views,
--- Operations) stay independent top-level tables with scope-first composite keys so Spanner
--- splits large projects and repositories independently without oversized parent subtrees.
+-- Operations, RequestReceipts) stay independent top-level tables with scope-first composite
+-- keys so Spanner splits large projects and repositories independently without oversized
+-- parent subtrees.
 -- Interleaving is reserved for bounded parent-child pairs read together: TreeEntries in
 -- Trees and Workspaces in Repositories.
 
@@ -95,6 +96,23 @@ CREATE TABLE IF NOT EXISTS Operations(
   ProtoBytes BYTES(MAX) NOT NULL,
   Published BOOL)
   PRIMARY KEY(RepoId, OperationId);
+
+-- Request receipts: a mutating workspace call (`DeleteWorkspace`) with `RequestId` succeeded,
+-- so a retry of it replays `Response` instead of acting again. Top-level like `Operations`:
+-- one row per such call, kept for 7 days by the row deletion policy, and drained with the
+-- repository. The interval must equal `REQUEST_RECEIPT_MAX_AGE` in `server/src/store/receipts.rs`
+-- (a test checks it). `RequestId` is the 32-byte receipt key, not the client's id: SHA-256
+-- of the client's id (see `server/src/store/receipts.rs`). The column keeps the schema's
+-- length-agile 64-byte key size, like the object and operation ids.
+CREATE TABLE IF NOT EXISTS RequestReceipts(
+  RepoId STRING(128) NOT NULL,
+  RequestId BYTES(64) NOT NULL,
+  Method STRING(64) NOT NULL,
+  Fingerprint BYTES(32) NOT NULL,
+  Response BYTES(MAX) NOT NULL,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = TRUE))
+  PRIMARY KEY(RepoId, RequestId),
+  ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 7 DAY));
 
 CREATE TABLE IF NOT EXISTS Workspaces(
   RepoId STRING(128) NOT NULL,
