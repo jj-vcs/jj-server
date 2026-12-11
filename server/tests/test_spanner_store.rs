@@ -1579,7 +1579,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
     ));
     for expected in [None, Some([].as_slice()), Some(root_op.as_slice())] {
         assert!(matches!(
-            meta.put_workspace_cas_for_project("proj-a", &stale_ws, expected, true)
+            meta.put_workspace_cas_for_project("proj-a", &stale_ws, expected, true, None)
                 .await,
             Err(StoreError::FailedPrecondition(_))
         ));
@@ -1620,7 +1620,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
     let mut stale_op_ws = stale_ws.clone();
     stale_op_ws.operation_id = op_ids[0].clone();
     assert!(matches!(
-        meta.put_workspace_cas_for_project("proj-b", &stale_op_ws, None, true)
+        meta.put_workspace_cas_for_project("proj-b", &stale_op_ws, None, true, None)
             .await,
         Err(StoreError::MissingDependency {
             parent_kind: "workspace",
@@ -2087,7 +2087,7 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
         Err(StoreError::RepoNotFound { .. })
     ));
     assert!(matches!(
-        meta.put_workspace_cas_for_project("proj-a", &late_ws, None, false)
+        meta.put_workspace_cas_for_project("proj-a", &late_ws, None, false, None)
             .await,
         Err(StoreError::RepoNotFound { .. })
     ));

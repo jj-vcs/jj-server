@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use prost::Message as _;
 use tonic::Code;
 
 use super::*;
@@ -78,6 +77,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -92,6 +92,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(bad_len_labels),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err();
@@ -133,6 +134,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(base_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -143,6 +145,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(labeled_ws),
             expected_operation_id: Some(vec![0xFF; jj_server_common::OPERATION_ID_LENGTH]),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err();
@@ -225,12 +228,14 @@ async fn test_sqlite_store_cas_and_concurrent_race() {
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(initial_ws.clone()),
         expected_operation_id: Some(Vec::new()),
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(initial_ws.clone()),
         expected_operation_id: Some(Vec::new()),
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
@@ -249,6 +254,7 @@ async fn test_sqlite_store_cas_and_concurrent_race() {
                     .update_workspace(Request::new(UpdateWorkspaceRequest {
                         workspace: Some(next_ws),
                         expected_operation_id: Some(expected),
+                        request_id: Vec::new(),
                     }))
                     .await;
                 (op_id, res)
@@ -328,6 +334,7 @@ async fn test_check_working_copy_changes_conflicted_three_term_trees() {
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(ws.clone()),
         expected_operation_id: None,
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
@@ -357,6 +364,7 @@ async fn test_check_working_copy_changes_conflicted_three_term_trees() {
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(ws),
         expected_operation_id: None,
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
@@ -394,6 +402,7 @@ async fn test_update_workspace_normalizes_empty_operation_id_and_validates_commi
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(bad_commit_unreg),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err();
@@ -409,6 +418,7 @@ async fn test_update_workspace_normalizes_empty_operation_id_and_validates_commi
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -444,6 +454,7 @@ async fn test_update_workspace_normalizes_empty_operation_id_and_validates_commi
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(next_ws),
             expected_operation_id: Some(returned_ws.operation_id),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -486,12 +497,14 @@ async fn test_memory_store_cas_and_concurrent_race() {
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(ws1.clone()),
         expected_operation_id: Some(Vec::new()),
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
     svc.update_workspace(Request::new(UpdateWorkspaceRequest {
         workspace: Some(ws1.clone()),
         expected_operation_id: Some(Vec::new()),
+        request_id: Vec::new(),
     }))
     .await
     .unwrap();
@@ -505,10 +518,12 @@ async fn test_memory_store_cas_and_concurrent_race() {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws2),
             expected_operation_id: Some(op1.clone()),
+            request_id: Vec::new(),
         })),
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws3),
             expected_operation_id: Some(op1),
+            request_id: Vec::new(),
         })),
     );
     let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
@@ -542,6 +557,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(conflicted.clone()),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -556,6 +572,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(huge_labels),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -569,6 +586,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(c1_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -584,6 +602,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(mismatch_tree),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -598,6 +617,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(even_trees),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -611,6 +631,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(bad_sparse),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -622,6 +643,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(base_ws("m4")),
             expected_operation_id: Some(vec![0xaa; 3]),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -636,6 +658,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(missing_commit),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -666,6 +689,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(missing_view_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -710,6 +734,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(no_wc_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -727,6 +752,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -810,6 +836,7 @@ async fn test_list_workspaces_keyset_pagination_and_byte_budget() {
             svc.update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(ws),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             }))
             .await
             .unwrap();
@@ -875,6 +902,7 @@ async fn test_list_workspaces_keyset_pagination_and_byte_budget() {
             svc.update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(ws),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             }))
             .await
             .unwrap();
@@ -973,6 +1001,7 @@ async fn test_legacy_cursor_pagination_and_slash_workspace_names() {
             .update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(slash_ws.clone()),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             }))
             .await
             .expect("workspace_name containing '/' must be accepted")
@@ -1048,6 +1077,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(newline_labels),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -1064,6 +1094,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(resolved_labeled),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err()
@@ -1081,6 +1112,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(all_empty_labels),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -1106,6 +1138,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(partial_labels.clone()),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -1147,6 +1180,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(legacy_req),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -1220,6 +1254,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(derived_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -1249,6 +1284,7 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(explicit_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap()
@@ -1739,7 +1775,8 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             workspace: &WorkspaceState,
             expected_operation_id: Option<&[u8]>,
             require_operation_exists: bool,
-        ) -> StoreResult<()> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> StoreResult<crate::store::Receipted<()>> {
             self.maybe_swap(&self.swap_on_put_workspace).await?;
             self.inner
                 .put_workspace_cas_for_project(
@@ -1747,6 +1784,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
                     workspace,
                     expected_operation_id,
                     require_operation_exists,
+                    receipt,
                 )
                 .await
         }
@@ -1883,6 +1921,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(ws),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             }))
             .await
             .unwrap_err();
@@ -2034,6 +2073,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(ws),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             }))
             .await
             .unwrap_err();
@@ -2102,6 +2142,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
                 .update_workspace(Request::new(UpdateWorkspaceRequest {
                     workspace: Some(ws.clone()),
                     expected_operation_id: None,
+                    request_id: Vec::new(),
                 }))
                 .await
                 .unwrap_or_else(|e| panic!("user {user_id:?} (idx {idx}) should succeed: {e}"))
@@ -2152,6 +2193,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
                 .update_workspace(Request::new(UpdateWorkspaceRequest {
                     workspace: Some(ws),
                     expected_operation_id: None,
+                    request_id: Vec::new(),
                 }))
                 .await
                 .unwrap_err();
@@ -2170,6 +2212,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(cas_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -2177,6 +2220,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(cas_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -2188,6 +2232,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
             svc.update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(different_user_same_op.clone()),
                 expected_operation_id: Some(Vec::new()),
+                request_id: Vec::new(),
             }))
             .await
             .unwrap_err()
@@ -2199,6 +2244,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
             svc.update_workspace(Request::new(UpdateWorkspaceRequest {
                 workspace: Some(different_user_same_op.clone()),
                 expected_operation_id: Some(op2.clone()),
+                request_id: Vec::new(),
             }))
             .await
             .unwrap_err()
@@ -2209,6 +2255,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(different_user_same_op.clone()),
             expected_operation_id: Some(op1.clone()),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -2232,6 +2279,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(advanced),
             expected_operation_id: Some(op1),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -2316,6 +2364,7 @@ async fn test_registered_repo_ids_are_accepted_by_workspace_service() {
                     .update_workspace(Request::new(UpdateWorkspaceRequest {
                         workspace: Some(ws),
                         expected_operation_id: None,
+                        request_id: Vec::new(),
                     }))
                     .await
                     .unwrap_or_else(|e| {
@@ -2375,6 +2424,7 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws_missing_commit),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err();
@@ -2412,6 +2462,7 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws_missing_tree),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap_err();
@@ -2430,10 +2481,10 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
     );
 }
 
-/// Request ids sent through `DeleteWorkspace` reach the store: a lost-reply retry replays, an id
-/// used for another call or over 64 bytes is refused.
+/// Request ids sent through `UpdateWorkspace` and `DeleteWorkspace` reach the store: lost-reply
+/// retries replay, an id used for another call or over 64 bytes is refused.
 #[tokio::test]
-async fn test_delete_workspace_replays_retries_with_request_ids() {
+async fn test_workspace_rpcs_replay_retries_with_request_ids() {
     let store = Arc::new(CompositeStore::in_memory());
     store
         .register_repo_in_project("rid-repo", Some("rid-proj"), None)
@@ -2453,19 +2504,17 @@ async fn test_delete_workspace_replays_retries_with_request_ids() {
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
     };
-    let create = |name: &str| {
+    let update = |ws: WorkspaceState, id: Vec<u8>| {
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
-            workspace: Some(WorkspaceState {
-                workspace_name: name.to_string(),
-                ..ws.clone()
-            }),
-            expected_operation_id: None,
+            workspace: Some(ws),
+            expected_operation_id: Some(Vec::new()),
+            request_id: id,
         }))
     };
-    let delete = |name: &str, id: Vec<u8>| {
+    let delete = |id: Vec<u8>| {
         svc.delete_workspace(Request::new(DeleteWorkspaceRequest {
             repo_id: "rid-repo".to_string(),
-            workspace_name: name.to_string(),
+            workspace_name: "ws".to_string(),
             request_id: id,
         }))
     };
@@ -2481,22 +2530,46 @@ async fn test_delete_workspace_replays_retries_with_request_ids() {
         .is_some()
     };
 
+    // A create whose answer is lost; another client deletes "ws". The retry replays, and says so.
+    assert!(
+        !update(ws.clone(), vec![1; 16])
+            .await
+            .unwrap()
+            .into_inner()
+            .replayed
+    );
+    assert!(delete(Vec::new()).await.unwrap().into_inner().existed);
+    assert!(
+        update(ws.clone(), vec![1; 16])
+            .await
+            .unwrap()
+            .into_inner()
+            .replayed
+    );
+    assert!(!exists().await);
+
     // A delete whose answer is lost; another client recreates "ws". The retry replays `true`.
-    create("ws").await.unwrap();
-    let first = delete("ws", vec![2; 16]).await.unwrap().into_inner();
+    update(ws.clone(), Vec::new()).await.unwrap();
+    let first = delete(vec![2; 16]).await.unwrap().into_inner();
     assert!(first.existed && !first.replayed);
-    create("ws").await.unwrap();
-    let retry = delete("ws", vec![2; 16]).await.unwrap().into_inner();
+    update(ws.clone(), Vec::new()).await.unwrap();
+    let retry = delete(vec![2; 16]).await.unwrap().into_inner();
     assert!(retry.existed && retry.replayed);
     assert!(exists().await);
 
-    // Refused: an id used for another workspace, and an id over 64 bytes.
+    // Refused: an id used by another method, or for another record, and an id over 64 bytes.
     assert_eq!(
-        delete("other", vec![2; 16]).await.unwrap_err().code(),
+        delete(vec![1; 16]).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let mut other = ws.clone();
+    other.user = "bob".to_string();
+    assert_eq!(
+        update(other, vec![1; 16]).await.unwrap_err().code(),
         Code::InvalidArgument
     );
     assert_eq!(
-        delete("ws", vec![3; 65]).await.unwrap_err().code(),
+        delete(vec![3; 65]).await.unwrap_err().code(),
         Code::InvalidArgument
     );
     assert!(exists().await);

@@ -661,14 +661,18 @@ pub trait MetadataStore: Send + Sync {
     /// still bound to `expected_project_id` inside the same lock or transaction. When
     /// `require_operation_exists` is true and `workspace.operation_id` is non-empty and
     /// non-root, also verifies inside the same lock or transaction that `workspace.operation_id`
-    /// exists in `Operations`.
+    /// exists in `Operations`. With `receipt`, success stores it in the same transaction, and a
+    /// call that finds a fresh receipt with its request id is a replay: it returns
+    /// [`Receipted::replay`] and changes nothing, without any check (`INVALID_ARGUMENT` if the
+    /// id was used for another call).
     async fn put_workspace_cas_for_project(
         &self,
         expected_project_id: &str,
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()>;
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>>;
     async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>>;
     /// Returns up to `limit` workspaces strictly after `after_workspace_name` in
     /// `workspace_name` UTF-8 byte order, stopping early once adding another record would exceed

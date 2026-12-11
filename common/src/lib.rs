@@ -480,6 +480,7 @@ mod tests {
             let cas_req = workspace::UpdateWorkspaceRequest {
                 workspace: Some(state.clone()),
                 expected_operation_id: expected_op,
+                request_id: vec![0x33; 16],
             };
             let cas_bytes = cas_req.encode_to_vec();
             let cas_decoded =

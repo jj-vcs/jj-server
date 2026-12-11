@@ -973,6 +973,7 @@ impl WorkspaceService for MockUpstream {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.update_workspace_calls += 1;
         Ok(Response::new(UpdateWorkspaceResponse {
+            replayed: false,
             success: true,
             workspace: req.workspace,
         }))

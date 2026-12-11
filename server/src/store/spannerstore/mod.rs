@@ -981,8 +981,9 @@ impl MetadataStore for SpannerMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> StoreResult<()> {
-        self.put_workspace_cas_inner(None, workspace, expected_operation_id, false)
+        self.put_workspace_cas_inner(None, workspace, expected_operation_id, false, None)
             .await
+            .map(|_| ())
     }
 
     async fn put_workspace_cas_for_project(
@@ -991,12 +992,14 @@ impl MetadataStore for SpannerMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         self.put_workspace_cas_inner(
             Some(expected_project_id),
             workspace,
             expected_operation_id,
             require_operation_exists,
+            receipt,
         )
         .await
     }

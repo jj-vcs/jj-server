@@ -1362,10 +1362,10 @@ async fn sync_workspace_table_best_effort(
     };
     let expected: &[u8] = pre_publish_op_id.unwrap_or(&[]);
     match store
-        .put_workspace_cas_for_project(project_id, &state, Some(expected))
+        .put_workspace_cas_for_project(project_id, &state, Some(expected), None)
         .await
     {
-        Ok(()) => return,
+        Ok(_) => return,
         Err(crate::store::StoreError::CasConflict(_)) => {}
         Err(err) => {
             tracing::warn!(
@@ -1396,10 +1396,10 @@ async fn sync_workspace_table_best_effort(
         return;
     }
     match store
-        .put_workspace_cas_for_project(project_id, &state, Some(current_op.as_slice()))
+        .put_workspace_cas_for_project(project_id, &state, Some(current_op.as_slice()), None)
         .await
     {
-        Ok(()) | Err(crate::store::StoreError::CasConflict(_)) => {}
+        Ok(_) | Err(crate::store::StoreError::CasConflict(_)) => {}
         Err(err) => {
             tracing::warn!(
                 repo_id = %repo_id,

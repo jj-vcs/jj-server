@@ -287,6 +287,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(make_ws("ws-1")),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -294,6 +295,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(make_ws("ws-1")),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();
@@ -301,6 +303,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(make_ws("ws-2")),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();

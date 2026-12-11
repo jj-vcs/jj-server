@@ -1431,7 +1431,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         stale_row.operation_id = op2_bytes_c.clone();
         stale_row.commit_id = wc2.id().as_bytes().to_vec();
         store_c
-            .put_workspace_cas_for_project(&project_c, &stale_row, Some(&op3_bytes_c))
+            .put_workspace_cas_for_project(&project_c, &stale_row, Some(&op3_bytes_c), None)
             .await
             .unwrap();
         sync_workspace_table_best_effort(
@@ -3357,9 +3357,10 @@ impl MetadataStore for CountingCommitLookupMeta {
         ws: &jj_server_common::workspace::WorkspaceState,
         exp: Option<&[u8]>,
         req_op: bool,
-    ) -> crate::store::StoreResult<()> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
         self.inner
-            .put_workspace_cas_for_project(ep, ws, exp, req_op)
+            .put_workspace_cas_for_project(ep, ws, exp, req_op, receipt)
             .await
     }
     async fn list_workspaces(
@@ -5522,13 +5523,15 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             workspace: &WorkspaceState,
             expected_operation_id: Option<&[u8]>,
             require_operation_exists: bool,
-        ) -> StoreResult<()> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> StoreResult<crate::store::Receipted<()>> {
             self.inner
                 .put_workspace_cas_for_project(
                     expected_project_id,
                     workspace,
                     expected_operation_id,
                     require_operation_exists,
+                    receipt,
                 )
                 .await
         }
@@ -6653,13 +6656,15 @@ impl MetadataStore for GatedWalkMeta {
         workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> crate::store::StoreResult<()> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
         self.inner
             .put_workspace_cas_for_project(
                 expected_project_id,
                 workspace,
                 expected_operation_id,
                 require_operation_exists,
+                receipt,
             )
             .await
     }
@@ -8715,13 +8720,15 @@ impl MetadataStore for GatedSqliteMeta {
         workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> crate::store::StoreResult<()> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
         self.inner
             .put_workspace_cas_for_project(
                 expected_project_id,
                 workspace,
                 expected_operation_id,
                 require_operation_exists,
+                receipt,
             )
             .await
     }
@@ -10570,13 +10577,15 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
             workspace: &WorkspaceState,
             expected_operation_id: Option<&[u8]>,
             require_operation_exists: bool,
-        ) -> StoreResult<()> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> StoreResult<crate::store::Receipted<()>> {
             self.inner
                 .put_workspace_cas_for_project(
                     expected_project_id,
                     workspace,
                     expected_operation_id,
                     require_operation_exists,
+                    receipt,
                 )
                 .await
         }
