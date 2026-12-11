@@ -777,7 +777,8 @@ impl MetadataStore for PostgresMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
         self.publish_operation_with_workspace_inner(
             repo_id,
             expected_project_id,
@@ -789,6 +790,7 @@ impl MetadataStore for PostgresMetadataStore {
             require_dependencies_exist,
             workspace,
             expected_operation_id,
+            receipt,
         )
         .await
     }

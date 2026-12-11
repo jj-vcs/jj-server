@@ -938,6 +938,7 @@ impl OpStoreService for MockUpstream {
         Ok(self.with_caller_headers(
             &meta,
             PublishOperationResponse {
+                replayed: false,
                 workspace: None,
                 view_id,
                 operation_id: operation_id.clone(),

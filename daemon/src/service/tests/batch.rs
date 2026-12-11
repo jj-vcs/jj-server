@@ -209,6 +209,7 @@ impl BackendService for BatchUpstream {
             commit_ids.push(cid);
         }
         let publish = req.publish.map(|_| PublishOperationResponse {
+            replayed: false,
             workspace: None,
             view_id: vec![0x71; 16],
             operation_id: vec![0x72; 16],

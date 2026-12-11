@@ -1299,10 +1299,10 @@ impl AuthorizedStore<'_, WriteAccess> {
                 old_ids,
             )
             .await;
-        let heads = self
+        let published = self
             .sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await?;
-        Ok(heads)
+        Ok(published)
     }
 
     pub async fn reconcile_op_heads(
@@ -1336,7 +1336,8 @@ impl AuthorizedStore<'_, WriteAccess> {
         old_ids: &[Vec<u8>],
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> Result<Vec<OpId>, Status> {
+        receipt: &RequestReceipt,
+    ) -> Result<Receipted<Vec<OpId>>, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
         self.check_project_access(expected_project_id)?;
         let res = self
@@ -1351,6 +1352,7 @@ impl AuthorizedStore<'_, WriteAccess> {
                 old_ids,
                 workspace,
                 expected_operation_id,
+                receipt,
             )
             .await;
         let heads = self

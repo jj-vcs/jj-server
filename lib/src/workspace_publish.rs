@@ -24,8 +24,10 @@
 //! # Concurrency and Merge Invariants
 //! The record moves only from `expected_operation_id`; a record another client moved returns
 //! [`WorkspacePublish::Moved`] and publishes nothing. A retry after an unknown outcome never
-//! publishes twice; if the record moved on since, it returns
-//! [`WorkspacePublish::PublishedRecordMoved`]: the operation is published, the record elsewhere.
+//! publishes twice: if an earlier attempt succeeded, the server finds its receipt and replays its
+//! answer, [`WorkspacePublish::Published`], without touching the record, wherever another client
+//! has moved it (or deleted it) since. [`WorkspacePublish::PublishedRecordMoved`] is
+//! for an operation published by another call: published, the record elsewhere.
 //!
 //! # Cross-Process and RPC Boundaries
 //! RPCs run on [`crate::util::run_on_tokio`]'s shared runtime. A server that ignores
@@ -44,7 +46,9 @@ use crate::write_batcher::get_shared_write_batcher;
 /// The outcome of [`publish_operation_with_workspace`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkspacePublish {
-    /// The operation is published and the record moved.
+    /// The operation is published and the record moved. On a retry after an earlier attempt
+    /// succeeded, the server replays that answer: the record may have moved (or been deleted)
+    /// since.
     Published {
         /// The operation heads after the publish.
         current_op_head_ids: Vec<Vec<u8>>,
@@ -53,9 +57,10 @@ pub enum WorkspacePublish {
     },
     /// The record wasn't at `expected_operation_id` (`ABORTED`): nothing was published.
     Moved,
-    /// The operation was published already (by any client, typically an earlier attempt whose
-    /// outcome the caller didn't see) and the record check failed (`ALREADY_EXISTS`): this call
-    /// changed nothing, but the operation is in the log.
+    /// The operation was published already, but not by an earlier attempt of this call (by a
+    /// publish without a workspace, or with another workspace or record), and the record check
+    /// failed (`ALREADY_EXISTS`):
+    /// this call changed nothing, but the operation is in the log.
     PublishedRecordMoved,
 }
 
@@ -126,6 +131,8 @@ pub async fn publish_operation_with_workspace(
                 workspace: Some(WorkspaceUpdate {
                     workspace: Some(workspace),
                     expected_operation_id,
+                    // The server derives the request id from the operation and the record.
+                    request_id: Vec::new(),
                 }),
             });
             // The server bounds its storage calls by the time left (they get its default
@@ -317,6 +324,7 @@ mod tests {
                         return Err(Status::invalid_argument("no grpc-timeout"));
                     }
                     Ok(Response::new(PublishOperationResponse {
+                        replayed: false,
                         view_id: Vec::new(),
                         operation_id,
                         current_op_head_ids: Vec::new(),
@@ -324,18 +332,21 @@ mod tests {
                     }))
                 }
                 Answer::Echo => Ok(Response::new(PublishOperationResponse {
+                    replayed: false,
                     view_id: Vec::new(),
                     operation_id,
                     current_op_head_ids: Vec::new(),
                     workspace,
                 })),
                 Answer::NoEcho => Ok(Response::new(PublishOperationResponse {
+                    replayed: false,
                     view_id: Vec::new(),
                     operation_id,
                     current_op_head_ids: Vec::new(),
                     workspace: None,
                 })),
                 Answer::WrongOperation => Ok(Response::new(PublishOperationResponse {
+                    replayed: false,
                     view_id: Vec::new(),
                     operation_id: vec![0x99; 16],
                     current_op_head_ids: Vec::new(),

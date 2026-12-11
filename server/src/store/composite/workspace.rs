@@ -134,7 +134,8 @@ impl CompositeStore {
         old_ids: &[Vec<u8>],
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
         if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
@@ -168,6 +169,7 @@ impl CompositeStore {
                 self.config.validate_dependencies,
                 workspace,
                 expected_operation_id,
+                receipt,
             )
             .await;
         self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
@@ -282,8 +284,8 @@ fn validate_workspace_cas_inputs(
 
 /// The error of a publish with a workspace whose compare-and-swap check failed: a
 /// [`StoreError::CasConflict`] becomes [`StoreError::PublishedWorkspaceMoved`] when the
-/// operation was published before the call (by any client, typically an earlier attempt), as
-/// it is in the log then.
+/// operation was published before the call (without a receipt for this call: by a publish
+/// without a workspace, or with another workspace or record), as it is in the log then.
 pub(crate) fn publish_with_workspace_conflict(
     err: StoreError,
     already_published: bool,
