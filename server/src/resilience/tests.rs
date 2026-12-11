@@ -1666,3 +1666,46 @@ async fn loopback_mid_stream_error_trailers_include_x_request_id() {
     let _ = shutdown_tx.send(());
     server_task.await.unwrap();
 }
+
+/// An RPC that carries a W3C `traceparent` is served in a `grpc_rpc` span of the caller's
+/// trace, whose parent is the caller's span.
+#[tokio::test]
+async fn grpc_rpc_span_continues_the_callers_trace() {
+    use opentelemetry::trace::{SpanId, TraceId, TracerProvider as _};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let _default = tracing::subscriber::set_default(subscriber);
+
+    let (inner, _, _, _) = make_test_service(TestMode::Ok);
+    let mut svc = ResilienceLayer::new(ServerMetrics::new()).layer(inner);
+    let request = http::Request::builder()
+        .uri("/jj_server.backend.BackendService/ReadCommit")
+        .header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .body(())
+        .unwrap();
+    call_service(&mut svc, request).await.unwrap();
+    provider.force_flush().unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let rpc = spans
+        .iter()
+        .find(|span| span.name == "grpc_rpc")
+        .unwrap_or_else(|| panic!("no grpc_rpc span in {spans:?}"));
+    assert_eq!(
+        rpc.span_context.trace_id(),
+        TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap()
+    );
+    assert_eq!(
+        rpc.parent_span_id,
+        SpanId::from_hex("00f067aa0ba902b7").unwrap()
+    );
+}
