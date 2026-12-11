@@ -643,7 +643,8 @@ impl MetadataStore for TimedMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
         let _timer = self.time("publish_operation_with_workspace_for_project");
         self.inner
             .publish_operation_with_workspace_for_project(
@@ -657,6 +658,7 @@ impl MetadataStore for TimedMetadataStore {
                 require_dependencies_exist,
                 workspace,
                 expected_operation_id,
+                receipt,
             )
             .await
     }

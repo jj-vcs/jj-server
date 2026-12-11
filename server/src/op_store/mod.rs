@@ -36,6 +36,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use prost::Message as _;
 use tracing::{debug, info};
 
 use jj_server_common::op_store::op_store_service_server::OpStoreService;
@@ -47,7 +48,7 @@ use crate::backend::{validate_digest_len, validate_identifier};
 use crate::hash_utils::{hash_operation, hash_view};
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
-use crate::store::{CompositeStore, IdPrefixResolution};
+use crate::store::{CompositeStore, IdPrefixResolution, RequestReceipt};
 
 fn validate_ref_target(
     target: &RefTarget,
@@ -539,6 +540,7 @@ impl OpStoreService for JjServerOpStoreService {
             view_id,
             operation_id,
             current_op_head_ids,
+            replayed: false,
         }))
     }
 }
@@ -603,7 +605,16 @@ impl JjServerOpStoreService {
             "Update workspace '{}' for user '{}' in repo '{}' with PublishOperation",
             ws.workspace_name, ws.user, ws.repo_id
         );
-        let current_op_head_ids = store
+        // Without a request id from the client, the receipt is keyed by what the call writes: the
+        // operation (which only the client that created it publishes) and the record.
+        let encoded_ws = ws.encode_to_vec();
+        let parts: [&[u8]; 2] = [operation_id, &encoded_ws];
+        let receipt =
+            match RequestReceipt::from_client(&update.request_id, "PublishOperation", &parts)? {
+                Some(receipt) => receipt,
+                None => RequestReceipt::derived("PublishOperation", &parts),
+            };
+        let published = store
             .publish_operation_with_workspace_for_project(
                 repo_id,
                 &project_id,
@@ -614,15 +625,20 @@ impl JjServerOpStoreService {
                 old_op_head_ids,
                 &ws,
                 &update.expected_operation_id,
+                &receipt,
             )
             .await?;
-        self.metrics
-            .record_workspace_upsert(&ws.repo_id, &ws.workspace_name);
+        // A replay changed nothing, so it is no upsert.
+        if !published.replayed {
+            self.metrics
+                .record_workspace_upsert(&ws.repo_id, &ws.workspace_name);
+        }
         Ok(tonic::Response::new(PublishOperationResponse {
             view_id: view_id.to_vec(),
             operation_id: operation_id.to_vec(),
-            current_op_head_ids,
+            current_op_head_ids: published.answer,
             workspace: Some(ws),
+            replayed: published.replayed,
         }))
     }
 }
