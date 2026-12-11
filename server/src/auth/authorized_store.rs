@@ -1364,16 +1364,23 @@ impl AuthorizedStore<'_, WriteAccess> {
         expected_project_id: &str,
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
-    ) -> Result<(), Status> {
+        receipt: Option<&RequestReceipt>,
+    ) -> Result<Receipted<()>, Status> {
         self.ensure_repo_write_authorized(&workspace.repo_id)?;
         self.check_project_access(expected_project_id)?;
         let res = self
             .store
-            .put_workspace_cas_for_project(expected_project_id, workspace, expected_operation_id)
+            .put_workspace_cas_for_project(
+                expected_project_id,
+                workspace,
+                expected_operation_id,
+                receipt,
+            )
             .await;
-        self.sanitize_repo_project_mismatch(&workspace.repo_id, expected_project_id, res)
+        let updated = self
+            .sanitize_repo_project_mismatch(&workspace.repo_id, expected_project_id, res)
             .await?;
-        Ok(())
+        Ok(updated)
     }
 
     pub async fn delete_workspace(

@@ -95,7 +95,7 @@ pub struct RequestReceipt {
     /// [`CLIENT_KEY_PREFIX`] and the client's request id. A client sends the same request id on
     /// every retry of one call, so every retry finds the same key.
     pub key: Vec<u8>,
-    /// The RPC method, such as `"DeleteWorkspace"`.
+    /// The RPC method, such as `"UpdateWorkspace"`.
     pub method: &'static str,
     /// SHA-256 of what the call writes, without its preconditions.
     pub fingerprint: Vec<u8>,
@@ -165,8 +165,9 @@ fn client_key(request_id: &[u8]) -> Vec<u8> {
 ///
 /// Stored receipts hold this value, so it must not change for the same call while receipts
 /// written before the change can still be replayed (up to [`REQUEST_RECEIPT_MAX_AGE`]): a retry
-/// across a server upgrade would otherwise be refused as `INVALID_ARGUMENT`. A test pins one
-/// value.
+/// across a server upgrade would otherwise be refused as `INVALID_ARGUMENT`. The parts include
+/// encoded, normalized records (`UpdateWorkspace`), so the same holds for
+/// their protobuf encoding and for `normalize_workspace_fields`. A test pins one value.
 fn fingerprint(method: &str, parts: &[&[u8]]) -> Vec<u8> {
     let mut hasher = Sha256::new();
     for part in std::iter::once(method.as_bytes()).chain(parts.iter().copied()) {

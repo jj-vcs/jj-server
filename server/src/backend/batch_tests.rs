@@ -1517,13 +1517,15 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
             workspace: &jj_server_common::workspace::WorkspaceState,
             expected_operation_id: Option<&[u8]>,
             require_operation_exists: bool,
-        ) -> StoreResult<()> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> StoreResult<crate::store::Receipted<()>> {
             self.inner
                 .put_workspace_cas_for_project(
                     expected_project_id,
                     workspace,
                     expected_operation_id,
                     require_operation_exists,
+                    receipt,
                 )
                 .await
         }

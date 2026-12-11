@@ -80,10 +80,22 @@ pub(super) async fn plan_workspace_in_tx(
     exp: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
 ) -> google_cloud_spanner::Result<StoreResult<Option<Mutation>>> {
-    let required_op_id = required_op_id.map(<[u8]>::to_vec);
+    if let Err(err) = verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_proj).await? {
+        return Ok(Err(err));
+    }
+    plan_checked_workspace_in_tx(tx, ws, exp, required_op_id).await
+}
+
+/// The repository check of [`plan_workspace_in_tx`]: the repository exists, is not being
+/// deleted, and belongs to `expected_proj` when one is given.
+async fn verify_workspace_repo_in_tx(
+    tx: &google_cloud_spanner::transaction::ReadWriteTransaction,
+    repo_id: &str,
+    expected_proj: Option<&str>,
+) -> google_cloud_spanner::Result<StoreResult<()>> {
     let repo_stmt =
         Statement::builder("SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id")
-            .add_param("repo_id", &ws.repo_id)
+            .add_param("repo_id", repo_id)
             .build();
     let repo_rs = tx.execute_query(repo_stmt).await?;
     let actual_project_id: Option<String> = if let Some(row) = drain_first_row(repo_rs).await? {
@@ -96,15 +108,23 @@ pub(super) async fn plan_workspace_in_tx(
     } else {
         None
     };
-    if let Err(err) = verify_optional_repo_project(
-        &ws.repo_id,
+    Ok(verify_optional_repo_project(
+        repo_id,
         actual_project_id.as_deref(),
         expected_proj,
         "updating workspace",
-    ) {
-        return Ok(Err(err));
-    }
+    ))
+}
 
+/// The rest of [`plan_workspace_in_tx`], after [`verify_workspace_repo_in_tx`] passed.
+#[allow(deprecated)]
+async fn plan_checked_workspace_in_tx(
+    tx: &google_cloud_spanner::transaction::ReadWriteTransaction,
+    ws: &WorkspaceState,
+    exp: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+) -> google_cloud_spanner::Result<StoreResult<Option<Mutation>>> {
+    let required_op_id = required_op_id.map(<[u8]>::to_vec);
     if let Some(op_id) = &required_op_id {
         let op_stmt = Statement::builder(
             "SELECT 1 FROM Operations
@@ -184,8 +204,10 @@ impl SpannerMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         let ws = workspace.clone();
+        let receipt = receipt.cloned();
         let expected_proj = expected_project_id.map(ToOwned::to_owned);
         let exp_owned = expected_operation_id.map(|b| b.to_vec());
         let is_cas = exp_owned.is_some();
@@ -195,20 +217,39 @@ impl SpannerMetadataStore {
             .then(|| ws.operation_id.clone());
 
         self.run_rw_tx(async move |tx| {
-            match plan_workspace_in_tx(
+            // The repository check comes before the receipt, so a replay fails like the call
+            // would on a repository of another project or one being deleted.
+            if let Err(err) =
+                verify_workspace_repo_in_tx(&tx, &ws.repo_id, expected_proj.as_deref()).await?
+            {
+                return Ok(TxAction::Rollback(Err(err)));
+            }
+            if let Some(receipt) = &receipt {
+                match super::receipts::find_receipt(&tx, &ws.repo_id, receipt).await? {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Ok(TxAction::Rollback(Ok(Receipted::replay(())))),
+                    Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                }
+            }
+            match plan_checked_workspace_in_tx(
                 &tx,
                 &ws,
-                expected_proj.as_deref(),
                 exp_owned.as_deref(),
                 required_op_id.as_deref(),
             )
             .await?
             {
                 Err(err) => Ok(TxAction::Rollback(Err(err))),
-                Ok(None) => Ok(TxAction::Rollback(Ok(()))),
-                Ok(Some(mutation)) => {
-                    tx.buffer([mutation])?;
-                    Ok(TxAction::Commit(()))
+                Ok(mutation) => {
+                    let receipt_mutation = receipt.as_ref().map(|receipt| {
+                        super::receipts::receipt_mutation(&ws.repo_id, receipt, &[])
+                    });
+                    let mutations: Vec<_> = mutation.into_iter().chain(receipt_mutation).collect();
+                    if mutations.is_empty() {
+                        return Ok(TxAction::Rollback(Ok(Receipted::fresh(()))));
+                    }
+                    tx.buffer(mutations)?;
+                    Ok(TxAction::Commit(Receipted::fresh(())))
                 }
             }
         })

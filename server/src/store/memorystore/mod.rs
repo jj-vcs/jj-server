@@ -41,7 +41,7 @@ use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{
-    BlobRecord, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    BlobRecord, Receipted, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
     collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
@@ -494,7 +494,8 @@ impl MemoryMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         let repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             &workspace.repo_id,
@@ -520,16 +521,25 @@ impl MemoryMetadataStore {
             }
         }
         let mut workspaces = self.workspaces.lock().unwrap();
+        let mut receipts = self.receipts.lock().unwrap();
+        if let Some(receipt) = receipt
+            && find_receipt(&receipts, &workspace.repo_id, receipt)?.is_some()
+        {
+            return Ok(Receipted::replay(()));
+        }
         let repo_map = workspaces.entry(workspace.repo_id.clone()).or_default();
         let key = workspace.workspace_name.clone();
-        if crate::store::check_workspace_cas_precondition(
+        let unchanged = crate::store::check_workspace_cas_precondition(
             repo_map.get(&key),
             workspace,
             expected_operation_id,
-        )? {
-            return Ok(());
+        )?;
+        if !unchanged {
+            repo_map.insert(key, workspace.clone());
         }
-        repo_map.insert(key, workspace.clone());
-        Ok(())
+        if let Some(receipt) = receipt {
+            store_receipt(&mut receipts, &workspace.repo_id, receipt, Vec::new());
+        }
+        Ok(Receipted::fresh(()))
     }
 }

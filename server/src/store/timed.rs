@@ -735,7 +735,8 @@ impl MetadataStore for TimedMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         let _timer = self.time("put_workspace_cas_for_project");
         self.inner
             .put_workspace_cas_for_project(
@@ -743,6 +744,7 @@ impl MetadataStore for TimedMetadataStore {
                 workspace,
                 expected_operation_id,
                 require_operation_exists,
+                receipt,
             )
             .await
     }

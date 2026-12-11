@@ -904,6 +904,7 @@ async fn uncached_rpcs_reject_duplicate_and_non_ascii_authorization_before_upstr
         UpdateWorkspaceRequest {
             workspace: Some(ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         }
     };
 

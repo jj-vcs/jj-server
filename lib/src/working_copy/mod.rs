@@ -611,6 +611,8 @@ async fn publish_workspace_state(
                 sparse_patterns_set: true,
             }),
             expected_operation_id: None,
+            // Sent once, never retried, so no request id: a client that retries sends one.
+            request_id: Vec::new(),
         };
         client.update_workspace(req).await?;
         if let Some(old_name) = renamed_from

@@ -44,6 +44,7 @@ use std::sync::Arc;
 
 use jj_server_common::workspace::workspace_service_server::WorkspaceService;
 use jj_server_common::workspace::*;
+use prost::Message as _;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
@@ -390,6 +391,7 @@ impl WorkspaceService for JjServerWorkspaceService {
         let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         let expected_operation_id = req.expected_operation_id;
+        let request_id = req.request_id;
         if let Some(ref exp) = expected_operation_id {
             validate_expected_operation_id(exp, "UpdateWorkspaceRequest")?;
         }
@@ -492,14 +494,27 @@ impl WorkspaceService for JjServerWorkspaceService {
             "Update workspace '{}' for user '{}' in repo '{}'",
             ws.workspace_name, ws.user, ws.repo_id
         );
-        store
-            .put_workspace_cas_for_project(&project_id, &ws, expected_operation_id.as_deref())
+        // The fingerprint covers the normalized record, not `expected_operation_id`: a client
+        // may re-read the record before retrying and send another one.
+        let receipt =
+            RequestReceipt::from_client(&request_id, "UpdateWorkspace", &[&ws.encode_to_vec()])?;
+        let updated = store
+            .put_workspace_cas_for_project(
+                &project_id,
+                &ws,
+                expected_operation_id.as_deref(),
+                receipt.as_ref(),
+            )
             .await?;
-        self.metrics
-            .record_workspace_upsert(&ws.repo_id, &ws.workspace_name);
+        // A replay changed nothing, so it is no upsert.
+        if !updated.replayed {
+            self.metrics
+                .record_workspace_upsert(&ws.repo_id, &ws.workspace_name);
+        }
         Ok(Response::new(UpdateWorkspaceResponse {
             success: true,
             workspace: Some(ws),
+            replayed: updated.replayed,
         }))
     }
 

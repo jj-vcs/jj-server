@@ -905,6 +905,7 @@ mod tests {
                         sparse_patterns_set: true,
                     }),
                     expected_operation_id: None,
+                    request_id: Vec::new(),
                 })
                 .await?;
             Ok(())
@@ -1322,6 +1323,7 @@ mod tests {
                         sparse_patterns_set: true,
                     }),
                     expected_operation_id: None,
+                    request_id: Vec::new(),
                 })
                 .await?;
             Ok(())
