@@ -30,7 +30,9 @@ pub(crate) use objects::{
 };
 pub(crate) use ops::{
     run_op_and_workspace_metadata_contract_tests, run_publish_with_workspace_contract_tests,
-    run_publish_with_workspace_edge_contract_tests, run_workspace_lost_reply_retry_contract_tests,
+    run_publish_with_workspace_edge_contract_tests,
+    run_publish_with_workspace_replay_contract_tests,
+    run_workspace_lost_reply_retry_contract_tests,
 };
 pub(crate) use repos::run_repo_metadata_contract_tests;
 
@@ -47,6 +49,7 @@ pub(crate) async fn run_metadata_store_contract_tests(meta: Arc<dyn MetadataStor
     run_op_and_workspace_metadata_contract_tests(meta.as_ref()).await;
     run_publish_with_workspace_contract_tests(meta.as_ref()).await;
     run_publish_with_workspace_edge_contract_tests(meta.as_ref()).await;
+    run_publish_with_workspace_replay_contract_tests(meta.as_ref()).await;
     run_workspace_lost_reply_retry_contract_tests(meta.as_ref()).await;
     run_first_writer_wins_contract_tests(meta.as_ref()).await;
 }

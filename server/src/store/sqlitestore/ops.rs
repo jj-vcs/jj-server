@@ -31,8 +31,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::SqliteMetadataStore;
 use crate::store::{
-    OpId, StoreError, StoreResult, apply_op_heads_mutation, collect_non_root_op_parents,
-    op_heads_sets_equal, verify_optional_repo_project,
+    OpId, Receipted, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
 pub(super) fn encode_hex_id_list_json(ids: &[Vec<u8>], field: &str) -> StoreResult<String> {
@@ -1017,7 +1017,9 @@ impl SqliteMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
+        let receipt = receipt.clone();
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.to_string();
         let view_id = view_id.to_vec();
@@ -1056,6 +1058,11 @@ impl SqliteMetadataStore {
                 external_view_id.as_deref(),
                 &required_parents,
             )?;
+            // A receipt means that an earlier call published the operation and moved this record:
+            // a replay, which changes nothing (the publish above did nothing either).
+            if super::receipts::find_receipt(&tx, &repo_id, &receipt)?.is_some() {
+                return Ok(Receipted::replay(current_heads));
+            }
             // The operation is in this transaction now: no separate existence check.
             super::workspaces::put_workspace_cas_in_tx(
                 &tx,
@@ -1065,12 +1072,13 @@ impl SqliteMetadataStore {
                 None,
             )
             .map_err(|err| crate::store::publish_with_workspace_conflict(err, already_published))?;
+            super::receipts::store_receipt(&tx, &repo_id, &receipt, &[])?;
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!(
                     "SQLite commit publish_operation_with_workspace failed: {e}"
                 ))
             })?;
-            Ok(current_heads)
+            Ok(Receipted::fresh(current_heads))
         })
         .await
     }

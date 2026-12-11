@@ -578,13 +578,17 @@ pub trait MetadataStore: Send + Sync {
     /// against `expected_operation_id` with [`check_workspace_cas_precondition`] (empty: the
     /// record must not exist), then writes `workspace`. Either the operation is published and
     /// the record written, or neither: a failed check returns [`StoreError::CasConflict`] and
-    /// persists nothing, unless the operation was published before the call (by any client,
-    /// typically an earlier attempt): then the failed check returns
-    /// [`StoreError::PublishedWorkspaceMoved`]. A record already equal to `workspace` is left as
-    /// is, and an operation already published is not published again, so a retry never
-    /// publishes twice. `workspace` is
-    /// normalized by the caller, belongs to `repo_id`, and its `operation_id` is `op_id`; the
-    /// operation's existence is not checked separately, as it is published here.
+    /// persists nothing, unless the operation was published before the call: then the failed
+    /// check returns [`StoreError::PublishedWorkspaceMoved`]. A record already equal to
+    /// `workspace` is left as is, and an operation already published is not published again,
+    /// so a retry never publishes twice. Success also stores `receipt` in the same transaction;
+    /// when a fresh receipt with its request id is stored already, the call is a replay of that
+    /// success (or `INVALID_ARGUMENT` if the id was used for another call): it returns the
+    /// current heads as [`Receipted::replay`] and changes nothing, without checking the record,
+    /// so a record moved (or deleted) since is not moved again (or recreated). Otherwise the
+    /// heads come back as [`Receipted::fresh`]. `workspace` is normalized by the caller, belongs
+    /// to `repo_id`, and its `operation_id` is `op_id`; the operation's existence is not
+    /// checked separately, as it is published here.
     ///
     /// The default refuses: only stores that implement it support `PublishOperation` with a
     /// workspace.
@@ -601,8 +605,10 @@ pub trait MetadataStore: Send + Sync {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
         let _ = (
+            receipt,
             repo_id,
             expected_project_id,
             view_id,

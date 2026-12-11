@@ -1522,6 +1522,7 @@ async fn test_publish_operation_with_workspace() {
             workspace: Some(WorkspaceUpdate {
                 workspace: Some(ws),
                 expected_operation_id: expected.to_vec(),
+                request_id: Vec::new(),
             }),
         };
 
@@ -1691,6 +1692,7 @@ async fn test_publish_operation_with_workspace_after_an_unknown_outcome() {
         workspace: Some(WorkspaceUpdate {
             workspace: Some(ws),
             expected_operation_id: expected.to_vec(),
+            request_id: Vec::new(),
         }),
     };
 
@@ -1716,16 +1718,55 @@ async fn test_publish_operation_with_workspace_after_an_unknown_outcome() {
     )))
     .await
     .unwrap();
-    // A retries: its operation is published, so the answer must not be ABORTED ("nothing was
-    // published").
-    let err = svc
+    // A retries: a replay of its earlier publish, which answers as that publish did and changes
+    // nothing.
+    let replay = svc
         .publish_operation(Request::new(first))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.operation_id, op1_id);
+    assert_eq!(
+        replay.workspace.map(|ws| ws.operation_id),
+        Some(op1_id.clone())
+    );
+    assert_eq!(
+        store.get_op_heads("unk-repo").await.unwrap(),
+        vec![op2_id.clone()]
+    );
+    assert_eq!(
+        store
+            .get_workspace("unk-repo", "ws")
+            .await
+            .unwrap()
+            .map(|ws| ws.operation_id),
+        Some(op2_id.clone())
+    );
+
+    // An operation published without the workspace, then with it and a failed check: it is
+    // published, so the answer must not be ABORTED ("nothing was published").
+    let (plain, plain_id) = make_op(&op2_id, "plain");
+    let plain_request = request(
+        "unk-repo",
+        &plain,
+        &op2_id,
+        make_ws("unk-repo", "ws", &plain_id),
+        &op1_id,
+    );
+    svc.publish_operation(Request::new(PublishOperationRequest {
+        workspace: None,
+        ..plain_request.clone()
+    }))
+    .await
+    .unwrap();
+    let err = svc
+        .publish_operation(Request::new(plain_request))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
     assert_eq!(
         store.get_op_heads("unk-repo").await.unwrap(),
-        vec![op2_id.clone()]
+        vec![plain_id.clone()]
     );
 
     // A real conflict is ABORTED, and says so without blaming the operation heads.
@@ -1774,6 +1815,82 @@ async fn test_publish_operation_with_workspace_after_an_unknown_outcome() {
     assert_eq!(
         store.get_operation("unk-repo", &op3_id).await.unwrap(),
         None
+    );
+
+    // A client request id replaces the derived one. Machine A publishes op4 with one, and its
+    // answer is lost; machine B builds on op4 and moves the record.
+    let with_id = |mut r: PublishOperationRequest, id: Vec<u8>| {
+        r.workspace.as_mut().unwrap().request_id = id;
+        r
+    };
+    let (op4, op4_id) = make_op(&plain_id, "D");
+    let client = with_id(
+        request(
+            "unk-repo",
+            &op4,
+            &plain_id,
+            make_ws("unk-repo", "ws", &op4_id),
+            &op2_id,
+        ),
+        vec![0xc1; 16],
+    );
+    let first = svc
+        .publish_operation(Request::new(client.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!first.replayed);
+    let (op5, op5_id) = make_op(&op4_id, "E");
+    svc.publish_operation(Request::new(request(
+        "unk-repo",
+        &op5,
+        &op4_id,
+        make_ws("unk-repo", "ws", &op5_id),
+        &op4_id,
+    )))
+    .await
+    .unwrap();
+    // Without the id there is no receipt to replay: the derived one was never stored.
+    let err = svc
+        .publish_operation(Request::new(with_id(client.clone(), Vec::new())))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
+    // With it, A's retry replays and leaves B's move.
+    let replay = svc
+        .publish_operation(Request::new(client.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.operation_id, op4_id);
+    assert!(replay.replayed);
+    assert_eq!(
+        store
+            .get_workspace("unk-repo", "ws")
+            .await
+            .unwrap()
+            .map(|ws| ws.operation_id),
+        Some(op5_id.clone())
+    );
+    // The id with another operation is refused, and over 64 bytes too.
+    let (op6, op6_id) = make_op(&op5_id, "F");
+    let reuse = request(
+        "unk-repo",
+        &op6,
+        &op5_id,
+        make_ws("unk-repo", "ws", &op6_id),
+        &op5_id,
+    );
+    for id in [vec![0xc1; 16], vec![0xc2; 65]] {
+        let err = svc
+            .publish_operation(Request::new(with_id(reuse.clone(), id)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    }
+    assert_eq!(
+        store.get_op_heads("unk-repo").await.unwrap(),
+        vec![op5_id.clone()]
     );
 
     // A quarantined repository refuses it, as any publish.

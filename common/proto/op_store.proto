@@ -45,9 +45,10 @@ import "workspace.proto";
 // - `NOT_FOUND`: `repo_id` is unregistered, or requested `view_id` /
 //   `operation_id` is absent.
 // - `ALREADY_EXISTS`: a `PublishOperation` with `workspace` found the
-//   operation already published (by any client, typically an earlier attempt
-//   whose answer was lost) and the workspace record check failed: the call
-//   changed nothing, but the operation is in the log.
+//   operation already published without a receipt for this call (by a
+//   publish without `workspace`, or with another workspace or record) and the
+//   record check failed: the call changed nothing, but the operation is in
+//   the log.
 // - `FAILED_PRECONDITION`: `WriteView`, `WriteOperation`, or `PublishOperation`
 //   references an unpersisted non-root `commit_id`, `WriteOperation` or
 //   `PublishOperation` references an unpersisted `view_id` or parent
@@ -168,13 +169,19 @@ service OpStoreService {
   // normalized as by `UpdateWorkspace`; an empty `commit_id` is taken from
   // `view.wc_commit_ids[workspace_name]`. A retry after an unknown outcome is
   // safe and never publishes twice: an already published operation and a
-  // record already equal to the target return `OK`. When the operation is
-  // already published (by any client, typically an earlier attempt) and the
-  // record check fails, the call returns `ALREADY_EXISTS` rather than
-  // `ABORTED`, as the operation is in the log. This closes the
-  // window between publishing an operation and recording it as a workspace's
-  // `@` (a crash there leaves the record pointing at an unpublished
-  // operation, or the operation published without its record).
+  // record already equal to the target return `OK`. A call that returns `OK`
+  // leaves a receipt in the same transaction, keyed by
+  // `workspace.request_id`, or else by the operation id and the record; a
+  // retry that finds it within 7 days is a replay: it returns `OK`, echoing
+  // its own normalized record, and changes nothing, whatever its
+  // `expected_operation_id` and wherever the record is now (moved, moved
+  // back, or deleted by another client since). When the operation is already
+  // published without a receipt for this call and the record check fails,
+  // the call returns `ALREADY_EXISTS` rather than `ABORTED`, as the
+  // operation is in the log.
+  // This closes the window between publishing an operation and recording it
+  // as a workspace's `@` (a crash there leaves the record pointing at an
+  // unpublished operation, or the operation published without its record).
   rpc PublishOperation(PublishOperationRequest)
       returns (PublishOperationResponse);
 }
@@ -290,6 +297,10 @@ message WorkspaceUpdate {
   // exist yet, else a 16-byte `OperationId` (including `ROOT_OPERATION_ID`),
   // as `UpdateWorkspaceRequest.expected_operation_id`.
   bytes expected_operation_id = 2;
+  // Optional idempotency key, as `UpdateWorkspaceRequest.request_id`. Empty:
+  // the server derives one from the operation id and `workspace`, which only
+  // the client that created the operation sends.
+  bytes request_id = 3;
 }
 
 message PublishOperationResponse {
@@ -297,10 +308,15 @@ message PublishOperationResponse {
   bytes operation_id = 2;
   repeated bytes current_op_head_ids = 3;
   // With `PublishOperationRequest.workspace`: the normalized record now
-  // persisted. A client that sent `workspace` and gets no `workspace` back
-  // is talking to a server that ignored it, and must treat the record as
-  // not moved.
+  // persisted. On a replay, this call's normalized record, as the earlier
+  // call persisted it; another client may have moved or deleted it since. A
+  // client that sent `workspace` and gets no `workspace` back is talking to a
+  // server that ignored it, and must treat the record as not moved.
   jj_server.workspace.WorkspaceState workspace = 4;
+  // With `PublishOperationRequest.workspace`: `true` when the call was a
+  // replay of an earlier call with the same request id (or, without one, of
+  // the same operation and record), so it changed nothing.
+  bool replayed = 5;
 }
 
 // Operation metadata. `attributes` map keys are sorted server-side before

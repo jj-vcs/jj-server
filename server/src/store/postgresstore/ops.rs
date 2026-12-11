@@ -31,7 +31,9 @@ use tokio_postgres::error::SqlState;
 use super::codec::map_pg_err;
 use super::pool::run_pg_bounded;
 use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
-use crate::store::{OpId, StoreError, StoreResult, apply_op_heads_mutation, op_heads_sets_equal};
+use crate::store::{
+    OpId, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation, op_heads_sets_equal,
+};
 
 /// The body of `publish_operation_atomic_inner`, in the caller's transaction: locks the
 /// repository row, checks its project binding and the operation's dependencies, persists the
@@ -601,7 +603,9 @@ impl PostgresMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<crate::store::Receipted<Vec<OpId>>> {
+        let receipt = receipt.clone();
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.to_string();
         let view_id = view_id.to_vec();
@@ -634,6 +638,7 @@ impl PostgresMetadataStore {
             let required_parents = required_parents.clone();
             let ws = ws.clone();
             let expected_op = expected_op.clone();
+            let receipt = receipt.clone();
             Box::pin(async move {
                 let (heads, already_published) = match publish_operation_in_tx(
                     tx,
@@ -652,6 +657,15 @@ impl PostgresMetadataStore {
                     Ok(published) => published,
                     Err(err) => return Ok(Err(err)),
                 };
+                // A receipt means that an earlier call published the operation and moved this
+                // record: a replay, which changes nothing (the publish above did nothing either).
+                match super::receipts::claim_receipt(tx, &repo_id, &receipt, "publishing operation")
+                    .await?
+                {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Ok(Ok(crate::store::Receipted::replay(heads))),
+                    Err(err) => return Ok(Err(err)),
+                }
                 // The operation is in this transaction now: no separate existence check.
                 if let Err(err) = super::workspaces::put_workspace_cas_in_tx(
                     tx,
@@ -668,7 +682,8 @@ impl PostgresMetadataStore {
                         already_published,
                     )));
                 }
-                Ok(Ok(heads))
+                super::receipts::finish_receipt(tx, &repo_id, &receipt, &[]).await?;
+                Ok(Ok(crate::store::Receipted::fresh(heads)))
             })
         })
         .await

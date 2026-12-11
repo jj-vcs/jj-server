@@ -2232,6 +2232,7 @@ mod tests {
                     op.view_id = view_id.clone();
                     let op_id = crate::op_store::hash_operation(&op).unwrap();
                     Some(PublishOperationResponse {
+                        replayed: false,
                         workspace: None,
                         view_id,
                         operation_id: op_id.clone(),
@@ -2361,6 +2362,7 @@ mod tests {
             op.view_id = view_id.clone();
             let op_id = crate::op_store::hash_operation(&op).unwrap();
             Ok(Response::new(PublishOperationResponse {
+                replayed: false,
                 workspace: None,
                 view_id,
                 operation_id: op_id.clone(),

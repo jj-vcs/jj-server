@@ -31,8 +31,8 @@ use prost::Message;
 use super::codec::{drain_first_row, is_already_exists, map_spanner_err};
 use super::{SpannerMetadataStore, TxAction, UNNEST_BATCH_SIZE};
 use crate::store::{
-    OpId, StoreError, StoreResult, apply_op_heads_mutation, collect_non_root_op_parents,
-    op_heads_sets_equal, verify_optional_repo_project,
+    OpId, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
 const MAX_INSERT_RACE_RETRIES: usize = 3;
@@ -673,7 +673,8 @@ impl SpannerMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<crate::store::Receipted<Vec<OpId>>> {
         let view_bytes = view.encode_to_vec();
         let op_bytes = op.encode_to_vec();
         let external_view_id = (require_dependencies_exist
@@ -697,6 +698,7 @@ impl SpannerMetadataStore {
             let required_parents = required_parents.clone();
             let ws = workspace.clone();
             let expected_op = expected_operation_id.to_vec();
+            let receipt = receipt.clone();
 
             let res = self
                 .run_rw_tx(async move |tx| {
@@ -718,6 +720,23 @@ impl SpannerMetadataStore {
                         Err(err) => return Ok(TxAction::Rollback(Err(err))),
                     };
                     let already_published = matches!(publish, PublishPlan::AlreadyPublished(_));
+                    // Read on every call, not only when the operation is already published: the
+                    // read rejects an id that another call used, and locks the absent key against
+                    // a concurrent retry. A receipt means that an earlier call published the
+                    // operation and moved this record: a replay, which changes nothing.
+                    match super::receipts::find_receipt(&tx, &repo_id, &receipt).await? {
+                        Ok(None) => {}
+                        Ok(Some(_)) => {
+                            let heads = match &publish {
+                                PublishPlan::AlreadyPublished(heads)
+                                | PublishPlan::Apply { heads, .. } => heads.clone(),
+                            };
+                            return Ok(TxAction::Rollback(Ok(crate::store::Receipted::replay(
+                                heads,
+                            ))));
+                        }
+                        Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                    }
                     // The operation's mutations are buffered in this transaction: no separate
                     // existence check.
                     let workspace_mutation = match super::workspaces::plan_workspace_in_tx(
@@ -744,11 +763,9 @@ impl SpannerMetadataStore {
                         PublishPlan::Apply { heads, mutations } => (heads, mutations),
                     };
                     mutations.extend(workspace_mutation);
-                    if mutations.is_empty() {
-                        return Ok(TxAction::Rollback(Ok(heads)));
-                    }
+                    mutations.push(super::receipts::receipt_mutation(&repo_id, &receipt, &[]));
                     tx.buffer(mutations)?;
-                    Ok(TxAction::Commit(heads))
+                    Ok(TxAction::Commit(crate::store::Receipted::fresh(heads)))
                 })
                 .await;
 

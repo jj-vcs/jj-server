@@ -405,7 +405,8 @@ impl MemoryMetadataStore {
         require_dependencies_exist: bool,
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<Vec<OpId>>> {
         let mut repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             repo_id,
@@ -413,14 +414,18 @@ impl MemoryMetadataStore {
             expected_project_id,
             "publishing operation",
         )?;
-        // Lock order `repos -> views -> ops -> workspaces`.
+        // Lock order `repos -> views -> ops -> workspaces -> receipts`.
         let mut views = self.views.lock().unwrap();
         let mut ops = self.ops.lock().unwrap();
+        let mut workspaces = self.workspaces.lock().unwrap();
+        let mut receipts = self.receipts.lock().unwrap();
+        if find_receipt(&receipts, repo_id, receipt)?.is_some() {
+            return Ok(Receipted::replay(repos[repo_id].op_heads.clone()));
+        }
         let already_published = ops
             .get(repo_id)
             .and_then(|m| m.get(op_id))
             .is_some_and(|stored| stored.published);
-        let mut workspaces = self.workspaces.lock().unwrap();
         let unchanged = crate::store::check_workspace_cas_precondition(
             workspaces
                 .get(&workspace.repo_id)
@@ -441,13 +446,14 @@ impl MemoryMetadataStore {
             old_ids,
             require_dependencies_exist,
         )?;
+        store_receipt(&mut receipts, repo_id, receipt, Vec::new());
         if !unchanged {
             workspaces
                 .entry(workspace.repo_id.clone())
                 .or_default()
                 .insert(workspace.workspace_name.clone(), workspace.clone());
         }
-        Ok(heads)
+        Ok(Receipted::fresh(heads))
     }
     fn compare_and_swap_op_heads_inner(
         &self,

@@ -1802,6 +1802,7 @@ async fn op_store_digest_length_and_read_view_id_validation() {
                 return Err(Status::unimplemented("publish_operation"));
             }
             Ok(Response::new(PublishOperationResponse {
+                replayed: false,
                 workspace: None,
                 view_id: vec![3; jj_server_common::VIEW_ID_LENGTH],
                 operation_id: vec![4; jj_server_common::OPERATION_ID_LENGTH],
