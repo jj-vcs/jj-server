@@ -162,10 +162,21 @@ pub(super) fn put_workspace_cas_in_tx(
     expected_op: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
 ) -> StoreResult<()> {
+    verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_project_id)?;
+    put_checked_workspace_cas_in_tx(tx, ws, expected_op, required_op_id)
+}
+
+/// The repository check of [`put_workspace_cas_in_tx`]: the repository exists and belongs to
+/// `expected_project_id` when one is given.
+fn verify_workspace_repo_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+) -> StoreResult<()> {
     let actual_project: Option<String> = tx
         .query_row(
             "SELECT project_id FROM repositories WHERE repo_id = ?1",
-            params![ws.repo_id],
+            params![repo_id],
             |r| r.get(0),
         )
         .optional()
@@ -173,11 +184,21 @@ pub(super) fn put_workspace_cas_in_tx(
             StoreError::Backend(format!("SQLite put_workspace_cas repo lookup failed: {e}"))
         })?;
     verify_optional_repo_project(
-        &ws.repo_id,
+        repo_id,
         actual_project.as_deref(),
         expected_project_id,
         "updating workspace",
-    )?;
+    )
+}
+
+/// The rest of [`put_workspace_cas_in_tx`], after [`verify_workspace_repo_in_tx`] passed.
+#[allow(deprecated)]
+fn put_checked_workspace_cas_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ws: &WorkspaceState,
+    expected_op: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+) -> StoreResult<()> {
     if let Some(op_id) = required_op_id {
         let op_exists: Option<i64> = tx
             .query_row(
@@ -279,9 +300,11 @@ impl SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let ws = workspace.clone();
+        let receipt = receipt.cloned();
         let expected_op = expected_operation_id.map(|b| b.to_vec());
         let required_op_id = (require_operation_exists
             && !ws.operation_id.is_empty()
@@ -293,16 +316,27 @@ impl SqliteMetadataStore {
                 .map_err(|e| {
                     StoreError::Backend(format!("SQLite begin put_workspace_cas failed: {e}"))
                 })?;
-            put_workspace_cas_in_tx(
+            // The repository check comes before the receipt, so a replay fails like the call
+            // would on a repository of another project.
+            verify_workspace_repo_in_tx(&tx, &ws.repo_id, expected_project_id.as_deref())?;
+            if let Some(receipt) = &receipt
+                && super::receipts::find_receipt(&tx, &ws.repo_id, receipt)?.is_some()
+            {
+                return Ok(Receipted::replay(()));
+            }
+            put_checked_workspace_cas_in_tx(
                 &tx,
-                expected_project_id.as_deref(),
                 &ws,
                 expected_op.as_deref(),
                 required_op_id.as_deref(),
             )?;
+            if let Some(receipt) = &receipt {
+                super::receipts::store_receipt(&tx, &ws.repo_id, receipt, &[])?;
+            }
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!("SQLite commit put_workspace failed: {e}"))
-            })
+            })?;
+            Ok(Receipted::fresh(()))
         })
         .await
     }
@@ -445,8 +479,9 @@ impl SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> StoreResult<()> {
-        self.put_workspace_cas_inner(None, workspace, expected_operation_id, false)
+        self.put_workspace_cas_inner(None, workspace, expected_operation_id, false, None)
             .await
+            .map(|_| ())
     }
 
     pub(super) async fn put_workspace_cas_for_project_impl(
@@ -455,12 +490,14 @@ impl SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         self.put_workspace_cas_inner(
             Some(expected_project_id),
             workspace,
             expected_operation_id,
             require_operation_exists,
+            receipt,
         )
         .await
     }

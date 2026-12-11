@@ -55,10 +55,11 @@ package jj_server.workspace;
 // - `DeleteWorkspace` is advisory and idempotent, returning `OK` with
 //   `existed = false` when `(repo_id, workspace_name)` or `repo_id` is absent.
 // - A retry after an unknown outcome can undo another client's change made in
-//   between (delete a workspace recreated since), as the server can't tell it
-//   from a new call. `DeleteWorkspace` takes an optional `request_id`: with
-//   it, a retry of a call that succeeded replays its answer and changes
-//   nothing.
+//   between (recreate a workspace deleted since, move back a record moved
+//   since, delete a workspace recreated since), as the server can't tell it
+//   from a new call. `UpdateWorkspace` and `DeleteWorkspace` take an optional
+//   `request_id`: with it, a retry of a call that succeeded replays its answer
+//   and changes nothing.
 //
 // Status Codes:
 // - `UNAUTHENTICATED`: Server requires authentication (static Bearer token,
@@ -215,6 +216,16 @@ message UpdateWorkspaceRequest {
   // satisfy the precondition and follow last-writer-wins (updating `user` and
   // checkout fields).
   optional bytes expected_operation_id = 2;
+  // Optional idempotency key, up to 64 bytes (a random 16-byte UUID is
+  // typical). Send the same `request_id` on every retry of one call, and a
+  // new one for every new call. A call that succeeds stores a receipt for it
+  // in the same transaction, for 7 days; a retry that finds the receipt is a
+  // replay: it returns `OK` with its normalized `workspace` and changes
+  // nothing, without checking `expected_operation_id`, so a record that
+  // another client moved or deleted since is not moved again or recreated.
+  // The same `request_id` with a different `workspace` is `INVALID_ARGUMENT`.
+  // Empty: no receipt, as before.
+  bytes request_id = 3;
 }
 
 message UpdateWorkspaceResponse {
@@ -226,6 +237,10 @@ message UpdateWorkspaceResponse {
   // canonicalized `conflict_labels`, and `sparse_patterns`), avoiding a
   // follow-up `GetWorkspace` round-trip.
   WorkspaceState workspace = 2;
+  // `true` when the call was a replay of an earlier call with the same
+  // `request_id`: it changed nothing, and `workspace` is the record as that
+  // call wrote it, which another client may have moved or deleted since.
+  bool replayed = 3;
 }
 
 message ListWorkspacesRequest {
@@ -272,14 +287,10 @@ message DeleteWorkspaceRequest {
   reserved "user";
   string repo_id = 1;
   string workspace_name = 3;
-  // Optional idempotency key, up to 64 bytes (a random 16-byte UUID is
-  // typical). Send the same `request_id` on every retry of one call, and a
-  // new one for every new call. A call that succeeds stores a receipt for it
-  // in the same transaction, for 7 days; a retry that finds the receipt is a
-  // replay: it returns the first call's `existed` and deletes nothing, so a
-  // workspace that another client recreated since survives. The same
-  // `request_id` with another `workspace_name` is `INVALID_ARGUMENT`. Empty:
-  // no receipt, as before.
+  // Optional idempotency key, as `UpdateWorkspaceRequest.request_id`. A retry
+  // that finds the receipt returns the first call's `existed` and deletes
+  // nothing, so a workspace that another client recreated since survives.
+  // The same `request_id` with another `workspace_name` is `INVALID_ARGUMENT`.
   bytes request_id = 4;
 }
 

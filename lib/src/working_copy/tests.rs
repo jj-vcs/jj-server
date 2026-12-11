@@ -403,6 +403,7 @@ impl jj_server_common::workspace::workspace_service_server::WorkspaceService
         self.recorded_updates.lock().unwrap().push(ws.clone());
         Ok(tonic::Response::new(
             jj_server_common::workspace::UpdateWorkspaceResponse {
+                replayed: false,
                 success: true,
                 workspace: Some(ws),
             },
