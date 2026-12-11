@@ -1002,12 +1002,14 @@ impl MetadataStore for SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         self.put_workspace_cas_for_project_impl(
             expected_project_id,
             workspace,
             expected_operation_id,
             require_operation_exists,
+            receipt,
         )
         .await
     }

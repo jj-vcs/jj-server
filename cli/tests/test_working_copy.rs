@@ -462,6 +462,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
                     sparse_patterns_set: true,
                 }),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             })
             .await
             .expect_err("non-existent operation_id must fail with FAILED_PRECONDITION");
@@ -482,6 +483,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
                     sparse_patterns_set: true,
                 }),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             })
             .await
             .expect_err("non-existent commit_id must fail with FAILED_PRECONDITION");
@@ -505,6 +507,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
             .update_workspace(UpdateWorkspaceRequest {
                 workspace: Some(cas_ws.clone()),
                 expected_operation_id: Some(Vec::new()),
+                request_id: Vec::new(),
             })
             .await
             .expect("create-only CAS on absent workspace should succeed")
@@ -515,6 +518,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
             .update_workspace(UpdateWorkspaceRequest {
                 workspace: Some(cas_ws.clone()),
                 expected_operation_id: Some(Vec::new()),
+                request_id: Vec::new(),
             })
             .await
             .expect("exact retry of already-applied CAS workspace state should be idempotent");
@@ -524,6 +528,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
             .update_workspace(UpdateWorkspaceRequest {
                 workspace: Some(conflicting_ws),
                 expected_operation_id: Some(Vec::new()),
+                request_id: Vec::new(),
             })
             .await
             .expect_err("create-only CAS on existing workspace with different state must abort");
@@ -882,6 +887,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(agent_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         })
         .await
         .expect("create-only CAS should succeed");
@@ -890,6 +896,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(agent_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         })
         .await
         .expect("idempotent create-only CAS retry should succeed");
@@ -915,6 +922,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(modified_ws.clone()),
             expected_operation_id: Some(Vec::new()),
+            request_id: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -926,6 +934,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(modified_ws.clone()),
             expected_operation_id: Some(wrong_op),
+            request_id: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -935,6 +944,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(modified_ws),
             expected_operation_id: Some(jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()),
+            request_id: Vec::new(),
         })
         .await
         .expect("matching expected_operation_id CAS should succeed");
@@ -947,6 +957,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
                 ..agent_ws.clone()
             }),
             expected_operation_id: None,
+            request_id: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -960,6 +971,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
                 ..agent_ws.clone()
             }),
             expected_operation_id: None,
+            request_id: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -985,6 +997,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(conflicted_ws),
             expected_operation_id: None,
+            request_id: Vec::new(),
         })
         .await
         .expect("conflicted 3-term WorkspaceState should persist");
@@ -1201,6 +1214,7 @@ async fn test_working_copy_sparse_after_snapshot_rename_and_unregistered_repo_no
                 sparse_patterns_set: true,
             }),
             expected_operation_id: None,
+            request_id: Vec::new(),
         })
         .await
         .unwrap_err();

@@ -492,7 +492,7 @@ mod tests {
             sparse_patterns_set: true,
         };
         write_a
-            .put_workspace_cas_for_project("proj-a", &ws, None)
+            .put_workspace_cas_for_project("proj-a", &ws, None, None)
             .await
             .unwrap();
         assert!(
@@ -954,7 +954,7 @@ mod tests {
                     sparse_patterns: vec![String::new()],
                     sparse_patterns_set: true,
                 };
-                meta.put_workspace_cas_for_project("proj-b", &ws_b, None, false)
+                meta.put_workspace_cas_for_project("proj-b", &ws_b, None, false, None)
                     .await
                     .unwrap();
             }
@@ -1200,7 +1200,7 @@ mod tests {
         );
         assert_blocked(
             write_a
-                .put_workspace_cas_for_project("proj-a", &ws_foreign_probe, None)
+                .put_workspace_cas_for_project("proj-a", &ws_foreign_probe, None, None)
                 .await
                 .unwrap_err(),
             "put_workspace_cas_for_project(proj-a, repo-b)",
@@ -1333,7 +1333,7 @@ mod tests {
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
         };
-        meta.put_workspace_cas_for_project("proj-a", &ws_heal, None, false)
+        meta.put_workspace_cas_for_project("proj-a", &ws_heal, None, false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1364,7 +1364,7 @@ mod tests {
             .unwrap();
         let mut ws_cwcc = ws_heal;
         ws_cwcc.repo_id = "repo-heal-cwcc".into();
-        meta.put_workspace_cas_for_project("proj-a", &ws_cwcc, None, false)
+        meta.put_workspace_cas_for_project("proj-a", &ws_cwcc, None, false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1879,13 +1879,15 @@ mod tests {
             workspace: &jj_server_common::workspace::WorkspaceState,
             expected_operation_id: Option<&[u8]>,
             require_operation_exists: bool,
-        ) -> crate::store::StoreResult<()> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
             self.inner
                 .put_workspace_cas_for_project(
                     expected_project_id,
                     workspace,
                     expected_operation_id,
                     require_operation_exists,
+                    receipt,
                 )
                 .await
         }

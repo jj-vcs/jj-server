@@ -1755,7 +1755,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     };
     assert_eq!(
         writer
-            .put_workspace_cas_for_project("shared-proj", &foreign_ws, None)
+            .put_workspace_cas_for_project("shared-proj", &foreign_ws, None, None)
             .await
             .unwrap_err()
             .code(),
@@ -1825,7 +1825,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         ..foreign_ws
     };
     writer
-        .put_workspace_cas_for_project("shared-proj", &own_ws, None)
+        .put_workspace_cas_for_project("shared-proj", &own_ws, None, None)
         .await
         .unwrap();
     assert!(
@@ -2428,7 +2428,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     );
     assert_eq!(
         writer
-            .put_workspace_cas_for_project("shared-proj", &other_ws, None)
+            .put_workspace_cas_for_project("shared-proj", &other_ws, None, None)
             .await
             .unwrap_err()
             .code(),

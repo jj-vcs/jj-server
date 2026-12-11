@@ -806,6 +806,7 @@ impl WorkspaceService for SpyServices {
         Ok(Response::new(UpdateWorkspaceResponse {
             success: true,
             workspace: None,
+            replayed: false,
         }))
     }
 
@@ -2135,6 +2136,7 @@ async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
                     ..Default::default()
                 }),
                 expected_operation_id: None,
+                request_id: Vec::new(),
             },
             &actor_jwt,
         ))

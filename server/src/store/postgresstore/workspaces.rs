@@ -39,24 +39,55 @@ pub(super) async fn put_workspace_cas_in_tx(
     required_op_id: Option<&[u8]>,
     updated_at: i64,
 ) -> Result<StoreResult<()>, tokio_postgres::Error> {
-    if let Some(exp_proj) = expected_project_id {
-        let row = tx
-            .query_opt(
-                "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
-                &[&ws.repo_id],
-            )
-            .await?;
-        let actual: Option<String> = row.map(|r| r.get(0));
-        if let Err(e) = crate::store::verify_optional_repo_project(
-            &ws.repo_id,
-            actual.as_deref(),
-            Some(exp_proj),
-            "updating workspaces",
-        ) {
-            return Ok(Err(e));
-        }
+    if let Err(err) = verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_project_id).await? {
+        return Ok(Err(err));
     }
+    put_checked_workspace_cas_in_tx(
+        tx,
+        ws,
+        expected_project_id.is_some(),
+        expected_op,
+        required_op_id,
+        updated_at,
+    )
+    .await
+}
 
+/// The project check of [`put_workspace_cas_in_tx`]: with `expected_project_id`, the
+/// repository exists and belongs to it. Without one, there is nothing to check.
+async fn verify_workspace_repo_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    repo_id: &str,
+    expected_project_id: Option<&str>,
+) -> Result<StoreResult<()>, tokio_postgres::Error> {
+    let Some(exp_proj) = expected_project_id else {
+        return Ok(Ok(()));
+    };
+    let row = tx
+        .query_opt(
+            "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
+            &[&repo_id],
+        )
+        .await?;
+    let actual: Option<String> = row.map(|r| r.get(0));
+    Ok(crate::store::verify_optional_repo_project(
+        repo_id,
+        actual.as_deref(),
+        Some(exp_proj),
+        "updating workspaces",
+    ))
+}
+
+/// The rest of [`put_workspace_cas_in_tx`], after [`verify_workspace_repo_in_tx`] passed. `repo_checked`
+/// says that it found the repository (it does only with a project to check).
+async fn put_checked_workspace_cas_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    ws: &WorkspaceState,
+    repo_checked: bool,
+    expected_op: Option<&[u8]>,
+    required_op_id: Option<&[u8]>,
+    updated_at: i64,
+) -> Result<StoreResult<()>, tokio_postgres::Error> {
     if let Some(op_id) = required_op_id {
         let exists = tx
             .query_opt(
@@ -135,7 +166,7 @@ pub(super) async fn put_workspace_cas_in_tx(
         )
     });
 
-    if existing.is_none() && expected_project_id.is_none() {
+    if existing.is_none() && !repo_checked {
         let repo_exists = tx
             .query_opt(
                 "SELECT 1 FROM repositories WHERE repo_id = $1",
@@ -255,7 +286,9 @@ impl PostgresMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
+        let receipt = receipt.cloned();
         let mut normalized = workspace.clone();
         if normalized.tree_ids.is_empty() && !normalized.tree_id.is_empty() {
             normalized.tree_ids = vec![normalized.tree_id.clone()];
@@ -276,17 +309,47 @@ impl PostgresMetadataStore {
             let ws = normalized.clone();
             let expected_project_id = expected_project_id.clone();
             let expected_op = expected_op.clone();
+            let receipt = receipt.clone();
             let required_op_id = required_op_id.clone();
             Box::pin(async move {
-                put_workspace_cas_in_tx(
+                // The project check comes before the receipt, so a replay fails like the call
+                // would on a repository of another project.
+                if let Err(err) =
+                    verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_project_id.as_deref())
+                        .await?
+                {
+                    return Ok(Err(err));
+                }
+                if let Some(receipt) = &receipt {
+                    match super::receipts::claim_receipt(
+                        tx,
+                        &ws.repo_id,
+                        receipt,
+                        "updating workspaces",
+                    )
+                    .await?
+                    {
+                        Ok(None) => {}
+                        Ok(Some(_)) => return Ok(Ok(Receipted::replay(()))),
+                        Err(err) => return Ok(Err(err)),
+                    }
+                }
+                if let Err(err) = put_checked_workspace_cas_in_tx(
                     tx,
-                    expected_project_id.as_deref(),
                     &ws,
+                    expected_project_id.is_some(),
                     expected_op.as_deref(),
                     required_op_id.as_deref(),
                     updated_at,
                 )
-                .await
+                .await?
+                {
+                    return Ok(Err(err));
+                }
+                if let Some(receipt) = &receipt {
+                    super::receipts::finish_receipt(tx, &ws.repo_id, receipt, &[]).await?;
+                }
+                Ok(Ok(Receipted::fresh(())))
             })
         })
         .await

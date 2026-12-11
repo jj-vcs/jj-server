@@ -79,8 +79,9 @@ impl CompositeStore {
         let project_id = self
             .resolve_repo_project(&workspace.repo_id, "updating workspaces")
             .await?;
-        self.put_workspace_cas_for_project(&project_id, workspace, expected_operation_id)
+        self.put_workspace_cas_for_project(&project_id, workspace, expected_operation_id, None)
             .await
+            .map(|_| ())
     }
 
     pub async fn put_workspace_cas_for_project(
@@ -88,7 +89,8 @@ impl CompositeStore {
         expected_project_id: &str,
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
-    ) -> StoreResult<()> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<()>> {
         validate_workspace_cas_inputs(workspace, expected_operation_id)?;
         let mut normalized = workspace.clone();
         if normalized.operation_id.is_empty() {
@@ -109,6 +111,7 @@ impl CompositeStore {
                 &normalized,
                 expected_operation_id,
                 self.config.validate_dependencies,
+                receipt,
             )
             .await;
         self.evict_repo_project_on_error(&workspace.repo_id, Some(expected_project_id), &res);

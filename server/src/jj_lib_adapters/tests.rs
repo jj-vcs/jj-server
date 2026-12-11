@@ -962,13 +962,15 @@ impl MetadataStore for FaultyCommitMeta {
         workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> crate::store::StoreResult<()> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
         self.inner
             .put_workspace_cas_for_project(
                 expected_project_id,
                 workspace,
                 expected_operation_id,
                 require_operation_exists,
+                receipt,
             )
             .await
     }
@@ -3216,9 +3218,10 @@ impl MetadataStore for PooledMetadataStore {
         ws: &jj_server_common::workspace::WorkspaceState,
         exp: Option<&[u8]>,
         req: bool,
-    ) -> crate::store::StoreResult<()> {
+        rc: Option<&crate::store::RequestReceipt>,
+    ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
         self.inner
-            .put_workspace_cas_for_project(p, ws, exp, req)
+            .put_workspace_cas_for_project(p, ws, exp, req, rc)
             .await
     }
     async fn list_workspaces(

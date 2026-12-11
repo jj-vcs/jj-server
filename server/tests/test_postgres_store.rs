@@ -2035,7 +2035,7 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         sparse_patterns_set: true,
     };
     assert!(matches!(
-        meta.put_workspace_cas_for_project(&proj_b, &ws, Some(&[]), true)
+        meta.put_workspace_cas_for_project(&proj_b, &ws, Some(&[]), true, None)
             .await,
         Err(StoreError::FailedPrecondition(_))
     ));
@@ -2050,12 +2050,12 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
     let mut ws_missing_op = ws.clone();
     ws_missing_op.operation_id = missing_op_id.clone();
     assert!(matches!(
-        meta.put_workspace_cas_for_project(&proj_b, &ws_missing_op, Some(&[]), true)
+        meta.put_workspace_cas_for_project(&proj_b, &ws_missing_op, Some(&[]), true, None)
             .await,
         Err(StoreError::FailedPrecondition(_))
     ));
     assert!(matches!(
-        meta.put_workspace_cas_for_project(&proj_a, &ws_missing_op, Some(&[]), true)
+        meta.put_workspace_cas_for_project(&proj_a, &ws_missing_op, Some(&[]), true, None)
             .await,
         Err(StoreError::MissingDependency {
             parent_kind: "workspace",
@@ -2077,7 +2077,7 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         Some((proj_a.clone(), None))
     );
 
-    meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&[]), true)
+    meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&[]), true, None)
         .await
         .unwrap();
     assert_eq!(
@@ -2110,7 +2110,7 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         None
     );
     assert!(matches!(
-        meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&op3_id), true)
+        meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&op3_id), true, None)
             .await,
         Err(StoreError::RepoNotFound { .. })
     ));

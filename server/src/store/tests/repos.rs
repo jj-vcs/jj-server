@@ -803,7 +803,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
         for expected in [None, Some([].as_slice()), Some(root_op.as_slice())] {
             assert!(
                 matches!(
-                    meta.put_workspace_cas_for_project("proj-a", &ws, expected, true)
+                    meta.put_workspace_cas_for_project("proj-a", &ws, expected, true, None)
                         .await,
                     Err(StoreError::FailedPrecondition(_))
                 ),
@@ -813,7 +813,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
         assert!(
             matches!(
                 store
-                    .put_workspace_cas_for_project("proj-a", &ws, None)
+                    .put_workspace_cas_for_project("proj-a", &ws, None, None)
                     .await,
                 Err(StoreError::FailedPrecondition(_))
             ),
@@ -897,7 +897,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             Some(vec![op3_id])
         );
 
-        meta.put_workspace_cas_for_project("proj-b", &ws, Some(&[]), true)
+        meta.put_workspace_cas_for_project("proj-b", &ws, Some(&[]), true, None)
             .await
             .unwrap();
         assert_eq!(meta.list_workspaces("repo-1").await.unwrap().len(), 1);
@@ -945,7 +945,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             Err(StoreError::RepoNotFound { .. })
         ));
         assert!(matches!(
-            meta.put_workspace_cas_for_project("proj-b", &ws, None, true)
+            meta.put_workspace_cas_for_project("proj-b", &ws, None, true, None)
                 .await,
             Err(StoreError::RepoNotFound { .. })
         ));
@@ -1378,13 +1378,15 @@ impl MetadataStore for NamespaceLookupCountingMeta {
         workspace: &WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
-    ) -> StoreResult<()> {
+        receipt: Option<&crate::store::RequestReceipt>,
+    ) -> StoreResult<crate::store::Receipted<()>> {
         self.inner
             .put_workspace_cas_for_project(
                 expected_project_id,
                 workspace,
                 expected_operation_id,
                 require_operation_exists,
+                receipt,
             )
             .await
     }
