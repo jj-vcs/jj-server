@@ -18,9 +18,9 @@
 //! `/metrics`, with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
 //!
 //! # Concurrency and Merge Invariants
-//! Counters and commit-rate buckets use lock-free atomics; each RPC latency histogram (one per
-//! service and method, in a `prometheus_client` `Family`) takes a short mutex per observation, so a
-//! scrape never sees its buckets, sum, and count out of step. `/metrics` and `/statz` read values
+//! Counters and commit-rate buckets use lock-free atomics; each latency histogram (RPC, storage,
+//! and phase, one per label set in a `prometheus_client` `Family`) takes a short mutex per
+//! observation, so a scrape never sees its buckets, sum, and count out of step. `/metrics` and `/statz` read values
 //! that other components own, and sums of disjoint counters, at scrape time (`ScrapeTimeMetrics`).
 //! The 4,096-entry percentile ring and the active workspace key set are bounded, so memory stays
 //! O(1); `/perfz` snapshots drop the phase lock before sorting. `/readyz` coalesces concurrent
@@ -404,6 +404,7 @@ struct ServerMetricsInner {
     rpc_duration: Family<RpcLabels, Histogram, fn() -> Histogram>,
     rpc_requests: Family<RpcCodeLabels, Counter>,
     storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram>,
+    phase_duration: Family<PhaseLabels, Histogram, fn() -> Histogram>,
     panics: Counter,
     scrape_time: Arc<ScrapeTimeState>,
     /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
@@ -689,6 +690,8 @@ impl ServerMetrics {
         }
         let storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram> =
             Family::new_with_constructor(duration_histogram);
+        let phase_duration: Family<PhaseLabels, Histogram, fn() -> Histogram> =
+            Family::new_with_constructor(duration_histogram);
         let panics = Counter::default();
         let scrape_time = Arc::new(ScrapeTimeState::default());
         // The registry adds `_total` to counter names and a period to each help text.
@@ -719,6 +722,11 @@ impl ServerMetrics {
             storage_duration.clone(),
         );
         registry.register(
+            "jj_server_phase_duration_seconds",
+            "Duration of the jj_server.v1.Workspaces RunActions and Query phases that /perfz reports, in seconds, by phase (POST /perfz/reset does not clear it)",
+            phase_duration.clone(),
+        );
+        registry.register(
             "jj_server_panics",
             "Total number of caught panics in gRPC request handlers",
             panics.clone(),
@@ -736,6 +744,7 @@ impl ServerMetrics {
                 rpc_duration,
                 rpc_requests,
                 storage_duration,
+                phase_duration,
                 panics,
                 scrape_time,
                 registry,
@@ -743,8 +752,13 @@ impl ServerMetrics {
         }
     }
 
-    /// Records a single phase duration (in milliseconds) for `GET /perfz`.
+    /// Records a single phase duration for `GET /perfz` (in milliseconds) and for
+    /// `jj_server_phase_duration_seconds`. `phase` comes from a fixed list in the code.
     pub fn record_phase(&self, phase: &'static str, duration: Duration) {
+        self.inner
+            .phase_duration
+            .get_or_create(&PhaseLabels { phase })
+            .observe(duration.as_secs_f64());
         let ms = duration.as_secs_f64() * 1_000.0;
         let mut phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
         phases.entry(phase).or_default().record(ms);
@@ -1126,6 +1140,12 @@ impl RpcLabels {
 struct StorageLabels {
     backend: &'static str,
     op: &'static str,
+}
+
+/// Labels of `jj_server_phase_duration_seconds`: a phase name from the `record_phase` calls.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PhaseLabels {
+    phase: &'static str,
 }
 
 /// Labels of `jj_server_rpc_requests_total`.
@@ -2727,6 +2747,16 @@ jj_server_blob_singleflight_coalesced_total 0
             serde_json::from_slice(&post_body).unwrap();
         assert_eq!(reset_snap, snap);
         assert!(metrics.snapshot_phases(false).is_empty());
+        // The Prometheus histogram keeps counting across the reset.
+        let rendered = metrics.render_prometheus();
+        assert!(
+            rendered.contains("jj_server_phase_duration_seconds_count{phase=\"alpha\"} 2\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("jj_server_phase_duration_seconds_sum{phase=\"alpha\"} 0.04\n"),
+            "{rendered}"
+        );
 
         // Exercise Duration::ZERO and LatencyRing wrap-around (> LATENCY_WINDOW_CAPACITY samples):
         // cumulative count/total/max retain all samples while percentiles reflect the recent ring.
