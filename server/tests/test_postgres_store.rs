@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use jj_server::store::{
     BlobRecord, CompositeStore, IdPrefixResolution, MemoryBlobStore, MetadataStore,
-    PostgresConnectConfig, PostgresMetadataStore, StoreError,
+    PostgresConnectConfig, PostgresMetadataStore, RequestReceipt, StoreError,
 };
 use jj_server_common::backend::*;
 use jj_server_common::op_store::*;
@@ -3106,4 +3106,110 @@ async fn test_postgres_write_files_and_batch_write_multi_wave_above_concurrency(
             .description,
         "pg batch child\n"
     );
+}
+
+/// A receipt-writing call deletes the repository's 16 oldest expired receipts, but not its own
+/// receipt, fresh ones, or an expired one that another transaction holds locked: it skips that
+/// one instead of waiting for it.
+#[tokio::test]
+async fn test_postgres_receipt_pruning_takes_oldest_expired_and_skips_locked() {
+    let _shared = PG_CLUSTER_TX_GATE.read().await;
+    let Some(meta) =
+        connect_or_skip("test_postgres_receipt_pruning_takes_oldest_expired_and_skips_locked")
+            .await
+    else {
+        return;
+    };
+    let proj_id = unique_id("proj_prune");
+    let repo_id = unique_id("repo_prune");
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+
+    // Expired receipts 1..=21, receipt n expired n minutes ago plus a day, inserted newest
+    // first so that their physical order is not their age order; fresh receipts 101..=103.
+    let client = meta.checkout_client_for_test().await.unwrap();
+    for n in (1..=21_i32).rev() {
+        client
+            .execute(
+                "INSERT INTO request_receipts
+                   (repo_id, request_id, method, fingerprint, response, created_at)
+                 VALUES ($1, $2, 'DeleteWorkspace', ''::bytea, ''::bytea,
+                         now() - interval '8 days' - make_interval(mins => $3))",
+                &[&repo_id, &vec![u8::try_from(n).unwrap(); 16], &n],
+            )
+            .await
+            .unwrap();
+    }
+    for n in 101..=103_u8 {
+        client
+            .execute(
+                "INSERT INTO request_receipts
+                   (repo_id, request_id, method, fingerprint, response, created_at)
+                 VALUES ($1, $2, 'DeleteWorkspace', ''::bytea, ''::bytea, now())",
+                &[&repo_id, &vec![n; 16]],
+            )
+            .await
+            .unwrap();
+    }
+    let receipt =
+        |id: u8| RequestReceipt::new(vec![id; 16], "DeleteWorkspace", &[b"ws".as_slice()]);
+    // The receipts left, by their number: the rows inserted above are stored under `[n; 16]`,
+    // the receipts of the deletes below under the keys hashed from their ids.
+    let remaining = || async {
+        let rows = client
+            .query(
+                "SELECT request_id FROM request_receipts WHERE repo_id = $1",
+                &[&repo_id],
+            )
+            .await
+            .unwrap();
+        let mut left = rows
+            .iter()
+            .map(|row| {
+                let key: Vec<u8> = row.get(0);
+                [0xa1, 0xa2]
+                    .into_iter()
+                    .find(|&id| key == receipt(id).key)
+                    .unwrap_or(key[0])
+            })
+            .collect::<Vec<u8>>();
+        left.sort_unstable();
+        left
+    };
+
+    // Another transaction holds the oldest expired receipt (21) locked.
+    let mut locker = meta.checkout_client_for_test().await.unwrap();
+    let lock_tx = locker.transaction().await.unwrap();
+    lock_tx
+        .execute(
+            "SELECT 1 FROM request_receipts WHERE repo_id = $1 AND request_id = $2 FOR UPDATE",
+            &[&repo_id, &vec![21_u8; 16]],
+        )
+        .await
+        .unwrap();
+
+    let delete = |id: u8| {
+        let (meta, repo_id, proj_id) = (meta.clone(), repo_id.clone(), proj_id.clone());
+        let receipt = receipt(id);
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                meta.delete_workspace_for_project(&repo_id, &proj_id, "ws", Some(&receipt)),
+            )
+            .await
+            .expect("pruning waited on a locked receipt")
+            .unwrap()
+            .answer
+        }
+    };
+    assert!(!delete(0xa1).await);
+    // 16 oldest unlocked expired receipts (5..=20) are gone; 1..=4 and the locked 21 stay.
+    let mut expected: Vec<u8> = (1..=4).collect();
+    expected.extend([21, 101, 102, 103, 0xa1]);
+    assert_eq!(remaining().await, expected);
+
+    lock_tx.rollback().await.unwrap();
+    assert!(!delete(0xa2).await);
+    assert_eq!(remaining().await, vec![101, 102, 103, 0xa1, 0xa2]);
 }
