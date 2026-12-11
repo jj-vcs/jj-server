@@ -2446,3 +2446,98 @@ pub(crate) async fn run_workspace_lost_reply_retry_contract_tests(meta: &dyn Met
     assert_eq!(delete(Some(expired)).await.unwrap(), Receipted::fresh(true));
     assert_eq!(record().await, None);
 }
+
+/// A call racing its own retry: two copies of the same receipted call run at once. Whatever
+/// the interleaving, both answer like the first call and exactly one of them is a replay,
+/// because the receipt is claimed (or read) in the same transaction as the write. Without a
+/// receipt, the copy that runs second fails or answers differently: a create-only
+/// `UpdateWorkspace` finds the record already there, and a `DeleteWorkspace` finds nothing to
+/// delete. Several rounds give the two copies a chance to overlap on stores that run them
+/// concurrently.
+pub(crate) async fn run_workspace_retry_race_contract_tests(meta: &dyn MetadataStore) {
+    use prost::Message as _;
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("ct-wsrace-proj-{}", &tag[..8]);
+    let repo_id = format!("ct-wsrace-repo-{}", &tag[..8]);
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    let make_ws = |name: &str| {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.clone(),
+            user: "alice".to_string(),
+            workspace_name: name.to_string(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    };
+    // A request id of its own for each call of each round.
+    let request_id = |round: u8, call: u8| {
+        let mut id = vec![call; 16];
+        id[0] = round;
+        id
+    };
+    let create = |ws: WorkspaceState, receipt: RequestReceipt| {
+        let proj_id = proj_id.clone();
+        async move {
+            meta.put_workspace_cas_for_project(&proj_id, &ws, Some(&[]), false, Some(&receipt))
+                .await
+        }
+    };
+    let delete = |name: String, receipt: RequestReceipt| {
+        let (repo_id, proj_id) = (repo_id.clone(), proj_id.clone());
+        async move {
+            meta.delete_workspace_for_project(&repo_id, &proj_id, &name, Some(&receipt))
+                .await
+        }
+    };
+
+    for round in 0..8u8 {
+        let name = format!("ws-{round}");
+        let ws = make_ws(&name);
+
+        let created = RequestReceipt::new(
+            request_id(round, 0xc1),
+            "UpdateWorkspace",
+            &[&ws.encode_to_vec()],
+        );
+        let (first, second) = tokio::join!(
+            create(ws.clone(), created.clone()),
+            create(ws.clone(), created)
+        );
+        // Exactly one of the two runs; the other replays it.
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(a), Ok(b)) if a.replayed != b.replayed
+            ),
+            "round {round}: a create-only update racing its retry: {first:?}, {second:?}"
+        );
+        assert_eq!(meta.get_workspace(&repo_id, &name).await.unwrap(), Some(ws));
+
+        let deleted = RequestReceipt::new(
+            request_id(round, 0xd1),
+            "DeleteWorkspace",
+            &[name.as_bytes()],
+        );
+        let (first, second) = tokio::join!(
+            delete(name.clone(), deleted.clone()),
+            delete(name.clone(), deleted)
+        );
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(a), Ok(b)) if a.answer && b.answer && a.replayed != b.replayed
+            ),
+            "round {round}: a delete racing its retry: {first:?}, {second:?}"
+        );
+        assert_eq!(meta.get_workspace(&repo_id, &name).await.unwrap(), None);
+    }
+}

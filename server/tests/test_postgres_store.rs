@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use jj_server::store::{
     BlobRecord, CompositeStore, IdPrefixResolution, MemoryBlobStore, MetadataStore,
-    PostgresConnectConfig, PostgresMetadataStore, RequestReceipt, StoreError,
+    PostgresConnectConfig, PostgresMetadataStore, Receipted, RequestReceipt, StoreError,
 };
 use jj_server_common::backend::*;
 use jj_server_common::op_store::*;
@@ -3212,4 +3212,161 @@ async fn test_postgres_receipt_pruning_takes_oldest_expired_and_skips_locked() {
     lock_tx.rollback().await.unwrap();
     assert!(!delete(0xa2).await);
     assert_eq!(remaining().await, vec![101, 102, 103, 0xa1, 0xa2]);
+}
+
+/// How a call races its own retry on Postgres, with the interleaving forced instead of left to
+/// timing: `first` stands in for the first call's transaction, which has claimed the receipt
+/// and deleted the workspace but not committed. The retry's claim must wait on that row, then
+/// act on how `first` ends (`commit` or not). Returns the retry's answer and whether the
+/// workspace exists afterwards.
+async fn delete_racing_an_uncommitted_first_call(
+    test_name: &str,
+    commit: bool,
+) -> Option<(Receipted<bool>, bool)> {
+    let _shared = PG_CLUSTER_TX_GATE.read().await;
+    let meta = connect_or_skip(test_name).await?;
+    let proj_id = unique_id("proj_race");
+    let repo_id = unique_id("repo_race");
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    #[allow(deprecated)]
+    let ws = WorkspaceState {
+        repo_id: repo_id.clone(),
+        user: "dev@example.com".to_string(),
+        workspace_name: "ws".to_string(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: random_bytes(jj_server_common::OPERATION_ID_LENGTH),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        sparse_patterns: vec![String::new()],
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        conflict_labels: vec![],
+        sparse_patterns_set: true,
+    };
+    meta.put_workspace(&ws).await.unwrap();
+    let receipt = RequestReceipt::new(random_bytes(16), "DeleteWorkspace", &[b"ws".as_slice()]);
+
+    // The first call, up to its commit: the receipt claimed with its answer (`true`, encoded as
+    // `receipts::encode_deleted` does) and the workspace deleted.
+    let mut first_client = meta.checkout_client_for_test().await.unwrap();
+    let first_pid: i32 = first_client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let first = first_client.transaction().await.unwrap();
+    first
+        .execute(
+            "INSERT INTO request_receipts
+               (repo_id, request_id, method, fingerprint, response, created_at)
+             VALUES ($1, $2, $3, $4, '\\x01'::bytea, clock_timestamp())",
+            &[
+                &repo_id,
+                &receipt.key,
+                &receipt.method,
+                &receipt.fingerprint,
+            ],
+        )
+        .await
+        .unwrap();
+    first
+        .execute(
+            "DELETE FROM workspaces WHERE repo_id = $1 AND workspace_name = 'ws'",
+            &[&repo_id],
+        )
+        .await
+        .unwrap();
+
+    let retry = {
+        let (meta, repo_id, proj_id, receipt) = (
+            meta.clone(),
+            repo_id.clone(),
+            proj_id.clone(),
+            receipt.clone(),
+        );
+        tokio::spawn(async move {
+            meta.delete_workspace_for_project(&repo_id, &proj_id, "ws", Some(&receipt))
+                .await
+        })
+    };
+
+    // Wait until the retry is blocked on the first call's transaction.
+    let observer = meta.checkout_client_for_test().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = observer
+            .query_one(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&first_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            !retry.is_finished(),
+            "the retry finished without waiting for the first call: {:?}",
+            retry.await
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the retry never blocked on the first call's transaction"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    if commit {
+        first.commit().await.unwrap();
+    } else {
+        first.rollback().await.unwrap();
+    }
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), retry)
+        .await
+        .expect("the retry didn't finish after the first call ended")
+        .unwrap()
+        .unwrap();
+    let exists = meta.get_workspace(&repo_id, "ws").await.unwrap().is_some();
+    Some((answer, exists))
+}
+
+/// The first call commits while its retry waits: the retry replays the first call's answer
+/// (`true`), where running the delete again would find nothing and answer `false`.
+#[tokio::test]
+async fn test_postgres_retry_waiting_on_its_first_call_replays_its_commit() {
+    let Some((answer, exists)) = delete_racing_an_uncommitted_first_call(
+        "test_postgres_retry_waiting_on_its_first_call_replays_its_commit",
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(
+        answer,
+        Receipted::replay(true),
+        "the retry ran again instead of replaying the first call's answer"
+    );
+    assert!(!exists);
+}
+
+/// The first call rolls back while its retry waits: the retry claims the receipt itself and
+/// deletes the workspace.
+#[tokio::test]
+async fn test_postgres_retry_waiting_on_its_first_call_runs_after_its_rollback() {
+    let Some((answer, exists)) = delete_racing_an_uncommitted_first_call(
+        "test_postgres_retry_waiting_on_its_first_call_runs_after_its_rollback",
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(
+        answer,
+        Receipted::fresh(true),
+        "the retry didn't delete the workspace itself after the first call rolled back"
+    );
+    assert!(!exists, "the workspace is still there after the retry");
 }
