@@ -49,7 +49,7 @@ use tracing::info;
 
 use crate::auth::{AuthorizedStore, AuthorizedStoreFactory};
 use crate::metrics::ServerMetrics;
-use crate::store::CompositeStore;
+use crate::store::{CompositeStore, RequestReceipt};
 
 const DEFAULT_LIST_WORKSPACES_PAGE_SIZE: usize = 500;
 const MAX_LIST_WORKSPACES_PAGE_SIZE: usize = 1000;
@@ -609,16 +609,27 @@ impl WorkspaceService for JjServerWorkspaceService {
         validate_repo_id(&req.repo_id)?;
         store.ensure_repo_write_authorized(&req.repo_id)?;
         validate_workspace_field(&req.workspace_name, "workspace_name", false)?;
+        let receipt = RequestReceipt::from_client(
+            &req.request_id,
+            "DeleteWorkspace",
+            &[req.workspace_name.as_bytes()],
+        )?;
         info!(
             "Delete workspace '{}' in repo '{}'",
             req.workspace_name, req.repo_id
         );
-        let existed = store
-            .delete_workspace(&req.repo_id, &req.workspace_name)
+        let deleted = store
+            .delete_workspace(&req.repo_id, &req.workspace_name, receipt.as_ref())
             .await?;
-        self.metrics
-            .record_workspace_deleted(&req.repo_id, &req.workspace_name);
-        Ok(Response::new(DeleteWorkspaceResponse { existed }))
+        // A replay deleted nothing.
+        if !deleted.replayed {
+            self.metrics
+                .record_workspace_deleted(&req.repo_id, &req.workspace_name);
+        }
+        Ok(Response::new(DeleteWorkspaceResponse {
+            existed: deleted.answer,
+            replayed: deleted.replayed,
+        }))
     }
 }
 
