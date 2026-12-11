@@ -19,9 +19,13 @@
 //! A call claims its receipt first, by inserting the row: a concurrent retry's insert waits on
 //! the uncommitted row, then finds it committed and replays it (or, if the first call rolled
 //! back, claims it itself). So a call and its retry never both act.
+//!
+//! Pruning expired receipts never waits: it skips rows locked by another transaction, which is
+//! pruning them or claiming an expired id again.
 
 use tokio_postgres::error::SqlState;
 
+use crate::store::receipts::EXPIRED_RECEIPTS_PRUNED_PER_WRITE;
 use crate::store::{RequestReceipt, StoreError, StoreResult};
 
 fn max_age_secs(receipt: &RequestReceipt) -> f64 {
@@ -87,7 +91,8 @@ pub(super) async fn claim_receipt(
     Ok(Ok(Some(row.get(2))))
 }
 
-/// Stores the call's `response` in the receipt claimed by [`claim_receipt`].
+/// Stores the call's `response` in the receipt claimed by [`claim_receipt`], and deletes a few
+/// of the repository's expired receipts.
 pub(super) async fn finish_receipt(
     tx: &tokio_postgres::Transaction<'_>,
     repo_id: &str,
@@ -101,5 +106,27 @@ pub(super) async fn finish_receipt(
         )
         .await?;
     }
+    // `statement_timestamp()`, not the volatile `clock_timestamp()`, so the `created_at` bound
+    // is an `idx_request_receipts_age` index condition instead of a filter over every receipt of
+    // the repository. `SKIP LOCKED` leaves expired receipts that a concurrent transaction is
+    // pruning or claiming again (an expired id reused): waiting on them would serialize the
+    // repository's writers, or deadlock with one that holds the workspace row this one locked.
+    tx.execute(
+        "WITH expired AS (
+           SELECT ctid FROM request_receipts
+           WHERE repo_id = $1 AND created_at <= statement_timestamp() - make_interval(secs => $2)
+             AND request_id <> $3
+           ORDER BY created_at
+           LIMIT $4
+           FOR UPDATE SKIP LOCKED)
+         DELETE FROM request_receipts r USING expired WHERE r.ctid = expired.ctid",
+        &[
+            &repo_id,
+            &max_age_secs(receipt),
+            &receipt.key,
+            &EXPIRED_RECEIPTS_PRUNED_PER_WRITE,
+        ],
+    )
+    .await?;
     Ok(())
 }

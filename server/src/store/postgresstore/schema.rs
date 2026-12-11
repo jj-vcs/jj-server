@@ -48,6 +48,7 @@ pub(super) const EXPECTED_SCHEMA_RELATIONS: &[&str] = &[
     "views",
     "operations",
     "request_receipts",
+    "idx_request_receipts_age",
     "workspaces",
 ];
 
