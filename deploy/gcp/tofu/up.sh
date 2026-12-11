@@ -298,12 +298,12 @@ deploy_image() {
 }
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
-# migration Job for the image, then the server and its PodMonitoring, and Grafana with the
-# dashboard (with client VMs, also the server's internal load balancer), and waits for the server
-# pods, the load balancer, and Grafana to be ready. A failed migration stops here, before the
-# server changes. Grafana that does not get ready only warns, since the server runs without it.
-# kubectl apply changes only what differs, and a Job that already succeeded for this image stays
-# done, so this is safe to repeat.
+# migration Job for the image, then the server, its PodDisruptionBudget and its PodMonitoring, and
+# Grafana with the dashboard (with client VMs, also the server's internal load balancer), and waits
+# for the server pods, the load balancer, and Grafana to be ready. A failed migration stops here,
+# before the server changes. Grafana that does not get ready only warns, since the server runs
+# without it. kubectl apply changes only what differs, and a Job that already succeeded for this
+# image stays done, so this is safe to repeat.
 deploy_to_gke() {
   local namespace manifest replicas=2
   namespace="$(tofu_run output -raw k8s_namespace)"
