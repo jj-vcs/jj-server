@@ -382,6 +382,8 @@ pub async fn cmd_server_workspace(
                     .delete_workspace(DeleteWorkspaceRequest {
                         repo_id,
                         workspace_name: ws_name_rpc,
+                        // Sent once, never retried, so no request id.
+                        request_id: Vec::new(),
                     })
                     .await?
                     .into_inner();
