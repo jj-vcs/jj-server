@@ -41,15 +41,21 @@ use crate::store::{
 struct Harness {
     svc: JjServerWorkspacesService,
     store: Arc<CompositeStore>,
+    metrics: ServerMetrics,
 }
 
 fn harness(store: Arc<CompositeStore>) -> Harness {
+    let metrics = ServerMetrics::new();
     let svc = JjServerWorkspacesService::new(
         AuthorizedStoreFactory::new(store.clone()),
-        ServerMetrics::new(),
+        metrics.clone(),
         WorkspacesConfig::default(),
     );
-    Harness { svc, store }
+    Harness {
+        svc,
+        store,
+        metrics,
+    }
 }
 
 fn unique(prefix: &str) -> String {
@@ -266,7 +272,27 @@ async fn exercise_workspace_lifecycle(h: &Harness) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_lifecycle_on_memory_store() {
-    exercise_workspace_lifecycle(&harness(Arc::new(CompositeStore::in_memory()))).await;
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    exercise_workspace_lifecycle(&h).await;
+    // Every phase that /perfz reports also reaches jj_server_phase_duration_seconds.
+    let rendered = h.metrics.render_prometheus();
+    for phase in [
+        "ra_total",
+        "ra_load_repo",
+        "ra_snapshot",
+        "ra_action",
+        "ra_tx_commit",
+        "q_total",
+    ] {
+        let prefix = format!("jj_server_phase_duration_seconds_count{{phase=\"{phase}\"}} ");
+        let count: u64 = rendered
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no {phase} series in:\n{rendered}"))
+            .parse()
+            .unwrap();
+        assert!(count >= 1, "{phase}: {count}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
