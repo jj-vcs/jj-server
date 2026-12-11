@@ -54,7 +54,10 @@ use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
     ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_access_policy,
 };
-use crate::store::{CommitId, CompositeStore, IdPrefixResolution, OpId, StoreError, StoreResult};
+use crate::store::{
+    CommitId, CompositeStore, IdPrefixResolution, OpId, Receipted, RequestReceipt, StoreError,
+    StoreResult,
+};
 
 /// Compile-time capability marker permitting only read-only store operations.
 #[derive(Clone, Copy, Debug)]
@@ -1377,7 +1380,8 @@ impl AuthorizedStore<'_, WriteAccess> {
         &self,
         repo_id: &str,
         workspace_name: &str,
-    ) -> Result<bool, Status> {
+        receipt: Option<&RequestReceipt>,
+    ) -> Result<Receipted<bool>, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
         if self.enforces_project_access_policy() {
             let project_id = match self
@@ -1385,21 +1389,41 @@ impl AuthorizedStore<'_, WriteAccess> {
                 .await
             {
                 Ok(pid) => pid,
-                Err(StoreError::RepoNotFound { .. }) => return Ok(false),
+                Err(StoreError::RepoNotFound { .. }) => return Ok(Receipted::fresh(false)),
                 Err(err) => return Err(err.into()),
             };
             let res = self
                 .store
-                .delete_workspace_for_project(repo_id, &project_id, workspace_name, None)
-                .await
-                .map(|deleted| deleted.answer);
-            let existed = self
+                .delete_workspace_for_project(repo_id, &project_id, workspace_name, receipt)
+                .await;
+            let deleted = self
                 .sanitize_repo_project_mismatch(repo_id, &project_id, res)
                 .await?;
-            return Ok(existed);
+            return Ok(deleted);
+        }
+        if receipt.is_some() {
+            // The receipt is stored in the project-checked delete's transaction, so the project
+            // comes from `resolve_repo_project`, which may be cached: after the repository is
+            // registered again under another project, a stale cache entry fails this call once
+            // with `FAILED_PRECONDITION`, where the delete without a receipt below succeeds. The
+            // error evicts the entry, so the retry works, as on `UpdateWorkspace`.
+            let project_id = match self
+                .store
+                .resolve_repo_project(repo_id, "deleting workspaces")
+                .await
+            {
+                Ok(pid) => pid,
+                Err(StoreError::RepoNotFound { .. }) => return Ok(Receipted::fresh(false)),
+                Err(err) => return Err(err.into()),
+            };
+            let deleted = self
+                .store
+                .delete_workspace_for_project(repo_id, &project_id, workspace_name, receipt)
+                .await?;
+            return Ok(deleted);
         }
         let existed = self.store.delete_workspace(repo_id, workspace_name).await?;
-        Ok(existed)
+        Ok(Receipted::fresh(existed))
     }
 }
 

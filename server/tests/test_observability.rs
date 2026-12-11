@@ -321,6 +321,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         .delete_workspace(Request::new(DeleteWorkspaceRequest {
             repo_id: "obs-repo".to_string(),
             workspace_name: "ws-1".to_string(),
+            request_id: Vec::new(),
         }))
         .await
         .unwrap();

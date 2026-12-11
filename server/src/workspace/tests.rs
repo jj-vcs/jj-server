@@ -53,6 +53,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .delete_workspace(Request::new(DeleteWorkspaceRequest {
             repo_id: "missing-repo".to_string(),
             workspace_name: "default".to_string(),
+            request_id: Vec::new(),
         }))
         .await
         .expect("DeleteWorkspace on missing repo must be advisory OK(false)")
@@ -1003,6 +1004,7 @@ async fn test_legacy_cursor_pagination_and_slash_workspace_names() {
             .delete_workspace(Request::new(DeleteWorkspaceRequest {
                 repo_id: "repo-1".to_string(),
                 workspace_name: "team/feature/bar".to_string(),
+                request_id: Vec::new(),
             }))
             .await
             .unwrap()
@@ -2261,6 +2263,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
             .delete_workspace(Request::new(DeleteWorkspaceRequest {
                 repo_id: "repo-1".to_string(),
                 workspace_name: "cas-ws".to_string(),
+                request_id: Vec::new(),
             }))
             .await
             .unwrap()
@@ -2425,4 +2428,76 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
             .unwrap(),
         "proj-b"
     );
+}
+
+/// Request ids sent through `DeleteWorkspace` reach the store: a lost-reply retry replays, an id
+/// used for another call or over 64 bytes is refused.
+#[tokio::test]
+async fn test_delete_workspace_replays_retries_with_request_ids() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("rid-repo", Some("rid-proj"), None)
+        .await
+        .unwrap();
+    let svc = JjServerWorkspaceService::new(store);
+    #[allow(deprecated)]
+    let ws = WorkspaceState {
+        repo_id: "rid-repo".to_string(),
+        user: "alice".to_string(),
+        workspace_name: "ws".to_string(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        conflict_labels: Vec::new(),
+        sparse_patterns: vec![String::new()],
+        sparse_patterns_set: true,
+    };
+    let create = |name: &str| {
+        svc.update_workspace(Request::new(UpdateWorkspaceRequest {
+            workspace: Some(WorkspaceState {
+                workspace_name: name.to_string(),
+                ..ws.clone()
+            }),
+            expected_operation_id: None,
+        }))
+    };
+    let delete = |name: &str, id: Vec<u8>| {
+        svc.delete_workspace(Request::new(DeleteWorkspaceRequest {
+            repo_id: "rid-repo".to_string(),
+            workspace_name: name.to_string(),
+            request_id: id,
+        }))
+    };
+    let exists = || async {
+        svc.get_workspace(Request::new(GetWorkspaceRequest {
+            repo_id: "rid-repo".to_string(),
+            workspace_name: "ws".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace
+        .is_some()
+    };
+
+    // A delete whose answer is lost; another client recreates "ws". The retry replays `true`.
+    create("ws").await.unwrap();
+    let first = delete("ws", vec![2; 16]).await.unwrap().into_inner();
+    assert!(first.existed && !first.replayed);
+    create("ws").await.unwrap();
+    let retry = delete("ws", vec![2; 16]).await.unwrap().into_inner();
+    assert!(retry.existed && retry.replayed);
+    assert!(exists().await);
+
+    // Refused: an id used for another workspace, and an id over 64 bytes.
+    assert_eq!(
+        delete("other", vec![2; 16]).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        delete("ws", vec![3; 65]).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert!(exists().await);
 }

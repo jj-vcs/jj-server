@@ -670,6 +670,7 @@ async fn test_delete_workspace_succeeds() {
         .delete_workspace(DeleteWorkspaceRequest {
             repo_id: repo_id.clone(),
             workspace_name: "default".to_string(),
+            request_id: Vec::new(),
         })
         .await
         .expect("Failed to delete workspace")
@@ -715,6 +716,7 @@ async fn test_delete_workspace_nonexistent_returns_false() {
         .delete_workspace(DeleteWorkspaceRequest {
             repo_id: repo_id.clone(),
             workspace_name: "nonexistent_workspace".to_string(),
+            request_id: Vec::new(),
         })
         .await
         .expect("Failed to call delete_workspace")
@@ -728,6 +730,7 @@ async fn test_delete_workspace_nonexistent_returns_false() {
         .delete_workspace(DeleteWorkspaceRequest {
             repo_id: "nonexistent_repo".to_string(),
             workspace_name: "default".to_string(),
+            request_id: Vec::new(),
         })
         .await
         .expect("Failed to call delete_workspace")

@@ -619,6 +619,8 @@ async fn publish_workspace_state(
                 .delete_workspace(DeleteWorkspaceRequest {
                     repo_id,
                     workspace_name: old_name.clone(),
+                    // Sent once, never retried, so no request id.
+                    request_id: Vec::new(),
                 })
                 .await
         {
@@ -646,6 +648,8 @@ async fn delete_stale_renamed_workspace(
                 .delete_workspace(DeleteWorkspaceRequest {
                     repo_id: config.repo_id,
                     workspace_name: old_name,
+                    // Sent once, never retried, so no request id.
+                    request_id: Vec::new(),
                 })
                 .await?;
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
