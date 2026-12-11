@@ -25,7 +25,8 @@
 //! by a small lead margin to fire ahead of Tonic's outer `GrpcTimeout` with `DEADLINE_EXCEEDED`)
 //! and server-side unary/streaming defaults propagate via [`RPC_DEADLINE`]. Every RPC runs
 //! under a `grpc_rpc` tracing span carrying a sanitized or UUIDv4 `x-request-id` echoed on
-//! all response headers and synthetic error responses/trailers.
+//! all response headers and synthetic error responses/trailers, and parented on the caller's
+//! W3C trace context when it sends one (`jj_server_common::telemetry`).
 
 use std::any::Any;
 use std::future::Future;
@@ -935,6 +936,11 @@ where
             request_id = %req_id,
             grpc_path = %safe_path,
         );
+        // The caller's trace, if it sent one: the RPC shows inside the client action that
+        // made it. Without an OpenTelemetry layer installed, this does nothing.
+        if let Some(parent) = jj_server_common::telemetry::extract_context(req.headers()) {
+            let _ = tracing_opentelemetry::OpenTelemetrySpanExt::set_parent(&span, parent);
+        }
 
         if self.poll_ready_panicked {
             self.poll_ready_panicked = false;

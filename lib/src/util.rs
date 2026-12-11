@@ -51,6 +51,7 @@ use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
+use tracing::Instrument as _;
 
 use crate::daemon_client::{
     DAEMON_SECRET_HEADER, UPSTREAM_HEADER, connect_or_spawn_daemon, is_daemon_enabled,
@@ -103,6 +104,7 @@ impl Interceptor for ClientInterceptor {
             req.metadata_mut()
                 .insert(DAEMON_SECRET_HEADER, secret.clone());
         }
+        jj_server_common::telemetry::inject_current_context(req.metadata_mut());
         attach_bearer_token(req)
     }
 }
@@ -620,8 +622,9 @@ where
     Fut: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     T: Send + 'static,
 {
+    // In the caller's span, so that the RPCs carry its trace context.
     shared_runtime()
-        .spawn(fut)
+        .spawn(fut.instrument(tracing::Span::current()))
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
             format!("Tokio client task join error: {e}").into()
@@ -636,9 +639,13 @@ where
     T: Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    shared_runtime().spawn(async move {
-        let _ = tx.send(f().await);
-    });
+    // In the caller's span, so that the RPCs carry its trace context.
+    shared_runtime().spawn(
+        async move {
+            let _ = tx.send(f().await);
+        }
+        .instrument(tracing::Span::current()),
+    );
     let received = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| rx.recv())
@@ -653,6 +660,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Installs, once per test binary, a global subscriber with an OpenTelemetry layer: the
+    /// shared runtime's threads see only the global one.
+    fn install_global_opentelemetry_subscriber() {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+            // Another test of this binary may have installed one first; the tests then fail
+            // on their assertions, not here.
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+
+    fn trace_id_of(span: &tracing::Span) -> opentelemetry::trace::TraceId {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        span.context().span().span_context().trace_id()
+    }
+
+    #[test]
+    fn interceptor_sends_the_trace_context_of_the_current_span() {
+        install_global_opentelemetry_subscriber();
+        let span = tracing::info_span!("client action");
+        let req = span
+            .in_scope(|| ClientInterceptor::direct().call(Request::new(())))
+            .unwrap();
+        let traceparent = req
+            .metadata()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .expect("a traceparent");
+        assert!(
+            traceparent.contains(&trace_id_of(&span).to_string()),
+            "{traceparent}"
+        );
+    }
+
+    #[test]
+    fn run_on_tokio_runs_in_the_callers_span() {
+        install_global_opentelemetry_subscriber();
+        let span = tracing::info_span!("client action");
+        let inner = span
+            .in_scope(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(run_on_tokio(async {
+                        Ok(trace_id_of(&tracing::Span::current()))
+                    }))
+            })
+            .unwrap();
+        assert_eq!(inner, trace_id_of(&span));
+    }
+
+    #[test]
+    fn run_async_runs_in_the_callers_span() {
+        install_global_opentelemetry_subscriber();
+        let span = tracing::info_span!("client action");
+        let inner = span
+            .in_scope(|| run_async(|| async { Ok(trace_id_of(&tracing::Span::current())) }))
+            .unwrap();
+        assert_eq!(inner, trace_id_of(&span));
+    }
 
     #[test]
     fn bearer_interceptor_passes_through_and_formats_token() {
