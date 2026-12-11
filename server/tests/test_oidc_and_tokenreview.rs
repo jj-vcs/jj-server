@@ -32,12 +32,14 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures::Stream;
 use jj_server::auth::{
-    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, BearerAuthInterceptor, CallerIdentity,
-    CallerKind, K8sTokenReviewConfig, K8sTokenReviewValidator, MAX_AUTH_TOKEN_BYTES,
-    OidcAuthConfig, OidcValidator, ServerAuthConfig, ServerAuthLayer,
-    apply_commit_actor_attribution, enforce_actor_repo_suffix,
+    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, BearerAuthInterceptor,
+    COMMIT_TOKEN_HEADER, CallerIdentity, CallerKind, CommitTokenAuthority, K8sTokenReviewConfig,
+    K8sTokenReviewValidator, MAX_AUTH_TOKEN_BYTES, OidcAuthConfig, OidcValidator, ServerAuthConfig,
+    ServerAuthLayer, apply_commit_actor_attribution, enforce_actor_repo_suffix,
 };
 use jj_server::hash_utils::verify_or_compute_git_commit_hash;
+use jj_server::metrics::{MetricsLayer, ServerMetrics};
+use jj_server::resilience::ResilienceLayer;
 use jj_server_common::backend::backend_service_client::BackendServiceClient;
 use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
 use jj_server_common::backend::{
@@ -4946,5 +4948,414 @@ async fn batch_write_enforces_worker_for_actor_and_actor_repo_suffix() {
             .await
             .is_err(),
         "actor repo-suffix denial must abort BatchWrite before persisting staged files"
+    );
+}
+
+/// Starts a [`TestGrpcServer`] that stacks the layers as `jj-server` does: [`MetricsLayer`]
+/// outermost, then [`ResilienceLayer`], then `auth_layer`. It returns the [`ServerMetrics`] the
+/// metrics layer records into.
+async fn start_metered_server(auth_layer: ServerAuthLayer) -> (TestGrpcServer, ServerMetrics) {
+    let metrics = ServerMetrics::new();
+    let spy = SpyServices::new(auth_layer.enforce_actor_repo_suffix());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = TcpListenerStream::new(listener);
+    let spy_clone = spy.clone();
+    let layer_metrics = metrics.clone();
+    let task = tokio::spawn(async move {
+        let _ = Server::builder()
+            .http2_max_header_list_size(64 * 1024)
+            .layer(MetricsLayer::new(layer_metrics.clone()))
+            .layer(ResilienceLayer::new(layer_metrics))
+            .layer(auth_layer)
+            .add_service(BackendServiceServer::new(spy_clone.clone()))
+            .add_service(OpStoreServiceServer::new(spy_clone.clone()))
+            .add_service(WorkspaceServiceServer::new(spy_clone))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    (
+        TestGrpcServer {
+            channel,
+            spy,
+            _task: task,
+        },
+        metrics,
+    )
+}
+
+/// The RPC samples `metrics` holds, as sorted `Service/Method CODE` strings, one per recorded
+/// call. It checks that the latency histogram counts exactly the same calls, so a call counted
+/// in only one of the two families fails the test.
+fn recorded_rpc_calls(metrics: &ServerMetrics) -> Vec<String> {
+    fn label<'a>(line: &'a str, name: &str) -> &'a str {
+        let start = line.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+        let rest = &line[start..];
+        &rest[..rest.find('"').unwrap()]
+    }
+    let prom = metrics.render_prometheus();
+    let mut calls = Vec::new();
+    let mut duration_samples = 0.0;
+    for line in prom.lines() {
+        let Some((series, value)) = line.rsplit_once("} ") else {
+            continue;
+        };
+        let count: f64 = value.parse().unwrap();
+        if series.starts_with("jj_server_rpc_requests_total{") {
+            let service = label(series, "grpc_service");
+            let service = service.rsplit('.').next().unwrap();
+            let call = format!(
+                "{service}/{} {}",
+                label(series, "grpc_method"),
+                label(series, "grpc_code")
+            );
+            calls.extend(std::iter::repeat_n(call, count as usize));
+        } else if series.starts_with("jj_server_rpc_duration_seconds_count{") {
+            duration_samples += count;
+        }
+    }
+    calls.sort();
+    assert_eq!(
+        duration_samples,
+        calls.len() as f64,
+        "latency samples and request counts disagree:\n{prom}"
+    );
+    calls
+}
+
+#[track_caller]
+fn assert_recorded(metrics: &ServerMetrics, label: &str, expected: &[&str]) {
+    let mut expected: Vec<String> = expected.iter().map(|call| call.to_string()).collect();
+    expected.sort();
+    assert_eq!(recorded_rpc_calls(metrics), expected, "after {label}");
+}
+
+fn commit_token_authority() -> Arc<CommitTokenAuthority> {
+    Arc::new(CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap())
+}
+
+fn mint_commit_token(authority: &CommitTokenAuthority) -> String {
+    authority
+        .mint(
+            "proj-x",
+            &"11".repeat(20),
+            None,
+            None,
+            Some(300),
+            "jj-build",
+        )
+        .unwrap()
+        .0
+}
+
+fn with_commit_token<T>(msg: T, token: &str) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.metadata_mut()
+        .insert(COMMIT_TOKEN_HEADER, token.parse().unwrap());
+    req
+}
+
+/// A call whose credential cannot be verified must not add a sample to the RPC metrics, so
+/// that a caller without a valid credential cannot create series or skew the latency
+/// histograms. This covers every way `ServerAuthLayer` refuses to authenticate: a missing or
+/// wrong static token, an invalid JWT, a tampered commit-scoped token, and an OIDC outage.
+/// Moving a `mark_authenticated` call above its verification would record them.
+#[tokio::test]
+async fn unverifiable_credentials_add_no_rpc_metric_samples() {
+    let key = TestSigningKey::generate_es256("metrics-invalid");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let authority = commit_token_authority();
+    let layer = ServerAuthLayer::new_with_commit_tokens(
+        ServerAuthConfig {
+            static_tokens: BearerAuthInterceptor::try_from_tokens(["static-secret"]).unwrap(),
+            oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+            ..Default::default()
+        },
+        Arc::clone(&authority),
+    )
+    .unwrap();
+    let (srv, metrics) = start_metered_server(layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+    let now = now_unix_secs();
+
+    let err = backend
+        .read_commit(Request::new(ReadCommitRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a call without credentials", &[]);
+
+    let err = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), "wrong-secret"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a wrong static token", &[]);
+
+    let expired_jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "aud": "jj-server",
+        "sub": "system:actor:ns:agent-1",
+        "exp": now - 300,
+    }));
+    let err = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &expired_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "an expired JWT", &[]);
+
+    let tampered_commit_token = format!("{}x", mint_commit_token(&authority));
+    let err = backend
+        .read_commit(with_commit_token(
+            ReadCommitRequest::default(),
+            &tampered_commit_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a tampered commit token", &[]);
+    let err = backend
+        .read_commit(with_bearer(
+            ReadCommitRequest::default(),
+            &tampered_commit_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+    assert_recorded(&metrics, "a tampered commit token as Bearer", &[]);
+
+    // An unreachable verifier answers UNAVAILABLE, which is not a recorded outcome either. The
+    // key is unknown to the warm JWKS cache, so verifying the token needs a refresh.
+    oidc.set_outage(true);
+    let unknown_key = TestSigningKey::generate_es256("metrics-unknown-kid");
+    let valid_jwt = unknown_key.sign(&json!({
+        "iss": oidc.issuer,
+        "aud": "jj-server",
+        "sub": "system:actor:ns:agent-1",
+        "exp": now + 600,
+    }));
+    let err = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &valid_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_recorded(&metrics, "an OIDC outage", &[]);
+}
+
+/// A call whose deadline expires while its credential is being verified must not be recorded
+/// either: `DEADLINE_EXCEEDED` from a slow verifier is not the outcome of an authenticated call.
+#[tokio::test]
+async fn verifier_timeout_adds_no_rpc_metric_samples() {
+    let key = TestSigningKey::generate_es256("metrics-timeout");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let layer = ServerAuthLayer::new(ServerAuthConfig {
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (srv, metrics) = start_metered_server(layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+
+    let jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "aud": "jj-server",
+        "sub": "system:actor:ns:agent-1",
+        "exp": now_unix_secs() + 600,
+    }));
+    oidc.set_jwks_delay(Duration::from_millis(500));
+    let mut req = with_bearer(ReadCommitRequest::default(), &jwt);
+    req.set_timeout(Duration::from_millis(100));
+    let err = backend.read_commit(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::DeadlineExceeded);
+    assert_recorded(&metrics, "a verifier that outlives the deadline", &[]);
+}
+
+/// A valid credential that is not allowed to make the call (a commit-scoped token outside its
+/// read RPCs, a worker-for-actor token on a mutating RPC) is authenticated, so the
+/// `PERMISSION_DENIED` is recorded. Deleting the `mark_authenticated` call before the scope
+/// check, or moving the check above it, would drop these samples.
+#[tokio::test]
+async fn permission_denied_for_valid_credentials_is_recorded() {
+    let key = TestSigningKey::generate_es256("metrics-denied");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let authority = commit_token_authority();
+    let layer = ServerAuthLayer::new_with_commit_tokens(
+        ServerAuthConfig {
+            oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+            ..Default::default()
+        },
+        Arc::clone(&authority),
+    )
+    .unwrap();
+    let (srv, metrics) = start_metered_server(layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+
+    let commit_token = mint_commit_token(&authority);
+    let err = backend
+        .read_commit(with_commit_token(
+            ReadCommitRequest::default(),
+            &commit_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_recorded(
+        &metrics,
+        "a commit token outside its RPCs",
+        &["BackendService/ReadCommit PERMISSION_DENIED"],
+    );
+
+    let worker_jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "aud": "jj-server",
+        "sub": "system:actor:ns:agent-w",
+        "exp": now_unix_secs() + 600,
+        "worker-for-actor": true,
+    }));
+    let err = backend
+        .write_commit(with_bearer(
+            WriteCommitRequest {
+                project_id: "proj".to_string(),
+                commit: Some(sample_commit()),
+            },
+            &worker_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_recorded(
+        &metrics,
+        "a worker-for-actor token on a mutating RPC",
+        &[
+            "BackendService/ReadCommit PERMISSION_DENIED",
+            "BackendService/WriteCommit PERMISSION_DENIED",
+        ],
+    );
+}
+
+/// Every credential `ServerAuthLayer` accepts must open the metrics gate, or its traffic
+/// silently drops out of the metrics: a static token, an OIDC actor, a worker-for-actor on a
+/// read RPC, a Kubernetes ServiceAccount, a commit-scoped token (as header and as Bearer), and
+/// no credential at all with auth disabled.
+#[tokio::test]
+async fn every_accepted_credential_is_recorded() {
+    let key = TestSigningKey::generate_es256("metrics-accepted");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let k8s = MockK8sServer::start(None).await;
+    let k8s_tok = make_k8s_sa_jwt("metrics-sa");
+    k8s.register_token(
+        &k8s_tok,
+        "system:serviceaccount:dev:runner",
+        Some("uid-k8s"),
+        Some("jj-server"),
+    );
+    let authority = commit_token_authority();
+    let layer = ServerAuthLayer::new_with_commit_tokens(
+        ServerAuthConfig {
+            static_tokens: BearerAuthInterceptor::try_from_tokens(["static-secret"]).unwrap(),
+            oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
+        },
+        Arc::clone(&authority),
+    )
+    .unwrap();
+    let (srv, metrics) = start_metered_server(layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+    let now = now_unix_secs();
+    let actor_claims = |worker: bool| {
+        let mut claims = json!({
+            "iss": oidc.issuer,
+            "aud": "jj-server",
+            "sub": "system:actor:ns:agent-1",
+            "exp": now + 600,
+        });
+        if worker {
+            claims["worker-for-actor"] = json!(true);
+        }
+        claims
+    };
+    let mut expected = Vec::new();
+
+    backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), "static-secret"))
+        .await
+        .unwrap();
+    expected.push("BackendService/ReadCommit OK");
+    assert_recorded(&metrics, "a static token", &expected);
+
+    backend
+        .write_commit(with_bearer(
+            WriteCommitRequest {
+                project_id: "proj".to_string(),
+                commit: Some(sample_commit()),
+            },
+            &key.sign(&actor_claims(false)),
+        ))
+        .await
+        .unwrap();
+    expected.push("BackendService/WriteCommit OK");
+    assert_recorded(&metrics, "an OIDC actor writing", &expected);
+
+    backend
+        .list_commits(with_bearer(
+            ListCommitsRequest::default(),
+            &key.sign(&actor_claims(true)),
+        ))
+        .await
+        .unwrap();
+    expected.push("BackendService/ListCommits OK");
+    assert_recorded(&metrics, "a worker-for-actor reading", &expected);
+
+    backend
+        .resolve_commit_prefix(with_bearer(ResolveCommitPrefixRequest::default(), &k8s_tok))
+        .await
+        .unwrap();
+    expected.push("BackendService/ResolveCommitPrefix OK");
+    assert_recorded(&metrics, "a Kubernetes ServiceAccount", &expected);
+
+    // The RPC a commit-scoped token may call has no handler on this server, so the call ends in
+    // `UNIMPLEMENTED` after authentication, which is still recorded.
+    let commit_token = mint_commit_token(&authority);
+    for (what, request) in [
+        (
+            "a commit token header",
+            with_commit_token(ReadCommitRequest::default(), &commit_token),
+        ),
+        (
+            "a commit token as Bearer",
+            with_bearer(ReadCommitRequest::default(), &commit_token),
+        ),
+    ] {
+        let mut raw_grpc = tonic::client::Grpc::new(srv.channel.clone());
+        raw_grpc.ready().await.unwrap();
+        let err = raw_grpc
+            .unary::<ReadCommitRequest, ReadCommitResponse, _>(
+                request,
+                "/jj_server.v1.Workspaces/ReadTree".parse().unwrap(),
+                tonic::codec::ProstCodec::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unimplemented, "{what}");
+        expected.push("Workspaces/ReadTree UNIMPLEMENTED");
+        assert_recorded(&metrics, what, &expected);
+    }
+
+    // With no credentials configured, every call is let through and recorded.
+    let (open_srv, open_metrics) = start_metered_server(ServerAuthLayer::disabled()).await;
+    BackendServiceClient::new(open_srv.channel.clone())
+        .read_commit(Request::new(ReadCommitRequest::default()))
+        .await
+        .unwrap();
+    assert_recorded(
+        &open_metrics,
+        "a call with auth disabled",
+        &["BackendService/ReadCommit OK"],
     );
 }
