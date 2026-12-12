@@ -20,7 +20,8 @@ tonic-health = "0.12"
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-jj-server-common = { path = "../common" }
+jj-server-common = { path = "../common", features = ["otlp"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 jj-server-lib = { path = "../lib" }
 jj-lib = "0.48.0"
 jiff = "1"
@@ -63,6 +64,8 @@ prometheus-client = "0.26"
 
 [dev-dependencies]
 assert_cmd = "2.0"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["testing", "trace"] }
 aws-lc-rs = "1"
 predicates = "3.1"
 testutils = { path = "../testutils" }

@@ -30,6 +30,10 @@ libc = "0.2"
 
 [dev-dependencies]
 sha1 = "0.10"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tempfile = "3"
 # Only to name `gix::hash::Kind` for `Workspace::init_internal_git`, which takes jj-lib's gix.
 jj-lib-gix-hash = { package = "gix-hash", version = "0.28.1" }

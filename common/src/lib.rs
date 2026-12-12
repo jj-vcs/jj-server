@@ -70,6 +70,7 @@ pub use external_ids::{
 };
 
 pub mod git_tree;
+pub mod telemetry;
 pub use git_tree::{
     canonical_git_mode, classify_raw_git_mode, cmp_git_tree_entry_names,
     is_canonical_git_tree_order, parse_raw_git_tree_bytes, validate_and_serialize_git_tree_bytes,

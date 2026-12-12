@@ -1293,7 +1293,14 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+    // Spans go to an OTLP collector only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (see
+    // `jj_server_common::telemetry`); the guard flushes them when `run` returns.
+    let (otlp_layer, _otlp_guard) = match jj_server_common::telemetry::otlp_layer("jj-server")? {
+        Some((layer, guard)) => (Some(layer), Some(guard)),
+        None => (None, None),
+    };
     tracing_subscriber::registry()
+        .with(otlp_layer)
         .with(tracing_subscriber::fmt::layer())
         .with(build_env_filter(rust_log.as_deref()))
         .init();

@@ -9,6 +9,7 @@ jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LIS
 * **Storage:** every call to the `MetadataStore` and the `BlobStore` is timed by backend and trait method, failed ones too. Calls cut short by a deadline or by a client that went away count with the time they ran.
 * **Not measured:** connection pools and process resources. The `/perfz` phase timings have no Prometheus counterpart.
 * **jj-server-daemon:** exposes no metrics endpoint. It writes cache counters to `daemon.stats.json` for local debugging.
+* **Traces:** off by default. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, jj-server exports a span per sampled RPC over OTLP/HTTP, in the trace of the client that sent a W3C `traceparent`. See [Traces](#traces).
 
 ## Endpoints
 
@@ -101,6 +102,18 @@ Each phase reports `count`, `total_ms`, `mean_ms`, and `max_ms` since the last r
 ## Request logs
 
 Every RPC runs under a `grpc_rpc` tracing span with an `x-request-id`, which jj-server echoes on response headers and trailers ([server/src/resilience/mod.rs](../server/src/resilience/mod.rs)). Logs carry per-request detail that the metrics aggregate away.
+
+## Traces
+
+jj-server exports [OpenTelemetry](https://opentelemetry.io/) spans when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) names an OTLP/HTTP collector, such as `http://otel-collector:4318`. The exporter reads the other standard `OTEL_EXPORTER_OTLP_*` variables, and the service name is `jj-server`. Without an endpoint, no span leaves the process and requests carry no trace context.
+
+* **Server:** the `grpc_rpc` span of every RPC continues the caller's trace when the request carries a W3C `traceparent` header.
+* **Sampling:** `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` choose the sampler. The default, `parentbased_always_on`, samples a call when its caller sampled it, and every call that arrives without a trace.
+* **Filtering:** the `RUST_LOG` filter applies to exported spans too. A filter that drops `jj_server=info` also drops the `grpc_rpc` spans. Log events inside a span are exported with it as span events.
+* **Client:** jj-server-lib sends the trace context of the caller's current span with its RPCs, so a process that exports spans (jj-daemon, for instance) shows its RPCs and jj-server's handling of them in one trace. Write batches that jj-server-lib flushes in the background carry no trace context.
+* **Trust:** the context is read before authentication, and any caller can send any trace id, or a not-sampled flag that keeps jj-server's spans of its calls out of the export. The context only places spans in a trace: nothing depends on it for authorization or correctness.
+
+The code is in [common/src/telemetry.rs](../common/src/telemetry.rs).
 
 ## jj-server-daemon
 
