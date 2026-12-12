@@ -31,10 +31,11 @@
 //! latency at the response headers, and the final status from the headers or the trailers
 //! (`CANCELLED` if the client goes away first). It skips health probes, unknown paths, and every
 //! call that `ServerAuthLayer` did not let through, which it counts by reason in
-//! `jj_server_auth_rejections_total` instead (see [`AuthGate`]). `/readyz` runs under
-//! [`crate::resilience::with_rpc_deadline`] and returns a static `200` or `503` without echoing
-//! backend errors. [`bind_and_serve_metrics`] and its variants bind TCP before returning, enable
-//! `TCP_NODELAY`, and serve HTTP/1.1 + h2c with bounded streams and
+//! `jj_server_auth_rejections_total` instead (see [`AuthGate`]). `jj_server_rpc_in_flight`
+//! counts the calls in progress on each service, before and after authentication. `/readyz` runs
+//! under [`crate::resilience::with_rpc_deadline`] and returns a static `200` or `503` without
+//! echoing backend errors. [`bind_and_serve_metrics`] and its variants bind TCP before returning,
+//! enable `TCP_NODELAY`, and serve HTTP/1.1 + h2c with bounded streams and
 //! [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`]; wrap gRPC routes there in [`Http2GrpcOnlyLayer`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -408,6 +409,7 @@ struct ServerMetricsInner {
     storage_duration: Family<StorageLabels, Histogram, fn() -> Histogram>,
     auth_rejections: Family<AuthRejectionLabels, Counter>,
     phase_duration: Family<PhaseLabels, Histogram, fn() -> Histogram>,
+    rpc_in_flight: Family<InFlightLabels, Gauge>,
     panics: Counter,
     scrape_time: Arc<ScrapeTimeState>,
     /// Renders `/metrics`: the metrics above, then [`ScrapeTimeMetrics`].
@@ -704,6 +706,14 @@ impl ServerMetrics {
         }
         let phase_duration: Family<PhaseLabels, Histogram, fn() -> Histogram> =
             Family::new_with_constructor(duration_histogram);
+        // One series per service from startup, so a dashboard shows 0 rather than no data for a
+        // service without calls.
+        let rpc_in_flight = Family::<InFlightLabels, Gauge>::default();
+        for (service, _) in RECORDED_GRPC_SERVICES {
+            let _ = rpc_in_flight.get_or_create(&InFlightLabels {
+                grpc_service: service,
+            });
+        }
         let panics = Counter::default();
         let scrape_time = Arc::new(ScrapeTimeState::default());
         // The registry adds `_total` to counter names and a period to each help text.
@@ -744,6 +754,11 @@ impl ServerMetrics {
             phase_duration.clone(),
         );
         registry.register(
+            "jj_server_rpc_in_flight",
+            "JJ Server gRPC calls in progress, by service: from when the server receives the call until its response ends or the client goes away (includes calls being authenticated and calls that fail authentication; excludes health probes and unknown paths)",
+            rpc_in_flight.clone(),
+        );
+        registry.register(
             "jj_server_panics",
             "Total number of caught panics in gRPC request handlers",
             panics.clone(),
@@ -763,6 +778,7 @@ impl ServerMetrics {
                 storage_duration,
                 auth_rejections,
                 phase_duration,
+                rpc_in_flight,
                 panics,
                 scrape_time,
                 registry,
@@ -1069,7 +1085,9 @@ impl ServerMetrics {
 /// health check probes, unknown gRPC/HTTP paths that bypass per-service auth, and every call that
 /// does not pass `ServerAuthLayer` (see [`AuthGate`]), so readiness polling and callers without
 /// a valid credential cannot add RPC samples or create series. It counts the calls that
-/// `ServerAuthLayer` refuses in the fixed series of `jj_server_auth_rejections_total`.
+/// `ServerAuthLayer` refuses in the fixed series of `jj_server_auth_rejections_total`, and every
+/// call to the five services, authenticated or not, in `jj_server_rpc_in_flight{grpc_service}`
+/// while it is in progress.
 ///
 /// The latency covers time until the response headers, also for server-streaming RPCs (such as
 /// `ReadFile`). The status comes from the response headers for trailers-only responses and from
@@ -1248,6 +1266,13 @@ struct AuthRejectionLabels {
     reason: &'static str,
 }
 
+/// Labels of `jj_server_rpc_in_flight`: only the service, from [`RECORDED_GRPC_SERVICES`], since
+/// the gauge also counts calls that have not passed authentication.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct InFlightLabels {
+    grpc_service: &'static str,
+}
+
 /// Labels of `jj_server_rpc_duration_seconds`.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RpcLabels {
@@ -1348,10 +1373,14 @@ fn grpc_status_of(headers: &http::HeaderMap) -> Option<tonic::Code> {
 /// known. If it is dropped before that, the call was cancelled: it records the latency so far
 /// and the code `CANCELLED`. It records the RPC only if its [`AuthGate`] is open, and otherwise
 /// counts the call as an authentication rejection if the gate says why (see [`AuthGate`]).
+///
+/// It also counts the call in `jj_server_rpc_in_flight` from its creation until it is dropped,
+/// whether or not the call passes authentication.
 struct RpcCallGuard {
     metrics: ServerMetrics,
     rpc: RpcLabels,
     gate: AuthGate,
+    in_flight: Gauge,
     started: Instant,
     duration_recorded: bool,
     completed: bool,
@@ -1359,10 +1388,19 @@ struct RpcCallGuard {
 
 impl RpcCallGuard {
     fn new(metrics: ServerMetrics, rpc: RpcLabels, gate: AuthGate) -> Self {
+        let in_flight = metrics
+            .inner
+            .rpc_in_flight
+            .get_or_create(&InFlightLabels {
+                grpc_service: rpc.grpc_service,
+            })
+            .clone();
+        in_flight.inc();
         Self {
             metrics,
             rpc,
             gate,
+            in_flight,
             started: Instant::now(),
             duration_recorded: false,
             completed: false,
@@ -1399,6 +1437,7 @@ impl RpcCallGuard {
 impl Drop for RpcCallGuard {
     fn drop(&mut self) {
         self.complete(tonic::Code::Cancelled);
+        self.in_flight.dec();
     }
 }
 
@@ -2527,6 +2566,60 @@ mod tests {
         }
     }
 
+    fn in_flight(metrics: &ServerMetrics, service: &str) -> Option<f64> {
+        sample(
+            &metrics.render_prometheus(),
+            &format!(r#"jj_server_rpc_in_flight{{grpc_service="{service}"}}"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn metrics_layer_counts_calls_in_flight_until_the_response_ends() {
+        let metrics = ServerMetrics::new();
+        let mut svc = MetricsLayer::new(metrics.clone()).layer(StubGrpcService);
+        let call = |svc: &mut MetricsService<StubGrpcService>, uri: &str| {
+            svc.call(http::Request::builder().uri(uri).body(()).unwrap())
+        };
+        const WORKSPACES: &str = "jj_server.v1.Workspaces";
+        const ADMIN: &str = "jj_server.v1.Admin";
+
+        // A call counts from the moment the layer receives it, before its response is ready,
+        // and a streamed response keeps it in flight until its body ends.
+        let pending = call(&mut svc, "/jj_server.v1.Workspaces/Stream");
+        assert_eq!(in_flight(&metrics, WORKSPACES), Some(1.0));
+        let streaming = pending.await.unwrap();
+        assert_eq!(in_flight(&metrics, WORKSPACES), Some(1.0));
+        // A call that fails authentication is in flight too, until its trailers-only response
+        // is ready, and so is a call whose client goes away before its response.
+        let rejected = call(&mut svc, "/jj_server.v1.Admin/Rejected16");
+        let dropped_early = call(&mut svc, "/jj_server.v1.Admin/Stream");
+        assert_eq!(in_flight(&metrics, ADMIN), Some(2.0));
+        drop(rejected.await.unwrap());
+        assert_eq!(in_flight(&metrics, ADMIN), Some(1.0));
+        // Health probes and unknown services are not counted at all.
+        let probe = call(&mut svc, "/grpc.health.v1.Health/Check")
+            .await
+            .unwrap();
+        let unknown = call(&mut svc, "/unknown.Service/Probe").await.unwrap();
+        let prom = metrics.render_prometheus();
+        let total: f64 = prom
+            .lines()
+            .filter(|line| line.starts_with("jj_server_rpc_in_flight{"))
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum();
+        assert_eq!(total, 2.0, "{prom}");
+
+        drain(streaming.into_body()).await;
+        assert_eq!(in_flight(&metrics, WORKSPACES), Some(0.0));
+        drop(dropped_early);
+        drop((probe, unknown));
+        assert_eq!(in_flight(&metrics, ADMIN), Some(0.0));
+        assert_eq!(
+            in_flight(&metrics, "jj_server.backend.BackendService"),
+            Some(0.0)
+        );
+    }
+
     /// With `MetricsLayer` outside `ResilienceLayer`, the responses `ResilienceLayer` makes for a
     /// panic and a deadline are counted with the code the client sees, and a request rejected
     /// for an expired deadline before authentication, or whose deadline expires while it is
@@ -2792,6 +2885,8 @@ jj_server_active_workspaces 0
 # TYPE jj_server_rpc_requests_total counter
 # HELP jj_server_auth_rejections_total Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded).
 # TYPE jj_server_auth_rejections_total counter
+# HELP jj_server_rpc_in_flight JJ Server gRPC calls in progress, by service: from when the server receives the call until its response ends or the client goes away (includes calls being authenticated and calls that fail authentication; excludes health probes and unknown paths).
+# TYPE jj_server_rpc_in_flight gauge
 # HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
 # TYPE jj_server_panics_total counter
 jj_server_panics_total 0
@@ -2847,7 +2942,20 @@ jj_server_blob_singleflight_coalesced_total 0
         let (mut rejections, rest): (Vec<&str>, Vec<&str>) = rest
             .into_iter()
             .partition(|line| line.starts_with("jj_server_auth_rejections_total{"));
+        let (mut in_flight, rest): (Vec<&str>, Vec<&str>) = rest
+            .into_iter()
+            .partition(|line| line.starts_with("jj_server_rpc_in_flight{"));
         assert_eq!(rest.concat(), expected);
+        in_flight.sort_unstable();
+        assert_eq!(
+            in_flight.concat(),
+            r#"jj_server_rpc_in_flight{grpc_service="jj_server.backend.BackendService"} 0
+jj_server_rpc_in_flight{grpc_service="jj_server.op_store.OpStoreService"} 0
+jj_server_rpc_in_flight{grpc_service="jj_server.v1.Admin"} 0
+jj_server_rpc_in_flight{grpc_service="jj_server.v1.Workspaces"} 0
+jj_server_rpc_in_flight{grpc_service="jj_server.workspace.WorkspaceService"} 0
+"#
+        );
         rejections.sort_unstable();
         assert_eq!(
             rejections.concat(),

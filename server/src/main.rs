@@ -2256,8 +2256,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     // Layer ordering (outermost -> innermost):
     // 1. `MetricsLayer`: records latency and the final gRPC status of each call to the
-    //    JJ Server services that `ServerAuthLayer` lets through, ignoring health probes.
-    //    Being outermost, it counts the `INTERNAL` and `DEADLINE_EXCEEDED` responses that
+    //    JJ Server services that `ServerAuthLayer` lets through, ignoring health probes, and
+    //    counts every call to these services, authenticated or not, in
+    //    `jj_server_rpc_in_flight` while it is in progress. Being outermost, it counts the `INTERNAL` and `DEADLINE_EXCEEDED` responses that
     //    `ResilienceLayer` synthesizes after authentication with the code the client sees.
     // 2. `ResilienceLayer`: catches panics across auth and handlers, attaches
     //    `x-request-id` correlation spans/headers, enforces server default and client
