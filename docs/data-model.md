@@ -121,7 +121,7 @@ Protocol Buffer contracts in [backend.proto](../common/proto/backend.proto), [op
 
 ### Cloud Spanner Table Layout
 
-[server/sql/spanner_schema.sql](../server/sql/spanner_schema.sql) keeps unbounded object and history tables (`Commits`, `Trees`, `Symlinks`, `ProjectBlobs`, `Views`, `Operations`) as top-level tables with scope-first composite primary keys, so Cloud Spanner splits large projects and repositories across tablets without oversized parent subtrees. Only bounded parent-child pairs read together are interleaved: `TreeEntries` in `Trees` and `Workspaces` in `Repositories`, both `ON DELETE CASCADE`:
+[server/sql/spanner_schema.sql](../server/sql/spanner_schema.sql) keeps unbounded object and history tables (`Commits`, `Trees`, `Symlinks`, `ProjectBlobs`, `Views`, `Operations`, `RequestReceipts`) as top-level tables with scope-first composite primary keys, so Cloud Spanner splits large projects and repositories across tablets without oversized parent subtrees. Only bounded parent-child pairs read together are interleaved: `TreeEntries` in `Trees` and `Workspaces` in `Repositories`, both `ON DELETE CASCADE`:
 
 <!--
 Diagram styling and update instructions:
@@ -139,6 +139,7 @@ flowchart TD
     Repos("Repositories (Top-Level)<br/>PK: (RepoId)<br/>ProjectId & OpHeads"):::oplog
     Workspaces("Workspaces (Interleaved)<br/>PK: (RepoId, WorkspaceName)<br/>Non-Key: User"):::oplog
     OpsViews("Operations & Views<br/>(Top-Level)<br/>PK: (RepoId, Id)"):::oplog
+    Receipts("RequestReceipts<br/>(Top-Level, 7-Day TTL)<br/>PK: (RepoId, RequestId)"):::oplog
 
     Projects("Projects (Top-Level)<br/>PK: (ProjectId)"):::project
     CommitsSym("Commits, Symlinks &<br/>ProjectBlobs (Top-Level)<br/>PK: (ProjectId, Id)"):::cas
@@ -149,6 +150,7 @@ flowchart TD
 
     Repos -->|"INTERLEAVE"| Workspaces
     OpsViews -.->|"RepoId"| Repos
+    Receipts -.->|"RepoId"| Repos
     Repos -.->|"ProjectId"| Projects
     CommitsSym -.->|"ProjectId"| Projects
     Trees -.->|"ProjectId"| Projects
@@ -159,13 +161,13 @@ flowchart TD
 ```
 
 * **Staged Wide-Directory Writes (`Trees.Ready`):** Cloud Spanner caps a single transaction at 80,000 cell mutations. Directories up to 4,000 entries write `Trees` (`Ready = TRUE`) and all `TreeEntries` in one atomic batch; larger directories stage `Ready = FALSE`, stream 4,000-entry batches, and flip `Ready = TRUE` on the final batch so readers never see partial directories.
-* **Prefix Scans, Secondary Indexes, and Publish Tracking:** Short commit and operation hex prefixes convert to binary primary-key bounds $[a, b]$ ($a \le \mathit{Id} \le b$). Change-ID prefix resolution (`ResolveChangePrefix`) is scoped to a repository (`repo_id`) or explicit `visible_head_ids` via a bounded ancestry walk with no project-wide `ChangeId` secondary index. The 16-way hash-sharded `CommitsByInsertedAt(ProjectId, InsertedAtShard, InsertedAt, CommitId)` index spreads commit timestamps across Cloud Spanner splits while serving index-only `ListCommits` cursors and watermarks. `Operations` tracks a `Published` flag so retried `PublishOperation` RPCs stay idempotent without resurrecting superseded heads.
+* **Prefix Scans, Secondary Indexes, and Publish Tracking:** Short commit and operation hex prefixes convert to binary primary-key bounds $[a, b]$ ($a \le \mathit{Id} \le b$). Change-ID prefix resolution (`ResolveChangePrefix`) is scoped to a repository (`repo_id`) or explicit `visible_head_ids` via a bounded ancestry walk with no project-wide `ChangeId` secondary index. The 16-way hash-sharded `CommitsByInsertedAt(ProjectId, InsertedAtShard, InsertedAt, CommitId)` index spreads commit timestamps across Cloud Spanner splits while serving index-only `ListCommits` cursors and watermarks. `Operations` tracks a `Published` flag so retried `PublishOperation` RPCs stay idempotent without resurrecting superseded heads, and `RequestReceipts` records each successful `UpdateWorkspace`, `DeleteWorkspace`, and `PublishOperation` with `workspace` for 7 days, so a retry of it replays its answer instead of acting again ([OpLog & Reconciliation](decisions/oplog-reconciliation.md#request-receipts-for-workspace-writes)).
 
 ### PostgreSQL, SQLite, and In-Memory Metadata Stores
 
-[PostgresMetadataStore](../server/src/store/postgresstore/mod.rs) implements the same logical model on PostgreSQL 17 ([server/sql/postgres_schema.sql](../server/sql/postgres_schema.sql)) over a `deadpool-postgres` connection pool with `rustls` TLS. Normalized `op_heads` rows, `views`, `operations`, and `workspaces` cascade on `repositories` deletion. Mutable repository transactions run under explicit `READ COMMITTED` isolation, lock the parent `repositories` row (`FOR NO KEY UPDATE` or targeted `FOR UPDATE`), and retry `40001`/`40P01` conflicts. Incremental `ListCommits` watermarks use lock-free `commits.commit_xid` (`xid8`) bounded by `pg_snapshot_xmin()`, avoiding any per-project mutable counter row lock. `tree_entries.name` and workspace keys declare `COLLATE "C"` so B-tree scans match Rust UTF-8 byte order regardless of database locale. Wide trees batch `tree_entries` through `UNNEST`, and auto-migration serializes concurrent replicas under `pg_advisory_xact_lock`.
+[PostgresMetadataStore](../server/src/store/postgresstore/mod.rs) implements the same logical model on PostgreSQL 17 ([server/sql/postgres_schema.sql](../server/sql/postgres_schema.sql)) over a `deadpool-postgres` connection pool with `rustls` TLS. Normalized `op_heads` rows, `views`, `operations`, `request_receipts`, and `workspaces` cascade on `repositories` deletion. Mutable repository transactions run under explicit `READ COMMITTED` isolation, lock the parent `repositories` row (`FOR NO KEY UPDATE` or targeted `FOR UPDATE`), and retry `40001`/`40P01` conflicts. Incremental `ListCommits` watermarks use lock-free `commits.commit_xid` (`xid8`) bounded by `pg_snapshot_xmin()`, avoiding any per-project mutable counter row lock. `tree_entries.name` and workspace keys declare `COLLATE "C"` so B-tree scans match Rust UTF-8 byte order regardless of database locale. Wide trees batch `tree_entries` through `UNNEST`, and auto-migration serializes concurrent replicas under `pg_advisory_xact_lock`.
 
-[SqliteMetadataStore](../server/src/store/sqlitestore/mod.rs) mirrors the relational tables ([server/sql/sqlite_schema.sql](../server/sql/sqlite_schema.sql)) in single-file `WAL` mode, pairing one serialized writer connection (`IMMEDIATE` transactions) with a pool of concurrent read-only `WAL` connections. SQLite assigns monotonic `seq` values indexed by `idx_commits_project_seq` (parallel to Spanner's `CommitsByInsertedAt` and PostgreSQL's lock-free `commits.commit_xid`) for incremental `ListCommits` watermarks, and records `operations.published` for idempotent `PublishOperation` retries. [MemoryMetadataStore](../server/src/store/memorystore/mod.rs) holds equivalent in-memory maps for fast unit tests.
+[SqliteMetadataStore](../server/src/store/sqlitestore/mod.rs) mirrors the relational tables ([server/sql/sqlite_schema.sql](../server/sql/sqlite_schema.sql)) in single-file `WAL` mode, pairing one serialized writer connection (`IMMEDIATE` transactions) with a pool of concurrent read-only `WAL` connections. SQLite assigns monotonic `seq` values indexed by `idx_commits_project_seq` (parallel to Spanner's `CommitsByInsertedAt` and PostgreSQL's lock-free `commits.commit_xid`) for incremental `ListCommits` watermarks, and records `operations.published` and `request_receipts` for idempotent `PublishOperation` and workspace retries. [MemoryMetadataStore](../server/src/store/memorystore/mod.rs) holds equivalent in-memory maps for fast unit tests.
 
 ### Cloud Storage, S3-Compatible, and Local Content-Addressed Blobs
 

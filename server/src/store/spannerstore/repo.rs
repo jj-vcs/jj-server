@@ -18,7 +18,7 @@
 //! Project and repository registration run in `Serializable` read-write
 //! transactions that prevent repo/project identifier shadowing and retry races on
 //! initial parent `Projects` creation without clobbering concurrent aliases.
-//! Repository deletion removes `Workspaces`, `Operations`, `Views`, and
+//! Repository deletion removes `Workspaces`, `Operations`, `Views`, `RequestReceipts`, and
 //! `Repositories` atomically when within the mutation budget. Above the budget,
 //! every drain batch atomically tombstones `Repositories.OpHeads = []` alongside
 //! child deletions so live reads/writes treat the repo as gone and registration
@@ -123,7 +123,8 @@ impl SpannerMetadataStore {
         .await
     }
 
-    /// Deletes `repo_id` and all repository-scoped rows (`Workspaces`, `Operations`, `Views`)
+    /// Deletes `repo_id` and all repository-scoped rows (`Workspaces`, `Operations`, `Views`,
+    /// `RequestReceipts`)
     /// in a single `Serializable` transaction when total child rows fit within
     /// `self.delete_batch_limit` (`5,000` by default).
     ///
@@ -186,8 +187,8 @@ impl SpannerMetadataStore {
                         Err(err) => return Ok(TxAction::Rollback(Err(err))),
                     };
 
-                    // Probe `Workspaces`, `Operations`, and `Views` up to `batch_limit + 1`
-                    // total rows. When all three tables fit within `batch_limit`, delete all
+                    // Probe `Workspaces`, `Operations`, `Views`, and `RequestReceipts` up to
+                    // `batch_limit + 1` total rows. When all four tables fit within `batch_limit`, delete all
                     // children and `Repositories` atomically in this single transaction;
                     // otherwise tombstone `Repositories.OpHeads = []` alongside deleting
                     // `batch_limit` child rows and continue draining.
@@ -295,10 +296,53 @@ impl SpannerMetadataStore {
                         }));
                     }
 
-                    // All child rows fit within `batch_limit`: delete top-level `Operations`
-                    // and `Views` alongside `Repositories` (whose `ON DELETE CASCADE` removes
-                    // interleaved `Workspaces`) in this single Serializable transaction.
-                    let mut mutations = Vec::with_capacity(3);
+                    let rem_after_views = rem_after_ops - view_keys.len();
+                    let receipt_stmt = Statement::builder(
+                        "SELECT RequestId FROM RequestReceipts
+                         WHERE RepoId = @repo_id
+                         LIMIT @limit",
+                    )
+                    .add_param("repo_id", &repo_id_owned)
+                    .add_param("limit", (rem_after_views as i64) + 1)
+                    .build();
+                    let mut receipt_rs = tx.execute_query(receipt_stmt).await?;
+                    let mut receipt_keys = Vec::new();
+                    while let Some(row) = receipt_rs.next().await.transpose()? {
+                        let request_id: Vec<u8> = row.get("RequestId")?;
+                        receipt_keys.push(request_id);
+                    }
+                    if receipt_keys.len() > rem_after_views {
+                        receipt_keys.truncate(rem_after_views);
+                        let mut mutations = Vec::with_capacity(5);
+                        mutations.push(build_repo_tombstone_mutation(&repo_id_owned));
+                        if !ws_keys.is_empty() {
+                            mutations
+                                .push(build_workspace_delete_mutation(&repo_id_owned, &ws_keys));
+                        }
+                        for (table, keys) in [
+                            ("Operations", &op_keys),
+                            ("Views", &view_keys),
+                            ("RequestReceipts", &receipt_keys),
+                        ] {
+                            if !keys.is_empty() {
+                                mutations.push(build_binary_child_delete_mutation(
+                                    table,
+                                    &repo_id_owned,
+                                    keys,
+                                ));
+                            }
+                        }
+                        tx.buffer(mutations)?;
+                        return Ok(TxAction::Commit(DeleteBatchStep::MoreBatches {
+                            pinned_project_id: active_project_id,
+                        }));
+                    }
+
+                    // All child rows fit within `batch_limit`: delete top-level `Operations`,
+                    // `Views`, and `RequestReceipts` alongside `Repositories` (whose
+                    // `ON DELETE CASCADE` removes interleaved `Workspaces`) in this single
+                    // Serializable transaction.
+                    let mut mutations = Vec::with_capacity(4);
                     if !op_keys.is_empty() {
                         mutations.push(build_binary_child_delete_mutation(
                             "Operations",
@@ -311,6 +355,13 @@ impl SpannerMetadataStore {
                             "Views",
                             &repo_id_owned,
                             &view_keys,
+                        ));
+                    }
+                    if !receipt_keys.is_empty() {
+                        mutations.push(build_binary_child_delete_mutation(
+                            "RequestReceipts",
+                            &repo_id_owned,
+                            &receipt_keys,
                         ));
                     }
                     let repo_keys = KeySet::builder()

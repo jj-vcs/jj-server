@@ -28,7 +28,9 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::SqliteMetadataStore;
 use super::ops::{decode_hex_id_list_json, encode_hex_id_list_json};
-use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
+use crate::store::{
+    Receipted, RequestReceipt, StoreError, StoreResult, verify_optional_repo_project,
+};
 
 type SqliteWorkspaceTuple = (
     String,
@@ -732,10 +734,12 @@ impl SqliteMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.to_string();
         let workspace_name = workspace_name.to_string();
+        let receipt = receipt.cloned();
         self.with_write_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -762,6 +766,11 @@ impl SqliteMetadataStore {
                 Some(expected_project_id.as_str()),
                 "deleting workspaces",
             )?;
+            if let Some(receipt) = &receipt
+                && let Some(response) = super::receipts::find_receipt(&tx, &repo_id, receipt)?
+            {
+                return crate::store::receipts::decode_deleted(&response).map(Receipted::replay);
+            }
             let removed = tx
                 .execute(
                     "DELETE FROM workspaces WHERE repo_id = ?1 AND workspace_name = ?2",
@@ -770,12 +779,20 @@ impl SqliteMetadataStore {
                 .map_err(|e| {
                     StoreError::Backend(format!("SQLite delete_workspace_for_project failed: {e}"))
                 })?;
+            if let Some(receipt) = &receipt {
+                super::receipts::store_receipt(
+                    &tx,
+                    &repo_id,
+                    receipt,
+                    &crate::store::receipts::encode_deleted(removed > 0),
+                )?;
+            }
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!(
                     "SQLite commit delete_workspace_for_project failed: {e}"
                 ))
             })?;
-            Ok(removed > 0)
+            Ok(Receipted::fresh(removed > 0))
         })
         .await
     }

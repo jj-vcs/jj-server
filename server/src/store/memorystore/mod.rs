@@ -34,14 +34,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 use jj_server_common::backend::*;
 use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{
-    BlobRecord, StoreError, StoreResult, apply_op_heads_mutation, collect_non_root_op_parents,
-    op_heads_sets_equal, verify_optional_repo_project,
+    BlobRecord, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
 mod blobs;
@@ -87,12 +88,62 @@ struct StoredOperation {
     published: bool,
 }
 
+/// A stored [`RequestReceipt`]: what the call was, its answer, and when it ran.
+#[derive(Clone, Debug)]
+struct StoredReceipt {
+    method: String,
+    fingerprint: Vec<u8>,
+    response: Vec<u8>,
+    created: Instant,
+}
+
+/// A repository's receipts by request id.
+type RepoReceipts = HashMap<Vec<u8>, StoredReceipt>;
+
+/// The answer stored by a fresh receipt with `receipt`'s request id: `Some` for a replay,
+/// `INVALID_ARGUMENT` if the id was used for another call.
+fn find_receipt(
+    receipts: &HashMap<RepoId, RepoReceipts>,
+    repo_id: &str,
+    receipt: &RequestReceipt,
+) -> StoreResult<Option<Vec<u8>>> {
+    let Some(stored) = receipts
+        .get(repo_id)
+        .and_then(|m| m.get(&receipt.key))
+        .filter(|stored| stored.created.elapsed() < receipt.max_age)
+    else {
+        return Ok(None);
+    };
+    receipt.check_replay(&stored.method, &stored.fingerprint)?;
+    Ok(Some(stored.response.clone()))
+}
+
+/// Stores `receipt` with the call's `response`, dropping the repository's expired receipts.
+fn store_receipt(
+    receipts: &mut HashMap<RepoId, RepoReceipts>,
+    repo_id: &str,
+    receipt: &RequestReceipt,
+    response: Vec<u8>,
+) {
+    let repo_receipts = receipts.entry(repo_id.to_string()).or_default();
+    repo_receipts.retain(|_, stored| stored.created.elapsed() < receipt.max_age);
+    repo_receipts.insert(
+        receipt.key.clone(),
+        StoredReceipt {
+            method: receipt.method.to_string(),
+            fingerprint: receipt.fingerprint.clone(),
+            response,
+            created: Instant::now(),
+        },
+    );
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryMetadataStore {
     next_commit_seq: AtomicU64,
     // Lock order across namespace and repo-scoped maps:
     // `projects` -> `repos` -> `project_names`
-    // `projects` -> `repos` -> `views` -> `ops` -> `workspaces`
+    // `projects` -> `repos` -> `views` -> `ops` -> `workspaces` -> `receipts`
     // Every method holding multiple locks acquires them strictly in this order so concurrent
     // registrations, deletions, and repo-scoped mutations cannot deadlock or resurrect rows.
     projects: Mutex<HashMap<ProjectId, Option<String>>>,
@@ -108,6 +159,7 @@ pub struct MemoryMetadataStore {
     views: Mutex<HashMap<RepoId, HashMap<ViewId, View>>>,
     ops: Mutex<HashMap<RepoId, BTreeMap<OpId, StoredOperation>>>,
     workspaces: Mutex<HashMap<RepoId, BTreeMap<String, WorkspaceState>>>,
+    receipts: Mutex<HashMap<RepoId, RepoReceipts>>,
 }
 
 impl MemoryMetadataStore {
@@ -338,7 +390,8 @@ impl MemoryMetadataStore {
     }
 
     /// Publishes an operation and moves a workspace record in one critical section: the record
-    /// is checked first, so a failed check mutates nothing.
+    /// is checked first, so a failed check mutates nothing. A fresh receipt with `receipt`'s
+    /// request id makes the call a replay, which changes nothing.
     #[allow(clippy::too_many_arguments)]
     fn publish_operation_with_workspace_inner(
         &self,

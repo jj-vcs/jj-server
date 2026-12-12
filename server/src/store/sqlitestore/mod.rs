@@ -47,7 +47,9 @@ use jj_server_common::workspace::WorkspaceState;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use tokio::sync::Semaphore;
 
-use super::{BlobRecord, CommitId, MetadataStore, OpId, StoreError, StoreResult};
+use super::{
+    BlobRecord, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreError, StoreResult,
+};
 use schema::{
     configure_reader_connection, configure_writer_connection, create_dir_all_private,
     precreate_private_file, restrict_sqlite_sidecar_permissions,
@@ -56,6 +58,7 @@ use schema::{
 mod commits;
 mod objects;
 mod ops;
+mod receipts;
 mod repo;
 mod schema;
 #[cfg(test)]
@@ -1054,8 +1057,14 @@ impl MetadataStore for SqliteMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
-        self.delete_workspace_for_project_impl(repo_id, expected_project_id, workspace_name)
-            .await
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        self.delete_workspace_for_project_impl(
+            repo_id,
+            expected_project_id,
+            workspace_name,
+            receipt,
+        )
+        .await
     }
 }

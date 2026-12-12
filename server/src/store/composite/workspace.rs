@@ -28,7 +28,7 @@ use jj_server_common::op_store::{Operation, View};
 use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
-use crate::store::{OpId, StoreError, StoreResult};
+use crate::store::{OpId, Receipted, RequestReceipt, StoreError, StoreResult};
 
 impl CompositeStore {
     pub async fn get_workspace(
@@ -240,15 +240,16 @@ impl CompositeStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
         let res = self
             .metadata
-            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
             .await;
         self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
         match res {
-            Ok(existed) => Ok(existed),
-            Err(StoreError::RepoNotFound { .. }) => Ok(false),
+            Ok(deleted) => Ok(deleted),
+            Err(StoreError::RepoNotFound { .. }) => Ok(Receipted::fresh(false)),
             Err(err) => Err(err),
         }
     }

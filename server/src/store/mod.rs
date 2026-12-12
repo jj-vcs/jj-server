@@ -55,6 +55,7 @@ pub mod gcsblob;
 pub mod localblob;
 pub mod memorystore;
 pub mod postgresstore;
+pub mod receipts;
 pub mod replicatedblob;
 pub mod s3blob;
 pub mod spannerstore;
@@ -78,6 +79,7 @@ pub use memorystore::{
     TreeId, ViewId,
 };
 pub use postgresstore::{PostgresConnectConfig, PostgresMetadataStore};
+pub use receipts::{Receipted, RequestReceipt};
 pub use replicatedblob::{
     BlobIntegrityVerifier, ReplicatedBlobStore, ReplicatedBlobStoreConfig, ReplicationStats,
     verify_git_blob_sha1,
@@ -721,13 +723,18 @@ pub trait MetadataStore: Send + Sync {
     ) -> StoreResult<(Vec<WorkspaceState>, bool)>;
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool>;
     /// Atomically verifies `repo_id` belongs to `expected_project_id` and deletes
-    /// `workspace_name` inside the same lock, statement, or transaction.
+    /// `workspace_name` inside the same lock, statement, or transaction. With `receipt`, the
+    /// call stores it with its answer in the same transaction, and a call that finds a fresh
+    /// receipt with its request id is a replay: it returns the stored answer as
+    /// [`Receipted::replay`] and deletes nothing, so a workspace recreated since survives
+    /// (`INVALID_ARGUMENT` if the id was used for another call).
     async fn delete_workspace_for_project(
         &self,
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool>;
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>>;
 }
 
 /// Bounded read window (4 MiB) used by the default [`BlobStore::get_blob_range_stream`]

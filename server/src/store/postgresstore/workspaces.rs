@@ -25,7 +25,7 @@ use tokio_postgres::error::SqlState;
 use super::PostgresMetadataStore;
 use super::codec::{current_unix_millis, decode_workspace_row, map_pg_err};
 use super::pool::run_pg_bounded;
-use crate::store::{StoreError, StoreResult};
+use crate::store::{Receipted, RequestReceipt, StoreError, StoreResult};
 
 /// The body of `put_workspace_cas_inner`, in the caller's transaction: checks the repository's
 /// project binding, that `required_op_id` exists, and the compare-and-swap precondition, then
@@ -585,7 +585,18 @@ impl PostgresMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        if let Some(receipt) = receipt {
+            return self
+                .delete_workspace_with_receipt(
+                    repo_id,
+                    expected_project_id,
+                    workspace_name,
+                    receipt,
+                )
+                .await;
+        }
         let mut conn = self.checkout_guarded_client().await?;
         let stmt = conn
             .prepare_cached(
@@ -622,6 +633,69 @@ impl PostgresMetadataStore {
             Some(expected_project_id),
             "deleting workspaces",
         )?;
-        Ok(deleted)
+        Ok(Receipted::fresh(deleted))
+    }
+
+    /// [`Self::delete_workspace_for_project_impl`] with a receipt, in one transaction: a retry
+    /// replays the stored answer and deletes nothing.
+    async fn delete_workspace_with_receipt(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+        receipt: &RequestReceipt,
+    ) -> StoreResult<Receipted<bool>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let workspace_name = workspace_name.to_string();
+        let receipt = receipt.clone();
+        self.run_tx_with_retry(|tx| {
+            let repo_id = repo_id.clone();
+            let expected_project_id = expected_project_id.clone();
+            let workspace_name = workspace_name.clone();
+            let receipt = receipt.clone();
+            Box::pin(async move {
+                let actual_project: Option<String> = tx
+                    .query_opt(
+                        "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
+                        &[&repo_id],
+                    )
+                    .await?
+                    .map(|row| row.get(0));
+                if let Err(err) = crate::store::verify_optional_repo_project(
+                    &repo_id,
+                    actual_project.as_deref(),
+                    Some(&expected_project_id),
+                    "deleting workspaces",
+                ) {
+                    return Ok(Err(err));
+                }
+                match super::receipts::claim_receipt(tx, &repo_id, &receipt, "deleting workspaces")
+                    .await?
+                {
+                    Ok(None) => {}
+                    Ok(Some(response)) => {
+                        return Ok(crate::store::receipts::decode_deleted(&response)
+                            .map(Receipted::replay));
+                    }
+                    Err(err) => return Ok(Err(err)),
+                }
+                let removed = tx
+                    .execute(
+                        "DELETE FROM workspaces WHERE repo_id = $1 AND workspace_name = $2",
+                        &[&repo_id, &workspace_name],
+                    )
+                    .await?;
+                super::receipts::finish_receipt(
+                    tx,
+                    &repo_id,
+                    &receipt,
+                    &crate::store::receipts::encode_deleted(removed > 0),
+                )
+                .await?;
+                Ok(Ok(Receipted::fresh(removed > 0)))
+            })
+        })
+        .await
     }
 }

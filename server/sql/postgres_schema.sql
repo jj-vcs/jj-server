@@ -15,7 +15,8 @@
 -- Native PostgreSQL 17 DDL for jj-server.
 -- Shared immutable DAG objects (commits, trees, tree_entries, symlinks, project_blobs)
 -- scope under projects(project_id), while per-repository mutable coordination
--- (op_heads, views, operations, workspaces) cascades on repository deletion.
+-- (op_heads, views, operations, request_receipts, workspaces) cascades on repository
+-- deletion.
 -- Ordered text columns (tree_entries.name, workspaces.workspace_name)
 -- declare COLLATE "C" so B-tree indexes and keyset pagination match Rust UTF-8 byte order
 -- regardless of database locale.
@@ -126,6 +127,20 @@ CREATE TABLE IF NOT EXISTS operations (
   published BOOLEAN NOT NULL DEFAULT FALSE,
   proto_bytes BYTEA NOT NULL,
   PRIMARY KEY (repo_id, op_id)
+);
+
+-- Request receipts: a mutating workspace call (`DeleteWorkspace`) with `request_id` succeeded,
+-- so a retry of it replays `response` instead of acting again. Expired rows (`created_at`)
+-- are ignored. `request_id` is the 32-byte receipt key, not the client's id: SHA-256 of the
+-- client's id (see `server/src/store/receipts.rs`).
+CREATE TABLE IF NOT EXISTS request_receipts (
+  repo_id TEXT NOT NULL REFERENCES repositories(repo_id) ON DELETE CASCADE,
+  request_id BYTEA NOT NULL,
+  method TEXT NOT NULL,
+  fingerprint BYTEA NOT NULL,
+  response BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (repo_id, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS workspaces (

@@ -546,6 +546,17 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
             "operations",
             &["repoid", "operationid", "protobytes", "published"],
         ),
+        (
+            "requestreceipts",
+            &[
+                "repoid",
+                "requestid",
+                "method",
+                "fingerprint",
+                "response",
+                "createdat",
+            ],
+        ),
         ("views", &["repoid", "viewid", "protobytes"]),
         (
             "workspaces",

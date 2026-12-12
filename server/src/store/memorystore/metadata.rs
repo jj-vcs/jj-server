@@ -34,8 +34,8 @@ use jj_server_common::workspace::WorkspaceState;
 
 use super::{CommitId, MemoryMetadataStore, OpId, RepoMeta, StoredCommit};
 use crate::store::{
-    BlobRecord, MetadataStore, StoreError, StoreResult, merge_blob_records_by_id,
-    merge_replicated_locations, verify_optional_repo_project,
+    BlobRecord, MetadataStore, Receipted, RequestReceipt, StoreError, StoreResult,
+    merge_blob_records_by_id, merge_replicated_locations, verify_optional_repo_project,
 };
 
 #[cfg(test)]
@@ -189,7 +189,7 @@ impl MetadataStore for MemoryMetadataStore {
         repo_id: &str,
         expected_project_id: Option<&str>,
     ) -> StoreResult<bool> {
-        // Acquire `repos` first, then child repo-scoped maps (`views`, `ops`, `workspaces`)
+        // Acquire `repos` first, then child repo-scoped maps (`views`, `ops`, `workspaces`, `receipts`)
         // in lock-order so concurrent registrations or head updates cannot deadlock or
         // resurrect child rows across deletion.
         let mut repos = self.repos.lock().unwrap();
@@ -207,10 +207,12 @@ impl MetadataStore for MemoryMetadataStore {
         let mut views = self.views.lock().unwrap();
         let mut ops = self.ops.lock().unwrap();
         let mut workspaces = self.workspaces.lock().unwrap();
+        let mut receipts = self.receipts.lock().unwrap();
         repos.remove(repo_id);
         views.remove(repo_id);
         ops.remove(repo_id);
         workspaces.remove(repo_id);
+        receipts.remove(repo_id);
         Ok(true)
     }
 
@@ -1138,7 +1140,8 @@ impl MetadataStore for MemoryMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
         let repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             repo_id,
@@ -1146,10 +1149,26 @@ impl MetadataStore for MemoryMetadataStore {
             Some(expected_project_id),
             "deleting workspaces",
         )?;
+        // Lock order `repos -> workspaces -> receipts`.
         let mut workspaces = self.workspaces.lock().unwrap();
-        Ok(workspaces
+        let mut receipts = self.receipts.lock().unwrap();
+        if let Some(receipt) = receipt
+            && let Some(response) = super::find_receipt(&receipts, repo_id, receipt)?
+        {
+            return crate::store::receipts::decode_deleted(&response).map(Receipted::replay);
+        }
+        let existed = workspaces
             .get_mut(repo_id)
             .and_then(|m| m.remove(workspace_name))
-            .is_some())
+            .is_some();
+        if let Some(receipt) = receipt {
+            super::store_receipt(
+                &mut receipts,
+                repo_id,
+                receipt,
+                crate::store::receipts::encode_deleted(existed),
+            );
+        }
+        Ok(Receipted::fresh(existed))
     }
 }

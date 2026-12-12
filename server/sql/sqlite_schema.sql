@@ -86,6 +86,19 @@ CREATE TABLE IF NOT EXISTS operations(
   published INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(repo_id, op_id));
 
+-- Request receipts: a mutating workspace call (`DeleteWorkspace`) with `request_id` succeeded,
+-- so a retry of it replays `response` instead of acting again. Expired rows (`created_at_ms`)
+-- are ignored. `request_id` is the 32-byte receipt key, not the client's id: SHA-256 of the
+-- client's id (see `server/src/store/receipts.rs`).
+CREATE TABLE IF NOT EXISTS request_receipts(
+  repo_id TEXT NOT NULL,
+  request_id BLOB NOT NULL,
+  method TEXT NOT NULL,
+  fingerprint BLOB NOT NULL,
+  response BLOB NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(repo_id, request_id));
+
 CREATE TABLE IF NOT EXISTS workspaces(
   repo_id TEXT NOT NULL,
   workspace_name TEXT NOT NULL,

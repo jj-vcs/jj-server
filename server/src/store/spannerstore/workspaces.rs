@@ -29,7 +29,9 @@ use super::codec::{
     map_spanner_err, validate_workspace_tree_ids,
 };
 use super::{SpannerMetadataStore, TxAction};
-use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
+use crate::store::{
+    Receipted, RequestReceipt, StoreError, StoreResult, verify_optional_repo_project,
+};
 
 /// The mutation that writes `ws`: an insert (which fails if a concurrent writer created the
 /// row) or an insert-or-update.
@@ -532,8 +534,9 @@ impl SpannerMetadataStore {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<bool> {
-        self.delete_workspace_inner(repo_id, None, workspace_name)
+        self.delete_workspace_inner(repo_id, None, workspace_name, None)
             .await
+            .map(|deleted| deleted.answer)
     }
 
     pub(super) async fn delete_workspace_for_project_impl(
@@ -541,8 +544,9 @@ impl SpannerMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
-        self.delete_workspace_inner(repo_id, Some(expected_project_id), workspace_name)
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        self.delete_workspace_inner(repo_id, Some(expected_project_id), workspace_name, receipt)
             .await
     }
 
@@ -551,7 +555,9 @@ impl SpannerMetadataStore {
         repo_id: &str,
         expected_project_id: Option<&str>,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        let receipt = receipt.cloned();
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let workspace_name = workspace_name.to_string();
@@ -585,7 +591,20 @@ impl SpannerMetadataStore {
                     return Ok(TxAction::Rollback(Err(err)));
                 }
             } else if actual_project_id.is_none() {
-                return Ok(TxAction::Rollback(Ok(false)));
+                return Ok(TxAction::Rollback(Ok(Receipted::fresh(false))));
+            }
+
+            if let Some(receipt) = &receipt {
+                match super::receipts::find_receipt(&tx, &repo_id, receipt).await? {
+                    Ok(None) => {}
+                    Ok(Some(response)) => {
+                        return Ok(TxAction::Rollback(
+                            crate::store::receipts::decode_deleted(&response)
+                                .map(Receipted::replay),
+                        ));
+                    }
+                    Err(err) => return Ok(TxAction::Rollback(Err(err))),
+                }
             }
 
             let stmt = Statement::builder(
@@ -595,11 +614,19 @@ impl SpannerMetadataStore {
             .add_param("repo_id", &repo_id)
             .add_param("ws", &workspace_name)
             .build();
-            let rows_deleted = tx.execute_update(stmt).await?;
-            if rows_deleted > 0 {
-                Ok(TxAction::Commit(true))
+            let existed = tx.execute_update(stmt).await? > 0;
+            if let Some(receipt) = &receipt {
+                tx.buffer([super::receipts::receipt_mutation(
+                    &repo_id,
+                    receipt,
+                    &crate::store::receipts::encode_deleted(existed),
+                )])?;
+                return Ok(TxAction::Commit(Receipted::fresh(existed)));
+            }
+            if existed {
+                Ok(TxAction::Commit(Receipted::fresh(true)))
             } else {
-                Ok(TxAction::Rollback(Ok(false)))
+                Ok(TxAction::Rollback(Ok(Receipted::fresh(false))))
             }
         })
         .await

@@ -39,6 +39,7 @@
 mod codec;
 mod objects;
 mod ops;
+mod receipts;
 mod repo;
 mod schema;
 mod workspaces;
@@ -70,7 +71,9 @@ use jj_server_common::backend::{Commit, TreeEntry};
 use jj_server_common::op_store::{Operation, View};
 use jj_server_common::workspace::WorkspaceState;
 
-use super::{BlobRecord, CommitId, MetadataStore, OpId, StoreError, StoreResult};
+use super::{
+    BlobRecord, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreError, StoreResult,
+};
 use codec::{build_statement_with_deadline, effective_rw_tx_timeout, map_spanner_err};
 use repo::{clamp_delete_batch_limit, clamp_max_delete_batch_iterations};
 use schema::{ensure_database_and_schema, validate_workspaces_schema};
@@ -1040,9 +1043,15 @@ impl MetadataStore for SpannerMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
-        self.delete_workspace_for_project_impl(repo_id, expected_project_id, workspace_name)
-            .await
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
+        self.delete_workspace_for_project_impl(
+            repo_id,
+            expected_project_id,
+            workspace_name,
+            receipt,
+        )
+        .await
     }
 }
 

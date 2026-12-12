@@ -2553,6 +2553,7 @@ impl Workspaces for JjServerWorkspacesService {
                                 &ctx.repo_id,
                                 &ctx.project_id,
                                 ws_name.as_str(),
+                                None,
                             )
                             .await
                     {

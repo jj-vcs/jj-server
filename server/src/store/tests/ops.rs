@@ -646,7 +646,7 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         Err(StoreError::FailedPrecondition(_))
     ));
     assert!(matches!(
-        meta.delete_workspace_for_project(&repo_id, &other_proj, "ws-2")
+        meta.delete_workspace_for_project(&repo_id, &other_proj, "ws-2", None)
             .await,
         Err(StoreError::FailedPrecondition(_))
     ));
@@ -687,7 +687,7 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         Err(StoreError::RepoNotFound { .. })
     ));
     assert!(matches!(
-        meta.delete_workspace_for_project(&missing_repo, &proj_id, "ws-2")
+        meta.delete_workspace_for_project(&missing_repo, &proj_id, "ws-2", None)
             .await,
         Err(StoreError::RepoNotFound { .. })
     ));
@@ -715,15 +715,17 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
     );
 
     assert!(
-        meta.delete_workspace_for_project(&repo_id, &proj_id, "ws-2")
+        meta.delete_workspace_for_project(&repo_id, &proj_id, "ws-2", None)
             .await
             .unwrap()
+            .answer
     );
     assert!(
         !meta
-            .delete_workspace_for_project(&repo_id, &proj_id, "ws-2")
+            .delete_workspace_for_project(&repo_id, &proj_id, "ws-2", None)
             .await
             .unwrap()
+            .answer
     );
     assert_eq!(
         meta.get_repo_project_and_workspace(&repo_id, "ws-2")
@@ -1260,9 +1262,10 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             repo_id: &str,
             expected_project_id: &str,
             workspace_name: &str,
-        ) -> StoreResult<bool> {
+            receipt: Option<&crate::store::RequestReceipt>,
+        ) -> StoreResult<crate::store::Receipted<bool>> {
             self.inner
-                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
                 .await
         }
     }
@@ -2081,4 +2084,120 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
     let mut all_heads = heads().await;
     all_heads.sort();
     assert_eq!(all_heads, (0x41..0x49u8).map(op_id).collect::<Vec<_>>());
+}
+
+/// Lost-reply retries of `DeleteWorkspace` (`delete_workspace_for_project`) after another
+/// client changed the record in between. Without a receipt, the store can't tell the retry from
+/// a new call, so it acts a second time and undoes the other client's change; with one, it
+/// replays the first answer.
+pub(crate) async fn run_workspace_lost_reply_retry_contract_tests(meta: &dyn MetadataStore) {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let proj_id = format!("ct-wsretry-proj-{}", &tag[..8]);
+    let repo_id = format!("ct-wsretry-repo-{}", &tag[..8]);
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    let op_id = |n: u8| vec![n; jj_server_common::OPERATION_ID_LENGTH];
+    let make_ws = |op: &[u8], user: &str| {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.clone(),
+            user: user.to_string(),
+            workspace_name: "ws".to_string(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: op.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    };
+    let delete_receipt =
+        |id: u8| RequestReceipt::new(vec![id; 16], "DeleteWorkspace", &[b"ws".as_slice()]);
+    let put = |ws: &WorkspaceState| {
+        let (ws, proj_id) = (ws.clone(), proj_id.clone());
+        async move {
+            meta.put_workspace_cas_for_project(&proj_id, &ws, None, false)
+                .await
+                .unwrap();
+        }
+    };
+    let delete = |receipt: Option<RequestReceipt>| {
+        let (repo_id, proj_id) = (repo_id.clone(), proj_id.clone());
+        async move {
+            meta.delete_workspace_for_project(&repo_id, &proj_id, "ws", receipt.as_ref())
+                .await
+        }
+    };
+    let record = || async { meta.get_workspace(&repo_id, "ws").await.unwrap() };
+
+    // Without a receipt, a delete retried after bob created a new "ws" deletes bob's workspace.
+    let alice = make_ws(&op_id(0x11), "alice");
+    let bob = make_ws(&op_id(0x13), "bob");
+    put(&alice).await;
+    assert!(delete(None).await.unwrap().answer);
+    put(&bob).await;
+    assert!(delete(None).await.unwrap().answer);
+    assert_eq!(record().await, None);
+
+    // With one, the retry returns the first answer (`true`) and leaves bob's workspace.
+    put(&alice).await;
+    let del = delete_receipt(0xa3);
+    assert_eq!(
+        delete(Some(del.clone())).await.unwrap(),
+        Receipted::fresh(true)
+    );
+    put(&bob).await;
+    assert_eq!(
+        delete(Some(del.clone())).await.unwrap(),
+        Receipted::replay(true)
+    );
+    assert_eq!(record().await, Some(bob.clone()));
+
+    // A delete that found nothing replays `false`, even after the workspace appears.
+    assert!(delete(None).await.unwrap().answer);
+    let del_absent = delete_receipt(0xa4);
+    assert_eq!(
+        delete(Some(del_absent.clone())).await.unwrap(),
+        Receipted::fresh(false)
+    );
+    put(&bob).await;
+    assert_eq!(
+        delete(Some(del_absent)).await.unwrap(),
+        Receipted::replay(false)
+    );
+    assert_eq!(record().await, Some(bob.clone()));
+
+    // A request id used for another call is refused.
+    let reused = RequestReceipt::new(vec![0xa3; 16], "DeleteWorkspace", &[b"other".as_slice()]);
+    assert!(matches!(
+        meta.delete_workspace_for_project(&repo_id, &proj_id, "other", Some(&reused))
+            .await,
+        Err(StoreError::InvalidArgument(_))
+    ));
+    assert_eq!(record().await, Some(bob.clone()));
+
+    // Receipts go with the repository: one registered again under the same id runs the call.
+    assert!(meta.delete_repository(&repo_id, None).await.unwrap());
+    meta.register_repo_in_project(&repo_id, &proj_id, None)
+        .await
+        .unwrap();
+    put(&bob).await;
+    assert_eq!(delete(Some(del)).await.unwrap(), Receipted::fresh(true));
+    assert_eq!(record().await, None);
+
+    // An expired receipt replays nothing: the retry runs again.
+    let expired = RequestReceipt {
+        max_age: std::time::Duration::ZERO,
+        ..delete_receipt(0xa5)
+    };
+    put(&bob).await;
+    assert_eq!(
+        delete(Some(expired.clone())).await.unwrap(),
+        Receipted::fresh(true)
+    );
+    put(&bob).await;
+    assert_eq!(delete(Some(expired)).await.unwrap(), Receipted::fresh(true));
+    assert_eq!(record().await, None);
 }
