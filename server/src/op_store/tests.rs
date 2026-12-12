@@ -1793,3 +1793,126 @@ async fn test_publish_operation_with_workspace_after_an_unknown_outcome() {
         None
     );
 }
+
+#[tokio::test]
+async fn test_op_heads_rule_returns_invalid_argument_and_keeps_heads() {
+    let (store, svc) = make_service_with_store();
+    store
+        .register_repo_in_project("rule-repo", Some("rule-proj"), None)
+        .await
+        .unwrap();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    // Client A's history: W, then X on top of it; heads = [X].
+    let mut ops = Vec::new();
+    for (n, parents) in [(1u8, vec![root_op.clone()]), (2, vec![vec![1u8; 16]])] {
+        let view_id = vec![0xc0 + n; 16];
+        store.put_view("rule-repo", &view_id, &view).await.unwrap();
+        let id = vec![n; 16];
+        store
+            .put_operation(
+                "rule-repo",
+                &id,
+                &Operation {
+                    view_id,
+                    parents,
+                    metadata: None,
+                    commit_predecessors: Vec::new(),
+                    commit_predecessors_set: true,
+                },
+            )
+            .await
+            .unwrap();
+        ops.push(id);
+    }
+    let (w, x) = (ops[0].clone(), ops[1].clone());
+    store
+        .update_op_heads("rule-repo", std::slice::from_ref(&root_op), &w)
+        .await
+        .unwrap();
+    store
+        .update_op_heads("rule-repo", std::slice::from_ref(&w), &x)
+        .await
+        .unwrap();
+
+    // Client B, based on W, publishes Y but lists X among the heads to remove.
+    let y_op = Operation {
+        view_id: Vec::new(),
+        parents: vec![w.clone()],
+        metadata: Some(OperationMetadata {
+            description: "Y".to_string(),
+            ..Default::default()
+        }),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let err = svc
+        .publish_operation(Request::new(PublishOperationRequest {
+            repo_id: "rule-repo".to_string(),
+            view: Some(view.clone()),
+            operation: Some(y_op.clone()),
+            old_op_head_ids: vec![w.clone(), x.clone()],
+            workspace: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        store.get_op_heads("rule-repo").await.unwrap(),
+        vec![x.clone()]
+    );
+
+    // Same through WriteOperation + UpdateOpHeads.
+    let y = svc
+        .write_operation(Request::new(WriteOperationRequest {
+            repo_id: "rule-repo".to_string(),
+            operation: Some(Operation {
+                view_id: vec![0xc1; 16],
+                ..y_op.clone()
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation_id;
+    let err = svc
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "rule-repo".to_string(),
+            old_op_head_ids: vec![w.clone(), x.clone()],
+            new_op_head_id: y.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    // An unknown new op head is refused too.
+    let err = svc
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "rule-repo".to_string(),
+            old_op_head_ids: vec![x.clone()],
+            new_op_head_id: vec![0x77; 16],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        store.get_op_heads("rule-repo").await.unwrap(),
+        vec![x.clone()]
+    );
+
+    // Listing only its parent is accepted and leaves both heads.
+    let resp = svc
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "rule-repo".to_string(),
+            old_op_head_ids: vec![w],
+            new_op_head_id: y.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.current_op_head_ids, vec![x, y]);
+}

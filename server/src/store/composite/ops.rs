@@ -21,12 +21,14 @@
 //! # Concurrency and Merge Invariants
 //! Operation-head updates remove superseded ancestors while retaining concurrent sibling
 //! heads without cross-client locks, using helper comparisons shared across store backends.
+//! `update_op_heads` and `publish_operation` first check the old ids with `op_heads_rule`.
 
 use std::collections::HashSet;
 
 use jj_server_common::op_store::*;
 
 use super::CompositeStore;
+use super::op_heads_rule::NewOpRef;
 use crate::store::{IdPrefixResolution, OpId, StoreError, StoreResult, hex_prefix_byte_bounds};
 
 impl CompositeStore {
@@ -463,6 +465,14 @@ impl CompositeStore {
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
             ));
         }
+        if let Err(err) = self
+            .check_old_op_heads_for_stored_op(repo_id, old_ids, new_id)
+            .await
+        {
+            self.verify_repo_project(repo_id, expected_project_id, "updating op heads")
+                .await?;
+            return Err(err);
+        }
         let res = self
             .metadata
             .update_op_heads_for_project(
@@ -517,6 +527,14 @@ impl CompositeStore {
         if self.config.validate_dependencies {
             self.validate_publish_dependencies(repo_id, expected_project_id, view_id, view, op)
                 .await?;
+        }
+        if let Err(err) = self
+            .check_old_op_heads(repo_id, old_ids, &NewOpRef::of(op_id, op))
+            .await
+        {
+            self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
+                .await?;
+            return Err(err);
         }
         let res = self
             .metadata

@@ -418,6 +418,93 @@ async fn batch_write_topologically_orders_trees_commits_and_publishes_atomically
 }
 
 #[tokio::test]
+async fn batch_write_publish_rejects_old_op_heads_unrelated_to_the_new_operation() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerBackendService::new(store.clone());
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-r".to_string(),
+        repo_id: Some("repo-r".to_string()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view = View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    // Client A already published W then X (heads = [X]); their views differ from Y's.
+    let mut ids = Vec::new();
+    for (n, parent) in [(1u8, root_op.clone()), (2, vec![1u8; 16])] {
+        let view_id = vec![0xd0 + n; 16];
+        store.put_view("repo-r", &view_id, &view).await.unwrap();
+        let id = vec![n; 16];
+        store
+            .put_operation(
+                "repo-r",
+                &id,
+                &Operation {
+                    view_id,
+                    parents: vec![parent],
+                    metadata: None,
+                    commit_predecessors: Vec::new(),
+                    commit_predecessors_set: true,
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let (w, x) = (ids[0].clone(), ids[1].clone());
+    store
+        .update_op_heads("repo-r", &[root_op], &w)
+        .await
+        .unwrap();
+    store
+        .update_op_heads("repo-r", std::slice::from_ref(&w), &x)
+        .await
+        .unwrap();
+
+    let batch = |old: Vec<Vec<u8>>| BatchWriteRequest {
+        project_id: "proj-r".to_string(),
+        files: Vec::new(),
+        symlinks: Vec::new(),
+        trees: Vec::new(),
+        commits: Vec::new(),
+        publish: Some(BatchPublishOperation {
+            repo_id: "repo-r".to_string(),
+            view: Some(view.clone()),
+            operation: Some(Operation {
+                view_id: Vec::new(),
+                parents: vec![w.clone()],
+                metadata: Some(OperationMetadata::default()),
+                commit_predecessors: Vec::new(),
+                commit_predecessors_set: true,
+            }),
+            old_op_head_ids: old,
+        }),
+    };
+    // Client B (based on W) also lists X: refused, heads unchanged.
+    let err = svc
+        .batch_write(Request::new(batch(vec![w.clone(), x.clone()])))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(store.get_op_heads("repo-r").await.unwrap(), vec![x.clone()]);
+    // Listing only its parent diverges instead.
+    let resp = svc
+        .batch_write(Request::new(batch(vec![w.clone()])))
+        .await
+        .unwrap()
+        .into_inner();
+    let y = resp.publish.unwrap().operation_id;
+    assert_eq!(store.get_op_heads("repo-r").await.unwrap(), vec![x, y]);
+}
+
+#[tokio::test]
 async fn batch_write_enforces_write_before_publish_cycles_binding_and_quarantine() {
     let store = Arc::new(CompositeStore::in_memory());
     let kill_switch = ReconcileKillSwitch::new();
