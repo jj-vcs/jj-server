@@ -2109,6 +2109,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .set_serving::<AdminServer<JjServerAdminService>>()
         .await;
 
+    // Install the signal handlers before any listener binds: a SIGTERM sent as soon as a
+    // port answers must start a graceful shutdown, not kill the process.
+    let shutdown_signal = install_shutdown_signal();
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
 
@@ -2211,7 +2214,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     tokio::spawn(async move {
-        shutdown_signal().await;
+        shutdown_signal.await;
         let _ = shutdown_tx.send(true);
     });
 
@@ -2379,32 +2382,49 @@ fn select_unique_peers<T>(
     selected
 }
 
-/// Resolves on SIGINT (Ctrl-C) or SIGTERM. `docker stop`, Kubernetes, and systemd send SIGTERM.
-async fn shutdown_signal() {
+/// Installs the SIGINT (Ctrl-C) and SIGTERM handlers now and returns a future that resolves
+/// when either signal arrives. `docker stop`, Kubernetes, and systemd send SIGTERM.
+///
+/// Tokio installs a Unix signal handler when the signal stream is created, not when it is first
+/// polled. Until then the default action of SIGTERM and SIGINT kills the process, so call this
+/// before the listeners bind.
+fn install_shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Failed to install SIGTERM handler: {e}; only SIGINT will stop the server");
-                wait_for_ctrl_c().await;
-                return;
+        let sigint = signal(SignalKind::interrupt());
+        let sigterm = signal(SignalKind::terminate());
+        async move {
+            let mut sigint = match sigint {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("Failed to listen for SIGINT: {e}, shutting down...");
+                    return;
+                }
+            };
+            let mut sigterm = match sigterm {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(
+                        "Failed to install SIGTERM handler: {e}; only SIGINT will stop the server"
+                    );
+                    sigint.recv().await;
+                    info!("SIGINT received, shutting down...");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = sigint.recv() => info!("SIGINT received, shutting down..."),
+                _ = sigterm.recv() => info!("SIGTERM received, shutting down..."),
             }
-        };
-        tokio::select! {
-            () = wait_for_ctrl_c() => {}
-            _ = sigterm.recv() => info!("SIGTERM received, shutting down..."),
         }
     }
     #[cfg(not(unix))]
-    wait_for_ctrl_c().await;
-}
-
-async fn wait_for_ctrl_c() {
-    match tokio::signal::ctrl_c().await {
-        Ok(()) => info!("SIGINT received, shutting down..."),
-        Err(e) => warn!("Failed to listen for SIGINT: {e}, shutting down..."),
+    async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => info!("SIGINT received, shutting down..."),
+            Err(e) => warn!("Failed to listen for SIGINT: {e}, shutting down..."),
+        }
     }
 }
 

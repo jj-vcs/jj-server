@@ -151,19 +151,30 @@ struct Args {
     idle_timeout_secs: u64,
 }
 
-async fn shutdown_signal() {
+/// Installs the SIGINT (Ctrl-C) and SIGTERM handlers now and returns a future that resolves
+/// when either signal arrives.
+///
+/// Tokio installs a Unix signal handler when the signal stream is created, not when it is first
+/// polled, and `run_daemon` polls this future only once it serves. Creating the streams here
+/// keeps a SIGTERM sent right after startup (for example by `jj server daemon stop`) from
+/// killing the daemon before it removes its socket and discovery files.
+fn install_shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint =
+            signal(SignalKind::interrupt()).expect("SIGINT signal handler should register");
         let mut sigterm =
             signal(SignalKind::terminate()).expect("SIGTERM signal handler should register");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
+    async {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
@@ -241,7 +252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .init();
 
     let config = build_config(Args::parse());
-    run_daemon(config, shutdown_signal()).await
+    run_daemon(config, install_shutdown_signal()).await
 }
 
 #[cfg(test)]
