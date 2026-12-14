@@ -89,6 +89,7 @@ The first run took about 22 minutes in test runs: 5 for the cluster, 7 to 11 for
 * deploys the server as two pods behind the ClusterIP Service `jj-server`, with a PodDisruptionBudget so that GKE moves them one at a time when it packs or upgrades its nodes, and waits until they are ready;
 * has [Managed Service for Prometheus](https://cloud.google.com/stackdriver/docs/managed-prometheus) collect each pod's `/metrics` every 30 seconds, through the `PodMonitoring` object `jj-server` ([See the Metrics](#see-the-metrics));
 * deploys Grafana with the jj-server dashboard, one pod behind the ClusterIP Service `grafana`, and waits until it is ready ([See the Dashboard](#see-the-dashboard));
+* deploys an OpenTelemetry Collector, one pod behind the ClusterIP Service `otel-collector`, which writes the server's spans to Cloud Trace, and waits until it is ready ([See the Traces](#see-the-traces));
 * with client VMs (`--clients`), also creates the Service `jj-server-internal`, an internal load balancer for them, and waits until it has its address ([Client VMs](#client-vms)).
 
 The pods reach Spanner and Cloud Storage as the server's service account through [Workload Identity](https://cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), with no service account keys. They read the token from Secret Manager through GKE's [Secret Manager add-on](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component), so it is never stored in a Kubernetes Secret or in the OpenTofu state. The cluster has private nodes and a public control plane endpoint that needs Google credentials and Kubernetes permissions.
@@ -293,6 +294,24 @@ How it fits together:
 * The nodes cannot reach Docker Hub, so they pull Grafana through the remote Artifact Registry repository `PREFIX-docker-hub`, which caches it.
 * The admin password is in Secret Manager, which GKE's Secret Manager add-on mounts into the pod, like the bearer token. Anonymous access and sign-up are off, and no Service outside the cluster exposes Grafana.
 
+### See the Traces
+
+On GKE, the server pods send their spans over OTLP/HTTP (`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`) to an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) in the cluster, which writes them to [Cloud Trace](https://cloud.google.com/trace/docs). Open the [trace list](https://console.cloud.google.com/traces/list) of the project (`up.sh` prints the link); a trace that starts in a jj client that sends its trace context continues through the server's request spans. The server starts no trace of its own (`OTEL_TRACES_SAMPLER=parentbased_always_off`): a request without a sampled trace context, such as a health check, leaves no span. A server built without span export ignores both variables.
+
+To send spans from your machine, for example from a jj client, jj-daemon or jjfsd that export them, forward a local port to the collector and point them at it:
+
+```sh
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-gke --namespace=jj-gke port-forward service/otel-collector 4318:4318
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+```
+
+How it fits together:
+
+* The collector has no Google credential. It writes as the account `PREFIX-otel` through Workload Identity, which may only write traces (`roles/cloudtrace.agent`).
+* It keeps nothing: spans it has not written when its pod stops are lost. It accepts traces only, over OTLP/HTTP; each component decides which spans it exports, and the collector forwards what it gets.
+* It takes spans without authentication from anything in the cluster, or through a port-forward to it. Only its Service inside the cluster exposes it.
+* It pulls its image (`otel/opentelemetry-collector-contrib`, which has the Cloud Trace exporter) through `PREFIX-docker-hub`, like Grafana. A change to its configuration in [k8s.yaml.tmpl](k8s.yaml.tmpl) restarts its pod.
+
 ## What Works Today, and Its Limits
 
 The setup runs jj-server as it is on `main`; the [project status](../../../README.md#project-status) applies.
@@ -316,9 +335,9 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Managed Service for Prometheus bills per sample it ingests, one per series every 30 seconds. An idle pod has about 700 series, most of them RPC status counters at 0; one under load has up to about 2,500, as latency histograms appear for the RPC methods and store calls in use. With two pods that is some 120 to 430 million samples a month, and none while `--stop` keeps the server at 0 pods. Grafana's pod bills for its requested CPU and memory (0.15 vCPU and 576 MiB) while it runs; `--stop` scales it to 0 too. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour) and the backups Spanner keeps of its database, the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. With `--clients N`, each client VM (`e2-standard-2`, by the hour while running) and its 30 GB disk bill too, and so does Cloud NAT (by the hour for each VM that uses it, and by the GB it carries). On GKE, the clients' internal load balancer adds a forwarding rule, billed by the hour, and a charge for the data it processes. On GKE, the cluster's management fee (a monthly free tier covers one cluster per billing account) and the pods' requested CPU, memory and disk replace the VM. Managed Service for Prometheus bills per sample it ingests, one per series every 30 seconds. An idle pod has about 700 series, most of them RPC status counters at 0; one under load has up to about 2,500, as latency histograms appear for the RPC methods and store calls in use. With two pods that is some 120 to 430 million samples a month, and none while `--stop` keeps the server at 0 pods. Grafana's pod bills for its requested CPU and memory (0.15 vCPU and 576 MiB) while it runs, and so does the OpenTelemetry Collector's (0.1 vCPU and 256 MiB); `--stop` scales both to 0 too. Cloud Trace bills per span it ingests beyond a monthly free allotment; the server traces only requests that arrive in a sampled trace, such as a jj command's, including those that then fail authentication. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
-* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server to 0 pods and stops the client VMs; the cluster and the clients' internal load balancer stay, and they and Spanner keep billing.
+* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. The client VMs stop and start with it. Spanner and the disks keep billing. On GKE, `--stop` scales the server, Grafana and the OpenTelemetry Collector to 0 pods and stops the client VMs; the cluster and the clients' internal load balancer stay, and they and Spanner keep billing.
 * **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database (with the backups Spanner takes of it daily) and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
 
 While the setup exists, the database has drop protection (gcloud, the console and OpenTofu all refuse to delete it), the Spanner instance cannot be deleted while it has backups, the blob bucket cannot be deleted with objects in it, and deleted objects stay recoverable for 7 days. `down.sh` turns these off before it deletes, so nothing stays billed afterwards.

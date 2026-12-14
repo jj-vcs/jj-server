@@ -21,9 +21,9 @@
 # /metrics, which Google Cloud Managed Service for Prometheus collects through the PodMonitoring
 # below, and that a PodDisruptionBudget keeps one of the two pods serving while GKE moves them.
 # Grafana runs next to the server, with the dashboard that up.sh adds as the ConfigMap
-# grafana-dashboards (deploy/grafana/jj-server.json). With client VMs, a second Service at the end
-# gives them an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward
-# stay.
+# grafana-dashboards (deploy/grafana/jj-server.json), and so does an OpenTelemetry Collector, which
+# writes the server's spans to Cloud Trace. With client VMs, a second Service at the end gives them
+# an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -165,6 +165,15 @@ spec:
               value: "/tmp"
             - name: STREAM_SPILL_BUDGET_MB
               value: "1536"
+            # Spans of each request, continuing the caller's trace, to the OpenTelemetry
+            # Collector below (OTLP/HTTP), which writes them to Cloud Trace.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+            # Only requests that arrive in a sampled trace (a jj command's) are traced. The
+            # rest, such as the kubelet's health checks, reads through a mount, or jj-daemon's
+            # polling, would each start a trace of its own.
+            - name: OTEL_TRACES_SAMPLER
+              value: "parentbased_always_off"
           volumeMounts:
             - name: auth-tokens
               mountPath: /etc/jj-server/auth
@@ -489,6 +498,148 @@ spec:
     - name: http
       port: 3000
       targetPort: http
+---
+# The OpenTelemetry Collector: it receives spans over OTLP/HTTP on port 4318, from the server pods
+# through the ClusterIP Service below, and writes them to Cloud Trace as the PREFIX-otel Google
+# account (otel.tf) through Workload Identity. It receives traces only, and keeps nothing: spans it
+# has not written when it stops are lost. Each component decides which spans it exports; the
+# collector forwards what it gets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: __OTEL_K8S_SERVICE_ACCOUNT__
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: setup
+  annotations:
+    iam.gke.io/gcp-service-account: "__OTEL_SERVICE_ACCOUNT__"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+data:
+  # memory_limiter first, so a burst it cannot write in time is refused rather than filling the
+  # pod's memory; batch groups spans for Cloud Trace's API.
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 20
+      batch: {}
+    exporters:
+      googlecloud:
+        project: __PROJECT__
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [googlecloud]
+      telemetry:
+        metrics:
+          level: none
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: __NAMESPACE__
+  labels:
+    app: otel-collector
+    jj-server/step: serve
+spec:
+  replicas: __OTEL_REPLICAS__
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+      annotations:
+        jj-server/otel-collector-config: "__OTEL_CONFIG_HASH__"
+    spec:
+      serviceAccountName: __OTEL_K8S_SERVICE_ACCOUNT__
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: "__DOCKER_HUB__/otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0"
+          args:
+            - "--config=/etc/otel-collector/config.yaml"
+          # The Go runtime does not see the pod's memory limit: collect garbage before it.
+          env:
+            - name: GOMEMLIMIT
+              value: "200MiB"
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+            - name: health
+              containerPort: 13133
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 30
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otel-collector
+              readOnly: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "256Mi"
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+spec:
+  type: ClusterIP
+  selector:
+    app: otel-collector
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
 # CLIENT VMS ONLY: up.sh drops everything from this line on unless the setup has client VMs.
 # The client VMs (clients.tf) are Compute Engine VMs outside the cluster, which cannot reach the
 # ClusterIP Service above. This Service gives them an internal passthrough Network Load Balancer

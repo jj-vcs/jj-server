@@ -27,6 +27,7 @@ resource "google_project_service" "this" {
     ], local.vm || local.clients > 0 ? [
     "iap.googleapis.com", # SSH to the server VM and the client VMs
     ] : [], local.gke ? [
+    "cloudtrace.googleapis.com",
     "container.googleapis.com",
     "monitoring.googleapis.com",
   ] : []))

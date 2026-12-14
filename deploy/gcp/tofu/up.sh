@@ -59,8 +59,8 @@ Usage: deploy/gcp/tofu/up.sh --project ID [options]
                         deployed, else 0); 0 deletes them. On GKE they reach the server through
                         an internal load balancer
   --stop                stop the server, keeping everything else (start it again with up.sh):
-                        on a VM, stop the VM; on GKE, scale the server and Grafana to 0 pods;
-                        and stop the client VMs
+                        on a VM, stop the VM; on GKE, scale the server, Grafana and the
+                        OpenTelemetry Collector to 0 pods; and stop the client VMs
   -y, --yes             apply without asking
 
 Needs gcloud (signed in, with Application Default Credentials) and OpenTofu or Terraform;
@@ -299,11 +299,12 @@ deploy_image() {
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
 # migration Job for the image, then the server, its PodDisruptionBudget and its PodMonitoring, and
-# Grafana with the dashboard (with client VMs, also the server's internal load balancer), and waits
-# for the server pods, the load balancer, and Grafana to be ready. A failed migration stops here,
-# before the server changes. Grafana that does not get ready only warns, since the server runs
-# without it. kubectl apply changes only what differs, and a Job that already succeeded for this
-# image stays done, so this is safe to repeat.
+# Grafana with the dashboard and the OpenTelemetry Collector (with client VMs, also the server's
+# internal load balancer), and waits for the server pods, the load balancer, Grafana and the
+# collector to be ready. A failed migration stops here, before the server changes. Grafana or the
+# collector not getting ready only warns, since the server runs without them. kubectl apply changes
+# only what differs, and a Job that already succeeded for this image stays done, so this is safe to
+# repeat.
 deploy_to_gke() {
   local namespace manifest replicas=2
   namespace="$(tofu_run output -raw k8s_namespace)"
@@ -328,6 +329,13 @@ deploy_to_gke() {
     kubectl --namespace="$namespace" get pods -l app=grafana -o wide >&2 || true
     echo "warning: Grafana is not ready; the server is. See:" \
       "kubectl --namespace=$namespace describe pods -l app=grafana" >&2
+  fi
+  step "Waiting for the OpenTelemetry Collector (up to 5 minutes)"
+  if ! kubectl --namespace="$namespace" rollout status deployment/otel-collector --timeout=5m; then
+    kubectl --namespace="$namespace" get pods -l app=otel-collector -o wide >&2 || true
+    echo "warning: the OpenTelemetry Collector is not ready, so no spans reach Cloud Trace; the" \
+      "server runs without it. See:" \
+      "kubectl --namespace=$namespace describe pods -l app=otel-collector" >&2
   fi
 }
 
@@ -405,8 +413,8 @@ ensure_server_running() {
 print_next_steps() {
   if [ "$running" = false ]; then
     if [ "$PLATFORM" = gke ]; then
-      echo "The server and Grafana have 0 pods and any client VMs are stopped; Spanner, the"
-      echo "buckets and the cluster stay (and keep billing)."
+      echo "The server, Grafana and the OpenTelemetry Collector have 0 pods and any client VMs are"
+      echo "stopped; Spanner, the buckets and the cluster stay (and keep billing)."
     else
       echo "The VM and any client VMs are stopped; Spanner and the buckets keep their data (and"
       echo "Spanner keeps billing)."
@@ -458,7 +466,7 @@ SUMMARY
 }
 
 print_next_steps_gke() {
-  local cluster instance database bucket credentials forward token grafana_forward password
+  local cluster instance database bucket credentials forward token grafana_forward password traces
   cluster="$(tofu_run output -raw cluster_name)"
   instance="$(tofu_run output -raw spanner_instance)"
   database="$(tofu_run output -raw spanner_database)"
@@ -468,6 +476,7 @@ print_next_steps_gke() {
   token="$(tofu_run output -raw token_command)"
   grafana_forward="$(tofu_run output -raw grafana_port_forward_command)"
   password="$(tofu_run output -raw grafana_password_command)"
+  traces="$(tofu_run output -raw traces_url)"
   cat <<SUMMARY
 
 jj-server runs on the GKE Autopilot cluster $cluster ($REGION), with Cloud Spanner
@@ -484,6 +493,8 @@ $instance/$database and $bucket.
    as admin with the password from the second command:
      $grafana_forward
      $password
+4. The server's spans are in Cloud Trace (through the OpenTelemetry Collector in the cluster):
+     $traces
 
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and platform:
   Scale to 0 pods:  deploy/gcp/tofu/up.sh --project $PROJECT --prefix $PREFIX --stop
@@ -557,8 +568,9 @@ job_state() {
 # the dashboard. Plain string replacement, so no value is read as a pattern. Without client VMs,
 # the part of the template that only they need is left out.
 gke_manifest() {
-  local text grafana_replicas=1
-  [ "$1" -gt 0 ] || grafana_replicas=0
+  # Grafana and the OpenTelemetry Collector run one pod each, or none after --stop.
+  local text singleton_replicas=1
+  [ "$1" -gt 0 ] || singleton_replicas=0
   shopt -u patsub_replacement 2>/dev/null || true # bash 5.2: '&' in a value stays literal
   text="$(<"$TOFU_DIR/k8s.yaml.tmpl")"
   if [ "$clients" -gt 0 ]; then
@@ -580,10 +592,15 @@ gke_manifest() {
   text="${text//__GRAFANA_K8S_SERVICE_ACCOUNT__/grafana}"
   text="${text//__GRAFANA_SERVICE_ACCOUNT__/$(tofu_run output -raw grafana_service_account)}"
   text="${text//__GRAFANA_ADMIN_SECRET__/$(tofu_run output -raw grafana_admin_secret)}"
-  text="${text//__GRAFANA_REPLICAS__/$grafana_replicas}"
+  text="${text//__GRAFANA_REPLICAS__/$singleton_replicas}"
+  text="${text//__OTEL_K8S_SERVICE_ACCOUNT__/otel-collector}"
+  text="${text//__OTEL_SERVICE_ACCOUNT__/$(tofu_run output -raw otel_collector_service_account)}"
+  text="${text//__OTEL_REPLICAS__/$singleton_replicas}"
   text="${text//__DOCKER_HUB__/$(tofu_run output -raw docker_hub_repository)}"
-  # Grafana reads its data source only at start, so a change to it restarts the pod.
-  text="${text//__GRAFANA_CONFIG_HASH__/$(grafana_config_hash "$text")}"
+  # Grafana and the collector read their configuration only at start, so a change to it restarts
+  # the pod.
+  text="${text//__GRAFANA_CONFIG_HASH__/$(config_map_hash "$text" grafana-provisioning)}"
+  text="${text//__OTEL_CONFIG_HASH__/$(config_map_hash "$text" otel-collector-config)}"
   if [[ "$text" =~ __[A-Z0-9_]+__ ]]; then
     die "k8s.yaml.tmpl has a name up.sh does not fill in: ${BASH_REMATCH[0]}"
   fi
@@ -591,9 +608,10 @@ gke_manifest() {
   dashboards_config_map
 }
 
-# A hash of the ConfigMap grafana-provisioning in the manifest text $1.
-grafana_config_hash() {
-  local config="${1#*$'\n'  name: grafana-provisioning$'\n'}"
+# A hash of the ConfigMap $2 in the manifest text $1.
+config_map_hash() {
+  local config="${1#*$'\n'  name: "$2"$'\n'}"
+  [ "$config" != "$1" ] || die "k8s.yaml.tmpl has no ConfigMap $2"
   printf '%s' "${config%%$'\n'---*}" | openssl dgst -sha256 -r | cut -c1-16
 }
 

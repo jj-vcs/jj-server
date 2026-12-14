@@ -139,8 +139,18 @@ output "grafana_admin_secret" {
   value       = local.gke ? google_secret_manager_secret.grafana_admin[0].secret_id : ""
 }
 
+output "otel_collector_service_account" {
+  description = "The account the OpenTelemetry Collector's pod acts as through Workload Identity (platform gke), or empty."
+  value       = local.gke ? google_service_account.otel_collector[0].email : ""
+}
+
+output "traces_url" {
+  description = "Cloud Trace in the console, where the collector writes the spans (platform gke)."
+  value       = local.gke ? "https://console.cloud.google.com/traces/list?project=${var.project}" : ""
+}
+
 output "docker_hub_repository" {
-  description = "Docker Hub through Artifact Registry, where the nodes pull Grafana from (platform gke), or empty."
+  description = "Docker Hub through Artifact Registry, where the nodes pull Grafana and the OpenTelemetry Collector from (platform gke), or empty."
   value       = local.gke ? "${var.region}-docker.pkg.dev/${var.project}/${google_artifact_registry_repository.docker_hub[0].repository_id}" : ""
 }
 
