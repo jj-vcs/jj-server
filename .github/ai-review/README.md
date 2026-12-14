@@ -73,8 +73,12 @@ Within that model:
   credentials.
 - **Reads only.** Tools `Read`, `Grep`, `Glob` in `dontAsk` mode; `--bare`
   and `--setting-sources user`, so the PR's `.claude/`, `.mcp.json` and
-  `CLAUDE.md` do not load; reads outside the checkout blocked, and symlinks
-  pointing outside it removed.
+  `CLAUDE.md` do not load; symlinks pointing outside the checkout removed.
+  Reads outside the checkout are set to be blocked
+  (`permissions.blockReadsOutsideWorkingDirectories` in `--settings`), but
+  no live run has confirmed that this applies under `--bare`; until one
+  does, the `deny` list is the only confirmed limit, and it does not cover
+  `$HOME` or the runner's work and temp directories.
 - **No install scripts.** Claude Code is installed from its native
   platform package (`@anthropic-ai/claude-code-linux-x64`) with
   `--ignore-scripts`; the API key is not in that step's environment either.
