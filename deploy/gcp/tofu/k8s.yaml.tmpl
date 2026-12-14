@@ -22,8 +22,9 @@
 # below, and that a PodDisruptionBudget keeps one of the two pods serving while GKE moves them.
 # Grafana runs next to the server, with the dashboard that up.sh adds as the ConfigMap
 # grafana-dashboards (deploy/grafana/jj-server.json), and so does an OpenTelemetry Collector, which
-# writes the server's spans to Cloud Trace. With client VMs, a second Service at the end gives them
-# an internal load balancer; the jj-server ClusterIP Service and kubectl port-forward stay.
+# writes the server's spans to Cloud Trace. With client VMs, two more Services at the end give
+# them internal load balancers, to the server and to the collector; the ClusterIP Services and
+# kubectl port-forward stay.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -500,10 +501,10 @@ spec:
       targetPort: http
 ---
 # The OpenTelemetry Collector: it receives spans over OTLP/HTTP on port 4318, from the server pods
-# through the ClusterIP Service below, and writes them to Cloud Trace as the PREFIX-otel Google
-# account (otel.tf) through Workload Identity. It receives traces only, and keeps nothing: spans it
-# has not written when it stops are lost. Each component decides which spans it exports; the
-# collector forwards what it gets.
+# through the ClusterIP Service below and from client VMs through the internal load balancer at the
+# end, and writes them to Cloud Trace as the PREFIX-otel Google account (otel.tf) through Workload
+# Identity. It receives traces only, and keeps nothing: spans it has not written when it stops are
+# lost. Each component decides which spans it exports; the collector forwards what it gets.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -670,3 +671,28 @@ spec:
       protocol: TCP
       port: 8080
       targetPort: grpc
+---
+# The same for the OpenTelemetry Collector: the client VMs send the spans of jj, jj-daemon and
+# jjfsd over OTLP/HTTP to this internal load balancer, on a second reserved address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector-internal
+  namespace: __NAMESPACE__
+  labels:
+    jj-server/step: serve
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  loadBalancerIP: "__OTEL_INTERNAL_IP__"
+  loadBalancerSourceRanges:
+    - "__CLIENT_IP_RANGE__"
+  externalTrafficPolicy: Cluster
+  selector:
+    app: otel-collector
+  ports:
+    - name: otlp-http
+      protocol: TCP
+      port: 4318
+      targetPort: otlp-http

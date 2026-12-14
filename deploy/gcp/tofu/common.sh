@@ -193,14 +193,22 @@ connect_cluster() {
     --region="$REGION" --project="$PROJECT"
 }
 
-# GKE: deletes the client VMs' internal load balancer Service (k8s.yaml.tmpl), if the state read
-# by read_state has its reserved address and the cluster. kubectl waits until GKE has deleted the
-# load balancer, whose forwarding rule would otherwise keep the address in use.
+# Whether the state read by read_state has a reserved address of the client VMs' internal load
+# balancers (GKE). A run that stopped partway can leave one of the two.
+has_internal_lb() {
+  in_state 'google_compute_address.server_internal[0]' \
+    || in_state 'google_compute_address.otel_internal[0]'
+}
+
+# GKE: deletes the client VMs' internal load balancer Services (k8s.yaml.tmpl), the server's and
+# the OpenTelemetry Collector's, if the state read by read_state has an address of theirs and the
+# cluster. kubectl waits until GKE has deleted the load balancers, whose forwarding rules would
+# otherwise keep the addresses in use.
 delete_internal_lb() {
-  in_state 'google_compute_address.server_internal[0]' || return 0
+  has_internal_lb || return 0
   in_state 'google_container_cluster.cc[0]' || return 0
   connect_cluster
-  step "Deleting the client VMs' internal load balancer; they lose the server from now on"
+  step "Deleting the client VMs' internal load balancers; they lose the server from now on"
   kubectl --namespace="$(tofu_run output -raw k8s_namespace)" delete service jj-server-internal \
-    --ignore-not-found --wait=true --timeout=10m
+    otel-collector-internal --ignore-not-found --wait=true --timeout=10m
 }

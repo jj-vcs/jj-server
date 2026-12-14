@@ -97,13 +97,14 @@ resource "google_container_cluster" "cc" {
   # holds nothing that down.sh should keep.
   deletion_protection = false
 
-  # The internal load balancer's address (clients.tf): a destroy releases it only after the
-  # cluster is gone. down.sh deletes the load balancer's Service before that.
+  # The internal load balancers' addresses (clients.tf): a destroy releases them only after the
+  # cluster is gone. down.sh deletes the load balancers' Services before that.
   depends_on = [
     google_project_service.this,
     google_project_iam_member.node_default,
     google_artifact_registry_repository_iam_member.node_pull,
     google_compute_address.server_internal,
+    google_compute_address.otel_internal,
   ]
 }
 

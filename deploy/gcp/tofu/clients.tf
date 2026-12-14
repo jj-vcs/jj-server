@@ -23,7 +23,8 @@
 #   vm:  the server VM's internal DNS name, port 8080, through the firewall rule below.
 #   gke: an internal passthrough Network Load Balancer on a reserved address in the cluster's
 #        subnet. up.sh creates it as a second Kubernetes Service (k8s.yaml.tmpl) that admits the
-#        client subnet only; GKE creates that Service's firewall rules itself.
+#        client subnet only; GKE creates that Service's firewall rules itself. A second one, on
+#        another address, takes their spans to the OpenTelemetry Collector (OTLP/HTTP, 4318).
 
 locals {
   clients = var.client_count > 0 ? 1 : 0
@@ -33,6 +34,9 @@ locals {
     ? try(google_compute_address.server_internal[0].address, "")
     : "${local.p}-server.${var.zone}.c.${var.project}.internal"
   )
+  # Where the clients send spans: on GKE, the collector's internal load balancer; on a VM there
+  # is no collector, and the clients export nothing.
+  client_otel_host = local.gke ? try(google_compute_address.otel_internal[0].address, "") : ""
 }
 
 resource "google_service_account" "client" {
@@ -125,6 +129,20 @@ resource "google_compute_address" "server_internal" {
   description  = "jj-server internal load balancer for the client VMs (${local.p})"
 }
 
+# The same for the OpenTelemetry Collector's internal load balancer, which takes the clients'
+# spans (k8s.yaml.tmpl).
+resource "google_compute_address" "otel_internal" {
+  count = local.gke ? local.clients : 0
+
+  name         = "${local.p}-otel-internal"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.cc.id
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+  labels       = local.labels
+  description  = "OpenTelemetry Collector internal load balancer for the client VMs (${local.p})"
+}
+
 # Outbound internet for apt, for the client subnet only: Private Google Access covers Google
 # APIs only. Nothing inbound is opened.
 resource "google_compute_router" "nat" {
@@ -189,6 +207,7 @@ resource "google_compute_instance" "client" {
       project      = var.project
       token_secret = google_secret_manager_secret.auth_token.secret_id
       server_host  = local.client_server_host
+      otel_host    = local.client_otel_host
     })
   }
 

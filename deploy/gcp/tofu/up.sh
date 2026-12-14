@@ -29,7 +29,7 @@ main() {
   choose_clients         # as given, or as deployed, or none
   choose_zone            # as given, as deployed, or the region's first zone
   check_image_option     # --image must be in the setup's own repository
-  remove_internal_lb     # GKE, --clients 0: the load balancer, before its address goes
+  remove_internal_lb     # GKE, --clients 0: the load balancers, before their addresses go
   apply_setup            # everything except a new VM
   apply_schema           # VM only: server/sql/spanner_schema.sql (on GKE, a Job applies it)
   create_token_once      # openssl -> Secret Manager
@@ -191,18 +191,18 @@ check_image_option() {
   fi
 }
 
-# GKE, --clients 0 on a setup that has client VMs: deletes the internal load balancer's Service
-# before OpenTofu releases its reserved address, which the load balancer would keep in use. This
+# GKE, --clients 0 on a setup that has client VMs: deletes the internal load balancers' Services
+# before OpenTofu releases their reserved addresses, which they would keep in use. This
 # happens before the OpenTofu plan, so it asks first unless --yes.
 remove_internal_lb() {
   [ "$PLATFORM" = gke ] && [ "$clients" -eq 0 ] || return 0
-  in_state 'google_compute_address.server_internal[0]' || return 0
+  has_internal_lb || return 0
   if [ "$ASSUME_YES" != true ]; then
     [ -t 0 ] || die "no terminal to confirm in; run with --yes to delete the client VMs"
-    echo "--clients 0 deletes the client VMs. First, it deletes their internal load balancer,"
+    echo "--clients 0 deletes the client VMs. First, it deletes their internal load balancers,"
     echo "so they lose the server from now on, also if you then decline the OpenTofu plan."
     local answer
-    read -r -p "Delete the internal load balancer now? (yes/no): " answer
+    read -r -p "Delete the internal load balancers now? (yes/no): " answer
     [ "$answer" = yes ] || die "not confirmed; nothing was deleted"
   fi
   delete_internal_lb
@@ -299,10 +299,10 @@ deploy_image() {
 
 # Applies the Kubernetes objects (k8s.yaml.tmpl): the namespace and its accounts, then the schema
 # migration Job for the image, then the server, its PodDisruptionBudget and its PodMonitoring, and
-# Grafana with the dashboard and the OpenTelemetry Collector (with client VMs, also the server's
-# internal load balancer), and waits for the server pods, the load balancer, Grafana and the
-# collector to be ready. A failed migration stops here, before the server changes. Grafana or the
-# collector not getting ready only warns, since the server runs without them. kubectl apply changes
+# Grafana with the dashboard and the OpenTelemetry Collector (with client VMs, also the internal
+# load balancers of the server and the collector), and waits for all of them to be ready. A failed
+# migration stops here, before the server changes. Grafana, the collector or the collector's load
+# balancer not getting ready only warns, since the server runs without them. kubectl apply changes
 # only what differs, and a Job that already succeeded for this image stays done, so this is safe to
 # repeat.
 deploy_to_gke() {
@@ -317,7 +317,9 @@ deploy_to_gke() {
   fi
   step "Applying the server: $replicas pods with $image"
   kubectl apply -f - --selector=jj-server/step=serve <<<"$manifest"
-  wait_for_internal_lb "$namespace"
+  wait_for_internal_lb "$namespace" jj-server-internal server_internal_ip \
+    || die "the internal load balancer did not get its address; see:" \
+      "kubectl --namespace=$namespace describe service jj-server-internal"
   [ "$replicas" -gt 0 ] || return 0
   step "Waiting for the server pods (up to 10 minutes; a new Autopilot cluster adds nodes first)"
   if ! kubectl --namespace="$namespace" rollout status deployment/jj-server --timeout=10m; then
@@ -334,8 +336,15 @@ deploy_to_gke() {
   if ! kubectl --namespace="$namespace" rollout status deployment/otel-collector --timeout=5m; then
     kubectl --namespace="$namespace" get pods -l app=otel-collector -o wide >&2 || true
     echo "warning: the OpenTelemetry Collector is not ready, so no spans reach Cloud Trace; the" \
-      "server runs without it. See:" \
+      "server runs without it. Each jj command on a client VM that exports spans waits up to 5" \
+      "seconds for it. See:" \
       "kubectl --namespace=$namespace describe pods -l app=otel-collector" >&2
+  fi
+  if ! wait_for_internal_lb "$namespace" otel-collector-internal otel_internal_ip; then
+    echo "warning: the OpenTelemetry Collector's internal load balancer did not get its address," \
+      "so no spans of the client VMs reach Cloud Trace, and each jj command there that exports" \
+      "spans waits up to 5 seconds for it. See:" \
+      "kubectl --namespace=$namespace describe service otel-collector-internal" >&2
   fi
 }
 
@@ -370,16 +379,16 @@ migrate_schema() {
     --field-selector="metadata.name!=$job" --ignore-not-found
 }
 
-# With client VMs, waits until GKE has given the internal load balancer its reserved address.
+# With client VMs, waits until GKE has given the internal load balancer Service $2 its reserved
+# address, the OpenTofu output $3. Fails if it doesn't get it in 10 minutes.
 wait_for_internal_lb() {
   [ "$clients" -gt 0 ] || return 0
   local ip deadline=$((SECONDS + 600))
-  ip="$(tofu_run output -raw server_internal_ip)"
-  step "Waiting for the client VMs' internal load balancer on $ip (up to 10 minutes)"
-  until [ "$(kubectl --namespace="$1" get service jj-server-internal \
+  ip="$(tofu_run output -raw "$3")" || die "could not read the OpenTofu output $3"
+  step "Waiting for the client VMs' internal load balancer $2 on $ip (up to 10 minutes)"
+  until [ "$(kubectl --namespace="$1" get service "$2" \
     -o jsonpath='{.status.loadBalancer.ingress[0].ip}')" = "$ip" ]; do
-    [ "$SECONDS" -lt "$deadline" ] || die "the internal load balancer did not get $ip; see:" \
-      "kubectl --namespace=$1 describe service jj-server-internal"
+    [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 5
   done
 }
@@ -575,6 +584,7 @@ gke_manifest() {
   text="$(<"$TOFU_DIR/k8s.yaml.tmpl")"
   if [ "$clients" -gt 0 ]; then
     text="${text//__INTERNAL_IP__/$(tofu_run output -raw server_internal_ip)}"
+    text="${text//__OTEL_INTERNAL_IP__/$(tofu_run output -raw otel_internal_ip)}"
     text="${text//__CLIENT_IP_RANGE__/$(tofu_run output -raw client_ip_range)}"
   else
     text="${text%%$'\n'"$CLIENT_VMS_ONLY"*}"

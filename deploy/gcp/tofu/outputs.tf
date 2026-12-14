@@ -124,6 +124,11 @@ output "server_internal_ip" {
   value       = try(google_compute_address.server_internal[0].address, "")
 }
 
+output "otel_internal_ip" {
+  description = "GKE with client VMs: the OpenTelemetry Collector's internal load balancer's reserved address, or empty."
+  value       = try(google_compute_address.otel_internal[0].address, "")
+}
+
 output "client_ip_range" {
   description = "The client VMs' subnet, the only source the GKE internal load balancer admits, or empty."
   value       = try(google_compute_subnetwork.client[0].ip_cidr_range, "")

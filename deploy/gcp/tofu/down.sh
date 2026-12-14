@@ -25,7 +25,7 @@ main() {
   read_current_setup          # the setup's region, VM image and zone, from its state
   confirm                     # type the prefix, unless --yes
   remove_deletion_protection  # on the database, its backups and the blob bucket
-  delete_internal_lb_or_warn  # GKE with client VMs: the load balancer, before its address goes
+  delete_internal_lb_or_warn  # GKE with client VMs: the load balancers, before their addresses go
   destroy_setup
   print_what_is_left
 }
@@ -100,30 +100,34 @@ remove_deletion_protection() {
   tofu_run apply -input=false -auto-approve "${TOFU_VARS[@]}" "${targets[@]}"
 }
 
-# Best effort: a cluster that is gone or unreachable must not stop the removal. If the load
+# Best effort: a cluster that is gone or unreachable must not stop the removal. If a load
 # balancer outlives this, OpenTofu cannot release its address, and the warning says what to do.
 delete_internal_lb_or_warn() {
-  in_state 'google_compute_address.server_internal[0]' || return 0
+  has_internal_lb || return 0
   # A run or a destroy that stopped partway can leave these outputs out of the state, also with
   # the cluster in it (a failed create keeps it, tainted), so without them, still warn.
-  local cluster="" ip lookup filter
+  local cluster="" name ip filter=""
   if in_state 'google_container_cluster.cc[0]'; then
     cluster="$(output_in_state cluster_name)"
   fi
-  ip="$(output_in_state server_internal_ip)"
-  lookup="\$(gcloud compute addresses describe $PREFIX-server-internal --region=$REGION"
-  lookup+=" --project=$PROJECT --format='value(address)')"
-  filter="IPAddress=${ip:-$lookup}"
+  for name in server otel; do
+    in_state "google_compute_address.${name}_internal[0]" || continue
+    ip="$(output_in_state "${name}_internal_ip")"
+    [ -n "$ip" ] || ip="\$(gcloud compute addresses describe $PREFIX-$name-internal \
+--region=$REGION --project=$PROJECT --format='value(address)')"
+    filter+="${filter:+ OR }IPAddress=$ip"
+  done
   if [ -n "$cluster" ] \
     && gcloud container clusters describe "$cluster" --region="$REGION" --project="$PROJECT" \
       --format='value(name)' >/dev/null \
     && (delete_internal_lb); then
     return 0
   fi
-  echo "warning: could not delete the client VMs' internal load balancer in the cluster" \
-    "'${cluster:-$PREFIX}'. If releasing the address $PREFIX-server-internal fails below, delete" \
-    "the forwarding rule that uses it by hand (gcloud compute forwarding-rules list" \
-    "--project=$PROJECT --filter=\"$filter\"), then run down.sh again." >&2
+  echo "warning: could not delete the client VMs' internal load balancers in the cluster" \
+    "'${cluster:-$PREFIX}'. If releasing the address $PREFIX-server-internal or" \
+    "$PREFIX-otel-internal fails below, delete the forwarding rule that uses it by hand (gcloud" \
+    "compute forwarding-rules list --project=$PROJECT --filter=\"$filter\"), then run down.sh" \
+    "again." >&2
 }
 
 destroy_setup() {

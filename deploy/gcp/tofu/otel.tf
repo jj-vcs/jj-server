@@ -13,9 +13,9 @@
 # limitations under the License.
 
 # The OpenTelemetry Collector on GKE (platform "gke"); up.sh applies its Kubernetes objects
-# (k8s.yaml.tmpl). It takes the spans the server sends over OTLP/HTTP and writes them to Cloud
-# Trace, as the PREFIX-otel account below through Workload Identity, so it holds no Google
-# credential.
+# (k8s.yaml.tmpl). It takes the spans the server, and the client VMs if there are any, send over
+# OTLP/HTTP and writes them to Cloud Trace, as the PREFIX-otel account below through Workload
+# Identity, so it holds no Google credential.
 #
 #   PREFIX-otel: writes traces to Cloud Trace (per project)
 
