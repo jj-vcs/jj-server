@@ -15,18 +15,20 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use jj_server_common::backend::backend_service_server::BackendService as _;
+use jj_server_common::backend::{HashAlgorithm, RegisterRepositoryRequest};
 use jj_server_common::v1::admin_server::Admin;
 use jj_server_common::v1::workspaces_server::Workspaces;
 use jj_server_common::v1::{
     Action, BookmarkSetAction, ChangeEntry, ChangeKind, CheckoutRequest, CloseWorkspaceRequest,
     CommitAction, DeleteRepositoryRequest, DescribeAction, GetServerInfoRequest, GetStatsRequest,
-    MergeAction, MirrorTreeRequest, NewAction, OpenWorkspaceRequest, OpenWorkspaceResponse,
-    QueryRequest, RebaseAction, RegisterProjectRequest, RunActionsRequest, RunActionsResponse,
-    WriteChangesRequest, action,
+    MergeAction, MirrorTreeRequest, NewAction, ObjectFormat, OpenWorkspaceRequest,
+    OpenWorkspaceResponse, QueryRequest, RebaseAction, RegisterProjectRequest, RunActionsRequest,
+    RunActionsResponse, WriteChangesRequest, action,
 };
 use tonic::{Code, Request};
 
-use super::{JjServerWorkspacesService, WorkspacesConfig};
+use super::{JjServerWorkspacesService, ServerInfo, WorkspacesConfig};
 use crate::auth::{
     ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, AuthorizedStoreFactory, CallerIdentity,
     CallerKind,
@@ -55,6 +57,16 @@ fn harness(store: Arc<CompositeStore>) -> Harness {
         svc,
         store,
         metrics,
+    }
+}
+
+/// A `ServerInfo` for the memory store. `main` passes the effective file size limit, which is
+/// lower for that store; `test_server_startup.rs` checks it.
+fn memory_info() -> ServerInfo {
+    ServerInfo {
+        metadata_store: "memory",
+        schema_ddl: None,
+        max_file_bytes: crate::backend::MAX_STREAM_FILE_BYTES,
     }
 }
 
@@ -515,7 +527,7 @@ async fn commits_carry_verified_actor_attribution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_service_registers_deletes_and_reports_stats() {
     let h = harness(Arc::new(CompositeStore::in_memory()));
-    let admin = h.svc.admin_service();
+    let admin = h.svc.admin_service(memory_info());
     let project = unique("proj");
     let register = |format: i32| {
         admin.register_project(Request::new(RegisterProjectRequest {
@@ -552,6 +564,30 @@ async fn admin_service_registers_deletes_and_reports_stats() {
         .unwrap()
         .into_inner();
     assert_eq!(info.build_commit, crate::BUILD_COMMIT);
+    assert_eq!(info.server_name, "jj-server");
+    assert_eq!(info.server_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.protocol_version, jj_server_common::PROTOCOL_VERSION);
+    assert_eq!(info.object_formats, vec![ObjectFormat::Sha1 as i32]);
+    let limits = info.limits.unwrap();
+    assert_eq!(
+        limits.max_message_bytes,
+        jj_server_common::MAX_GRPC_MESSAGE_BYTES as u64
+    );
+    assert_eq!(limits.admin_max_message_bytes, 4 * 1024 * 1024);
+    assert_eq!(limits.max_file_bytes, crate::backend::MAX_STREAM_FILE_BYTES);
+    assert_eq!(
+        limits.max_batch_objects,
+        jj_server_common::MAX_BATCH_OBJECTS as u64
+    );
+    assert_eq!(limits.max_write_files_count, 1_000);
+    assert_eq!(limits.max_batch_file_bytes, 16 * 1024 * 1024);
+    assert_eq!(limits.max_repo_path_bytes, 4_096);
+    assert_eq!(limits.max_inline_file_bytes, 1024 * 1024);
+    assert_eq!(limits.max_inline_total_bytes, 100 * 1024 * 1024);
+    assert_eq!(limits.max_inline_changes_count, 10_000);
+    assert_eq!(limits.max_repo_path_component_bytes, 1_024);
+    assert_eq!(info.metadata_store, "memory");
+    assert_eq!(info.expected_schema_digest, "");
 
     let mirror = admin
         .mirror_tree(Request::new(MirrorTreeRequest::default()))
@@ -1712,7 +1748,7 @@ async fn admin_delete_repository_does_not_leak_foreign_project_id_and_enforces_a
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
-    let admin = svc.admin_service();
+    let admin = svc.admin_service(memory_info());
 
     // K8s SA authorized only on `proj-allowed` calling DeleteRepository with a forbidden
     // `project_id="proj-other"` on `repo-secret` must get PermissionDenied mentioning only
@@ -1950,7 +1986,7 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats_and_get_serve
     use crate::auth::{CommitTokenAuthority, CommitTokenScope};
 
     let h = harness(Arc::new(CompositeStore::in_memory()));
-    let admin = h.svc.admin_service();
+    let admin = h.svc.admin_service(memory_info());
     let project = unique("proj-cs-reject");
     let repo = unique("repo-cs-reject");
     let opened = h.open(&project, &repo, "").await;
@@ -7284,7 +7320,7 @@ async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled(
             ..WorkspacesConfig::default()
         },
     );
-    let admin = svc.admin_service();
+    let admin = svc.admin_service(memory_info());
     let project = unique("proj-rc");
     let repo = unique("repo-rc");
     store.register_project(&project, None).await.unwrap();
@@ -7579,7 +7615,7 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
             ..WorkspacesConfig::default()
         },
     );
-    let admin = svc.admin_service();
+    let admin = svc.admin_service(memory_info());
     let cleanup = svc.repo_cleanup();
     let backend = crate::backend::JjServerBackendService::with_authorized_store(
         authorizer,
@@ -7846,7 +7882,7 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
             ..WorkspacesConfig::default()
         },
     );
-    let admin = svc.admin_service();
+    let admin = svc.admin_service(memory_info());
     let cleanup = svc.repo_cleanup();
     let backend_metrics = ServerMetrics::new();
     let backend = crate::backend::JjServerBackendService::with_authorized_store(
@@ -15125,4 +15161,95 @@ async fn inline_change_into_side_backed_by_canceled_symlink_falls_back_to_plain_
         }
     })
     .await;
+}
+
+/// `GetServerInfo` reports the `ServerInfo` it was given and the service's message cap, with
+/// the Admin cap at most 4 MiB.
+#[tokio::test]
+async fn get_server_info_reports_the_configured_store_and_limits() {
+    let ddl = "CREATE TABLE IF NOT EXISTS t (x INTEGER);";
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            max_message_bytes: 2 * 1024 * 1024,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let admin = svc.admin_service(ServerInfo {
+        metadata_store: "postgres",
+        schema_ddl: Some(ddl),
+        max_file_bytes: 64 * 1024 * 1024,
+    });
+    let info = admin
+        .get_server_info(Request::new(GetServerInfoRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.metadata_store, "postgres");
+    // `sha256sum` of the DDL above.
+    assert_eq!(
+        info.expected_schema_digest,
+        "1dbff59b1ed4285029bbd40b6168908b05c55b8f4340a6090b8897958203c8c9"
+    );
+    let limits = info.limits.unwrap();
+    assert_eq!(limits.max_message_bytes, 2 * 1024 * 1024);
+    assert_eq!(limits.admin_max_message_bytes, 2 * 1024 * 1024);
+    assert_eq!(limits.max_file_bytes, 64 * 1024 * 1024);
+}
+
+/// `GetServerInfo.object_formats` lists exactly the formats `RegisterProject` and
+/// `RegisterRepository` accept.
+#[tokio::test]
+async fn get_server_info_lists_the_object_formats_registration_accepts() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let backend = crate::backend::JjServerBackendService::new(store.clone());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store),
+        ServerMetrics::new(),
+        WorkspacesConfig::default(),
+    );
+    let admin = svc.admin_service(memory_info());
+    let reported = admin
+        .get_server_info(Request::new(GetServerInfoRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .object_formats;
+
+    let mut project_formats = Vec::new();
+    let mut repository_formats = Vec::new();
+    // 0 is UNSPECIFIED, which both RPCs take as the default. The first value the enum does
+    // not have ends the loop, so a new format is covered without a change here.
+    for value in (1..).take_while(|v| ObjectFormat::try_from(*v).is_ok()) {
+        let name = ObjectFormat::try_from(value).unwrap().as_str_name();
+        let hash_algorithm =
+            HashAlgorithm::from_str_name(&name.replace("OBJECT_FORMAT_", "HASH_ALGORITHM_"))
+                .unwrap_or_else(|| panic!("HashAlgorithm has no counterpart of {name}"));
+        let project = admin
+            .register_project(Request::new(RegisterProjectRequest {
+                project_id: format!("project-{value}"),
+                object_format: value,
+            }))
+            .await;
+        match project {
+            Ok(_) => project_formats.push(value),
+            Err(status) => assert_eq!(status.code(), Code::Unimplemented, "{name}"),
+        }
+        let repository = backend
+            .register_repository(Request::new(RegisterRepositoryRequest {
+                project_id: String::new(),
+                repo_id: Some(format!("repo-{value}")),
+                name: None,
+                hash_algorithm: hash_algorithm as i32,
+            }))
+            .await;
+        match repository {
+            Ok(_) => repository_formats.push(value),
+            Err(status) => assert_eq!(status.code(), Code::Unimplemented, "{name}"),
+        }
+    }
+    assert_eq!(reported, project_formats);
+    assert_eq!(reported, repository_formats);
 }

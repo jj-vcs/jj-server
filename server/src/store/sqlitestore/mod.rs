@@ -275,6 +275,10 @@ where
     }
 }
 
+/// The schema DDL file this store is built with. `Admin.GetServerInfo` reports its digest as
+/// `expected_schema_digest`.
+pub const SCHEMA_DDL: &str = schema::SQLITE_SCHEMA;
+
 #[derive(Clone)]
 pub struct SqliteMetadataStore {
     writer: Arc<SqliteConnSlot>,

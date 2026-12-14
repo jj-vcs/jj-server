@@ -78,7 +78,8 @@ use jj_server::store::{
 };
 use jj_server::workspace::JjServerWorkspaceService;
 use jj_server::workspace_actions::{
-    JjServerAdminService, JjServerWorkspacesService, WorkspacesConfig,
+    JjServerAdminService, JjServerWorkspacesService, ServerInfo, WorkspacesConfig,
+    admin_max_message_bytes,
 };
 use jj_server_common::backend::backend_service_server::BackendServiceServer;
 use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
@@ -1211,6 +1212,19 @@ fn resolve_postgres_url_and_max_conns(
     Ok(url)
 }
 
+/// The metadata store's name and the schema DDL it applies, for `Admin.GetServerInfo`.
+fn metadata_store_schema(store_type: StoreType) -> (&'static str, Option<&'static str>) {
+    match store_type {
+        StoreType::Memory => ("memory", None),
+        StoreType::Sqlite => ("sqlite", Some(jj_server::store::sqlitestore::SCHEMA_DDL)),
+        StoreType::Postgres => (
+            "postgres",
+            Some(jj_server::store::postgresstore::SCHEMA_DDL),
+        ),
+        StoreType::Spanner => ("spanner", Some(jj_server::store::spannerstore::SCHEMA_DDL)),
+    }
+}
+
 async fn run_migrate_only(args: &mut Args) -> Result<(), Box<dyn std::error::Error>> {
     let default_data_dir = default_server_data_dir();
     match args.store_type {
@@ -2167,15 +2181,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         JjServerWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
     backend_service =
         backend_service.with_workspace_repo_cleanup(workspaces_service.repo_cleanup());
-    let admin_service = workspaces_service.admin_service();
+    let (metadata_store, schema_ddl) = metadata_store_schema(args.store_type);
+    let admin_service = workspaces_service.admin_service(ServerInfo {
+        metadata_store,
+        schema_ddl,
+        max_file_bytes: backend_service.effective_max_file_bytes(blob_store_max_file_bytes),
+    });
+    // Admin control-plane payloads stay under 4 MiB, or a tighter --grpc-max-message-bytes.
+    let admin_max_message_bytes = admin_max_message_bytes(grpc_max_message_bytes);
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
-
-    // Cap Admin control-plane RPC payloads at 4 MiB while still honoring tighter --grpc-max-message-bytes.
-    let admin_max_message_bytes = grpc_max_message_bytes.min(4 * 1024 * 1024);
 
     let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
     let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
@@ -3813,6 +3831,30 @@ mod tests {
             );
         }
         assert!(parse_k8s_allowed_service_accounts(Some(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn test_metadata_store_schema_names_each_stores_ddl() {
+        assert_eq!(metadata_store_schema(StoreType::Memory), ("memory", None));
+        for (store_type, name, ddl) in [
+            (
+                StoreType::Sqlite,
+                "sqlite",
+                include_str!("../sql/sqlite_schema.sql"),
+            ),
+            (
+                StoreType::Postgres,
+                "postgres",
+                include_str!("../sql/postgres_schema.sql"),
+            ),
+            (
+                StoreType::Spanner,
+                "spanner",
+                include_str!("../sql/spanner_schema.sql"),
+            ),
+        ] {
+            assert_eq!(metadata_store_schema(store_type), (name, Some(ddl)));
+        }
     }
 
     #[test]

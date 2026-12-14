@@ -90,6 +90,10 @@ const UNNEST_BATCH_SIZE: usize = 5_000;
 
 const MAX_BATCH_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// The schema DDL file this store is built with. `Admin.GetServerInfo` reports its digest as
+/// `expected_schema_digest`.
+pub const SCHEMA_DDL: &str = schema::POSTGRES_SCHEMA;
+
 #[derive(Clone)]
 pub struct PostgresConnectConfig {
     /// PostgreSQL connection URI (`postgres://...` / `postgresql://...`) or libpq key-value DSN.

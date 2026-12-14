@@ -82,6 +82,10 @@ const UNNEST_BATCH_SIZE: usize = 5_000;
 
 const RW_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The schema DDL file this store is built with. `Admin.GetServerInfo` reports its digest as
+/// `expected_schema_digest`.
+pub const SCHEMA_DDL: &str = schema::SPANNER_SCHEMA;
+
 #[derive(Clone, Debug, Default)]
 pub struct SpannerConnectConfig {
     /// Full database resource path: `projects/<project>/instances/<instance>/databases/<db>`.

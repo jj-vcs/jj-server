@@ -50,7 +50,9 @@ service Admin {
   rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
 
   // GetServerInfo describes the binary serving the call, so a deployment check
-  // can confirm which build a replica runs. Authenticated like every Admin RPC;
+  // can confirm which build a replica runs, and a client can learn the
+  // protocol version, object formats and limits before it sends anything that
+  // would exceed them. Authenticated like every Admin RPC;
   // commit-scoped tokens get PERMISSION_DENIED. Read-only and idempotent: every
   // call to the same process returns the same reply. Servers built before this
   // RPC existed return UNIMPLEMENTED.
@@ -129,4 +131,74 @@ message GetServerInfoResponse {
   // image sets it from its BUILD_COMMIT build argument). "unknown" for builds
   // that did not set it, such as a local `cargo build`.
   string build_commit = 1;
+  // Always "jj-server".
+  string server_name = 2;
+  // The jj-server crate version the binary was built from.
+  string server_version = 3;
+  // jj_server_common::PROTOCOL_VERSION: raised when a change to the jj-server
+  // protos or to an RPC's behaviour breaks clients written for the previous
+  // version. Additive changes (a new RPC, field or enum value that older
+  // clients may ignore) keep it. 0 means a server older than this field. It
+  // covers every jj-server gRPC package, so it is not the "v1" of this one, and
+  // it is separate from jj_server_common::DAEMON_WIRE_VERSION, which the CLI
+  // and the local daemon compare with each other.
+  uint32 protocol_version = 4;
+  // The object formats Admin.RegisterProject accepts, in no particular order;
+  // BackendService.RegisterRepository accepts the same ones as HashAlgorithm.
+  // Only OBJECT_FORMAT_SHA1 for now.
+  repeated ObjectFormat object_formats = 5;
+  // The limits this process enforces, from its flags and built-in constants.
+  // Absent from a server older than this field.
+  ServerLimits limits = 6;
+  // The metadata store this process uses: "memory", "sqlite", "postgres" or
+  // "spanner".
+  string metadata_store = 7;
+  // Lowercase hex SHA-256 of the schema DDL file this binary was built with for
+  // its metadata store, so a deployment check can tell whether two builds
+  // expect the same schema; jj-server has no numbered migrations. It covers the
+  // file byte for byte, comments included, so any edit to the file changes it.
+  // It does not describe the live database, which may still have an older
+  // schema. Empty for the memory store, which has no DDL.
+  string expected_schema_digest = 8;
+}
+
+// Limits a jj-server process enforces: a request beyond one fails. 0 means the
+// server does not report that limit, not that there is none.
+message ServerLimits {
+  // Largest gRPC message, in bytes, that BackendService, OpStoreService,
+  // WorkspaceService and Workspaces send or accept (--grpc-max-message-bytes).
+  uint64 max_message_bytes = 1;
+  // Largest gRPC message, in bytes, that Admin sends or accepts: the smaller
+  // of max_message_bytes and 4 MiB.
+  uint64 admin_max_message_bytes = 2;
+  // Largest file, in bytes, a BackendService write accepts: --max-file-mb,
+  // lowered to what the blob store can hold. WriteFileStream also refuses a file
+  // that it must buffer on disk and that is larger than the server's
+  // --stream-spill-budget-mb, which is not reported here. A file sent inline to
+  // Workspaces has the lower max_inline_file_bytes.
+  uint64 max_file_bytes = 3;
+  // Most files in one BackendService.WriteFiles request.
+  uint64 max_write_files_count = 4;
+  // Most inline file and symlink bytes in one BackendService.WriteFiles or
+  // BatchWrite request; larger files stream through WriteFileStream.
+  uint64 max_batch_file_bytes = 5;
+  // Most objects (files, symlinks, trees and commits) in one
+  // BackendService.BatchWrite request.
+  uint64 max_batch_objects = 6;
+  // Longest repository path, in bytes.
+  uint64 max_repo_path_bytes = 7;
+  // Largest content, in bytes, of one file in a Workspaces request's
+  // inline_changes; upload a larger file through BackendService and name it by
+  // file_id.
+  uint64 max_inline_file_bytes = 8;
+  // Most file content and symlink target bytes in one Workspaces request's
+  // inline_changes. The whole request must also fit max_message_bytes, which is
+  // the lower of the two by default.
+  uint64 max_inline_total_bytes = 9;
+  // Most entries in one Workspaces request's inline_changes.
+  uint64 max_inline_changes_count = 10;
+  // Longest component (the part between slashes), in bytes, of a path in a
+  // Workspaces request's inline_changes or path filters. ReadTree and ReadBlob
+  // check only max_repo_path_bytes.
+  uint64 max_repo_path_component_bytes = 11;
 }

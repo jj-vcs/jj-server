@@ -42,7 +42,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-pub use admin::JjServerAdminService;
+pub use admin::{JjServerAdminService, ServerInfo, admin_max_message_bytes, schema_digest};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -1065,9 +1065,10 @@ impl JjServerWorkspacesService {
         }
     }
 
-    /// Returns the `jj_server.v1.Admin` service sharing this service's caches.
-    pub fn admin_service(&self) -> JjServerAdminService {
-        JjServerAdminService::new(self.inner.clone())
+    /// Returns the `jj_server.v1.Admin` service sharing this service's caches. Its
+    /// `GetServerInfo` reports `info` and this service's message cap.
+    pub fn admin_service(&self, info: ServerInfo) -> JjServerAdminService {
+        JjServerAdminService::new(self.inner.clone(), info)
     }
 
     /// Returns a cleanup handle so `BackendService::delete_repository` can synchronize with

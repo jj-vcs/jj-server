@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! `jj_server.v1.Admin` control-plane service mapped onto existing project registration,
-//! repository deletion, the `/statz` metrics snapshot, and the build commit compiled into
-//! the binary. `MirrorTree` is UNIMPLEMENTED because jj-server has no remote execution CAS
-//! mirror.
+//! repository deletion, the `/statz` metrics snapshot, and what `GetServerInfo` reports: the
+//! build, the protocol version, the limits and the metadata store's schema. `MirrorTree` is
+//! UNIMPLEMENTED because jj-server has no remote execution CAS mirror.
 
 use std::sync::Arc;
 
@@ -23,21 +23,83 @@ use jj_server_common::v1::admin_server::Admin;
 use jj_server_common::v1::{
     DeleteRepositoryRequest, DeleteRepositoryResponse, GetServerInfoRequest, GetServerInfoResponse,
     GetStatsRequest, GetStatsResponse, MirrorTreeRequest, MirrorTreeResponse, ObjectFormat,
-    RegisterProjectRequest, RegisterProjectResponse,
+    RegisterProjectRequest, RegisterProjectResponse, ServerLimits,
 };
+use sha2::{Digest as _, Sha256};
 
 use super::Inner;
 use crate::backend::validate_identifier;
+
+/// Largest Admin gRPC message, in bytes, whatever `--grpc-max-message-bytes` allows.
+const ADMIN_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest Admin gRPC message for a server whose other services take `max_message_bytes`
+/// (`--grpc-max-message-bytes`): 4 MiB, or less with a tighter cap.
+pub fn admin_max_message_bytes(max_message_bytes: usize) -> usize {
+    max_message_bytes.min(ADMIN_MAX_MESSAGE_BYTES)
+}
+
+/// What `Admin.GetServerInfo` reports about this process beyond its build and its gRPC message
+/// cap (which comes from [`super::WorkspacesConfig`]): the metadata store and the file size
+/// limit it was started with.
+#[derive(Clone, Debug)]
+pub struct ServerInfo {
+    /// `memory`, `sqlite`, `postgres` or `spanner`.
+    pub metadata_store: &'static str,
+    /// The schema DDL file the metadata store was built with; `None` for the memory store.
+    pub schema_ddl: Option<&'static str>,
+    /// The largest file a write accepts, after the blob store's own cap.
+    pub max_file_bytes: u64,
+}
+
+/// Lowercase hex SHA-256 of `ddl`, byte for byte: comments and whitespace count.
+pub fn schema_digest(ddl: &str) -> String {
+    hex::encode(Sha256::digest(ddl.as_bytes()))
+}
 
 /// `jj_server.v1.Admin` implementation sharing caches with [`super::JjServerWorkspacesService`].
 #[derive(Clone)]
 pub struct JjServerAdminService {
     inner: Arc<Inner>,
+    info: Arc<ServerInfo>,
 }
 
 impl JjServerAdminService {
-    pub(super) fn new(inner: Arc<Inner>) -> Self {
-        Self { inner }
+    pub(super) fn new(inner: Arc<Inner>, info: ServerInfo) -> Self {
+        Self {
+            inner,
+            info: Arc::new(info),
+        }
+    }
+
+    fn server_info(&self) -> GetServerInfoResponse {
+        let as_u64 = |n: usize| n as u64;
+        let max_message_bytes = self.inner.max_message_bytes;
+        GetServerInfoResponse {
+            build_commit: crate::BUILD_COMMIT.to_string(),
+            server_name: "jj-server".to_string(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: jj_server_common::PROTOCOL_VERSION,
+            // RegisterProject and RegisterRepository refuse SHA-256 for now.
+            object_formats: vec![ObjectFormat::Sha1 as i32],
+            limits: Some(ServerLimits {
+                max_message_bytes: as_u64(max_message_bytes),
+                admin_max_message_bytes: as_u64(admin_max_message_bytes(max_message_bytes)),
+                max_file_bytes: self.info.max_file_bytes,
+                max_write_files_count: as_u64(jj_server_common::MAX_WRITE_FILES_COUNT),
+                max_batch_file_bytes: as_u64(jj_server_common::MAX_BATCH_FILE_BYTES),
+                max_batch_objects: as_u64(jj_server_common::MAX_BATCH_OBJECTS),
+                max_repo_path_bytes: as_u64(jj_server_common::MAX_REPO_PATH_BYTES),
+                max_inline_file_bytes: as_u64(super::MAX_INLINE_FILE_BYTES),
+                max_inline_total_bytes: as_u64(super::MAX_INLINE_TOTAL_BYTES),
+                max_inline_changes_count: as_u64(super::MAX_INLINE_CHANGES),
+                max_repo_path_component_bytes: as_u64(
+                    super::revset_eval::MAX_REPO_PATH_COMPONENT_BYTES,
+                ),
+            }),
+            metadata_store: self.info.metadata_store.to_string(),
+            expected_schema_digest: self.info.schema_ddl.map(schema_digest).unwrap_or_default(),
+        }
     }
 }
 
@@ -226,8 +288,6 @@ impl Admin for JjServerAdminService {
         request: tonic::Request<GetServerInfoRequest>,
     ) -> Result<tonic::Response<GetServerInfoResponse>, tonic::Status> {
         super::reject_commit_scoped(&request)?;
-        Ok(tonic::Response::new(GetServerInfoResponse {
-            build_commit: crate::BUILD_COMMIT.to_string(),
-        }))
+        Ok(tonic::Response::new(self.server_info()))
     }
 }

@@ -2,3 +2,7 @@
 # endings on every checkout, including Git for Windows with core.autocrlf=true.
 *.sh text eol=lf
 Dockerfile text eol=lf
+
+# Admin.GetServerInfo reports the SHA-256 of the schema DDL file built into the
+# server, so its line endings must not depend on the Git checkout.
+*.sql text eol=lf

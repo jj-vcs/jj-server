@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deploy probe for a running jj-server: reads `Admin.GetServerInfo` and optionally requires
+//! Deploy probe for a running jj-server: prints what `Admin.GetServerInfo` reports (build,
+//! protocol version, metadata store and expected schema digest, limits) and optionally requires
 //! a build commit.
 //!
 //! ```text
@@ -70,6 +71,41 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         })?
         .into_inner();
     println!("build_commit: {}", info.build_commit);
+    // A server built before these fields existed leaves them empty.
+    if !info.server_name.is_empty() {
+        println!("server: {} {}", info.server_name, info.server_version);
+        println!("protocol_version: {}", info.protocol_version);
+        println!(
+            "metadata_store: {} (expected schema {})",
+            info.metadata_store,
+            if info.expected_schema_digest.is_empty() {
+                "none"
+            } else {
+                &info.expected_schema_digest
+            }
+        );
+    }
+    if let Some(limits) = &info.limits {
+        println!(
+            "limits: message {} bytes (Admin {}), file {} bytes, batch {} objects and {} inline \
+             bytes, WriteFiles {} files, path {} bytes",
+            limits.max_message_bytes,
+            limits.admin_max_message_bytes,
+            limits.max_file_bytes,
+            limits.max_batch_objects,
+            limits.max_batch_file_bytes,
+            limits.max_write_files_count,
+            limits.max_repo_path_bytes
+        );
+        println!(
+            "inline_changes limits: file {} bytes, total {} bytes, {} entries, path component {} \
+             bytes",
+            limits.max_inline_file_bytes,
+            limits.max_inline_total_bytes,
+            limits.max_inline_changes_count,
+            limits.max_repo_path_component_bytes
+        );
+    }
     if let Some(expected) = args.expect_commit
         && info.build_commit != expected
     {

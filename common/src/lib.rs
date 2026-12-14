@@ -99,6 +99,12 @@ pub const MAX_BATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// `BatchWrite` request.
 pub const MAX_BATCH_OBJECTS: usize = 2_000;
 
+/// Version of jj-server's gRPC protocol, which `Admin.GetServerInfo` reports. Raise it when a
+/// change to the protos or to an RPC's behaviour breaks clients written for the previous
+/// version; additive changes (a new RPC, field or enum value that older clients may ignore)
+/// keep it. [`DAEMON_WIRE_VERSION`] is separate: it covers only the CLI and the local daemon.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// Canonical error message prefix emitted on `FAILED_PRECONDITION` when a caller's
 /// `expected_wc_commit_id` does not match the server's current `@`.
 pub const STALE_WC_ERROR_PREFIX: &str = "stale working copy: ";

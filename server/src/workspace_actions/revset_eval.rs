@@ -40,7 +40,7 @@ use crate::hash_utils::verify_or_compute_git_commit_hash;
 
 /// Maximum UTF-8 byte length of a single path component, matching Spanner's
 /// `TreeEntries.Name STRING(1024)` ceiling.
-const MAX_REPO_PATH_COMPONENT_BYTES: usize = 1_024;
+pub(super) const MAX_REPO_PATH_COMPONENT_BYTES: usize = 1_024;
 
 /// Validates a repository-relative slash-separated path and converts it to `RepoPathBuf`.
 /// Rejects empty paths, paths exceeding [`jj_server_common::MAX_REPO_PATH_BYTES`] (4,096 bytes),

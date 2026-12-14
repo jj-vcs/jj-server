@@ -2301,7 +2301,7 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
         .await
         .expect("connect to server with 1 MiB gRPC limit succeeded");
 
-    let mut backend = BackendServiceClient::new(channel)
+    let mut backend = BackendServiceClient::new(channel.clone())
         .max_encoding_message_size(limit * 2)
         .max_decoding_message_size(limit * 2);
 
@@ -2335,6 +2335,41 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
         .await
         .expect_err("WriteFile exceeding 1 MiB gRPC message limit must fail");
     assert_eq!(err.code(), Code::OutOfRange);
+
+    // GetServerInfo reports the configured limit, for Admin too, which stays under 4 MiB.
+    let info = jj_server_common::v1::admin_client::AdminClient::new(channel)
+        .get_server_info(Request::new(jj_server_common::v1::GetServerInfoRequest {}))
+        .await
+        .expect("GetServerInfo should succeed")
+        .into_inner();
+    let limits = info.limits.expect("GetServerInfo reports limits");
+    assert_eq!(limits.max_message_bytes, limit as u64);
+    assert_eq!(limits.admin_max_message_bytes, limit as u64);
+    // The memory blob store's own cap, lower than the default --max-file-mb (512 MiB).
+    assert_eq!(limits.max_file_bytes, 256 * 1024 * 1024);
+    assert_eq!(info.protocol_version, jj_server_common::PROTOCOL_VERSION);
+    assert_eq!(info.metadata_store, "memory");
+}
+
+#[tokio::test]
+async fn test_server_info_names_the_sqlite_store_and_its_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let server = testutils::spawn_sqlite_server(&dir.path().join("meta.db")).await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid endpoint")
+        .connect()
+        .await
+        .expect("connect to SQLite server");
+    let info = jj_server_common::v1::admin_client::AdminClient::new(channel)
+        .get_server_info(Request::new(jj_server_common::v1::GetServerInfoRequest {}))
+        .await
+        .expect("GetServerInfo should succeed")
+        .into_inner();
+    assert_eq!(info.metadata_store, "sqlite");
+    assert_eq!(
+        info.expected_schema_digest,
+        jj_server::workspace_actions::schema_digest(jj_server::store::sqlitestore::SCHEMA_DDL)
+    );
 }
 
 async fn raw_http1_bytes_request(addr: std::net::SocketAddr, request: &[u8]) -> String {
