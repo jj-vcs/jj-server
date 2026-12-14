@@ -1425,6 +1425,17 @@ mod tests {
             "L2 cache must remain intact while daemon.instance.lock is held"
         );
         drop(lock_file);
+        // `flock` locks belong to the open file description, which a child forked by another
+        // test in this binary shares until it execs. So the lock can stay held for a moment
+        // after `drop`; wait until it is released before testing the unlocked case.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(err) = try_lock_existing_daemon_instance_lock(&state_dir) {
+            assert!(
+                Instant::now() < deadline,
+                "daemon.instance.lock still held 10 s after drop: {err}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         // 5. Stale `daemon.json` (`PidMatch::NotDaemon`) with no live lock: clears L2 cache.
         fs::write(&daemon_json, &raw_json).unwrap();
