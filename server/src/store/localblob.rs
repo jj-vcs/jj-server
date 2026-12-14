@@ -18,8 +18,12 @@
 //! `put_blob` writes content to a unique temporary file inside the target shard directory
 //! (`blobs/<aa>/<bb>/.tmp-<uuid>`) with blocking `std::fs` calls, checks the written length,
 //! fsyncs the file, renames it onto `blobs/<aa>/<bb>/<full_hex>`, and fsyncs the shard
-//! directory on unix. Readers see either no file or a complete blob, and failed writes
-//! remove their temporary file.
+//! directory on unix. Before that, each write fsyncs `blobs/` and `<aa>`, so the shard
+//! directories are durable even when another writer has just created them; `open` fsyncs the
+//! store root in its parent, `blobs` in the root, and each directory it creates in its parent.
+//! A write that finds the blob already there fsyncs `<bb>` before it returns, since the
+//! writer that renamed it may not have. Readers see either no file or a complete blob, and
+//! failed writes remove their temporary file.
 //!
 //! # Concurrency and Merge Invariants
 //! Because keys are 20-byte Git blob SHA-1 digests, concurrent writers uploading the
@@ -61,12 +65,24 @@ impl LocalFsBlobStore {
                 "local blob store root path must not be empty".to_string(),
             ));
         }
-        create_dir_all_private(&root_path.join("blobs")).map_err(|e| {
-            StoreError::Backend(format!(
-                "failed to create local blob root {}: {e}",
-                root_path.display()
-            ))
-        })?;
+        let blobs = root_path.join("blobs");
+        let missing: Vec<PathBuf> = blobs
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        create_dir_all_private(&blobs)
+            .and_then(|()| {
+                parents_to_sync(&root_path, &missing)
+                    .iter()
+                    .try_for_each(|dir| sync_dir(dir))
+            })
+            .map_err(|e| {
+                StoreError::Backend(format!(
+                    "failed to create local blob root {}: {e}",
+                    root_path.display()
+                ))
+            })?;
         let canonical = std::fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
         let location_uri = format!("file://{}", canonical.display());
         Ok(Self {
@@ -121,14 +137,15 @@ fn write_blob_file(
         ));
     }
     match std::fs::metadata(target) {
-        Ok(meta) if meta.is_file() && meta.len() == data.len() as u64 => return Ok(()),
+        // The writer that renamed it may not have fsynced the shard yet.
+        Ok(meta) if meta.is_file() && meta.len() == data.len() as u64 => return sync_shard(target),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(StoreError::Backend(format!("blob stat failed: {e}"))),
     }
 
     let shard_dir = target.parent().expect("blob path must have shard parent");
-    create_dir_all_private(shard_dir)
+    create_shard_dirs(shard_dir)
         .map_err(|e| StoreError::Backend(format!("failed to create blob shard dir: {e}")))?;
 
     let tmp_path = shard_dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
@@ -182,14 +199,15 @@ fn copy_file_to_blob_target(
         ));
     }
     match std::fs::metadata(target) {
-        Ok(meta) if meta.is_file() && meta.len() == expected_size => return Ok(()),
+        // The writer that renamed it may not have fsynced the shard yet.
+        Ok(meta) if meta.is_file() && meta.len() == expected_size => return sync_shard(target),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(StoreError::Backend(format!("blob stat failed: {e}"))),
     }
 
     let shard_dir = target.parent().expect("blob path must have shard parent");
-    create_dir_all_private(shard_dir)
+    create_shard_dirs(shard_dir)
         .map_err(|e| StoreError::Backend(format!("failed to create blob shard dir: {e}")))?;
 
     let tmp_path = shard_dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
@@ -272,6 +290,33 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The directories to fsync after `open` creates `missing` (the levels of `root/blobs` that
+/// did not exist, deepest first): the parent of each, so each new entry is durable, and the
+/// parents of the root and `blobs` even when they existed, as `create_shard_dirs` does for
+/// the shards.
+fn parents_to_sync(root: &Path, missing: &[PathBuf]) -> Vec<PathBuf> {
+    let blobs = root.join("blobs");
+    let mut parents: Vec<PathBuf> = missing
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([root, blobs.as_path()])
+        .map(|dir| match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        })
+        .collect();
+    parents.sort();
+    parents.dedup();
+    parents
+}
+
+/// Fsyncs the shard directory holding `target`, so an existing blob is durable before a
+/// write that found it returns `Ok`.
+fn sync_shard(target: &Path) -> StoreResult<()> {
+    sync_dir(target.parent().expect("blob path must have shard parent"))
+        .map_err(|e| StoreError::Backend(format!("failed to sync blob shard dir: {e}")))
+}
+
 #[cfg(unix)]
 fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
@@ -284,6 +329,32 @@ fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
+}
+
+/// Creates the shard directories `<aa>` and `<bb>` of `shard_dir` (`blobs/<aa>/<bb>`) and
+/// fsyncs each in its parent, whether this call created it or found it. A writer that finds a
+/// directory another writer has just created cannot tell whether that writer's fsync has
+/// finished, so it fsyncs the parent itself before its blob counts as stored.
+#[cfg(unix)]
+fn create_shard_dirs(shard_dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let prefix_dir = shard_dir
+        .parent()
+        .expect("shard dir must have a prefix parent");
+    for dir in [prefix_dir, shard_dir] {
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+        sync_dir(dir.parent().expect("shard dir must have a parent"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_shard_dirs(shard_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(shard_dir)
 }
 
 #[cfg(unix)]
@@ -752,6 +823,51 @@ mod tests {
             shard_dir_entries(&store, &blob_id),
             vec![hex::encode(blob_id)]
         );
+    }
+
+    /// The shard directories are created one level at a time; durability itself needs a
+    /// power-loss test and is not checked here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn put_blob_creates_new_private_shard_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalFsBlobStore::open(dir.path().join("new-root")).unwrap();
+        let blob_id = [0xab, 0xcd, 0x01];
+        store
+            .put_blob(&blob_id, Bytes::from_static(b"content"))
+            .await
+            .unwrap();
+
+        let target = store.object_path(&blob_id).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"content");
+        for shard in [
+            target.parent().unwrap(),
+            target.parent().unwrap().parent().unwrap(),
+        ] {
+            let mode = std::fs::metadata(shard).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", shard.display());
+        }
+        // Each level `open` creates is fsynced in its parent, not only the root's parent.
+        let deep = dir.path().join("a/b/root");
+        let missing: Vec<PathBuf> = ["a/b/root/blobs", "a/b/root", "a/b", "a"]
+            .iter()
+            .map(|rel| dir.path().join(rel))
+            .collect();
+        assert_eq!(
+            parents_to_sync(&deep, &missing),
+            ["", "a", "a/b", "a/b/root"].map(|rel| dir.path().join(rel)),
+        );
+        assert_eq!(
+            parents_to_sync(Path::new("root"), &[]),
+            [PathBuf::from("."), PathBuf::from("root")],
+        );
+        LocalFsBlobStore::open(&deep).unwrap();
+        assert!(deep.join("blobs").is_dir());
+        let file_in_the_way = dir.path().join("file");
+        std::fs::write(&file_in_the_way, b"").unwrap();
+        assert!(create_shard_dirs(&file_in_the_way.join("bb")).is_err());
+        assert!(create_dir_all_private(&file_in_the_way.join("blobs")).is_err());
     }
 
     #[test]
