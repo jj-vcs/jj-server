@@ -61,6 +61,7 @@ fn main() {
         cmd.arg("--release");
     }
     cmd.env("CARGO_TARGET_DIR", &server_target_dir);
+    cmd.env("CARGO_BUILD_BUILD_DIR", &server_target_dir);
     // `cargo clippy` runs build scripts with clippy-driver as the rustc wrapper; the nested
     // build must compile the helper binaries with plain rustc.
     for var in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CLIPPY_ARGS"] {
