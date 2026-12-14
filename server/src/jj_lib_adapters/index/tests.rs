@@ -3699,6 +3699,24 @@ async fn collect_default_revset_ids(
     tokio::task::unconstrained(collect_revset_ids(revset)).await
 }
 
+/// Spends the rest of the current task's Tokio coop budget without yielding, so the next
+/// budgeted Tokio operation in the same poll returns `Pending`. Calling the
+/// `DefaultIndexStore` oracle right after this makes a constrained `pollster::block_on` spin
+/// forever, so an oracle call that is not fully inside `unconstrained` hangs on every run
+/// instead of only when the budget happens to run out. Must not be called inside
+/// `unconstrained`, where the budget never runs out.
+async fn exhaust_coop_budget() {
+    // A task starts each poll with a budget of 128; the bound only guards against a loop that
+    // never ends.
+    for _ in 0..1024 {
+        if !tokio::task::coop::has_budget_remaining() {
+            break;
+        }
+        tokio::task::coop::consume_budget().await;
+    }
+    assert!(!tokio::task::coop::has_budget_remaining());
+}
+
 /// Builds a rich DAG with linear chains, diamonds, 3-parent octopus merges, forks,
 /// conflicted trees, divergent change IDs, varied authors/timestamps/files/diffs, and
 /// signed commits, then verifies 100% differential parity between `ServerIndex` and
@@ -4141,9 +4159,16 @@ async fn test_differential_parity_against_default_index_store() {
         let def_contains = def_rs.containing_fn();
         let srv_contains = srv_rs.containing_fn();
         for cid in all_commit_ids.iter().chain(std::iter::once(&unknown_id)) {
+            let srv_contained = srv_contains(cid).await.unwrap();
+            // The default engine's `containing_fn` does all its work when called and returns a
+            // ready future, so the call itself must run inside `unconstrained`.
+            exhaust_coop_budget().await;
+            let def_contained = tokio::task::unconstrained(async { def_contains(cid).await })
+                .await
+                .unwrap();
             assert_eq!(
-                srv_contains(cid).await.unwrap(),
-                tokio::task::unconstrained(def_contains(cid)).await.unwrap(),
+                srv_contained,
+                def_contained,
                 "containing_fn mismatch on `{query}` for {}",
                 cid.hex()
             );
