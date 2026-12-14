@@ -546,6 +546,8 @@ struct DynamicListCommitsFaults {
     list_status: Option<tonic::Status>,
     read_commit_statuses: HashMap<Vec<u8>, tonic::Status>,
     omit_sync_token: bool,
+    /// Commit ID of every `ReadCommit` request, in arrival order.
+    read_commit_ids: Vec<Vec<u8>>,
 }
 
 struct DynamicListCommitsBackend {
@@ -586,8 +588,12 @@ impl jj_server_common::backend::backend_service_server::BackendService
         self.read_commit_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let cid = req.into_inner().commit_id;
-        if let Some(status) = self.faults.lock().unwrap().read_commit_statuses.get(&cid) {
-            return Err(status.clone());
+        {
+            let mut faults = self.faults.lock().unwrap();
+            faults.read_commit_ids.push(cid.clone());
+            if let Some(status) = faults.read_commit_statuses.get(&cid) {
+                return Err(status.clone());
+            }
         }
         let guard = self.state.lock().unwrap();
         match guard.commits.get(&cid) {
@@ -2354,7 +2360,7 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
         reject_all_list_with_unimplemented: false,
         recorded_since_tokens: Vec::new(),
     }));
-    let (url, read_commit_calls, faults) =
+    let (url, _read_commit_calls, faults) =
         spawn_dynamic_list_commits_server_with_faults(Arc::clone(&state)).await;
 
     // Fail commit C4 (inside batch 2 when batch_size == 2) with DEADLINE_EXCEEDED.
@@ -2453,8 +2459,11 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
     // batch 2 is not cached in memory): already-persisted C1 and C2 must NOT be re-fetched,
     // remaining C3..C5 must be fetched and indexed, and only after the final batch completes
     // is the watermark saved at token 5.
-    faults.lock().unwrap().read_commit_statuses.clear();
-    read_commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut faults = faults.lock().unwrap();
+        faults.read_commit_statuses.clear();
+        faults.read_commit_ids.clear();
+    }
 
     let fresh_store = JjServerIndexStore::load(&settings, &index_dir)
         .unwrap()
@@ -2473,9 +2482,22 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
             "all commits must be indexed once transient failure clears"
         );
     }
+    // Compare sets, not a call count: the aborted batch 2 read C3 and C4 concurrently, and its
+    // C3 request can reach the server after the log was cleared.
+    let retry_reads: HashSet<Vec<u8>> = faults
+        .lock()
+        .unwrap()
+        .read_commit_ids
+        .iter()
+        .cloned()
+        .collect();
     assert_eq!(
-        read_commit_calls.load(std::sync::atomic::Ordering::SeqCst),
-        3,
+        retry_reads,
+        HashSet::from([
+            c3_id.as_bytes().to_vec(),
+            c4_id.as_bytes().to_vec(),
+            c5_id.as_bytes().to_vec(),
+        ]),
         "only remaining unindexed commits (C3, C4, C5) should be fetched on retry"
     );
     let saved_wm = fresh_store
@@ -2641,7 +2663,7 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
         reject_all_list_with_unimplemented: false,
         recorded_since_tokens: Vec::new(),
     }));
-    let (url, read_commit_calls, faults) =
+    let (url, _read_commit_calls, faults) =
         spawn_dynamic_list_commits_server_with_faults(Arc::clone(&state)).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2745,11 +2767,14 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
 
     // Clear fault and reload from a fresh index store and cold `Store` (matching cross-process
     // retry semantics so an in-flight sibling from aborted batch 2 is not cached in memory):
-    // retry MUST send `since_token = 1` (incremental), fetch only C4 and C5 (2 calls, not
-    // re-fetching C1..C3), and then advance watermark to 5.
-    faults.lock().unwrap().read_commit_statuses.clear();
+    // retry MUST send `since_token = 1` (incremental), fetch only C4 and C5 (not re-fetching
+    // C1..C3), and then advance watermark to 5.
+    {
+        let mut faults = faults.lock().unwrap();
+        faults.read_commit_statuses.clear();
+        faults.read_commit_ids.clear();
+    }
     state.lock().unwrap().recorded_since_tokens.clear();
-    read_commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
 
     let fresh_store = JjServerIndexStore::load(&settings, &index_dir)
         .unwrap()
@@ -2770,9 +2795,18 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
         vec![1u64.to_be_bytes().to_vec()],
         "retry after partial batch failure must stay incremental from prior token 1"
     );
+    // Compare sets, not a call count: the aborted batch 2 read C4 and C5 concurrently, and its
+    // C4 request can reach the server after the log was cleared.
+    let retry_reads: HashSet<Vec<u8>> = faults
+        .lock()
+        .unwrap()
+        .read_commit_ids
+        .iter()
+        .cloned()
+        .collect();
     assert_eq!(
-        read_commit_calls.load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        retry_reads,
+        HashSet::from([c4_id.as_bytes().to_vec(), c5_id.as_bytes().to_vec()]),
         "retry must only fetch the remaining unindexed commits (C4, C5)"
     );
     let final_wm = fresh_store
