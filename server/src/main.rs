@@ -125,8 +125,10 @@ const MAX_STREAM_MEMORY_BUDGET_MB: u64 = tokio::sync::Semaphore::MAX_PERMITS as 
 /// documents.
 const MAX_FILE_MB: u64 = MAX_STREAM_FILE_BYTES / (1024 * 1024);
 
-/// Lower bound for `--grpc-max-message-bytes` (1 MiB).
-const MIN_GRPC_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Lower bound for `--grpc-max-message-bytes`, and its default (64 MiB). Clients size their
+/// requests for this limit without asking the server, so with a lower one it would refuse their
+/// larger batches and every commit that needs one would fail.
+const MIN_GRPC_MAX_MESSAGE_BYTES: usize = jj_server_common::MAX_GRPC_MESSAGE_BYTES;
 
 /// Upper bound for `--grpc-max-message-bytes` (512 MiB), matching `MAX_STREAM_FILE_BYTES`.
 const MAX_GRPC_MAX_MESSAGE_BYTES: usize = MAX_STREAM_FILE_BYTES as usize;
@@ -572,10 +574,10 @@ struct Args {
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
 
-    /// Maximum gRPC message size in bytes (1 MiB to 512 MiB; default 64 MiB). Large unary
-    /// payloads buffer in server RAM outside the streaming memory/spill budget, so raise this
-    /// with care (for example `268435456` for 256 MiB). Unary `WriteFile` remains capped at the
-    /// per-file blob limit (up to 512 MiB).
+    /// Maximum gRPC message size in bytes (64 MiB to 512 MiB; default 64 MiB, which clients
+    /// rely on). Large unary payloads buffer in server RAM outside the streaming memory/spill
+    /// budget, so raise this with care (for example `268435456` for 256 MiB). Unary `WriteFile`
+    /// remains capped at the per-file blob limit (up to 512 MiB).
     #[arg(
         long = "grpc-max-message-bytes",
         env = "GRPC_MAX_MESSAGE_BYTES",
@@ -757,7 +759,7 @@ fn validate_grpc_max_message_bytes(bytes: usize) -> Result<usize, String> {
     if !(MIN_GRPC_MAX_MESSAGE_BYTES..=MAX_GRPC_MAX_MESSAGE_BYTES).contains(&bytes) {
         return Err(format!(
             "--grpc-max-message-bytes ({bytes}) must be in \
-             {MIN_GRPC_MAX_MESSAGE_BYTES}..={MAX_GRPC_MAX_MESSAGE_BYTES} (1 MiB to 512 MiB)"
+             {MIN_GRPC_MAX_MESSAGE_BYTES}..={MAX_GRPC_MAX_MESSAGE_BYTES} (64 MiB to 512 MiB)"
         ));
     }
     Ok(bytes)
@@ -2187,7 +2189,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         schema_ddl,
         max_file_bytes: backend_service.effective_max_file_bytes(blob_store_max_file_bytes),
     });
-    // Admin control-plane payloads stay under 4 MiB, or a tighter --grpc-max-message-bytes.
+    // Admin control-plane payloads stay under 4 MiB, whatever --grpc-max-message-bytes allows.
     let admin_max_message_bytes = admin_max_message_bytes(grpc_max_message_bytes);
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
@@ -3905,9 +3907,10 @@ mod tests {
             default_parsed.grpc_max_message_bytes,
             jj_server_common::MAX_GRPC_MESSAGE_BYTES
         );
-        let parsed_min = Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "1048576"])
-            .expect("1 MiB should parse");
-        assert_eq!(parsed_min.grpc_max_message_bytes, 1_048_576);
+        let parsed_min =
+            Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "67108864"])
+                .expect("64 MiB should parse");
+        assert_eq!(parsed_min.grpc_max_message_bytes, 67_108_864);
         let parsed = Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "268435456"])
             .expect("256 MiB should parse");
         assert_eq!(parsed.grpc_max_message_bytes, 268_435_456);
@@ -3915,7 +3918,16 @@ mod tests {
             Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "536870912"])
                 .expect("512 MiB should parse");
         assert_eq!(parsed_max.grpc_max_message_bytes, 536_870_912);
-        for bad in ["", "   ", "abc", "0", "1048575", "536870913", "2147483648"] {
+        for bad in [
+            "",
+            "   ",
+            "abc",
+            "0",
+            "1048576",
+            "67108863",
+            "536870913",
+            "2147483648",
+        ] {
             assert!(
                 Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", bad]).is_err(),
                 "expected --grpc-max-message-bytes {bad:?} to fail"

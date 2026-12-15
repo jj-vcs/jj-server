@@ -61,7 +61,9 @@ const CLIENT_MAX_BATCH_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative upper bound on a single encoded `BatchWriteRequest` or `WriteFilesRequest`
 /// (below 64 MiB gRPC cap); batches exceeding this fall back to per-object RPCs rather than
 /// failing tonic encoding.
-const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
+pub(crate) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
+// jj-server never accepts less than this (the lower bound of `--grpc-max-message-bytes`).
+const _: () = assert!(MAX_BATCH_REQUEST_ENCODED_BYTES <= jj_server_common::MAX_GRPC_MESSAGE_BYTES);
 /// Proactive client-side total object flush threshold (below server's 2,000-object cap).
 const CLIENT_MAX_BATCH_OBJECTS: usize = 1_000;
 /// Bounded concurrency for legacy per-object fallback uploads.

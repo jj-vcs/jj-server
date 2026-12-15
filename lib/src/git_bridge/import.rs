@@ -110,7 +110,8 @@ pub(super) const IMPORT_BATCH_TREE_MAX_ENTRIES: usize = 20_000;
 pub(super) const IMPORT_BATCH_MAX_COMMITS: usize = 200;
 /// Hard ceiling on a single encoded `WriteFilesRequest` or `BatchWriteRequest` (56 MiB, leaving
 /// headroom under the 64 MiB gRPC message cap). Single objects above this use unary write RPCs.
-pub(super) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
+pub(super) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize =
+    crate::write_batcher::MAX_BATCH_REQUEST_ENCODED_BYTES;
 /// Bounded in-flight batched `WriteFiles` / `BatchWrite` RPCs so client RAM stays bounded.
 const CONCURRENT_BATCH_UPLOADS: usize = 4;
 /// Per-batch fallback concurrency so concurrent batch workers stay within `CONCURRENT_UPLOADS`.

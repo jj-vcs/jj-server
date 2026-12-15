@@ -2267,7 +2267,7 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
 
 #[tokio::test]
 async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
-    for bad in ["0", "1048575", "536870913", "not-a-number"] {
+    for bad in ["0", "1048576", "67108863", "536870913", "not-a-number"] {
         let cli_arg = format!("--grpc-max-message-bytes={bad}");
         let cli_out = run_server_cli(&[], &["--port=0", &cli_arg]);
         assert!(
@@ -2292,14 +2292,16 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
         );
     }
 
-    // Spawn a real server with a 1 MiB gRPC message cap and verify unary WriteFile enforcement.
-    let limit = 1024 * 1024;
-    let server = testutils::spawn_server_with_args(&["--grpc-max-message-bytes=1048576"]).await;
+    // Spawn a real server with a cap 2 MiB above the default and verify unary WriteFile
+    // enforcement.
+    let limit = 66 * 1024 * 1024;
+    let limit_arg = format!("--grpc-max-message-bytes={limit}");
+    let server = testutils::spawn_server_with_args(&[&limit_arg]).await;
     let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
         .expect("valid endpoint")
         .connect()
         .await
-        .expect("connect to server with 1 MiB gRPC limit succeeded");
+        .expect("connect to server with 66 MiB gRPC limit succeeded");
 
     let mut backend = BackendServiceClient::new(channel.clone())
         .max_encoding_message_size(limit * 2)
@@ -2318,11 +2320,11 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
     let ok_resp = backend
         .write_file(Request::new(WriteFileRequest {
             project_id: "grpc-limit-proj".to_string(),
-            content: vec![b'a'; 512 * 1024],
+            content: vec![b'a'; jj_server_common::MAX_GRPC_MESSAGE_BYTES + 1],
             path: String::new(),
         }))
         .await
-        .expect("WriteFile within 1 MiB limit should succeed")
+        .expect("WriteFile above the default but within the limit should succeed")
         .into_inner();
     assert_eq!(ok_resp.file_id.len(), 20);
 
@@ -2333,10 +2335,10 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
             path: String::new(),
         }))
         .await
-        .expect_err("WriteFile exceeding 1 MiB gRPC message limit must fail");
+        .expect_err("WriteFile exceeding the gRPC message limit must fail");
     assert_eq!(err.code(), Code::OutOfRange);
 
-    // GetServerInfo reports the configured limit, for Admin too, which stays under 4 MiB.
+    // GetServerInfo reports the configured limit, and Admin's own, which stays at 4 MiB.
     let info = jj_server_common::v1::admin_client::AdminClient::new(channel)
         .get_server_info(Request::new(jj_server_common::v1::GetServerInfoRequest {}))
         .await
@@ -2344,7 +2346,7 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
         .into_inner();
     let limits = info.limits.expect("GetServerInfo reports limits");
     assert_eq!(limits.max_message_bytes, limit as u64);
-    assert_eq!(limits.admin_max_message_bytes, limit as u64);
+    assert_eq!(limits.admin_max_message_bytes, 4 * 1024 * 1024);
     // The memory blob store's own cap, lower than the default --max-file-mb (512 MiB).
     assert_eq!(limits.max_file_bytes, 256 * 1024 * 1024);
     assert_eq!(info.protocol_version, jj_server_common::PROTOCOL_VERSION);

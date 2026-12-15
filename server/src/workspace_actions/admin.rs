@@ -34,7 +34,8 @@ use crate::backend::validate_identifier;
 const ADMIN_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The largest Admin gRPC message for a server whose other services take `max_message_bytes`
-/// (`--grpc-max-message-bytes`): 4 MiB, or less with a tighter cap.
+/// (`--grpc-max-message-bytes`): 4 MiB, since the flag can't go below 64 MiB. Only a service built
+/// directly, as in tests, can have a smaller cap.
 pub fn admin_max_message_bytes(max_message_bytes: usize) -> usize {
     max_message_bytes.min(ADMIN_MAX_MESSAGE_BYTES)
 }
