@@ -1305,6 +1305,10 @@ fn retryable_sqlstate_detects_serialization_and_deadlock_only() {
         SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
         SqlState::T_R_SERIALIZATION_FAILURE,
         SqlState::T_R_DEADLOCK_DETECTED,
+        SqlState::INVALID_SQL_STATEMENT_NAME,
+        SqlState::FEATURE_NOT_SUPPORTED,
+        SqlState::DUPLICATE_PSTATEMENT,
+        SqlState::INVALID_BINARY_REPRESENTATION,
     ] {
         let mapped = map_sqlstate(&code, format!("pg error {}", code.code()))
             .expect("SQLSTATE must map explicitly");
@@ -3232,14 +3236,14 @@ async fn stale_prepared_statement_evicts_poisoned_connection() {
         client.batch_execute("DEALLOCATE ALL").await.unwrap();
     }
 
-    // First call hits SQLSTATE 26000 (invalid_sql_statement_name) and must evict the poisoned
-    // connection rather than returning it to the pool.
+    // First call hits SQLSTATE 26000 (invalid_sql_statement_name), must evict the poisoned
+    // connection rather than returning it to the pool, and must return a retryable error.
     let first = store
         .is_project_registered("stale-stmt-repro-nonexistent")
         .await;
     assert!(
-        matches!(first, Err(StoreError::Backend(_))),
-        "expected Backend error after DEALLOCATE ALL, got {first:?}"
+        matches!(first, Err(StoreError::Unavailable(_))),
+        "expected Unavailable error after DEALLOCATE ALL, got {first:?}"
     );
 
     // Next call gets a fresh connection from the pool and succeeds.
@@ -3325,8 +3329,8 @@ async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::Backend(_)),
-        "expected Backend error on SQLSTATE 26000, got {err:?}"
+        matches!(err, StoreError::Unavailable(_)),
+        "expected Unavailable error on SQLSTATE 26000, got {err:?}"
     );
 
     // The next transaction must run on a replacement backend rather than the evicted one.

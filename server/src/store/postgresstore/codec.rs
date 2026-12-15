@@ -290,6 +290,13 @@ pub(super) fn map_sqlstate(code: &SqlState, msg: String) -> Option<StoreError> {
         || *code == SqlState::CONNECTION_FAILURE
         || *code == SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
         || *code == SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION
+        // A stale cached prepared statement (after `DEALLOCATE ALL`, `DISCARD ALL`, or a pooler
+        // swapping backends) evicts the connection (`is_healthy_pg_sqlstate`), so a retry runs
+        // on a fresh one.
+        || *code == SqlState::INVALID_SQL_STATEMENT_NAME
+        || *code == SqlState::FEATURE_NOT_SUPPORTED
+        || *code == SqlState::DUPLICATE_PSTATEMENT
+        || *code == SqlState::INVALID_BINARY_REPRESENTATION
     {
         return Some(StoreError::Unavailable(msg));
     }
