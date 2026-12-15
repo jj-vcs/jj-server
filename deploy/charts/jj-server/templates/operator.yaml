@@ -1,0 +1,552 @@
+{{- if .Values.operator.enabled }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $ds := .Values.storage.datastore }}
+{{- $blob := .Values.storage.blobstore }}
+{{- $bazel := .Values.bazel.enabled }}
+{{- $bazelCas := include "jj-server.bazelCasEnabled" . }}
+{{- $usesDbSecret := include "jj-server.usesDatabaseSecret" . }}
+{{- $mountMode := include "jj-server.mountMode" . }}
+{{- $cacheSocket := include "jj-server.cacheSocket" . }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $agentSA := include "jj-server.agentServiceAccount" . }}
+{{- $builderSA := include "jj-server.builderServiceAccount" . }}
+{{- $dbSecretName := include "jj-server.databaseSecretName" . }}
+{{- $dbSecretKey := include "jj-server.databaseSecretKey" . }}
+{{- $minioEndpoint := include "jj-server.minioEndpoint" . }}
+{{- $gcsMetaBucket := include "jj-server.gcsMetaBucket" . }}
+{{- $gcsMetaPrefix := include "jj-server.gcsMetaPrefix" . }}
+{{- $casCrEndpoint := include "jj-server.bazelCasCrEndpoint" . }}
+{{- $serverEndpoint := printf "http://jj-server.%s.svc.cluster.local:50051" $systemNs }}
+{{- $operatorImg := include "jj-server.resolveImage" (dict "root" . "image" .Values.operator.image "name" "jj-server-operator") }}
+{{- $seedImg := include "jj-server.resolveImage" (dict "root" . "image" .Values.operator.seedImage "name" "seed-source") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jj-server-operator
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-operator
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+{{- if and $bazel (ne $systemNs $buildNs) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jj-server-builder
+  namespace: {{ $systemNs }}
+  labels:
+    app: jjserver-vfs-build
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jj-server-operator
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-operator
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+rules:
+  - apiGroups: ["jjserver.io"]
+    resources: ["jjservers", "jjmetas", "jjrepositories", "jjvfses"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["jjserver.io"]
+    resources:
+      - jjservers/finalizers
+      - jjmetas/finalizers
+      - jjrepositories/finalizers
+      - jjvfses/finalizers
+    verbs: ["update"]
+  - apiGroups: ["jjserver.io"]
+    resources:
+      - jjservers/status
+      - jjmetas/status
+      - jjrepositories/status
+      - jjvfses/status
+    verbs: ["get", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps", "events", "pods", "services"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jj-server-operator
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-operator
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jj-server-operator
+subjects:
+  - kind: ServiceAccount
+    name: jj-server-operator
+    namespace: {{ $systemNs }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jj-server-operator
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-operator
+    app.kubernetes.io/component: manager
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+spec:
+  replicas: {{ int .Values.operator.replicas }}
+  selector:
+    matchLabels:
+      app: jj-server-operator
+      app.kubernetes.io/component: manager
+  template:
+    metadata:
+      labels:
+        app: jj-server-operator
+        app.kubernetes.io/component: manager
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: jj-server-operator
+      enableServiceLinks: false
+{{- if .Values.operator.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.operator.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: manager
+          image: {{ $operatorImg }}
+          env:
+            - name: OPERATOR_IMAGE
+              value: {{ $operatorImg | quote }}
+            - name: ORCHESTRATOR_MODE
+              value: {{ $mode | quote }}
+            - name: BAZEL_ENABLED
+              value: {{ $bazel | quote }}
+          command:
+            - /manager
+          args:
+            - --leader-elect
+            - --namespace={{ $systemNs }}
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+            - --token-file=/var/run/secrets/jj-server/token
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+{{ toYaml .Values.operator.resources | indent 12 }}
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+          volumeMounts:
+            - name: sa-token
+              mountPath: /var/run/secrets/jj-server
+              readOnly: true
+      volumes:
+        - name: sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.security.actorJwtAudience }}
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-mount-config
+  namespace: {{ $systemNs }}
+  annotations:
+    jjserver.io/base-commit-id: {{ .Values.client.workspaceMount.baseCommitId | quote }}
+  labels:
+    app: jjserver-vfs-config
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+    jjserver.io/jjvfs: workspace-mount
+data:
+{{- if or .Values.client.agentImage.repository (include "jj-server.imageRegistry" .) }}
+  JJ_SERVER_AGENT_IMAGE: {{ include "jj-server.agentImage" . | quote }}
+{{- end }}
+  JJ_SERVER_BASE: {{ .Values.client.workspaceMount.baseCommitId | quote }}
+  JJ_SERVER_CACHE_SIZE_BYTES: {{ int64 .Values.client.workspaceMount.cacheSizeBytes | quote }}
+  JJ_SERVER_CACHE_SOCKET: {{ $cacheSocket | quote }}
+  JJ_SERVER_CLIENT_MODE: {{ .Values.client.flavor | quote }}
+  JJ_SERVER_IGNORE_PATTERNS: {{ join "," .Values.client.workspaceMount.ignorePatterns | quote }}
+  JJ_SERVER_MOUNT_MODE: {{ $mountMode | quote }}
+  JJ_SERVER_PROJECT: {{ .Values.operator.projectId | quote }}
+  JJ_SERVER_URL: {{ $serverEndpoint | quote }}
+  mount-config.json: |
+    {
+      "mode": {{ $mountMode | toJson }},
+      "projectId": {{ .Values.operator.projectId | toJson }},
+      "serverEndpoint": {{ $serverEndpoint | toJson }},
+      "baseCommitId": {{ .Values.client.workspaceMount.baseCommitId | toJson }},
+      "cacheSizeBytes": {{ int64 .Values.client.workspaceMount.cacheSizeBytes }},
+      "ignorePatterns": {{ .Values.client.workspaceMount.ignorePatterns | toJson }},
+      "cacheSocketPath": {{ $cacheSocket | toJson }}
+    }
+{{- if .Values.operator.emitSeedAndGcJobs }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Values.operator.projectId }}-seed
+  namespace: {{ $systemNs }}
+  labels:
+    app: jjserver-seed
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+    jjserver.io/jjrepository: {{ .Values.operator.projectId }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: jjserver-seed
+        jjserver.io/jjrepository: {{ .Values.operator.projectId }}
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: seed
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      initContainers:
+        - name: install-seed-cli
+          image: {{ $operatorImg }}
+          command:
+            - /jjserver-seed
+            - --copy-self=/jjserver-bin/jjserver-seed
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+          volumeMounts:
+            - name: jjserver-bin
+              mountPath: /jjserver-bin
+      containers:
+        - name: seed
+          image: {{ $seedImg }}
+          command:
+            - /jjserver-bin/jjserver-seed
+          args:
+            - --server={{ $serverEndpoint }}
+            - --project-id={{ .Values.operator.projectId }}
+            - --repo-id={{ .Values.operator.integrationRepoId }}
+            - --workspace=main
+            - --archive={{ .Values.operator.seedPath }}
+            - --token-file=/var/run/secrets/jj-server/token
+            - --termination-log=/dev/termination-log
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+          volumeMounts:
+            - name: jjserver-bin
+              mountPath: /jjserver-bin
+              readOnly: true
+            - name: sa-token
+              mountPath: /var/run/secrets/jj-server
+              readOnly: true
+      volumes:
+        - name: jjserver-bin
+          emptyDir: {}
+        - name: sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.security.actorJwtAudience }}
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Values.operator.projectId }}-gc
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-operator
+    app.kubernetes.io/component: repo-gc
+    app.kubernetes.io/managed-by: jj-server-operator
+    app.kubernetes.io/part-of: jj-server
+    jjserver.io/jjrepository: {{ .Values.operator.projectId }}
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: jj-server-operator
+            app.kubernetes.io/component: repo-gc
+            jjserver.io/jjrepository: {{ .Values.operator.projectId }}
+            app.kubernetes.io/part-of: jj-server
+        spec:
+          serviceAccountName: jj-server-operator
+          enableServiceLinks: false
+          restartPolicy: OnFailure
+          securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 12 }}
+          containers:
+            - name: repo-gc
+              image: {{ $operatorImg }}
+              command:
+                - /jjserver-seed
+              args:
+                - --mode=gc-repos
+                - --admin-addr=jj-server-admin.{{ $systemNs }}.svc.cluster.local:50052
+                - --project-id={{ .Values.operator.projectId }}
+                - --integration-repo-id={{ .Values.operator.integrationRepoId }}
+                - --ttl-seconds={{ int64 .Values.operator.taskRepoTtlSeconds }}
+                - --token-file=/var/run/secrets/jj-server/token
+              securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 16 }}
+              volumeMounts:
+                - name: sa-token
+                  mountPath: /var/run/secrets/jj-server
+                  readOnly: true
+          volumes:
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: {{ .Values.security.actorJwtAudience }}
+                      expirationSeconds: 3600
+                      path: token
+{{- end }}
+{{- if .Values.operator.emitCustomResources }}
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjServer
+metadata:
+  name: default
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.server.image "name" "jj-server") }}
+  replicas: {{ int .Values.server.replicas }}
+{{- if .Values.server.nodeSelector }}
+  nodeSelector:
+{{ toYaml .Values.server.nodeSelector | indent 4 }}
+{{- end }}
+  objectFormat: {{ .Values.server.objectFormat }}
+  database:
+    driver: {{ $ds }}
+{{- if $usesDbSecret }}
+    dsnSecretRef:
+      name: {{ $dbSecretName }}
+      key: {{ $dbSecretKey }}
+    tablePrefix: {{ .Values.server.dbTablePrefix }}
+    maxConns: {{ int .Values.server.dbMaxConns }}
+{{- else if eq $ds "sqlite" }}
+    sqlitePath: {{ .Values.storage.sqlite.path | quote }}
+{{- else if eq $ds "spanner-graph" }}
+    spannerEndpoint: {{ .Values.storage.spanner.endpoint | quote }}
+    spannerDatabase: {{ .Values.storage.spanner.database | quote }}
+    spannerGraphName: {{ .Values.storage.spanner.graphName | quote }}
+{{- end }}
+  blobStore:
+{{- if eq $blob "minio" }}
+    endpoint: {{ $minioEndpoint }}
+    bucket: {{ .Values.storage.minio.bucket }}
+    inlineThresholdBytes: {{ int64 .Values.server.blobInlineThresholdBytes }}
+    credentialsSecretRef:
+      name: {{ .Values.storage.minio.credentialsSecretName }}
+{{- else if eq $blob "gcs" }}
+    backend: gcs
+    bucket: {{ .Values.storage.gcs.bucket }}
+    endpoint: {{ .Values.storage.gcs.endpoint }}
+{{- if .Values.storage.gcs.prefix }}
+    gcsPrefix: {{ .Values.storage.gcs.prefix | quote }}
+{{- end }}
+    inlineThresholdBytes: {{ int64 .Values.server.blobInlineThresholdBytes }}
+{{- if .Values.storage.gcs.credentialsSecretRef }}
+    credentialsSecretRef:
+      name: {{ .Values.storage.gcs.credentialsSecretRef }}
+{{- end }}
+{{- else if eq $blob "local" }}
+    backend: local
+    localPath: {{ .Values.storage.local.path | quote }}
+    inlineThresholdBytes: {{ int64 .Values.server.blobInlineThresholdBytes }}
+{{- end }}
+  objectCache:
+    maxBytes: {{ include "jj-server.bytesToQuantity" .Values.server.objectCacheMaxBytes }}
+  workspaces:
+    maxPendingBytes: {{ include "jj-server.bytesToQuantity" .Values.server.workspacesMaxPendingBytes }}
+    flushTimeoutSeconds: {{ int64 .Values.server.workspacesFlushTimeoutSeconds }}
+    idleTTLSeconds: {{ int64 .Values.server.workspacesIdleTtlSeconds }}
+{{- if not $bazel }}
+  bazelEnabled: false
+{{- else if $bazelCas }}
+  bazelCas:
+    endpoint: {{ $casCrEndpoint }}
+    instanceName: {{ .Values.server.bazelCas.instanceName }}
+    tokenAudience: {{ .Values.server.bazelCas.tokenAudience }}
+    uploaders: {{ int .Values.server.bazelCas.uploaders }}
+    queueBytes: {{ include "jj-server.bytesToQuantity" .Values.server.bazelCas.queueBytes }}
+{{- end }}
+  auth:
+    actorJwt:
+{{- if eq $mode "substrate" }}
+      issuer: {{ .Values.orchestrator.substrate.actorJwtIssuer }}
+{{- end }}
+      audience: {{ .Values.security.actorJwtAudience }}
+    serviceAccounts:
+      - {{ $systemNs }}/seed
+{{- if $bazel }}
+      - {{ $systemNs }}/bazel-build
+{{- end }}
+      - {{ $systemNs }}/jj-server-operator
+      - {{ $agentsNs }}/{{ $agentSA }}
+{{- if $bazel }}
+      - {{ $buildNs }}/{{ $builderSA }}
+{{- end }}
+  metaServiceRef:
+    name: default
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjMeta
+metadata:
+  name: default
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.meta.image "name" "jj-meta") }}
+  replicas: {{ int .Values.meta.replicas }}
+  database:
+    driver: {{ $ds }}
+{{- if $usesDbSecret }}
+    dsnSecretRef:
+      name: {{ $dbSecretName }}
+      key: {{ $dbSecretKey }}
+    tablePrefix: {{ .Values.meta.tablePrefix }}
+    maxConns: {{ int .Values.meta.maxConns }}
+{{- else if eq $ds "sqlite" }}
+    sqlitePath: {{ .Values.storage.sqlite.path | quote }}
+{{- else if eq $ds "spanner-graph" }}
+    spannerEndpoint: {{ .Values.storage.spanner.endpoint | quote }}
+    spannerDatabase: {{ .Values.storage.spanner.database | quote }}
+    spannerGraphName: {{ .Values.storage.spanner.metaGraphName | quote }}
+{{- end }}
+  payloadStore:
+{{- if eq $blob "minio" }}
+    endpoint: {{ $minioEndpoint }}
+    bucket: {{ .Values.storage.minio.metaBucket }}
+    inlineThresholdBytes: {{ int64 .Values.meta.inlineThresholdBytes }}
+    credentialsSecretRef:
+      name: {{ .Values.storage.minio.credentialsSecretName }}
+{{- else if eq $blob "gcs" }}
+    backend: gcs
+    bucket: {{ $gcsMetaBucket }}
+    endpoint: {{ .Values.storage.gcs.endpoint }}
+{{- if $gcsMetaPrefix }}
+    gcsPrefix: {{ $gcsMetaPrefix | quote }}
+{{- end }}
+    inlineThresholdBytes: {{ int64 .Values.meta.inlineThresholdBytes }}
+{{- if .Values.storage.gcs.credentialsSecretRef }}
+    credentialsSecretRef:
+      name: {{ .Values.storage.gcs.credentialsSecretRef }}
+{{- end }}
+{{- else if eq $blob "local" }}
+    backend: local
+    localPath: {{ .Values.storage.local.metaPath | quote }}
+    inlineThresholdBytes: {{ int64 .Values.meta.inlineThresholdBytes }}
+{{- end }}
+  retentionDays: {{ int .Values.meta.retentionDays }}
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjRepository
+metadata:
+  name: {{ .Values.operator.projectId }}
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  projectId: {{ .Values.operator.projectId }}
+  objectFormat: {{ .Values.server.objectFormat }}
+  serverRef:
+    name: default
+  metaRef:
+    name: default
+  seed:
+    image: {{ $seedImg }}
+    path: {{ .Values.operator.seedPath }}
+  integrationRepoId: {{ .Values.operator.integrationRepoId }}
+  taskRepoTTLSeconds: {{ int64 .Values.operator.taskRepoTtlSeconds }}
+{{- if $bazel }}
+  build:
+    warmTargets:
+{{- range .Values.operator.warmTargets }}
+      - {{ . | quote }}
+{{- end }}
+{{- end }}
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjVfs
+metadata:
+  name: workspace-mount
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  mode: {{ $mountMode }}
+  repositoryRef:
+    name: {{ .Values.operator.projectId }}
+  cacheSizeBytes: {{ int64 .Values.client.workspaceMount.cacheSizeBytes }}
+  ignorePatterns:
+{{- range .Values.client.workspaceMount.ignorePatterns }}
+    - {{ . | quote }}
+{{- end }}
+{{- if $cacheSocket }}
+  cacheSocketPath: {{ $cacheSocket | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,12 @@
+# Atespace access policy for jj-server-build: bazel-build creates, resumes,
+# suspends, tags, and deletes builder actors (editor role, Substrate v1.0.1
+# authorization.md). Not a Kubernetes API resource (no apiVersion/kind), so
+# it is kept under files/ outside Helm templates/ (kubeconform -strict rejects
+# non-Kubernetes kinds). Apply via:
+#   kubectl ate create|update access-policy -a jj-server-build -f deploy/charts/jj-server/files/substrate-access-policy.yaml
+metadata:
+  name: default
+bindings:
+  - role: editor
+    members:
+      - user:system:serviceaccount:jj-server-system:bazel-build

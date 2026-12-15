@@ -1,0 +1,236 @@
+{{- $mode := .Values.orchestrator.mode }}
+{{- if and .Values.demoHarness.subagentBroker.enabled (eq $mode "substrate") }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $broker := .Values.demoHarness.subagentBroker }}
+{{- $brokerPort := int $broker.port }}
+{{- $workloadMode := default "default" .Values.agentRuntime.workloadMode }}
+{{- $brokerTemplate := $broker.agentTemplate }}
+{{- $brokerTemplateMemoryMb := int $broker.templateMemoryMb }}
+{{- if eq $workloadMode "swarm-multiway-merge-test" }}
+{{- if eq $brokerTemplate "demo-agent-agy" }}
+{{- $brokerTemplate = "demo-agent-agy-linux" }}
+{{- end }}
+{{- if eq $brokerTemplateMemoryMb 1536 }}
+{{- $brokerTemplateMemoryMb = 2560 }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: demo-subagent-broker
+  namespace: {{ $systemNs }}
+  labels:
+    app: demo-subagent-broker
+    app.kubernetes.io/name: demo-subagent-broker
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/component: demo-harness
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "jj-server.demoSubagentBrokerAuthDelegatorName" . }}
+  labels:
+    app: demo-subagent-broker
+    app.kubernetes.io/name: demo-subagent-broker
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/component: demo-harness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: demo-subagent-broker
+    namespace: {{ $systemNs }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-subagent-broker
+  namespace: {{ $systemNs }}
+  labels:
+    app: demo-subagent-broker
+    app.kubernetes.io/name: demo-subagent-broker
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/component: demo-harness
+spec:
+  replicas: {{ int $broker.replicas }}
+  selector:
+    matchLabels:
+      app: demo-subagent-broker
+  template:
+    metadata:
+      labels:
+        app: demo-subagent-broker
+        app.kubernetes.io/name: demo-subagent-broker
+        app.kubernetes.io/part-of: jj-server
+        app.kubernetes.io/component: demo-harness
+    spec:
+      serviceAccountName: demo-subagent-broker
+      enableServiceLinks: false
+{{- if $broker.nodeSelector }}
+      nodeSelector:
+{{ toYaml $broker.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: demo-subagent-broker
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" $broker.image "name" "demo-subagent-broker") }}
+          imagePullPolicy: {{ default "IfNotPresent" $broker.pullPolicy }}
+          env:
+            - name: BROKER_LISTEN_ADDR
+              value: {{ printf ":%d" $brokerPort | quote }}
+            - name: ORCHESTRATOR_MODE
+              value: {{ $mode | quote }}
+            - name: ACTOR_JWT_ISSUER
+              value: {{ .Values.orchestrator.substrate.actorJwtIssuer | quote }}
+            - name: ACTOR_JWT_AUDIENCE
+              value: {{ $broker.audience | quote }}
+            - name: ACTOR_JWT_CA_CERT_PATH
+              value: "/run/servicedns-ca/trust-bundle.pem"
+            - name: TOKEN_REVIEW_URL
+              value: "https://kubernetes.default.svc/apis/authentication.k8s.io/v1/tokenreviews"
+            - name: K8S_CA_FILE
+              value: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - name: K8S_TOKEN_FILE
+              value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            - name: SERVICE_ACCOUNT_AUDIENCE
+              value: {{ $broker.audience | quote }}
+            - name: ALLOWED_SERVICE_ACCOUNTS
+              value: {{ printf "%s/seed,%s/demo-subagent-broker" $systemNs $systemNs | quote }}
+            - name: SUBSTRATE_ENDPOINT
+              value: {{ .Values.orchestrator.substrate.substrateEndpoint | quote }}
+            - name: SUBSTRATE_AGENT_ROUTER_URL
+              value: {{ .Values.orchestrator.substrate.agentRouterUrl | quote }}
+            - name: SUBSTRATE_ROUTER_CERT
+              value: "/run/podcert/credential-bundle.pem"
+            - name: SUBSTRATE_ROUTER_CA
+              value: "/run/servicedns-ca/trust-bundle.pem"
+            - name: SUBSTRATE_TOKEN_FILE
+              value: "/var/run/secrets/ateapi/token"
+            - name: SUBSTRATE_DEMO_AGENTD_PORT
+              value: {{ int .Values.orchestrator.substrate.demoAgentdPort | quote }}
+            - name: SUBSTRATE_AGENT_ATESPACE
+              value: {{ .Values.orchestrator.substrate.agentAtespace | quote }}
+            - name: SUBSTRATE_AGENT_TEMPLATE
+              value: {{ $brokerTemplate | quote }}
+            - name: BROKER_TEMPLATE_MEMORY_MB
+              value: {{ $brokerTemplateMemoryMb | quote }}
+            - name: JJ_SERVER_WORKLOAD_MODE
+              value: {{ $workloadMode | quote }}
+            - name: BROKER_SERVICE_HOST
+              value: {{ printf "demo-subagent-broker.%s.svc.cluster.local" $systemNs | quote }}
+            - name: BROKER_SERVICE_PORT
+              value: {{ $brokerPort | quote }}
+            - name: JJ_SERVER_HOST
+              value: {{ printf "jj-server.%s.svc.cluster.local" $systemNs | quote }}
+            - name: JJ_SERVER_PORT
+              value: "50051"
+            - name: JJ_META_HOST
+              value: {{ printf "jj-meta.%s.svc.cluster.local" $systemNs | quote }}
+            - name: JJ_META_PORT
+              value: "50053"
+            - name: DIRECT_GEMINI_HOST
+              value: {{ trim .Values.agentRuntime.directGeminiHost | quote }}
+            - name: DIRECT_GEMINI_PORT
+              value: {{ int .Values.agentRuntime.directGeminiPort | quote }}
+            - name: BROKER_MAX_DEPTH
+              value: {{ int $broker.maxDepth | quote }}
+            - name: BROKER_MAX_CHILDREN_PER_PARENT
+              value: {{ int $broker.maxChildrenPerParent | quote }}
+            - name: BROKER_MAX_GLOBAL_ACTIVE
+              value: {{ int $broker.maxGlobalActive | quote }}
+            - name: BROKER_CHILD_TTL_SECONDS
+              value: {{ int $broker.childTtlSeconds | quote }}
+            - name: LLM_ROUTE
+              value: {{ .Values.agentRuntime.llmRoute | quote }}
+            - name: GEMINI_API_KEY_CREDENTIAL_URI
+              value: {{ trim (default "" .Values.agentRuntime.geminiApiKeyCredentialUri) | quote }}
+            - name: DEFAULT_PROJECT
+              value: {{ .Values.operator.projectId | quote }}
+            - name: DEFAULT_MODEL
+              value: {{ trim .Values.demoHarness.agyModel | quote }}
+            - name: JJ_SERVER_AUDIENCE
+              value: {{ .Values.security.actorJwtAudience | quote }}
+          ports:
+            - name: http
+              containerPort: {{ $brokerPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $brokerPort }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $brokerPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+{{ toYaml $broker.resources | indent 12 }}
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: ate-token
+              mountPath: /var/run/secrets/ateapi
+              readOnly: true
+            - name: servicedns-ca
+              mountPath: /run/servicedns-ca
+              readOnly: true
+            - name: podcert
+              mountPath: /run/podcert
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: ate-token
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.orchestrator.substrate.ateApiAudience }}
+                  expirationSeconds: 3600
+                  path: token
+        - name: servicedns-ca
+          projected:
+            defaultMode: 420
+            sources:
+              - clusterTrustBundle:
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: {{ .Values.orchestrator.substrate.servicednsCaCanaryLabel }}
+                  path: trust-bundle.pem
+                  signerName: {{ .Values.orchestrator.substrate.servicednsCaSigner }}
+        - name: podcert
+          projected:
+            defaultMode: 420
+            sources:
+              - podCertificate:
+                  credentialBundlePath: credential-bundle.pem
+                  keyType: ECDSAP256
+                  signerName: {{ .Values.orchestrator.substrate.podIdentitySigner }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-subagent-broker
+  namespace: {{ $systemNs }}
+  labels:
+    app: demo-subagent-broker
+    app.kubernetes.io/name: demo-subagent-broker
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/component: demo-harness
+spec:
+  selector:
+    app: demo-subagent-broker
+  ports:
+    - name: http
+      port: {{ $brokerPort }}
+      targetPort: {{ $brokerPort }}
+      protocol: TCP
+{{- end }}

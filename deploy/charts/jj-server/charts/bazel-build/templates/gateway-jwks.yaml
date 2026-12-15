@@ -1,0 +1,129 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.gateway.jwks.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $googleCfg := .Files.Get "files/google.jsonnet" | replace "configMapNamespace: 'jj-server-build'" (printf "configMapNamespace: '%s'" $ns) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-google-sync-config
+  namespace: {{ $ns }}
+data:
+  google.jsonnet: |
+{{ $googleCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: jwks-google
+  namespace: {{ $ns }}
+  labels:
+    app: jwks-google
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: jwks-google
+            app.kubernetes.io/part-of: bazel-build
+            app.kubernetes.io/component: jwks
+        spec:
+          serviceAccountName: jwks-sync
+          automountServiceAccountToken: true
+          restartPolicy: OnFailure
+          nodeSelector:
+            jj-server/pool: system
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync-jwks
+              image: {{ .Values.images.syncJwks }}
+              args:
+                - /config/google.jsonnet
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: bazel-build-jwks-google-sync-config
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-jwks-google-sync-policy
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  podSelector:
+    matchLabels:
+      app: jwks-google
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: {{ include "bazel-build.masterCidr" . }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+{{- end }}
+{{- end }}

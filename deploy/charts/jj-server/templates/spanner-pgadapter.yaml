@@ -1,0 +1,280 @@
+{{- if and (eq .Values.storage.datastore "spanner-postgres") .Values.storage.spanner.pgAdapter.enabled }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $dbSecretName := include "jj-server.databaseSecretName" . }}
+{{- $dbSecretKey := include "jj-server.databaseSecretKey" . }}
+{{- $pga := .Values.storage.spanner.pgAdapter }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spanner-pgadapter
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-pgadapter
+    app.kubernetes.io/name: spanner-pgadapter
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $dbSecretName }}
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-pgadapter
+    app.kubernetes.io/name: spanner-pgadapter
+    app.kubernetes.io/part-of: jj-server
+type: Opaque
+stringData:
+  {{ $dbSecretKey }}: {{ printf "postgres://postgres@spanner-pgadapter.%s.svc.cluster.local:5432/%s?sslmode=disable" $systemNs $pga.databaseId | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spanner-pgadapter
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-pgadapter
+    app.kubernetes.io/name: spanner-pgadapter
+    app.kubernetes.io/part-of: jj-server
+spec:
+  replicas: {{ int $pga.replicas }}
+  selector:
+    matchLabels:
+      app: spanner-pgadapter
+  template:
+    metadata:
+      labels:
+        app: spanner-pgadapter
+        app.kubernetes.io/name: spanner-pgadapter
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: spanner-pgadapter
+      enableServiceLinks: false
+{{- if $pga.nodeSelector }}
+      nodeSelector:
+{{ toYaml $pga.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: pgadapter
+          image: {{ include "jj-server.image" $pga.image }}
+          args:
+            - -p
+            - {{ $pga.projectId }}
+            - -i
+            - {{ $pga.instanceId }}
+            - -d
+            - {{ $pga.databaseId }}
+            - -s
+            - "5432"
+            - -x
+            - -r
+            - retryAbortsInternally=false
+          ports:
+            - name: pg
+              containerPort: 5432
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: pg
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: pg
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+{{ toYaml $pga.resources | indent 12 }}
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spanner-pgadapter
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-pgadapter
+    app.kubernetes.io/name: spanner-pgadapter
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: spanner-pgadapter
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: pg
+      protocol: TCP
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spanner-pgadapter-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-pgadapter
+    app.kubernetes.io/name: spanner-pgadapter
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: spanner-pgadapter
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - jj-server-migrate
+                  - jj-meta-migrate
+                  - spanner-cc-migrate
+                  - spanner-meta-migrate
+                  - jjserver-migrate
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jj-server-migrate
+                  - jj-meta-migrate
+                  - spanner-cc-migrate
+                  - spanner-meta-migrate
+                  - jjserver-migrate
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 5432
+          protocol: TCP
+{{- end }}
+{{- if .Values.server.migrateJobEnabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spanner-cc-migrate
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-cc-migrate
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/component: migration
+    app.kubernetes.io/part-of: jj-server
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app: spanner-cc-migrate
+        app.kubernetes.io/name: jj-server
+        app.kubernetes.io/component: migration
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: jj-server
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+{{- if .Values.server.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.server.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.server.image "name" "jj-server") }}
+          args:
+            - --migrate-only
+            - --store-backend=spanner-postgres
+            - --db-driver=spanner-postgres
+            - --db-table-prefix={{ .Values.server.dbTablePrefix }}
+          env:
+            - name: STORE_BACKEND
+              value: "spanner-postgres"
+            - name: DB_DRIVER
+              value: "spanner-postgres"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecretName }}
+                  key: {{ $dbSecretKey }}
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              memory: "512Mi"
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+{{- end }}
+{{- if .Values.meta.migrateJobEnabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spanner-meta-migrate
+  namespace: {{ $systemNs }}
+  labels:
+    app: spanner-meta-migrate
+    app.kubernetes.io/name: jj-meta
+    app.kubernetes.io/component: migration
+    app.kubernetes.io/part-of: jj-server
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app: spanner-meta-migrate
+        app.kubernetes.io/name: jj-meta
+        app.kubernetes.io/component: migration
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: jj-meta
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+{{- if .Values.meta.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.meta.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.meta.image "name" "jj-meta") }}
+          args:
+            - --migrate-only
+            - --table-prefix={{ .Values.meta.tablePrefix }}
+            - --max-conns=4
+          env:
+            - name: STORE_BACKEND
+              value: "spanner-postgres"
+            - name: DB_DRIVER
+              value: "spanner-postgres"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecretName }}
+                  key: {{ $dbSecretKey }}
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+{{- end }}
+{{- end }}

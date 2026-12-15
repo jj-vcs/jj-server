@@ -1,0 +1,41 @@
+[package]
+name = "jj-server-operator-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kubernetes controller manager for jj-server-operator (kube-rs)"
+
+[lib]
+name = "jj_server_operator_manager"
+path = "src/lib.rs"
+
+[[bin]]
+name = "manager"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures.workspace = true
+http.workspace = true
+jj-server-operator-api = { path = "../api" }
+jj-server-operator-manifests = { path = "../manifests" }
+jj-server-operator-seed = { path = "../seed" }
+jjserver-proto.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_yaml.workspace = true
+tempfile.workspace = true
+tokio-stream.workspace = true

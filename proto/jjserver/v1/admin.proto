@@ -1,0 +1,109 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jjserver.v1;
+
+option go_package = "jjserver.io/jjserver/proto/gen/go/jjserver/v1;jjserverv1";
+
+// ObjectFormat selects the Git-compatible content hash algorithm for a project.
+enum ObjectFormat {
+  OBJECT_FORMAT_UNSPECIFIED = 0;
+  OBJECT_FORMAT_SHA1 = 1;
+  OBJECT_FORMAT_SHA256 = 2;
+}
+
+// Admin exposes control-plane RPCs on jj-server port 50052 for jj-server-operator,
+// bazel-build, and `make check` (Sections 3.3, 3.7, and 5.6).
+service Admin {
+  // RegisterProject registers a project and fixes its Git object hash format.
+  rpc RegisterProject(RegisterProjectRequest) returns (RegisterProjectResponse);
+
+  // DeleteRepository deletes an expired task repository's mutable state (`cc_repos`,
+  // `cc_operations`, `cc_op_heads`, `cc_workspaces`, and working-copy state) while
+  // preserving shared project objects.
+  rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
+
+  // MirrorTree enumerates all distinct file blobs reachable from `commit_id`'s
+  // root tree, checks `FindMissingBlobs` on bazel-build CAS, and uploads missing blobs.
+  rpc MirrorTree(MirrorTreeRequest) returns (MirrorTreeResponse);
+
+  // GetStats returns commit throughput, active workspace counts, and RPC latency
+  // percentiles (matching `GET /statz` on port 50052).
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+}
+
+message RegisterProjectRequest {
+  // Unique project identifier (e.g. "demo-workload").
+  string project_id = 1;
+  // Git object hash format (defaults to OBJECT_FORMAT_SHA1 when unspecified).
+  ObjectFormat object_format = 2;
+}
+
+message RegisterProjectResponse {
+  string project_id = 1;
+  ObjectFormat object_format = 2;
+  // True if newly inserted; false if the project already existed with matching format.
+  bool created = 3;
+  // Project creation timestamp in milliseconds since Unix epoch.
+  int64 created_at_unix_ms = 4;
+}
+
+message DeleteRepositoryRequest {
+  string project_id = 1;
+  string repo_id = 2;
+}
+
+message DeleteRepositoryResponse {
+  bool deleted = 1;
+}
+
+message MirrorTreeRequest {
+  // Project owning `commit_id`.
+  string project_id = 1;
+  // Commit hex ID whose root tree blobs must be present in bazel-build CAS.
+  string commit_id = 2;
+}
+
+message MirrorTreeResponse {
+  // Root tree hex ID of `commit_id`.
+  string tree_id = 1;
+  // Total distinct file blobs referenced by `tree_id`.
+  int64 total_blobs = 2;
+  // Number of missing blobs uploaded to bazel-build CAS during this call.
+  int64 uploaded_blobs = 3;
+  // Total raw content bytes uploaded during this call.
+  int64 uploaded_bytes = 4;
+}
+
+message GetStatsRequest {
+  // Optional project filter; empty aggregates across all hosted projects.
+  string project_id = 1;
+}
+
+message GetStatsResponse {
+  // Total commits recorded (`cc_commit_extras`).
+  int64 total_commits = 1;
+  // Commit rate over the trailing 10-second sliding window.
+  double commits_per_second = 2;
+  // Number of open server-held workspaces (`cc_wc_state`).
+  int64 active_workspaces = 3;
+  // Median RPC latency in milliseconds.
+  double rpc_p50_ms = 4;
+  // 95th-percentile RPC latency in milliseconds.
+  double rpc_p95_ms = 5;
+  // Cumulative blobs dropped by the async bazel-build CAS mirror queue when full.
+  int64 cas_mirror_dropped_total = 6;
+}

@@ -1,0 +1,153 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.gateway.alb.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-frontend-external
+  namespace: {{ $ns }}
+  labels:
+    app: frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: frontend
+  ports:
+    - name: grpc-external
+      port: 8970
+      targetPort: 8970
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: bazel-build-external-gateway
+  namespace: {{ $ns }}
+  annotations:
+    networking.gke.io/certmap: {{ .Values.gateway.alb.certMapName }}
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ .Values.gateway.alb.buildHost }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bazel-build-frontend-grpc
+  namespace: {{ $ns }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: bazel-build-external-gateway
+      sectionName: https
+  hostnames:
+    - {{ .Values.gateway.alb.buildHost }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: bazel-build-frontend-external
+          port: 8970
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: bazel-build-frontend-external
+  namespace: {{ $ns }}
+spec:
+  targetRef:
+    group: ""
+    kind: Service
+    name: bazel-build-frontend-external
+  default:
+    checkIntervalSec: 10
+    timeoutSec: 5
+    healthyThreshold: 2
+    unhealthyThreshold: 3
+    config:
+      type: HTTP
+      httpHealthCheck:
+        portSpecification: USE_FIXED_PORT
+        port: 9980
+        requestPath: /-/healthy
+---
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: bazel-build-frontend-external
+  namespace: {{ $ns }}
+spec:
+  targetRef:
+    group: ""
+    kind: Service
+    name: bazel-build-frontend-external
+  default:
+    securityPolicy: {{ .Values.gateway.alb.securityPolicyName }}
+    timeoutSec: 3600
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-frontend-gateway-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - frontend
+          - bazel-build-frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 130.211.0.0/22
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 34.96.0.0/20
+{{- $proxyCidrs := .Values.gateway.alb.proxySubnetCidrs }}
+{{- if not $proxyCidrs }}
+{{- if and .Values.global (hasKey .Values.global "proxySubnetCidrs") .Values.global.proxySubnetCidrs }}
+{{- $proxyCidrs = .Values.global.proxySubnetCidrs }}
+{{- else }}
+{{- $proxyCidrs = .Values.network.proxySubnetCidrs }}
+{{- end }}
+{{- end }}
+{{- range $proxyCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+{{- end }}
+      ports:
+        - port: 8970
+          protocol: TCP
+    - from:
+        - ipBlock:
+            cidr: 130.211.0.0/22
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 209.85.152.0/22
+        - ipBlock:
+            cidr: 209.85.204.0/22
+      ports:
+        - port: 9980
+          protocol: TCP
+{{- end }}
+{{- end }}

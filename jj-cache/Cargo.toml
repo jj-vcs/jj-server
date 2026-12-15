@@ -1,0 +1,45 @@
+[package]
+name = "jj-cache"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Per-node shared host cache daemon for jj-server ReadTree and ReadBlob lazy-read RPCs"
+
+[[bin]]
+name = "jj-cache"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+jjserver-proto = { path = "../proto/jjserver-proto" }
+dashmap = "6"
+futures = "0.3"
+hex = "0.4"
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+lru = "0.12"
+parking_lot = "0.12"
+prost = "0.13"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.39", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = { version = "0.12", features = ["transport", "tls", "tls-roots", "gzip"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+jj-server = { path = "../jj-server" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tempfile = "3"
+
+# Keep jj-cache as a standalone workspace at the repository root.
+[workspace]

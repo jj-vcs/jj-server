@@ -1,3 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["server", "daemon", "thin", "testutils", "cli", "lib", "common", "xtask"]

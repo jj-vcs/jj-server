@@ -1,0 +1,296 @@
+{{- if .Values.bazel.enabled }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $builderAtespace := default $buildNs .Values.orchestrator.substrate.builderAtespace }}
+{{- $actorJwtIssuer := default "https://idp.ate-system.svc" .Values.orchestrator.substrate.actorJwtIssuer }}
+{{- $masterCidr := .Values.network.masterCidr }}
+{{- if and .Values.global (hasKey .Values.global "masterCidr") .Values.global.masterCidr }}
+{{- $masterCidr = .Values.global.masterCidr }}
+{{- end }}
+{{- $bbVals := index .Values "bazel-build" | default dict }}
+{{- $bbImgs := index $bbVals "images" | default dict }}
+{{- $bbFrontend := index $bbVals "frontend" | default dict }}
+{{- $bbJwks := index $bbVals "jwks" | default dict }}
+{{- $bbObs := index $bbVals "observability" | default dict }}
+{{- $syncJwksImg := default "ghcr.io/buildbarn/sync-jwks-to-configmap:20261102T091443Z-ca3d8b4@sha256:f28103520663fd0c926ed3a2263f48069fd5e867dd2203e7f94905d1277b1e89" (index $bbImgs "syncJwks") }}
+{{- $defaultIssuer := "https://container.googleapis.com/v1/projects/my-gcp-project/locations/us-central1-a/clusters/jj-server" }}
+{{- $feIssuer := default "" (index $bbFrontend "gkeIssuer") }}
+{{- $jwksIssuer := default "" (index $bbJwks "gkeIssuer") }}
+{{- $gcpProj := default "" (index $bbObs "gcpProject") }}
+{{- $gcpZone := default "us-central1-a" (index $bbObs "gcpZone") }}
+{{- $clusterName := default "jj-server" (index $bbObs "clusterName") }}
+{{- $gkeIssuer := $defaultIssuer }}
+{{- if and $feIssuer (ne $feIssuer $defaultIssuer) }}
+{{- $gkeIssuer = $feIssuer }}
+{{- else if and $jwksIssuer (ne $jwksIssuer $defaultIssuer) }}
+{{- $gkeIssuer = $jwksIssuer }}
+{{- else if and $gcpProj (ne $gcpProj "my-gcp-project") }}
+{{- $gkeIssuer = printf "https://container.googleapis.com/v1/projects/%s/locations/%s/clusters/%s" $gcpProj $gcpZone $clusterName }}
+{{- else if $feIssuer }}
+{{- $gkeIssuer = $feIssuer }}
+{{- end }}
+{{- $defaultCi := "jj-server-ci@my-gcp-project.iam.gserviceaccount.com" }}
+{{- $feCi := default "" (index $bbFrontend "ciServiceAccount") }}
+{{- $ciSa := $defaultCi }}
+{{- if and $feCi (ne $feCi $defaultCi) }}
+{{- $ciSa = $feCi }}
+{{- else if and $gcpProj (ne $gcpProj "my-gcp-project") }}
+{{- $ciSa = printf "jj-server-ci@%s.iam.gserviceaccount.com" $gcpProj }}
+{{- else if $feCi }}
+{{- $ciSa = $feCi }}
+{{- end }}
+{{- $feRaw := ternary (.Files.Get "files/bazel-build/frontend.jsonnet") (.Files.Get "files/bazel-build/frontend-k8s.jsonnet") (eq $mode "substrate") }}
+{{- $feCfg := regexReplaceAll "local ciServiceAccount = '[^']*';" $feRaw (printf "local ciServiceAccount = '%s';" (replace "$" "$$" (replace "'" "\\'" $ciSa))) }}
+{{- $feCfg = $feCfg | replace "std.extVar('GKE_ISSUER')" (printf "(if std.extVar('GKE_ISSUER') != '' then std.extVar('GKE_ISSUER') else '%s')" (replace "'" "\\'" $gkeIssuer)) | replace "'system:serviceaccount:jj-server-system:jj-server'" (printf "'system:serviceaccount:%s:jj-server'" $systemNs) }}
+{{- if eq $mode "substrate" }}
+{{- $feCfg = $feCfg | replace "'https://idp.ate-system.svc'" (printf "'%s'" (replace "'" "\\'" $actorJwtIssuer)) | replace "'actor/jj-server-build/" (printf "'actor/%s/" (replace "'" "\\'" $builderAtespace)) }}
+{{- end }}
+{{- $raRaw := ternary (.Files.Get "files/bazel-build/remote-asset.jsonnet") (.Files.Get "files/bazel-build/remote-asset-k8s.jsonnet") (eq $mode "substrate") }}
+{{- $raCfg := $raRaw | replace "std.extVar('GKE_ISSUER')" (printf "(if std.extVar('GKE_ISSUER') != '' then std.extVar('GKE_ISSUER') else '%s')" (replace "'" "\\'" $gkeIssuer)) }}
+{{- if eq $mode "substrate" }}
+{{- $raCfg = $raCfg | replace "'https://idp.ate-system.svc'" (printf "'%s'" (replace "'" "\\'" $actorJwtIssuer)) | replace "'actor/jj-server-build/" (printf "'actor/%s/" (replace "'" "\\'" $builderAtespace)) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-frontend-config
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+data:
+  frontend.jsonnet: |
+{{ $feCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-remote-asset-config
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+data:
+  remote-asset.jsonnet: |
+{{ $raCfg | trimSuffix "\n" | indent 4 }}
+{{- if eq $mode "substrate" }}
+{{- $ateIdpCfg := .Files.Get "files/bazel-build/ate-idp.jsonnet" | replace "configMapNamespace: 'jj-server-build'" (printf "configMapNamespace: '%s'" $buildNs) | replace "'https://idp.ate-system.svc/openid/v1/jwks'" (printf "'%s/openid/v1/jwks'" (trimSuffix "/" (replace "'" "\\'" $actorJwtIssuer))) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-ate-idp-sync-config
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+data:
+  ate-idp.jsonnet: |
+{{ $ateIdpCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: jwks-ate-idp
+  namespace: {{ $buildNs }}
+  labels:
+    app: jwks-ate-idp
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: jwks-ate-idp
+            app.kubernetes.io/part-of: bazel-build
+            app.kubernetes.io/component: jwks
+        spec:
+          serviceAccountName: jwks-sync
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          nodeSelector:
+            jj-server/pool: system
+          securityContext:
+{{ include "jj-server.podSecurityContextWithFsGroup" . | indent 12 }}
+          containers:
+            - name: sync-jwks
+              image: {{ $syncJwksImg }}
+              args:
+                - /config/ate-idp.jsonnet
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: servicedns-ca
+                  mountPath: /var/run/servicedns-ca
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: bazel-build-jwks-ate-idp-sync-config
+            - name: servicedns-ca
+              projected:
+                sources:
+                  - clusterTrustBundle:
+                      signerName: {{ .Values.orchestrator.substrate.servicednsCaSigner }}
+                      labelSelector:
+                        matchLabels:
+                          podcert.ate.dev/canarying: {{ .Values.orchestrator.substrate.servicednsCaCanaryLabel }}
+                      path: trust-bundle.pem
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-frontend-substrate-ingress
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - frontend
+          - bazel-build-frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - port: 8980
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-remote-asset-substrate-ingress
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - remote-asset
+          - bazel-build-remote-asset
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - port: 8986
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-portal-substrate-ingress
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - portal
+          - bazel-build-portal
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - port: 8082
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-jwks-ate-idp-policy
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  podSelector:
+    matchLabels:
+      app: jwks-ate-idp
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: {{ $masterCidr }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: ate-idp-server
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}

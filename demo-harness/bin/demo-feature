@@ -1,0 +1,765 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Demo harness Act 2 coding task runner: /usr/local/bin/demo-feature (demo and benchmark
+# test harness, not core jj-server).
+# 1. Bootstraps workspace via demo-init.
+# 2. Executes `${AGENT_CLI_BIN:-${AGY_BIN:-agy}} --model "$AGY_MODEL" -p "$TASK_PROMPT"` under 300s timeout.
+# 3. Enforces that `jj diff --name-only` is non-empty and strictly a subset of $TASK_PATHS.
+# 4. Commits with `jj commit -m "${TASK_ID}: ${TASK_TITLE}"`.
+# 5. Runs remote Bazel test `jj server test @- "${TASK_TEST}"` under 120s timeout.
+# 6. Records AGENT.PROMPT, AGENT.TRAJECTORY, AUTHORED_BY, and EXECUTED_BY to $JJ_SERVER_META.
+# 7. Emits exact JSON line `{"event":"done","commit":"...","tests_passed":true,"invocation":"..."}`.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+export AGENT_CLI_BIN="${AGENT_CLI_BIN:-${AGY_BIN:-}}"
+export AGY_LLM_ROUTE="${AGY_LLM_ROUTE:-direct-gemini}"
+export AGY_MODEL="${AGY_MODEL:-gemini-4-hydrogen}"
+export AGENT_TIMEOUT_SECONDS="${AGENT_TIMEOUT_SECONDS:-300}"
+export TEST_TIMEOUT_SECONDS="${TEST_TIMEOUT_SECONDS:-120}"
+export WORKSPACE_DIR="${WORKSPACE_DIR:-${JJ_SERVER_WORKSPACE:-/workspace}}"
+export DEMO_FEATURE_BIN_DIR="${SCRIPT_DIR}"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:--p no:cacheprovider}"
+
+# Validate task inputs before bootstrapping workspace so malformed specs fail fast.
+python3 - <<'PY'
+import os
+import sys
+
+task_id = os.environ.get("TASK_ID", "").strip()
+tasks_yaml = os.environ.get("TASKS_YAML", "").strip() or os.environ.get("TASKS_MANIFEST", "").strip()
+
+if tasks_yaml and os.path.isfile(tasks_yaml) and task_id:
+    import yaml  # PyYAML installed in demo-agent-jj
+    with open(tasks_yaml, "r", encoding="utf-8") as fh:
+        entries = yaml.safe_load(fh) or []
+    matched = next((e for e in entries if str(e.get("id", "")).strip() == task_id), None)
+    if matched is None:
+        print(f"demo-feature: TASK_ID={task_id!r} not found in {tasks_yaml}", file=sys.stderr)
+        raise SystemExit(2)
+else:
+    missing = [
+        k for k in ("TASK_ID", "TASK_TITLE", "TASK_PROMPT", "TASK_PATHS", "TASK_TEST")
+        if not os.environ.get(k, "").strip()
+    ]
+    if missing:
+        print(
+            f"demo-feature: missing required task variable(s): {' '.join(missing)}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+PY
+
+CLIENT_MODE="${JJ_SERVER_CLIENT_MODE:-jj}"
+case "${CLIENT_MODE}" in
+  jj-lite|jj)
+    ;;
+  *)
+    printf 'demo-feature: unsupported JJ_SERVER_CLIENT_MODE %q (expected jj-lite or jj)\n' "${CLIENT_MODE}" >&2
+    exit 2
+    ;;
+esac
+
+MOUNT_MODE="${JJ_SERVER_MOUNT_MODE:-direct}"
+case "${MOUNT_MODE}" in
+  fuse|direct)
+    ;;
+  *)
+    printf 'demo-feature: unsupported JJ_SERVER_MOUNT_MODE %q (expected fuse or direct)\n' "${MOUNT_MODE}" >&2
+    exit 2
+    ;;
+esac
+
+# Honor JJ_SERVER_CLIENT_MODE even when invoked directly by demo-agentd (bypassing entrypoint.sh).
+JJ_BIN_DIR="${JJ_SERVER_CLIENT_BIN_DIR:-/usr/local/bin}"
+JJ_LITE_BIN="${JJ_BIN_DIR}/jj-lite"
+JJ_CLIENT_BIN="${JJ_BIN_DIR}/jj-client"
+if [[ -n "${JJ_SERVER_CLIENT_BIN_DIR:-}" || -x "${JJ_LITE_BIN}" || -x "${JJ_CLIENT_BIN}" ]]; then
+  if [[ "${CLIENT_MODE}" == "jj" ]]; then
+    if [[ ! -x "${JJ_CLIENT_BIN}" ]]; then
+      printf 'demo-feature: JJ_SERVER_CLIENT_MODE=jj requested, but %s is not installed (use demo-agent-jj image)\n' \
+        "${JJ_CLIENT_BIN}" >&2
+      exit 2
+    fi
+    JJ_SELECTED="${JJ_CLIENT_BIN}"
+  else
+    if [[ ! -x "${JJ_LITE_BIN}" ]]; then
+      printf 'demo-feature: JJ_SERVER_CLIENT_MODE=jj-lite requested, but %s is not installed (use demo-agent-jj-lite image)\n' \
+        "${JJ_LITE_BIN}" >&2
+      exit 2
+    fi
+    JJ_SELECTED="${JJ_LITE_BIN}"
+  fi
+  if [[ -z "${JJ_BIN:-}" || "${JJ_BIN}" == "${JJ_LITE_BIN}" || "${JJ_BIN}" == "${JJ_CLIENT_BIN}" || "${JJ_BIN}" == "${JJ_BIN_DIR}/jj" ]]; then
+    export JJ_BIN="${JJ_SELECTED}"
+  fi
+  cur_jj="$(command -v jj 2>/dev/null || true)"
+  cur_real=""
+  if [[ -n "${cur_jj}" ]]; then
+    cur_real="$(readlink -f "${cur_jj}" 2>/dev/null || printf '%s' "${cur_jj}")"
+  fi
+  sel_real="$(readlink -f "${JJ_SELECTED}" 2>/dev/null || printf '%s' "${JJ_SELECTED}")"
+  if [[ "${cur_real}" != "${sel_real}" ]]; then
+    shim_dir="${JJ_SERVER_RUNTIME_BIN_DIR:-/run/jj-server/bin}"
+    if mkdir -p "${shim_dir}" 2>/dev/null && ln -sfn "${JJ_SELECTED}" "${shim_dir}/jj" 2>/dev/null; then
+      export PATH="${shim_dir}:${PATH}"
+    fi
+  fi
+fi
+
+if [[ "${CLIENT_MODE}" == "jj" ]]; then
+  export JJ_USER="${JJ_USER:-JJ Server Agent}"
+  export JJ_EMAIL="${JJ_EMAIL:-agent@jj-server.local}"
+fi
+
+# When JJ_SERVER_MOUNT_MODE=fuse and jj-vfs is available, re-exec inside `jj-vfs run` so every
+# child process (agent CLI, `pytest`, `jj`, `demo-meta`) runs inside the mounted user+mount
+# namespace with automatic flush and clean unmount on exit (before SuspendActor).
+if [[ "${MOUNT_MODE}" == "fuse" && "${JJ_SERVER_IN_VFS_NS:-0}" != "1" ]] && ! [[ "${CLIENT_MODE}" == "jj" && -n "${JJ_SERVER_VFS_SOCKET:-}" && -S "${JJ_SERVER_VFS_SOCKET}" ]]; then
+  VFS_CMD="${JJ_VFS_BIN:-${JJ_SERVER_VFS_BIN:-$(command -v jj-vfs 2>/dev/null || true)}}"
+  if [[ -z "${VFS_CMD}" && "${CLIENT_MODE}" == "jj" ]]; then
+    printf 'demo-feature: JJ_SERVER_CLIENT_MODE=jj with JJ_SERVER_MOUNT_MODE=fuse requires jj-vfs\n' >&2
+    exit 2
+  fi
+  if [[ -n "${VFS_CMD}" ]]; then
+    missing=()
+    for var_name in JJ_SERVER_URL JJ_SERVER_PROJECT JJ_SERVER_REPO; do
+      if [[ -z "${!var_name:-}" ]]; then
+        missing+=("${var_name}")
+      fi
+    done
+    if [[ "${#missing[@]}" -gt 0 ]]; then
+      printf 'demo-feature: missing required environment variable(s): %s\n' "${missing[*]}" >&2
+      exit 2
+    fi
+    mkdir -p "${WORKSPACE_DIR}"
+    VFS_STATE_DIR="${JJ_SERVER_VFS_STATE_DIR:-${TMPDIR:-/tmp}/jj-vfs-feature-$$}"
+    mkdir -p "${VFS_STATE_DIR}"
+    VFS_SOCK="${JJ_SERVER_VFS_SOCKET:-${VFS_STATE_DIR}/vfs.sock}"
+    vfs_args=(
+      run
+      --mountpoint "${WORKSPACE_DIR}"
+      --server "${JJ_SERVER_URL}"
+      --project "${JJ_SERVER_PROJECT}"
+      --repo "${JJ_SERVER_REPO}"
+      --state-dir "${VFS_STATE_DIR}"
+      --control-socket "${VFS_SOCK}"
+      --ready-file "${VFS_STATE_DIR}/ready.json"
+    )
+    if [[ "${CLIENT_MODE}" == "jj" ]]; then
+      vfs_args+=(--jj-client)
+      export JJ_SERVER_VFS_JJ_CLIENT=1
+    fi
+    if [[ -n "${JJ_SERVER_BASE:-}" ]]; then
+      vfs_args+=(--base "${JJ_SERVER_BASE}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+      vfs_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SIZE_BYTES:-}" ]]; then
+      vfs_args+=(--cache-size-bytes "${JJ_SERVER_CACHE_SIZE_BYTES}")
+    fi
+    if [[ -n "${JJ_SERVER_IGNORE_PATTERNS:-}" ]]; then
+      vfs_args+=(--ignore-patterns "${JJ_SERVER_IGNORE_PATTERNS}")
+    fi
+    if [[ "${JJ_SERVER_VFS_NO_USERNS:-0}" == "1" ]]; then
+      vfs_args+=(--no-userns)
+    fi
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+      _sec="${EPOCHREALTIME%.*}"
+      _frac="${EPOCHREALTIME#*.}000000"
+      export JJ_SERVER_VFS_START_US="$(( 10#${_sec} * 1000000 + 10#${_frac:0:6} ))"
+    fi
+    export JJ_SERVER_VFS_SOCKET="${VFS_SOCK}"
+    export JJ_SERVER_IN_VFS_NS=1
+    exec "${VFS_CMD}" "${vfs_args[@]}" -- "${BASH_SOURCE[0]}" "$@"
+  fi
+fi
+
+if [[ -x "${SCRIPT_DIR}/demo-init" ]]; then
+  "${SCRIPT_DIR}/demo-init"
+else
+  demo-init
+fi
+
+exec python3 - <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HEX_COMMIT_RE = re.compile(r"\b([0-9a-f]{40}|[0-9a-f]{64})\b")
+
+
+def normalize_rel_path(p: str) -> str:
+    cleaned = p.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/")
+
+
+def parse_allowed_paths(raw: str | list) -> list[str]:
+    if isinstance(raw, list):
+        items = [str(x) for x in raw]
+    else:
+        text = str(raw).strip()
+        if text.startswith("["):
+            loaded = json.loads(text)
+            if not isinstance(loaded, list):
+                raise ValueError("TASK_PATHS JSON value must be a list")
+            items = [str(x) for x in loaded]
+        elif "," in text:
+            items = [part for part in text.split(",")]
+        else:
+            items = text.split()
+    normalized = []
+    for item in items:
+        norm = normalize_rel_path(item)
+        if norm and norm not in normalized:
+            normalized.append(norm)
+    return normalized
+
+
+def load_task_spec() -> tuple[str, str, str, list[str], str]:
+    task_id = os.environ.get("TASK_ID", "").strip()
+    task_title = os.environ.get("TASK_TITLE", "").strip()
+    task_prompt = os.environ.get("TASK_PROMPT", "").strip()
+    raw_paths: str | list = os.environ.get("TASK_PATHS", "").strip()
+    task_test = os.environ.get("TASK_TEST", "").strip()
+
+    tasks_yaml = os.environ.get("TASKS_YAML", "").strip() or os.environ.get("TASKS_MANIFEST", "").strip()
+    if tasks_yaml and os.path.isfile(tasks_yaml) and task_id:
+        import yaml
+        with open(tasks_yaml, "r", encoding="utf-8") as fh:
+            entries = yaml.safe_load(fh) or []
+        entry = next((e for e in entries if str(e.get("id", "")).strip() == task_id), None)
+        if entry:
+            task_title = task_title or str(entry.get("title", "")).strip()
+            task_prompt = task_prompt or str(entry.get("prompt", "")).strip()
+            if not raw_paths:
+                raw_paths = entry.get("paths") or []
+            task_test = task_test or str(entry.get("test", "")).strip()
+
+    allowed = parse_allowed_paths(raw_paths)
+    if not (task_id and task_title and task_prompt and allowed and task_test):
+        raise SystemExit("demo-feature: incomplete task specification")
+    return task_id, task_title, task_prompt, allowed, task_test
+
+
+def run_with_timeout(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float,
+    env: dict[str, str],
+    stream_stdout_to_stderr: bool = False,
+) -> tuple[int, str, str, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=sys.stderr if stream_stdout_to_stderr else subprocess.PIPE,
+        stderr=sys.stderr if stream_stdout_to_stderr else subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        return 124, "", f"timed out after {timeout_s}s", True
+
+
+def resolve_jj_bin() -> str:
+    return os.environ.get("JJ_BIN", "").strip() or "jj"
+
+
+def resolve_head_parent_commit(workspace: Path, commit_output: str, jj_bin: str) -> str:
+    log_proc = subprocess.run(
+        [jj_bin, "log", "-r", "@-", "--no-graph", "-T", "commit_id"],
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if log_proc.returncode == 0:
+        for ln in log_proc.stdout.splitlines():
+            cand = ln.strip()
+            if HEX_COMMIT_RE.fullmatch(cand):
+                return cand
+        m = HEX_COMMIT_RE.search(log_proc.stdout)
+        if m:
+            return m.group(1)
+
+    show_proc = subprocess.run(
+        [jj_bin, "show", "@-"],
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if show_proc.returncode == 0:
+        m = HEX_COMMIT_RE.search(show_proc.stdout)
+        if m:
+            return m.group(1)
+
+    for line in commit_output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                doc = json.loads(stripped)
+                for key in ("commit", "commit_id", "created_commit_id"):
+                    if isinstance(doc.get(key), str) and doc[key].strip():
+                        return doc[key].strip()
+            except ValueError:
+                pass
+    m = HEX_COMMIT_RE.search(commit_output)
+    return m.group(1) if m else ""
+
+
+def parse_test_output(stdout_text: str, exit_code: int) -> dict:
+    invocation_id = ""
+    portal_url = ""
+    passed_flag: bool | None = None
+    build_duration_ms = 0
+    total_actions = 0
+    remote_cache_hits = 0
+    remote_executions = 0
+    local_executions = 0
+
+    def _as_int(val: object) -> int:
+        if isinstance(val, bool) or val is None:
+            return 0
+        try:
+            return int(round(float(val)))
+        except (TypeError, ValueError):
+            return 0
+
+    for line in reversed(stdout_text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for inv_key in ("invocation_id", "invocation", "invocationId"):
+            val = doc.get(inv_key)
+            if isinstance(val, str) and val.strip():
+                invocation_id = val.strip()
+                break
+        for url_key in ("portal_url", "portalUrl"):
+            val = doc.get(url_key)
+            if isinstance(val, str) and val.strip():
+                portal_url = val.strip()
+                break
+        if "duration_ms" in doc:
+            build_duration_ms = max(0, _as_int(doc.get("duration_ms")))
+        elif "build_duration_ms" in doc:
+            build_duration_ms = max(0, _as_int(doc.get("build_duration_ms")))
+
+        stats = doc.get("stats")
+        if isinstance(stats, dict):
+            total_actions = max(0, _as_int(stats.get("total_actions")))
+            remote_cache_hits = max(0, _as_int(stats.get("remote_cache_hits")))
+            remote_executions = max(0, _as_int(stats.get("remote_executions")))
+            local_executions = max(0, _as_int(stats.get("local_executions")))
+        else:
+            total_actions = max(0, _as_int(doc.get("total_actions", doc.get("build_total_actions"))))
+            remote_cache_hits = max(0, _as_int(doc.get("remote_cache_hits", doc.get("build_remote_cache_hits"))))
+            remote_executions = max(0, _as_int(doc.get("remote_executions", doc.get("build_remote_executions"))))
+            local_executions = max(0, _as_int(doc.get("local_executions", doc.get("build_local_executions"))))
+
+        if "passed" in doc:
+            passed_flag = bool(doc["passed"])
+        elif "tests_passed" in doc:
+            passed_flag = bool(doc["tests_passed"])
+        break
+
+    if passed_flag is None:
+        tests_passed = exit_code == 0
+    else:
+        tests_passed = (exit_code == 0) and passed_flag
+
+    denom = remote_cache_hits + remote_executions + local_executions
+    cache_hit_rate_pct = round((remote_cache_hits * 100.0) / denom, 2) if denom > 0 else 0.0
+
+    return {
+        "tests_passed": tests_passed,
+        "invocation_id": invocation_id,
+        "portal_url": portal_url,
+        "build_duration_ms": build_duration_ms,
+        "build_total_actions": total_actions,
+        "build_remote_cache_hits": remote_cache_hits,
+        "build_remote_executions": remote_executions,
+        "build_local_executions": local_executions,
+        "build_cache_hit_rate_pct": cache_hit_rate_pct,
+    }
+
+
+def is_meta_strict() -> bool:
+    raw = os.environ.get("JJ_SERVER_META_STRICT", "true").strip().lower()
+    if not raw:
+        return True
+    return raw not in ("0", "false", "no", "off")
+
+
+def locate_meta_helper(bin_dir: str) -> str:
+    explicit = os.environ.get("DEMO_META_BIN", "").strip()
+    if explicit and os.access(explicit, os.X_OK):
+        return explicit
+    sibling = os.path.join(bin_dir, "demo-meta")
+    if os.access(sibling, os.X_OK):
+        return sibling
+    found = shutil.which("demo-meta")
+    return found or ""
+
+
+def locate_agent_cli(bin_dir: str) -> str:
+    for var in ("AGENT_CLI_BIN", "AGY_BIN"):
+        explicit = os.environ.get(var, "").strip()
+        if explicit:
+            return explicit
+    found = shutil.which("agy")
+    if found:
+        return found
+    sibling = os.path.join(bin_dir, "agy")
+    return sibling if os.access(sibling, os.X_OK) else ""
+
+
+def main() -> int:
+    task_id, task_title, task_prompt, allowed_paths, task_test = load_task_spec()
+    workspace = Path(os.environ["WORKSPACE_DIR"]).resolve()
+    bin_dir = os.environ.get("DEMO_FEATURE_BIN_DIR", "")
+    agent_timeout = float(os.environ["AGENT_TIMEOUT_SECONDS"])
+    test_timeout = float(os.environ["TEST_TIMEOUT_SECONDS"])
+
+    if agent_timeout <= 0 or test_timeout <= 0:
+        print("demo-feature: timeouts must be positive", file=sys.stderr)
+        return 2
+
+    agent_cli = locate_agent_cli(bin_dir)
+    if not agent_cli:
+        print(
+            "demo-feature: no agent CLI binary found; install a CLI on PATH "
+            "or set AGENT_CLI_BIN (or AGY_BIN)",
+            file=sys.stderr,
+        )
+        return 127
+    if os.path.sep in agent_cli:
+        if not (os.path.isfile(agent_cli) and os.access(agent_cli, os.X_OK)):
+            print(
+                f"demo-feature: agent CLI binary is missing or not executable: {agent_cli}",
+                file=sys.stderr,
+            )
+            return 127
+    elif shutil.which(agent_cli) is None:
+        print(
+            f"demo-feature: agent CLI binary not found on PATH: {agent_cli}",
+            file=sys.stderr,
+        )
+        return 127
+
+    fd, traj_file = tempfile.mkstemp(prefix=f"agent-traj-{task_id}-", suffix=".json")
+    os.close(fd)
+    try:
+        os.unlink(traj_file)
+    except OSError:
+        pass
+
+    env = os.environ.copy()
+    env["TASK_ID"] = task_id
+    env["AGENT_TRAJECTORY_FILE"] = traj_file
+    env["AGY_TRAJECTORY_FILE"] = traj_file
+    env["AGY_LLM_ROUTE"] = os.environ["AGY_LLM_ROUTE"]
+    env["AGY_MODEL"] = os.environ["AGY_MODEL"]
+
+    agent_t0 = time.perf_counter()
+    agent_rc, _, agent_err, agent_timed_out = run_with_timeout(
+        [agent_cli, "--model", os.environ["AGY_MODEL"], "-p", task_prompt],
+        cwd=workspace,
+        timeout_s=agent_timeout,
+        env=env,
+        stream_stdout_to_stderr=True,
+    )
+    agent_duration_ms = round((time.perf_counter() - agent_t0) * 1000.0, 2)
+
+    if agent_timed_out:
+        print(
+            f"demo-feature: agent CLI timed out after {agent_timeout}s for task {task_id}",
+            file=sys.stderr,
+        )
+        return 124
+    if agent_rc != 0:
+        print(
+            f"demo-feature: agent CLI failed with exit code {agent_rc} for task {task_id}: {agent_err}",
+            file=sys.stderr,
+        )
+        return agent_rc
+
+    jj_bin = resolve_jj_bin()
+
+    # Enforce strict path isolation via `jj diff --name-only` (Section 4.4).
+    diff_proc = subprocess.run(
+        [jj_bin, "diff", "--name-only"],
+        cwd=str(workspace),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        print(
+            f"demo-feature: jj diff --name-only failed: {diff_proc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return diff_proc.returncode
+
+    changed_paths = []
+    for raw_line in diff_proc.stdout.splitlines():
+        norm = normalize_rel_path(raw_line)
+        if norm and norm not in changed_paths:
+            changed_paths.append(norm)
+
+    if not changed_paths:
+        print(
+            f"demo-feature: task {task_id} left workspace untouched "
+            f"(expected changes within {allowed_paths})",
+            file=sys.stderr,
+        )
+        return 3
+
+    allowed_set = set(allowed_paths)
+    unauthorized = [p for p in changed_paths if p not in allowed_set]
+    if unauthorized:
+        print(
+            f"demo-feature: task {task_id} modified unauthorized path(s): "
+            f"{unauthorized} (allowed: {allowed_paths})",
+            file=sys.stderr,
+        )
+        return 3
+
+    commit_msg = f"{task_id}: {task_title}"
+    commit_proc = subprocess.run(
+        [jj_bin, "commit", "-m", commit_msg],
+        cwd=str(workspace),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if commit_proc.returncode != 0:
+        print(
+            f"demo-feature: jj commit failed: {(commit_proc.stderr or commit_proc.stdout).strip()}",
+            file=sys.stderr,
+        )
+        return commit_proc.returncode
+
+    commit_id = resolve_head_parent_commit(
+        workspace, f"{commit_proc.stdout}\n{commit_proc.stderr}", jj_bin
+    )
+    if not commit_id:
+        print("demo-feature: unable to resolve committed @- revision ID", file=sys.stderr)
+        return 4
+
+    print(
+        json.dumps(
+            {
+                "event": "commit",
+                "ts_ms": int(time.time() * 1000),
+                "commit_id": commit_id,
+                "commit": commit_id,
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+
+    test_t0 = time.perf_counter()
+    test_rc, test_stdout, test_stderr, test_timed_out = run_with_timeout(
+        [jj_bin, "server", "test", "@-", task_test],
+        cwd=workspace,
+        timeout_s=test_timeout,
+        env=env,
+        stream_stdout_to_stderr=False,
+    )
+    test_duration_ms = round((time.perf_counter() - test_t0) * 1000.0, 2)
+
+    if test_stderr.strip():
+        print(test_stderr.strip(), file=sys.stderr)
+    if test_timed_out:
+        print(
+            f"demo-feature: jj server test timed out after {test_timeout}s for {task_test}",
+            file=sys.stderr,
+        )
+        return 124
+
+    test_result = parse_test_output(test_stdout, test_rc)
+    tests_passed = test_result["tests_passed"]
+    invocation_id = test_result["invocation_id"]
+    portal_url = test_result["portal_url"]
+    build_duration_ms = test_result["build_duration_ms"]
+    build_total_actions = test_result["build_total_actions"]
+    build_remote_cache_hits = test_result["build_remote_cache_hits"]
+    build_remote_executions = test_result["build_remote_executions"]
+    build_local_executions = test_result["build_local_executions"]
+    build_cache_hit_rate_pct = test_result["build_cache_hit_rate_pct"]
+
+    # Record AGENT.PROMPT, AGENT.TRAJECTORY, AUTHORED_BY, and EXECUTED_BY to JJ_SERVER_META.
+    meta_endpoint = os.environ.get("JJ_SERVER_META", "").strip()
+    prompt_sha256 = hashlib.sha256(task_prompt.encode("utf-8")).hexdigest()
+
+    traj_summary: dict = {
+        "task_id": task_id,
+        "title": task_title,
+        "model": os.environ["AGY_MODEL"],
+        "llm_route": os.environ["AGY_LLM_ROUTE"],
+        "agent_duration_ms": agent_duration_ms,
+        "test_duration_ms": test_duration_ms,
+        "changed_paths": changed_paths,
+        "commit_id": commit_id,
+        "test_target": task_test,
+        "tests_passed": tests_passed,
+        "invocation_id": invocation_id,
+    }
+    if os.path.isfile(traj_file):
+        try:
+            raw_traj = json.loads(Path(traj_file).read_text(encoding="utf-8"))
+            if isinstance(raw_traj, dict):
+                for k, v in raw_traj.items():
+                    traj_summary.setdefault(k, v)
+        except (OSError, ValueError):
+            pass
+        try:
+            os.unlink(traj_file)
+        except OSError:
+            pass
+
+    if meta_endpoint:
+        strict_meta = is_meta_strict()
+        meta_bin = locate_meta_helper(bin_dir)
+        if meta_bin:
+            project_id = os.environ.get("JJ_SERVER_PROJECT", "")
+            repo_id = os.environ.get("JJ_SERVER_REPO", "")
+            actor_uid = (
+                os.environ.get("ACTOR_UID", "").strip()
+                or os.environ.get("JJ_SERVER_ACTOR_UID", "").strip()
+                or os.environ.get("ACTOR_NAME", "").strip()
+            )
+            if not actor_uid and repo_id and project_id and repo_id.startswith(project_id + "-"):
+                actor_uid = repo_id[len(project_id) + 1 :]
+            actor_sub = (
+                os.environ.get("ACTOR_SUB", "").strip()
+                or os.environ.get("JJ_SERVER_ACTOR_SUB", "").strip()
+            )
+            if not actor_sub and actor_uid:
+                atespace = os.environ.get("ATESPACE", "jj-server-agents")
+                actor_sub = f"actor/{atespace}/{actor_uid}"
+
+            prompt_json = json.dumps(
+                {
+                    "task_id": task_id,
+                    "title": task_title,
+                    "prompt_sha256": prompt_sha256,
+                    "prompt_bytes": len(task_prompt.encode("utf-8")),
+                    "allowed_paths": allowed_paths,
+                    "test_target": task_test,
+                },
+                separators=(",", ":"),
+            )
+            trajectory_json = json.dumps(traj_summary, separators=(",", ":"))
+            meta_cmd = [
+                meta_bin,
+                "--endpoint", meta_endpoint,
+                "--project", project_id,
+                "--repo", repo_id,
+                "--commit", commit_id,
+                "--task-id", task_id,
+                "--actor-sub", actor_sub,
+                "--actor-uid", actor_uid,
+                "--prompt-sha256", prompt_sha256,
+                "--prompt-json", prompt_json,
+                "--trajectory-json", trajectory_json,
+                f"--strict={'true' if strict_meta else 'false'}",
+            ]
+            meta_proc = subprocess.run(
+                meta_cmd,
+                cwd=str(workspace),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if meta_proc.stderr.strip():
+                print(meta_proc.stderr.strip(), file=sys.stderr)
+            if meta_proc.returncode != 0 and strict_meta:
+                return meta_proc.returncode
+        else:
+            print(
+                "demo-feature: error: demo-meta helper not found; provenance upload failed",
+                file=sys.stderr,
+            )
+            if strict_meta:
+                return 5
+
+    print(
+        json.dumps(
+            {
+                "event": "done",
+                "commit": commit_id,
+                "tests_passed": tests_passed,
+                "invocation": invocation_id,
+                "invocation_id": invocation_id,
+                "portal_url": portal_url,
+                "build_duration_ms": build_duration_ms,
+                "build_total_actions": build_total_actions,
+                "build_remote_cache_hits": build_remote_cache_hits,
+                "build_remote_executions": build_remote_executions,
+                "build_local_executions": build_local_executions,
+                "build_cache_hit_rate_pct": build_cache_hit_rate_pct,
+            },
+            separators=(",", ":"),
+        ),
+        flush=True,
+    )
+    return 0 if tests_passed else (test_rc if test_rc != 0 else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY

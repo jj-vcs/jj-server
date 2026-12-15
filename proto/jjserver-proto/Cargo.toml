@@ -1,0 +1,13 @@
+[package]
+name = "jjserver-proto"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Protocol Buffer and gRPC bindings for jj-server and Commit Store"
+
+[dependencies]
+prost = "0.13"
+tonic = "0.12"
+
+[build-dependencies]
+tonic-build = "0.12"

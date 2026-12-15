@@ -1,0 +1,153 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jjserver.v1;
+
+option go_package = "jjserver.io/jjserver/proto/gen/go/jjserver/v1;jjserverv1";
+
+// EntityKind classifies SDLC provenance nodes stored in `meta_entities` (Section 3.5).
+enum EntityKind {
+  ENTITY_KIND_UNSPECIFIED = 0;
+  ENTITY_KIND_COMMIT = 1;
+  ENTITY_KIND_CHANGE = 2;
+  ENTITY_KIND_TASK = 3;
+  ENTITY_KIND_ACTOR = 4;
+}
+
+// ContextType enumerates structured provenance signals stored in `meta_contexts`.
+enum ContextType {
+  CONTEXT_TYPE_UNSPECIFIED = 0;
+  // `AGENT.PROMPT`: prompt digest and task specification supplied to an agent.
+  CONTEXT_TYPE_AGENT_PROMPT = 1;
+  // `AGENT.TRAJECTORY`: bounded agent execution trajectory summary.
+  CONTEXT_TYPE_AGENT_TRAJECTORY = 2;
+  // `AGENT.MODEL_RECEIPT`: metered LLM token/cost receipt from the model gateway.
+  CONTEXT_TYPE_AGENT_MODEL_RECEIPT = 3;
+  // `VERIFY.TEST_RESULT`: commit-addressed Bazel test outcome recorded by bazel-build.
+  CONTEXT_TYPE_VERIFY_TEST_RESULT = 4;
+}
+
+// AssociationType enumerates directed lineage edges stored in `meta_associations`.
+enum AssociationType {
+  ASSOCIATION_TYPE_UNSPECIFIED = 0;
+  // `AUTHORED_BY`: links a commit (`projects/<p>/commits/<id>`) to a task (`tasks/<id>`).
+  ASSOCIATION_TYPE_AUTHORED_BY = 1;
+  // `EXECUTED_BY`: links a task (`tasks/<id>`) to a Substrate actor (`actors/<uid>`).
+  ASSOCIATION_TYPE_EXECUTED_BY = 2;
+  // `MERGED_INTO`: links a task commit to the integration merge commit on `main`.
+  ASSOCIATION_TYPE_MERGED_INTO = 3;
+}
+
+// Entity represents a row in `meta_entities`.
+message Entity {
+  // Canonical URI (`projects/<p>/commits/<id>`, `projects/<p>/changes/<id>`,
+  // `tasks/<task-id>`, or `actors/<actor-uid>`).
+  string entity_uri = 1;
+  EntityKind kind = 2;
+  string project_id = 3;
+  int32 retention_days = 4;
+  int64 created_at_unix_ms = 5;
+}
+
+// EntityContext represents an immutable context record in `meta_contexts`.
+// Payloads exceeding `inlineThresholdBytes` (32 KiB) are stored in MinIO bucket
+// `jjserver-meta-payloads` under `payload_key`.
+message EntityContext {
+  string entity_uri = 1;
+  string context_id = 2;
+  ContextType context_type = 3;
+  // Inline JSON metadata / summary stored in `meta_contexts.json`.
+  string json = 4;
+  // Optional raw payload bytes; offloaded to object storage when > 32 KiB.
+  bytes payload = 5;
+  // Object storage key in `jjserver-meta-payloads` when `payload` was offloaded.
+  string payload_key = 6;
+  // Content digest (e.g. SHA-256 hex) of the prompt, receipt, or payload.
+  string fingerprint = 7;
+  string project_id = 8;
+  string repo_id = 9;
+  // Verified caller JWT `sub` (`actor/<atespace>/<name>` or ServiceAccount).
+  string actor_sub = 10;
+  // Verified Substrate `actorUID` claim when recorded by an actor.
+  string actor_uid = 11;
+  int64 created_at_unix_ms = 12;
+}
+
+// EntityAssociation represents an immutable directed lineage edge in `meta_associations`.
+message EntityAssociation {
+  string source_uri = 1;
+  string target_uri = 2;
+  AssociationType association_type = 3;
+  int64 created_at_unix_ms = 4;
+}
+
+// Provenance serves `jj-meta` on port 50053, providing structured commit, task, and actor
+// provenance metadata.
+service Provenance {
+  // RecordEntityContext appends an immutable context entry to `meta_contexts`,
+  // implicitly upserting the parent entity in `meta_entities` if absent.
+  rpc RecordEntityContext(RecordEntityContextRequest) returns (RecordEntityContextResponse);
+
+  // CreateAssociation records an immutable directed edge in `meta_associations`,
+  // implicitly upserting both `source_uri` and `target_uri` in `meta_entities`.
+  rpc CreateAssociation(CreateAssociationRequest) returns (CreateAssociationResponse);
+
+  // GetCommitProvenance returns the provenance subgraph (entities, contexts, and
+  // associations) for `projects/<project_id>/commits/<commit_id>` and its linked
+  // task, actor, and merge commits.
+  rpc GetCommitProvenance(GetCommitProvenanceRequest) returns (GetCommitProvenanceResponse);
+}
+
+message RecordEntityContextRequest {
+  EntityContext context = 1;
+  // Optional explicit kind for `context.entity_uri` (inferred from URI when unspecified).
+  EntityKind entity_kind = 2;
+  // Optional retention override in days (0 uses service default `retentionDays`).
+  int32 retention_days = 3;
+}
+
+message RecordEntityContextResponse {
+  EntityContext context = 1;
+}
+
+message CreateAssociationRequest {
+  EntityAssociation association = 1;
+  // Optional explicit kind for `association.source_uri`.
+  EntityKind source_kind = 2;
+  // Optional explicit kind for `association.target_uri`.
+  EntityKind target_kind = 3;
+  // Optional project_id applied when auto-upserting `meta_entities`.
+  string project_id = 4;
+}
+
+message CreateAssociationResponse {
+  EntityAssociation association = 1;
+}
+
+message GetCommitProvenanceRequest {
+  string project_id = 1;
+  string commit_id = 2;
+  // When true, populates `EntityContext.payload` for offloaded blobs.
+  bool include_payloads = 3;
+}
+
+message GetCommitProvenanceResponse {
+  // Canonical commit entity URI (`projects/<project_id>/commits/<commit_id>`).
+  string entity_uri = 1;
+  repeated Entity entities = 2;
+  repeated EntityContext contexts = 3;
+  repeated EntityAssociation associations = 4;
+}

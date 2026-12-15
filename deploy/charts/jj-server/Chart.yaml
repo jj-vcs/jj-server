@@ -1,0 +1,10 @@
+apiVersion: v2
+name: jj-server
+description: JJ Server control plane, operator, build orchestrator, bazel-build subchart, and cache daemon.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: bazel-build
+    version: "0.1.0"
+    condition: bazel.enabled

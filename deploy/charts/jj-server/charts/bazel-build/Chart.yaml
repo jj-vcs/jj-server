@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bazel-build
+description: JJ Server bazel-build remote execution platform (mTLS PKI, sharded CAS/AC/ISCC storage, scheduler, gVisor workers, 3-listener JWT frontend, remote-asset proxy, JWKS sync, observability, and optional M11 external ALB gateway).
+type: application
+version: 0.1.0
+appVersion: "20261102T094740Z"

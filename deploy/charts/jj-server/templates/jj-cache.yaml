@@ -1,0 +1,189 @@
+{{- if and .Values.client.cacheDaemon.enabled .Values.client.cacheDaemon.deployDaemonSet }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jj-cache
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-cache
+    app.kubernetes.io/name: jj-cache
+    app.kubernetes.io/part-of: jj-server
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jj-cache-config
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-cache
+    app.kubernetes.io/name: jj-cache
+    app.kubernetes.io/part-of: jj-server
+data:
+  JJ_CACHE_UPSTREAM: {{ printf "http://jj-server.%s.svc.cluster.local:50051" $systemNs | quote }}
+  JJ_CACHE_SOCKET: {{ .Values.client.cacheDaemon.socketPath | quote }}
+  JJ_CACHE_SOCKET_MODE: {{ .Values.client.cacheDaemon.socketMode | quote }}
+  JJ_CACHE_METRICS_LISTEN: "0.0.0.0:50062"
+  JJ_CACHE_MEM_BYTES: {{ int64 .Values.client.cacheDaemon.memBytes | quote }}
+  JJ_CACHE_DISK_DIR: "/var/cache/jj-cache"
+  JJ_CACHE_DISK_BYTES: {{ int64 .Values.client.cacheDaemon.diskBytes | quote }}
+  JJ_CACHE_AUTH_CACHE_TTL_SECS: {{ int .Values.client.cacheDaemon.authCacheTtlSecs | quote }}
+  RUST_LOG: {{ .Values.client.cacheDaemon.rustLog | quote }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: jj-cache
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-cache
+    app.kubernetes.io/name: jj-cache
+    app.kubernetes.io/part-of: jj-server
+spec:
+  selector:
+    matchLabels:
+      app: jj-cache
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: jj-cache
+        app.kubernetes.io/name: jj-cache
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: jj-cache
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: {{ .Values.security.seccompProfileType }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: jj-server/pool
+                    operator: In
+                    values:
+                      - workers
+{{- if .Values.bazel.enabled }}
+                      - builders
+{{- end }}
+      initContainers:
+        - name: init-cache-dirs
+          image: {{ include "jj-server.image" .Values.client.cacheDaemon.initImage }}
+          command:
+            - sh
+            - -c
+            - mkdir -p {{ .Values.client.cacheDaemon.hostSocketDir }} /var/cache/jj-cache && chown -R {{ int .Values.security.runAsUser }}:{{ int .Values.security.runAsGroup }} {{ .Values.client.cacheDaemon.hostSocketDir }} /var/cache/jj-cache && chmod 0755 {{ .Values.client.cacheDaemon.hostSocketDir }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - FOWNER
+          volumeMounts:
+            - name: jj-cache-socket
+              mountPath: {{ .Values.client.cacheDaemon.hostSocketDir }}
+            - name: jj-cache-disk
+              mountPath: /var/cache/jj-cache
+      containers:
+        - name: jj-cache
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.client.cacheDaemon.image "name" "jj-cache") }}
+          ports:
+            - name: metrics
+              containerPort: 50062
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: jj-cache-config
+          volumeMounts:
+            - name: jj-cache-socket
+              mountPath: {{ .Values.client.cacheDaemon.hostSocketDir }}
+            - name: jj-cache-disk
+              mountPath: /var/cache/jj-cache
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 50062
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 50062
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          securityContext:
+            runAsNonRoot: {{ .Values.security.runAsNonRoot }}
+            runAsUser: {{ int .Values.security.runAsUser }}
+            runAsGroup: {{ int .Values.security.runAsGroup }}
+            allowPrivilegeEscalation: {{ .Values.security.allowPrivilegeEscalation }}
+            readOnlyRootFilesystem: {{ .Values.security.readOnlyRootFilesystem }}
+            capabilities:
+              drop:
+                - ALL
+          resources:
+{{ toYaml .Values.client.cacheDaemon.resources | indent 12 }}
+      volumes:
+        - name: jj-cache-socket
+          hostPath:
+            path: {{ .Values.client.cacheDaemon.hostSocketDir }}
+            type: DirectoryOrCreate
+        - name: jj-cache-disk
+          hostPath:
+            path: {{ .Values.client.cacheDaemon.hostDiskDir }}
+            type: DirectoryOrCreate
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jj-cache
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-cache
+    app.kubernetes.io/name: jj-cache
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-cache
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 50062
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 50051
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}
+{{- end }}

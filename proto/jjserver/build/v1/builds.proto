@@ -1,0 +1,163 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jjserver.build.v1;
+
+option go_package = "jjserver.io/jjserver/proto/gen/go/jjserver/build/v1;buildv1";
+
+// Builds provides commit-addressed Bazel remote execution and test services
+// backed by warm Substrate builder snapshots and bazel-build.
+service Builds {
+  // Warm builds and tests targets at base_commit_id in the trusted cache tier
+  // and snapshots the warm Bazel server into a reusable Substrate memory tag.
+  rpc Warm(WarmRequest) returns (WarmResponse);
+
+  // Test materializes commit_id into a warm builder actor, executes bazel test
+  // against bazel-build in the agent tier, and records VERIFY.TEST_RESULT in jj-meta.
+  rpc Test(TestRequest) returns (TestResponse);
+
+  // Build materializes commit_id into a warm builder actor and executes bazel build
+  // against bazel-build in the agent tier.
+  rpc Build(BuildRequest) returns (BuildResponse);
+}
+
+// TargetStatus reports the terminal outcome of an individual Bazel target.
+enum TargetStatus {
+  TARGET_STATUS_UNSPECIFIED = 0;
+  TARGET_STATUS_PASSED = 1;
+  TARGET_STATUS_FAILED = 2;
+  TARGET_STATUS_FLAKY = 3;
+  TARGET_STATUS_TIMEOUT = 4;
+  TARGET_STATUS_BUILD_ERROR = 5;
+}
+
+// TargetResult captures the per-target outcome parsed from Bazel Build Event Protocol.
+message TargetResult {
+  // Fully qualified Bazel target label (e.g. "//shop/currency:currency_test").
+  string target = 1;
+  // Terminal target status.
+  TargetStatus status = 2;
+  // True when the target built/tested cleanly (e.g. TARGET_STATUS_PASSED).
+  bool passed = 3;
+  // Wall-clock target execution duration in milliseconds.
+  int64 duration_ms = 4;
+  // Bounded log excerpt for failed or timed-out targets.
+  string log_excerpt = 5;
+}
+
+// BuildStats reports action execution and cache hit counts from Bazel buildMetrics.
+message BuildStats {
+  // Total number of actions evaluated during the invocation.
+  int64 total_actions = 1;
+  // Number of actions satisfied from the bazel-build remote action cache.
+  int64 remote_cache_hits = 2;
+  // Number of actions executed remotely on bazel-build workers.
+  int64 remote_executions = 3;
+  // Number of actions executed locally inside the builder actor.
+  int64 local_executions = 4;
+  // Bazel server PID reported by BuildStarted.server_pid.
+  int64 server_pid = 5;
+  // Number of Bazel packages loaded during the invocation.
+  int64 packages_loaded = 6;
+}
+
+// WarmRequest triggers creation of a warm Bazel snapshot tag at base_commit_id.
+message WarmRequest {
+  // jj-server project identifier (e.g. "demo-workload").
+  string project_id = 1;
+  // Git-compatible commit ID (40-hex SHA-1 or 64-hex SHA-256) to warm against.
+  string base_commit_id = 2;
+  // Bazel target patterns to build and test during warm-up (e.g. ["//..."]).
+  repeated string targets = 3;
+}
+
+// WarmResponse returns the created Substrate warm tag and warm-up invocation metrics.
+message WarmResponse {
+  // Substrate memory snapshot tag (e.g. "bazel-warm-<base12>").
+  string warm_tag = 1;
+  // Base commit ID captured in the warm tag.
+  string base_commit_id = 2;
+  // Bazel invocation UUID.
+  string invocation_id = 3;
+  // bazel-build portal URL for inspecting the warm-up invocation.
+  string portal_url = 4;
+  // End-to-end warm-up wall time in milliseconds.
+  int64 duration_ms = 5;
+  // Action and cache statistics from the warm-up run.
+  BuildStats stats = 6;
+  // Per-target results from the warm-up run.
+  repeated TargetResult target_results = 7;
+}
+
+// TestRequest runs commit-addressed Bazel tests for commit_id.
+message TestRequest {
+  // jj-server project identifier.
+  string project_id = 1;
+  // Commit ID to materialize and test.
+  string commit_id = 2;
+  // Bazel test target patterns (e.g. ["//shop/currency:currency_test"] or ["//..."]).
+  repeated string targets = 3;
+  // Optional warm snapshot tag override; when empty, bazel-build uses the project's active warm tag.
+  string warm_tag = 4;
+}
+
+// TestResponse reports overall and per-target test outcomes plus bazel-build telemetry.
+message TestResponse {
+  // True only when all requested targets passed.
+  bool passed = 1;
+  // Per-target outcomes in deterministic order.
+  repeated TargetResult target_results = 2;
+  // Bazel invocation UUID.
+  string invocation_id = 3;
+  // bazel-build portal URL for this invocation.
+  string portal_url = 4;
+  // End-to-end wall time in milliseconds.
+  int64 duration_ms = 5;
+  // Action and remote cache hit statistics.
+  BuildStats stats = 6;
+  // Substrate warm tag restored for this builder actor.
+  string warm_tag_used = 7;
+}
+
+// BuildRequest runs commit-addressed Bazel builds for commit_id.
+message BuildRequest {
+  // jj-server project identifier.
+  string project_id = 1;
+  // Commit ID to materialize and build.
+  string commit_id = 2;
+  // Bazel build target patterns.
+  repeated string targets = 3;
+  // Optional warm snapshot tag override; when empty, bazel-build uses the project's active warm tag.
+  string warm_tag = 4;
+}
+
+// BuildResponse reports overall and per-target build outcomes plus bazel-build telemetry.
+message BuildResponse {
+  // True only when all requested targets built cleanly.
+  bool succeeded = 1;
+  // Per-target build outcomes.
+  repeated TargetResult target_results = 2;
+  // Bazel invocation UUID.
+  string invocation_id = 3;
+  // bazel-build portal URL for this invocation.
+  string portal_url = 4;
+  // End-to-end wall time in milliseconds.
+  int64 duration_ms = 5;
+  // Action and remote cache hit statistics.
+  BuildStats stats = 6;
+  // Substrate warm tag restored for this builder actor.
+  string warm_tag_used = 7;
+}

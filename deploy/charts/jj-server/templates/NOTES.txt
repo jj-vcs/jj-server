@@ -1,0 +1,24 @@
+JJ Server release {{ .Release.Name }} rendered:
+{{- $reg := include "jj-server.imageRegistry" . }}
+{{- if $reg }}
+  image registry    : {{ $reg }}
+{{- end }}
+  orchestrator.mode : {{ .Values.orchestrator.mode }}
+  client.flavor     : {{ .Values.client.flavor }}
+  client.mountMode  : {{ include "jj-server.mountMode" . }}
+{{- if or .Values.client.agentImage.repository $reg }}
+  agent image       : {{ include "jj-server.agentImage" . }}
+{{- end }}
+  bazel.enabled     : {{ .Values.bazel.enabled }}
+  storage.datastore : {{ .Values.storage.datastore }}
+  storage.blobstore : {{ .Values.storage.blobstore }}
+{{- if .Values.bazel.enabled }}
+  namespaces        : system={{ include "jj-server.systemNamespace" . }}, agents={{ include "jj-server.agentsNamespace" . }}, build={{ include "jj-server.buildNamespace" . }}
+{{- else }}
+  namespaces        : system={{ include "jj-server.systemNamespace" . }}, agents={{ include "jj-server.agentsNamespace" . }}
+{{- end }}
+{{- if and (eq .Values.orchestrator.mode "substrate") .Values.bazel.enabled }}
+
+Non-Kubernetes Substrate Control API access policy (apply once per atespace):
+  kubectl ate create access-policy -a {{ .Values.orchestrator.substrate.builderAtespace }} -f deploy/charts/jj-server/files/substrate-access-policy.yaml
+{{- end }}

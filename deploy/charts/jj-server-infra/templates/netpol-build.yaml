@@ -1,0 +1,464 @@
+{{- include "jj-server-infra.validate" . -}}
+{{- if and .Values.netpol.enabled .Values.netpol.includeBuild }}
+{{- $isSubstrate := include "jj-server-infra.isSubstrate" . }}
+{{- $sysNs := .Values.netpol.systemNamespace }}
+{{- $bldNs := .Values.netpol.buildNamespace }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-frontend-ingress
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - frontend
+          - bazel-build-frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+      ports:
+        - port: 8980
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $sysNs }}
+          podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 8990
+          protocol: TCP
+    - from:
+        - ipBlock:
+            cidr: 130.211.0.0/22
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 34.96.0.0/20
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+        - namespaceSelector: {}
+      ports:
+        - port: 8970
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-remote-asset-policy
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - remote-asset
+          - bazel-build-remote-asset
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+      ports:
+        - port: 8986
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 80
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-portal-ingress
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - portal
+          - bazel-build-portal
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+      ports:
+        - port: 8082
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-storage-ingress
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - storage
+          - bazel-build-storage
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+                  - scheduler
+                  - bazel-build-scheduler
+                  - worker
+                  - bazel-build-worker
+                  - worker-large
+                  - bazel-build-worker-large
+                  - portal
+                  - bazel-build-portal
+                  - remote-asset
+                  - bazel-build-remote-asset
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-scheduler-ingress
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - scheduler
+          - bazel-build-scheduler
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+      ports:
+        - port: 8982
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - worker
+                  - bazel-build-worker
+                  - worker-large
+                  - bazel-build-worker-large
+      ports:
+        - port: 8983
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - portal
+                  - bazel-build-portal
+                  - bazel-build-admin
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - bazel-build-admin
+      ports:
+        - port: 8984
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-worker-isolation
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - worker
+          - bazel-build-worker
+          - worker-large
+          - bazel-build-worker-large
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - scheduler
+                  - bazel-build-scheduler
+      ports:
+        - port: 8983
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-collector-policy
+  namespace: {{ $bldNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: otel-collector
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+                  - storage
+                  - bazel-build-storage
+                  - scheduler
+                  - bazel-build-scheduler
+                  - worker
+                  - bazel-build-worker
+                  - worker-large
+                  - bazel-build-worker-large
+                  - portal
+                  - bazel-build-portal
+                  - remote-asset
+                  - bazel-build-remote-asset
+      ports:
+        - port: 4317
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 8888
+          protocol: TCP
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 988
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: gke-metadata-server
+      ports:
+        - port: 988
+          protocol: TCP
+{{- end }}

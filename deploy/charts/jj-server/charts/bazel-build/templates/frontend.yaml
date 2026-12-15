@@ -1,0 +1,312 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.frontend.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $sysNs := include "bazel-build.systemNamespace" . }}
+{{- $isSubstrate := include "bazel-build.isSubstrate" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $gkeIssuer := include "bazel-build.gkeIssuer" . }}
+{{- $ciSa := include "bazel-build.ciServiceAccount" . }}
+{{- $actorJwtIssuer := include "bazel-build.actorJwtIssuer" . }}
+{{- if not .Values.parentManagedConfigs }}
+{{- $feRaw := ternary (.Files.Get "files/frontend.jsonnet") (.Files.Get "files/frontend-k8s.jsonnet") (ne $isSubstrate "") }}
+{{- $feCfg := regexReplaceAll "local ciServiceAccount = '[^']*';" $feRaw (printf "local ciServiceAccount = '%s';" (replace "$" "$$" (replace "'" "\\'" $ciSa))) }}
+{{- $feCfg = $feCfg | replace "std.extVar('GKE_ISSUER')" (printf "(if std.extVar('GKE_ISSUER') != '' then std.extVar('GKE_ISSUER') else '%s')" (replace "'" "\\'" $gkeIssuer)) | replace "'system:serviceaccount:jj-server-system:jj-server'" (printf "'system:serviceaccount:%s:jj-server'" $sysNs) }}
+{{- if ne $isSubstrate "" }}
+{{- $feCfg = $feCfg | replace "'https://idp.ate-system.svc'" (printf "'%s'" (replace "'" "\\'" $actorJwtIssuer)) | replace "'actor/jj-server-build/" (printf "'actor/%s/" (replace "'" "\\'" $ns)) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-frontend-config
+  namespace: {{ $ns }}
+data:
+  frontend.jsonnet: |
+{{ $feCfg | trimSuffix "\n" | indent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build-frontend
+  namespace: {{ $ns }}
+  labels:
+    app: frontend
+spec:
+  replicas: {{ .Values.frontend.replicas }}
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      nodeSelector:
+        jj-server/pool: cas
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: frontend
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: frontend
+          image: {{ .Values.images.storage }}
+          args:
+            - /config/frontend.jsonnet
+          env:
+            - name: GKE_ISSUER
+              value: {{ $gkeIssuer | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: grpc-actors
+              containerPort: 8980
+              protocol: TCP
+            - name: grpc-mirror
+              containerPort: 8990
+              protocol: TCP
+            - name: grpc-external
+              containerPort: 8970
+              protocol: TCP
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: jwks
+              mountPath: /jwks
+              readOnly: true
+            - name: developers
+              mountPath: /developers
+              readOnly: true
+      volumes:
+        - name: certs
+          secret:
+            secretName: bazel-build-frontend-tls
+        - name: jwks
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-jwks-ate-idp
+                  items:
+                    - key: ate-idp.json
+                      path: ate-idp.json
+              - configMap:
+                  name: bazel-build-jwks-gke
+                  items:
+                    - key: gke.json
+                      path: gke.json
+              - configMap:
+                  name: bazel-build-jwks-google
+                  items:
+                    - key: google.json
+                      path: google.json
+        - name: developers
+          configMap:
+            name: bazel-build-developers
+            items:
+              - key: developers.json
+                path: developers.json
+        - name: configs
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-topology-libsonnet
+                  items:
+                    - key: topology.libsonnet
+                      path: topology.libsonnet
+              - configMap:
+                  name: bazel-build-frontend-config
+                  items:
+                    - key: frontend.jsonnet
+                      path: frontend.jsonnet
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-frontend
+  namespace: {{ $ns }}
+  labels:
+    app: frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: frontend
+  ports:
+    - name: grpc-actors
+      port: 8980
+      targetPort: 8980
+      protocol: TCP
+    - name: grpc-mirror
+      port: 8990
+      targetPort: 8990
+      protocol: TCP
+    - name: grpc-external
+      port: 8970
+      targetPort: 8970
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build-frontend
+  namespace: {{ $ns }}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: frontend
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-frontend-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - frontend
+          - bazel-build-frontend
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+      ports:
+        - port: 8980
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $sysNs }}
+          podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 8990
+          protocol: TCP
+    - from:
+        - ipBlock:
+            cidr: 130.211.0.0/22
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 34.96.0.0/20
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+        - namespaceSelector: {}
+      ports:
+        - port: 8970
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - scheduler
+                  - bazel-build-scheduler
+      ports:
+        - port: 8982
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}
+{{- end }}

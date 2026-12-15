@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/api",
+    "crates/manifests",
+    "crates/seed",
+    "crates/manager",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.7"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+http = "1"
+jjserver-proto = { path = "../proto/jjserver-proto" }
+k8s-openapi = { version = "0.24", features = ["v1_32", "schemars"] }
+kube = { version = "0.99", default-features = false, features = ["runtime", "client", "config", "rustls-tls", "ring", "derive"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.12", features = ["transport", "tls", "tls-roots", "tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

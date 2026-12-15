@@ -1,0 +1,238 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.scheduler.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $runnerImg := include "bazel-build.runnerImage" . }}
+{{- $schedCfg := regexReplaceAll "local runnerImage = 'docker://[^']*';" (.Files.Get "files/scheduler.jsonnet") (printf "local runnerImage = 'docker://%s';" (replace "$" "$$" (replace "'" "\\'" $runnerImg))) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-scheduler-config
+  namespace: {{ $ns }}
+data:
+  scheduler.jsonnet: |
+{{ $schedCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build-scheduler
+  namespace: {{ $ns }}
+  labels:
+    app: scheduler
+spec:
+  replicas: {{ .Values.scheduler.replicas }}
+  selector:
+    matchLabels:
+      app: scheduler
+  template:
+    metadata:
+      labels:
+        app: scheduler
+    spec:
+      nodeSelector:
+        jj-server/pool: cas
+      containers:
+        - name: scheduler
+          image: {{ .Values.images.scheduler }}
+          args:
+            - /config/scheduler.jsonnet
+          ports:
+            - name: client-grpc
+              containerPort: 8982
+              protocol: TCP
+            - name: worker-grpc
+              containerPort: 8983
+              protocol: TCP
+            - name: queue-state
+              containerPort: 8984
+              protocol: TCP
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: configs
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-topology-libsonnet
+                  items:
+                    - key: topology.libsonnet
+                      path: topology.libsonnet
+              - configMap:
+                  name: bazel-build-scheduler-config
+                  items:
+                    - key: scheduler.jsonnet
+                      path: scheduler.jsonnet
+        - name: certs
+          secret:
+            secretName: bazel-build-scheduler-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-scheduler
+  namespace: {{ $ns }}
+  labels:
+    app: scheduler
+spec:
+  type: ClusterIP
+  selector:
+    app: scheduler
+  ports:
+    - name: client-grpc
+      port: 8982
+      targetPort: client-grpc
+      protocol: TCP
+    - name: worker-grpc
+      port: 8983
+      targetPort: worker-grpc
+      protocol: TCP
+    - name: build-queue-state
+      port: 8984
+      targetPort: queue-state
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build-scheduler
+  namespace: {{ $ns }}
+  labels:
+    app: scheduler
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: scheduler
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-scheduler-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - scheduler
+          - bazel-build-scheduler
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+      ports:
+        - port: 8982
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - worker
+                  - bazel-build-worker
+                  - worker-large
+                  - bazel-build-worker-large
+      ports:
+        - port: 8983
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - portal
+                  - bazel-build-portal
+                  - bazel-build-admin
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - bazel-build-admin
+      ports:
+        - port: 8984
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}
+{{- end }}

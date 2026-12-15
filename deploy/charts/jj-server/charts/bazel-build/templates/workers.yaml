@@ -1,0 +1,433 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.workers.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $runnerImg := include "bazel-build.runnerImage" . }}
+{{- $runnerRepl := printf "local runnerImage = 'docker://%s';" (replace "$" "$$" (replace "'" "\\'" $runnerImg)) }}
+{{- $workerLargeCfg := regexReplaceAll "local runnerImage = 'docker://[^']*';" (.Files.Get "files/worker-large.jsonnet") $runnerRepl }}
+{{- $workerCfg := regexReplaceAll "local runnerImage = 'docker://[^']*';" (.Files.Get "files/worker.jsonnet") $runnerRepl }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-worker-config
+  namespace: {{ $ns }}
+data:
+  runner.jsonnet: |
+{{ .Files.Get "files/runner.jsonnet" | trimSuffix "\n" | indent 4 }}
+  worker-large.jsonnet: |
+{{ $workerLargeCfg | trimSuffix "\n" | indent 4 }}
+  worker.jsonnet: |
+{{ $workerCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build-worker
+  namespace: {{ $ns }}
+  labels:
+    app: worker
+spec:
+  replicas: {{ .Values.workers.small.replicas }}
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      runtimeClassName: gvisor
+      nodeSelector:
+        jj-server/pool: build
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: worker
+      initContainers:
+        - name: bazel-build-runner-installer
+          image: {{ .Values.images.runnerInstaller }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: bazel-build-runner
+              mountPath: /bb
+        - name: volume-init
+          image: {{ .Values.images.busybox }}
+          command:
+            - sh
+            - -c
+            - mkdir -pm 0777 /worker/build && mkdir -pm 0700 /worker/cache && chmod 0777 /worker
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: worker
+              mountPath: /worker
+      containers:
+        - name: worker
+          image: {{ .Values.images.worker }}
+          args:
+            - /config/worker.jsonnet
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: worker
+              mountPath: /worker
+        - name: runner
+          image: {{ $runnerImg }}
+          command:
+            - /bb/bb_runner
+            - /config/runner.jsonnet
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+            limits:
+              cpu: "1"
+              memory: 4Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: worker
+              mountPath: /worker
+            - name: bazel-build-runner
+              mountPath: /bb
+              readOnly: true
+      volumes:
+        - name: bazel-build-runner
+          emptyDir: {}
+        - name: worker
+          emptyDir:
+            sizeLimit: 75Gi
+        - name: certs
+          secret:
+            secretName: bazel-build-worker-tls
+        - name: configs
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-topology-libsonnet
+                  items:
+                    - key: topology.libsonnet
+                      path: topology.libsonnet
+              - configMap:
+                  name: bazel-build-worker-config
+                  items:
+                    - key: worker.jsonnet
+                      path: worker.jsonnet
+                    - key: worker-large.jsonnet
+                      path: worker-large.jsonnet
+                    - key: runner.jsonnet
+                      path: runner.jsonnet
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build-worker-large
+  namespace: {{ $ns }}
+  labels:
+    app: worker-large
+spec:
+  replicas: {{ .Values.workers.large.replicas }}
+  selector:
+    matchLabels:
+      app: worker-large
+  template:
+    metadata:
+      labels:
+        app: worker-large
+    spec:
+      runtimeClassName: gvisor
+      nodeSelector:
+        jj-server/pool: build-large
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: worker-large
+      initContainers:
+        - name: bazel-build-runner-installer
+          image: {{ .Values.images.runnerInstaller }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: bazel-build-runner
+              mountPath: /bb
+        - name: volume-init
+          image: {{ .Values.images.busybox }}
+          command:
+            - sh
+            - -c
+            - mkdir -pm 0777 /worker/build && mkdir -pm 0700 /worker/cache && chmod 0777 /worker
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: worker
+              mountPath: /worker
+      containers:
+        - name: worker
+          image: {{ .Values.images.worker }}
+          args:
+            - /config/worker-large.jsonnet
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: diagnostics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: worker
+              mountPath: /worker
+        - name: runner
+          image: {{ $runnerImg }}
+          command:
+            - /bb/bb_runner
+            - /config/runner.jsonnet
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+          resources:
+            requests:
+              cpu: "8"
+              memory: 32Gi
+            limits:
+              cpu: "8"
+              memory: 32Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: worker
+              mountPath: /worker
+            - name: bazel-build-runner
+              mountPath: /bb
+              readOnly: true
+      volumes:
+        - name: bazel-build-runner
+          emptyDir: {}
+        - name: worker
+          emptyDir:
+            sizeLimit: 200Gi
+        - name: certs
+          secret:
+            secretName: bazel-build-worker-tls
+        - name: configs
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-topology-libsonnet
+                  items:
+                    - key: topology.libsonnet
+                      path: topology.libsonnet
+              - configMap:
+                  name: bazel-build-worker-config
+                  items:
+                    - key: worker.jsonnet
+                      path: worker.jsonnet
+                    - key: worker-large.jsonnet
+                      path: worker-large.jsonnet
+                    - key: runner.jsonnet
+                      path: runner.jsonnet
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build-worker
+  namespace: {{ $ns }}
+  labels:
+    app: worker
+spec:
+  maxUnavailable: 13
+  selector:
+    matchLabels:
+      app: worker
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build-worker-large
+  namespace: {{ $ns }}
+  labels:
+    app: worker-large
+spec:
+  maxUnavailable: 2
+  selector:
+    matchLabels:
+      app: worker-large
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-worker-isolation
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - worker
+          - bazel-build-worker
+          - worker-large
+          - bazel-build-worker-large
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - scheduler
+                  - bazel-build-scheduler
+      ports:
+        - port: 8983
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}
+{{- end }}

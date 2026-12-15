@@ -1,0 +1,264 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.storage.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $topologyCfg := .Files.Get "files/topology.libsonnet" | replace ".bazel-build-storage.jj-server-build:" (printf ".bazel-build-storage.%s:" $ns) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-topology-libsonnet
+  namespace: {{ $ns }}
+data:
+  topology.libsonnet: |
+{{ $topologyCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-storage-config
+  namespace: {{ $ns }}
+data:
+  storage.jsonnet: |
+{{ .Files.Get "files/storage.jsonnet" | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bazel-build-storage
+  namespace: {{ $ns }}
+  labels:
+    app: storage
+spec:
+  replicas: {{ .Values.storage.replicas }}
+  podManagementPolicy: Parallel
+  serviceName: bazel-build-storage
+  selector:
+    matchLabels:
+      app: storage
+  template:
+    metadata:
+      labels:
+        app: storage
+    spec:
+      nodeSelector:
+        jj-server/pool: cas
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: storage
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: volume-init
+          image: {{ .Values.images.busybox }}
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -m 0700 -p
+              /storage/cs/persistent_state
+              /storage/cms/persistent_state
+              /storage/ac/persistent_state
+              /storage/fsac/persistent_state
+              /storage/iscc/persistent_state
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: storage
+              mountPath: /storage
+      containers:
+        - name: storage
+          image: {{ .Values.images.storage }}
+          args:
+            - /config/storage.jsonnet
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: grpc
+              containerPort: 8981
+              protocol: TCP
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+              ephemeral-storage: 1020Gi
+            limits:
+              cpu: "8"
+              memory: 16Gi
+              ephemeral-storage: 1050Gi
+          volumeMounts:
+            - name: configs
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: storage
+              mountPath: /storage
+      volumes:
+        - name: storage
+          emptyDir:
+            sizeLimit: 1050Gi
+        - name: certs
+          secret:
+            secretName: bazel-build-storage-tls
+        - name: configs
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-storage-config
+                  items:
+                    - key: storage.jsonnet
+                      path: storage.jsonnet
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-storage
+  namespace: {{ $ns }}
+  labels:
+    app: storage
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: storage
+  ports:
+    - name: grpc
+      port: 8981
+      targetPort: 8981
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build-storage
+  namespace: {{ $ns }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: storage
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-storage-ingress
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - storage
+          - bazel-build-storage
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+                  - scheduler
+                  - bazel-build-scheduler
+                  - worker
+                  - bazel-build-worker
+                  - worker-large
+                  - bazel-build-worker-large
+                  - portal
+                  - bazel-build-portal
+                  - remote-asset
+                  - bazel-build-remote-asset
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- end }}
+{{- end }}

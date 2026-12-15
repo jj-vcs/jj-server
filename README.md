@@ -1,251 +1,290 @@
 # JJ Server
 
-JJ Server keeps a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository in a shared commit storage service. Commits, directory trees, file contents, and the operation log live in a database and an object store behind [jj-server](server/), where standard jj keeps them in `.git/` and `.jj/` directories on one disk. Any workstation, VM, or short-lived sandbox can open the same repository without cloning it first, and several people or coding agents can write to it at the same time without lock files.
+JJ Server is a server-backed platform for Jujutsu (`jj`) on Kubernetes and Agent
+Substrate. The platform provides version control, provenance, remote builds, and
+agent sandboxes.
 
-Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj rebase`, `jj squash`, `jj op log`, and `jj undo` behave in a server-backed workspace the way they do in a local checkout, because the [JJ Server CLI](cli/) is upstream jj with [remote storage backends](lib/) plugged in. Existing Git repositories can be imported and exported, and an optional per-user [caching daemon](daemon/) keeps repeated reads local. The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts for these workspaces.
+-   [Architecture](docs/ARCHITECTURE.md): System topology, client flavors,
+    storage backends, provenance graph, remote builds, and security boundaries.
+-   [Quick start](QUICKSTART.md): Local steps for `jj-server` and `jj` (plus
+    optional `jj-lite`), container image publishing, and Kubernetes deployment
+    with Helm v3.
+-   [Build, test, and CI](docs/BUILDING.md): Local builds for Rust, Go, and
+    container images, GitHub Actions CI/CD, and local `make ci` parity.
+-   [Contribute to JJ Server](CONTRIBUTING.md): Workflows for JJ crates on a
+    workstation, `kind`, or a 1-node cluster on GKE with Agent Substrate.
 
-<!--
-Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes, curvy basis arrows, translucent 8-digit hex fills that adapt to GitHub Light and Dark modes (omitting theme override so text follows the page theme), and a simplified blue-only jj palette: solid indigo (#4051B5) for the server, subtle blue tint (#4C7BD90F / #4C7BD9) for clients, dashed subtle blue (#4C7BD90A) for companion jj-vfs, airy tinted blue panels (#4C7BD908 / #4C7BD955) for subgraphs, medium blue cylinders (#4C7BD924) for storage, and #4C7BD9 arrows. No green, yellow, or red.
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
--->
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 14, "subGraphTitleMargin": {"top": 6, "bottom": 10}}}}%%
-flowchart LR
-    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
-    classDef companion fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
-    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef store fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+[TOC]
 
-    subgraph Machine["Each workstation, VM, or agent sandbox"]
-        Cli("jj client"):::client
-        Vfs("jj-vfs<br/>virtual checkout"):::companion
-        Daemon("jj-server-daemon<br/>optional local cache"):::client
-    end
+## Architecture
 
-    subgraph Service["JJ Server"]
-        Server("jj-server"):::server
-        Db[("Metadata<br/>SQLite, PostgreSQL,<br/>or Cloud Spanner")]:::store
-        Blob[("File contents<br/>local disk, S3,<br/>or Cloud Storage")]:::store
-    end
+Read the [Architecture guide](docs/ARCHITECTURE.md) for component diagrams,
+request flows, storage schemas, and security boundaries.
 
-    Cli --> Server
-    Vfs --> Server
-    Cli -.-> Daemon
-    Vfs -.-> Daemon
-    Daemon -.-> Server
-    Server --> Db
-    Server --> Blob
+| Component            | Path                   | Responsibility                                                                                                                                                                                                                                   |
+| :------------------- | :--------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jj-server`          | `jj-server/`           | gRPC server in Rust for JJ Server objects, commits, operations, and workspaces. Runs on `sqlite`, `postgres`, `spanner-postgres`, or `spanner-graph` with `local`, `minio`, or `gcs` blobs.                                                      |
+| `jj-vfs`             | `jj-vfs/`              | Top-level pure-Rust FUSE 7.31 daemon for virtual workspaces on Linux and gVisor (`--attr-id-mode=auto`).                                                                                                                                         |
+| `client`             | `client/`              | Client binaries in Rust: standard CLI (`jj`, default) with `jj-lib` store plugins, optional lightweight CLI (`jj-lite`, zero `jj-lib`), and `jj-sync` daemon.                                                                                    |
+| `jj-cache`           | `jj-cache/`            | Top-level cache DaemonSet on each node that serves `/run/jj-cache/jj-cache.sock` to agent and builder sandboxes.                                                                                                                                  |
+| `jj-meta`            | `jj-meta/`             | Provenance service in pure Rust (static musl binary on `gcr.io/distroless/static-debian12:nonroot`) for agent sessions, tool calls, and reviews. Uses PostgreSQL, Spanner PGAdapter, or `MetaProvenanceGraph` with `local`, `minio`, or `gcs` payloads. |
+| `bazel-build`        | `build/`               | Optional Bazel Remote Build Execution coordinator and embedded Helm subchart (CAS, scheduler, gVisor workers, JWT frontend, remote-asset proxy, JWKS sync, and portal). Omitted when `bazel.enabled=false`.                                      |
+| `jj-server-operator` | `operator/`            | Kubernetes operator in pure Rust (`manager` and `jjserver-seed` static musl binaries on `gcr.io/distroless/static-debian12:nonroot`) that reconciles `JjServer`, `JjMeta`, `JjRepository`, and `JjVfs` resources.                                |
+| `demo-harness`       | `demo-harness/`        | Demo and benchmark harness (separate from core `jj-server`, `jj-vfs`, `jj-cache`, and `client/`): sandbox runner (`demo-agentd`, `:8090`), helper tools (`demo-init`, `demo-load`, `demo-feature`, `demo-meta`, `demo-subagent-mcp`), and optional subagent broker (`demo-subagent-broker`, `:8095`). Includes the `linux_kernel_replay/` and `max_parallel_bench/` benchmark suites. |
+| `spanner-omni`       | `deploy/spanner-omni/` | Installer and Helm configuration for a 3-node cluster of Spanner Omni `2026.r5.2` on GKE (GoogleSQL and Spanner Graph with ISO GQL).                                                                                                             |
 
-    style Machine fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
-    style Service fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+### Direct path to Agent Substrate
 
-    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
-```
-
-Solid arrows are direct calls to the server. Dotted arrows are the optional path through the local cache. Cylinders are storage, and the dashed outline marks jj-vfs as a companion project.
-
-## Project Status
-
-JJ Server is under active development. The wire protocol and the database schemas still change without migrations, so use it to evaluate and experiment, and keep important work in another repository as well.
-
-## Try It
-
-You need either Docker or Podman, or a Rust toolchain. You do not need to know Rust for either path. Both start a server that keeps metadata in SQLite and file contents on local disk.
-
-Start by getting the source:
-
-```bash
-git clone https://github.com/jj-vcs/jj-server.git
-cd jj-server
-```
-
-### With Docker or Podman
-
-Two commands, and nothing is installed on your machine besides container images. With Podman, replace `docker` with `podman`.
-
-```bash
-docker build --target try -t jj-server-try .
-docker run --rm -it jj-server-try
-```
-
-The first command compiles the project inside a container, which takes several minutes and longer on a laptop. The second starts jj-server inside the container and opens a shell with the jj client, ready for [Your First Remote Repository](#your-first-remote-repository). To run the end-to-end check, use `docker run --rm jj-server-try smoke`.
-
-Everything in this container is discarded when you exit the shell. `docker image rm jj-server-try` removes the image afterwards, and `docker builder prune` clears unused build cache for every image on the machine. To run the server as its own container, with Compose, or on Kubernetes, see the [Developer and Deployment Guide](docs/development-and-deployment.md#launching-topologies-with-cargo-xtask-and-compose).
-
-### With Rust
-
-Install Rust with [rustup](https://rustup.rs) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu). The first build takes several minutes.
-
-```bash
-cargo xtask up sqlite
-cargo build --release -p cli -p jj-server-daemon
-export PATH="$PWD/target/release:$PATH" SERVER=http://127.0.0.1:8080
-```
-
-The first command builds and starts the server, in a container when Docker or Podman is present and as a local process otherwise. The second builds a `jj` that includes the `jj server` commands, and the third makes this terminal use it in place of any jj you already have installed. `cargo xtask smoke` runs the end-to-end check and `cargo xtask down` stops the server.
-
-### Your First Remote Repository
-
-These commands are the same for both paths. `SERVER` is already set.
-
-```bash
-export JJ_USER="Your Name" JJ_EMAIL=you@example.com
-
-# Create a repository on the server and a workspace for it:
-jj server init --server "$SERVER" --create --repo-id hello-repo ~/ws1
-cd ~/ws1
-echo 'hello jj-server' > README.txt
-jj describe -m "add greeting"
-jj new -m "next change"
-jj log
-
-# Open the same repository in a second workspace. Nothing is copied from ~/ws1:
-jj server clone --server "$SERVER" hello-repo ~/ws2
-cd ~/ws2
-jj log
-jj server workspace list
-```
-
-The second `jj log` prints something like this, with your own change IDs:
+When `orchestrator.mode=substrate` is active, `bazel-build` and demo harness
+callers manage sandboxes directly through Agent Substrate `v1.0.1`. Demo agent
+sandboxes run `demo-agentd` on `orchestrator.substrate.demoAgentdPort` (default
+`8090`), and optional `demo-subagent-broker` (`:8095`) deploys into
+`jj-server-system` only when `demoHarness.subagentBroker.enabled=true`:
 
 ```text
-@  oxptppmo you@example.com 2026-12-01 17:07:17 ws-0f66c506@ 9adb2874
-│  (empty) (no description set)
-○  vttoquno you@example.com 2026-12-01 17:07:17 default@ ddd19b75
-│  (empty) next change
-○  qzuusuwt you@example.com 2026-12-01 17:07:17 a796b708
-│  add greeting
-◆  zzzzzzzz root() 00000000
+bazel-build / demo harness caller (jj-server-system or benchmark driver)
+  |-- gRPC + SA token (/var/run/secrets/ateapi/token) --> ate-api-server (api.ate-system.svc:443)
+  |     CreateActor / ResumeActor / SuspendActor / DeleteActor / CreateTag / EgressPolicy
+  |
+  |-- TLS HTTP CONNECT + PodCertificate mTLS (/run/podcert/credential-bundle.pem)
+  |     --> atenet-router (https://atenet-router.ate-system.svc, TCP 8444)
+  |           --> bazel-buildd (:8080) in WorkerPool/builders actor
+  |           --> demo-agentd (:8090 /healthz, /run, /status, /cancel) in WorkerPool/agents actor
+  |                 --> atenet-egress (ES256 ActorJwtSource)
+  |                       --> jj-server (:50051), jj-meta (:50053), bazel-build (:50056), generativelanguage.googleapis.com (:443)
 ```
 
-The `add greeting` commit is there because it lives on the server and not in either directory, and `default@` shows where the first workspace is.
+## Environment configuration
 
-From here you can turn on the local cache with `jj server daemon enable`, export to a Git repository with `jj server export-git --bare --git-dir /tmp/exported.git` after `jj bookmark set main -r @-`, or bring an existing Git repository in with `jj server import-git --server "$SERVER" --create --git-dir <path>`.
+Live deployment scripts and test harnesses load environment variables via
+`tools/lib/load_env.sh` without overwriting caller-provided values. Start from
+the tracked template [`.env.example`](.env.example):
 
-## Storage Options
+```bash
+# Option 1 (recommended): parent directory .env
+cp .env.example ../.env
 
-jj-server stores metadata (commits, trees, operations, workspaces) in a database and file contents in a blob store. The same binary and container image serve every row below, and the choice is made with `STORE_TYPE` and `BLOB_STORE` settings.
+# Option 2 (XDG user config):
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/jj-server"
+cp .env.example "${XDG_CONFIG_HOME:-$HOME/.config}/jj-server/env"
 
-| Metadata | File contents | Suited to | How to run it |
+# Option 3 (explicit path):
+export JJ_SERVER_ENV_FILE="/path/to/your.env"
+```
+
+Never commit `.env` (`.gitignore` ignores `.env`). Edit `GCP_PROJECT_ID`,
+`GCP_REGION`, `GCP_ZONE`, and any optional override before you run live GCP
+scripts. The kube context, image registry, and GCS bucket derive from those
+values when unset. Live scripts fail fast if `GCP_PROJECT_ID` is unset or equals
+the `my-gcp-project` placeholder.
+
+## Deploy with Helm v3
+
+JJ Server deploys through charts for Helm v3 (`deploy/charts/jj-server/` and
+`deploy/charts/jj-server-infra/`). The repository does not use Kustomize.
+
+### Top-level toggles in Helm
+
+| Toggle | Default | Valid values | Behavior |
 | :--- | :--- | :--- | :--- |
-| In-memory | In-memory | Tests and short demos. Data is lost on restart. | `cargo xtask up memory` |
-| [SQLite](https://www.sqlite.org/) | Local disk | One machine, such as a laptop or a single VM. | [Try It](#try-it) |
-| [PostgreSQL](https://www.postgresql.org/) | S3-compatible storage such as MinIO or Amazon S3 | Self-hosted deployments with several server replicas. | [Running on PostgreSQL and S3-Compatible Storage](docs/postgres.md) |
-| [Cloud Spanner](https://cloud.google.com/spanner) | [Cloud Storage](https://cloud.google.com/storage) | Google Cloud, in one region or several. | [Running on Google Cloud](docs/google-cloud.md) |
+| `global.imageRegistry` | `""` (required) | Registry prefix | User-supplied Docker/OCI registry prefix for the 14 project-built images (11 core platform images and 3 `demo-*` harness images). This open-source project publishes no prebuilt project images. Helm pulls third-party images from public upstream registries. |
+| `global.imageTag` | `""` | Image tag | Overrides the top-level `imageTag` value (default `v0.1.0`) for project-built container images under `global.imageRegistry`. |
+| `orchestrator.mode` | `substrate` | `substrate`, `k8s` | Selects sandbox orchestration and the JWT issuer for actors. The `substrate` mode connects `bazel-build` and optional `demo-subagent-broker` to Agent Substrate (`ate-api-server` and `atenet-router` mTLS to `demo-agentd` on `orchestrator.substrate.demoAgentdPort`, default `8090`). The `k8s` mode omits all Substrate references across the parent and `bazel-build` charts. |
+| `client.flavor` | `jj` | `jj`, `jj-lite` | Selects the demo harness agent image (`demo-agent-jj` or `demo-agent-jj-lite`) and default mount mode (`direct` for `jj`, optional `jj-lite` auto-derives `fuse`). |
+| `demoHarness.subagentBroker.enabled` | `false` | `true`, `false` | Deploys optional `demo-subagent-broker` (`:8095`) into `jj-server-system` in `substrate` mode. Uses `demoHarness.agyModel` (default `gemini-4-hydrogen`), which is available to users, for child actors. |
+| `agentRuntime.mode` | `agy` | `agy`, `jetski` | Selects the agent runtime for demo sandboxes. `agy` with `demoHarness.agyModel` (`gemini-4-hydrogen`) is available to users. Any `jetski` settings (`agentRuntime.mode=jetski` and Marina Jetski benchmarks in `demo-harness/`) work only for Google's internal testing. |
+| `bazel.enabled` | `true` | `true`, `false` | Toggles `bazel-build`, the `jj-server-build` namespace, builder RBAC, and `server.bazelCas`. When `bazel.enabled=false`, the chart sets `BAZEL_ENABLED=false` on `jj-server`. |
+| `storage.datastore` | `postgres` | `sqlite`, `postgres`, `spanner-postgres`, `spanner-graph` | Selects metadata storage for `jj-server` and `jj-meta`, and sets `STORE_BACKEND` and `DB_DRIVER`. The chart also toggles CNPG or PGAdapter and adds egress rules to `spanner-ns` for Spanner. |
+| `storage.blobstore` | `minio` | `local`, `minio`, `gcs` | Selects object storage for `jj-server` blobs and `jj-meta` payloads. The chart toggles MinIO credentials, local mounts (`local`), or Workload Identity and HTTPS egress for GCS (`gcs`). |
+| `global.namespaceOverride` | `""` | Namespace name | Routes all namespaced resources from parent and embedded charts into one namespace. The chart also adds prefixes to names for cluster RBAC. |
 
-[Spanner Omni](https://cloud.google.com/products/spanner/omni) works in place of Cloud Spanner outside Google Cloud, and the Cloud Spanner and Cloud Storage emulators cover local testing of that pairing; see the [Developer and Deployment Guide](docs/development-and-deployment.md).
+### Deployment commands
 
-## Why JJ Server
+First build and push the 14 core and demo harness images to your Docker/OCI
+registry (see [Quick start](QUICKSTART.md) or
+[Build, test, and CI](docs/BUILDING.md)). Then run `helm upgrade --install` with
+standard Helm v3 and pass `--set global.imageRegistry=<YOUR_REGISTRY>`.
 
-Local version control stores an entire repository inside a `.git/` directory on one disk. That model works well for a single checkout on one laptop, yet runs into three bottlenecks as repositories grow and as developers, cloud IDEs, and coding agents work in parallel:
+Before the first install, create the namespaces and
+`jjserver-commit-token-secret` with the commands in
+[Quick start](QUICKSTART.md#create-namespaces-and-the-commit-token-secret).
+Without that secret, the `jj-server` pod fails with
+`CreateContainerConfigError`. Each `helm upgrade --install` command below
+passes `--set namespaces.create=false` because those namespaces exist already:
 
-* **Repeated Clones Across Machines and Sandboxes:** Every new workstation, CI job, or short-lived agent sandbox must download gigabytes of packfiles onto local disk before reading a single file or authoring a commit.
-* **Lock Contention and Blocking Conflicts:** Concurrent processes sharing a checkout contend on `.git/index.lock` and reference locks, while merge conflicts write conflict markers onto disk and halt rebases mid-stack until resolved by hand.
-* **Machine-Bound Work in Progress:** Unpushed commits, working-copy edits, and undo history exist only on the machine where they were created, forcing users and agents to push temporary branches just to inspect or resume an active stack elsewhere.
+```bash
+# Default stack (substrate + jj direct + bazel + postgres + minio)
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false
 
-## How JJ Server Works
+# Enable the optional demo harness subagent broker in jj-server-system
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set demoHarness.subagentBroker.enabled=true \
+  --set agentRuntime.geminiApiKeyCredentialUri=secret://jj-server/gemini-api-key
 
-### Projects, Repositories, and Workspaces
+# Optional lightweight jj-lite client with FUSE virtual workspaces
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set client.flavor=jj-lite
 
-One JJ Server deployment serves an entire team or organization, separating shared codebase history from each person's or agent's active state:
+# Pure Kubernetes with default jj client
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set orchestrator.mode=k8s
 
-* **Projects** own an isolated pool of immutable commits, directory trees, symlinks, and file-ownership records. Unrelated codebases, such as an operating-system kernel and a web service, live in separate projects on the same server with disjoint commit histories.
-* **Repositories** belong to a project and own an independent operation log, active operation heads, bookmarks, and working-copy commit pointers (`@`). Dozens of developers and coding agents working on the same codebase share the project's deduplicated commits and files without interfering with one another's bookmarks or `jj undo` history. Standalone repositories created without `--project-id` receive a private project by default. Large fleets sharing one project can opt out of shared-project commit sync with `jj-server.sync-project-commits = false` and index specific commits on demand via `jj server init --index-commit <commit-id>`.
-* **Workspaces** represent individual local or virtual checkouts attached to a repository (`jj server workspace`), syncing their checked-out commit, trees, and sparse patterns to the server so tools and orchestrators can inspect active sandboxes across hosts.
+# Without bazel-build
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set bazel.enabled=false
 
-<!--
-Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes, curvy basis arrows, and light/dark-adaptive translucent fills (no theme override): solid indigo (#4051B5) for the shared project, medium blue tint (#4C7BD924) for repositories, subtle blue tint (#4C7BD90F) for workspaces, and #4C7BD9 arrows. No green, yellow, or red.
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
--->
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
-flowchart TD
-    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef repo fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
-    classDef ws fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+# Spanner Graph on Spanner Omni + GCS blobstore + no Bazel (default jj client)
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set orchestrator.mode=k8s \
+  --set bazel.enabled=false \
+  --set storage.datastore=spanner-graph \
+  --set storage.blobstore=gcs \
+  --set storage.gcs.bucket=<GCS_BUCKET>
 
-    Project("Project<br/>one codebase: shared commits, trees, and files"):::project
-    RepoA("Repository<br/>Alice's operation log and bookmarks"):::repo
-    RepoB("Repository<br/>a coding agent's operation log and bookmarks"):::repo
-    Ws1("Workspace<br/>laptop checkout"):::ws
-    Ws2("Workspace<br/>cloud VM checkout"):::ws
-    Ws3("Workspace<br/>sandbox checkout"):::ws
-
-    Project --> RepoA
-    Project --> RepoB
-    RepoA --> Ws1
-    RepoA --> Ws2
-    RepoB --> Ws3
-
-    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
+# Lightweight local deployment (SQLite + local blob directory, no Bazel)
+helm upgrade --install jj-server deploy/charts/jj-server \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set namespaces.create=false \
+  --set orchestrator.mode=k8s \
+  --set bazel.enabled=false \
+  --set storage.datastore=sqlite \
+  --set storage.blobstore=local
 ```
 
-One project holds the history of a codebase once. Each person or agent gets a repository on top of it, and each checkout is a workspace.
+If your Helm binary supports templates only (for example, a template-only `helm`
+build), pipe `helm template` to `kubectl apply`:
 
-### Lock-Free Concurrency and Stored Conflicts
-
-Writers never acquire repository locks. Parallel edits from multiple terminals or coding agents append concurrent entries to the repository's operation log, and jj-server merges divergent operation heads on the server using jj's 3-way view merge and algebraic tree conflict representation (`Merge<TreeId>`).
-
-<!--
-Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes, curvy basis arrows, and light/dark-adaptive translucent fills (no theme override): subtle blue tint (#4C7BD90F) for client operations, solid indigo (#4051B5) for the server merge, and #4C7BD9 arrows. No green, yellow, or red.
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
--->
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
-flowchart LR
-    classDef op fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
-    classDef merged fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-
-    Start("Operation 1<br/>shared starting point"):::op
-    A("Operation 2a<br/>Alice rebases a stack"):::op
-    B("Operation 2b<br/>an agent adds a commit"):::op
-    Merged("Operation 3<br/>jj-server merges both"):::merged
-
-    Start --> A --> Merged
-    Start --> B --> Merged
-
-    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
+```bash
+helm template jj-server deploy/charts/jj-server --include-crds \
+  --set global.imageRegistry=<YOUR_REGISTRY> \
+  --set orchestrator.mode=k8s \
+  --set storage.datastore=spanner-graph \
+  --set storage.blobstore=gcs \
+  --set storage.gcs.bucket=<GCS_BUCKET> \
+  | kubectl apply -f -
 ```
 
-Neither writer waits for the other. Both operations are recorded, and the server adds a third that combines them.
+### Spanner Omni on GKE
 
-### Git Compatibility and Migration
+Before you deploy with `storage.datastore=spanner-graph`, run the installer for
+Spanner Omni `2026.r5.2`. The script installs a 3-node cluster in `spanner-ns`
+and creates the `jjserver` database in GoogleSQL:
 
-Today, commits, directory trees, symlinks, submodules, and files are identified by Git-compatible content hashes. An existing Git repository imports into JJ Server (`jj server import-git`) and exports back to Git (`jj server export-git`) with the same commit hashes, so teams can adopt JJ Server alongside existing Git hosts and CI pipelines.
+```bash
+./deploy/spanner-omni/install.sh --dry-run
+SPANNER_OMNI_ALLOW_LIVE=1 ./deploy/spanner-omni/install.sh
+```
 
-That one-to-one match describes the current implementation and may change. The plan is for each commit to carry several identifiers, one for each version control system it is synced with, so the same history can be exchanged with Git and with other systems. Commits already carry a map of external identifiers for this purpose; see [Object Identity and Planned Hash Evolution](docs/data-model.md#object-identity-and-planned-hash-evolution).
+Read the [Spanner Omni guide](deploy/spanner-omni/README.md) for topology
+details, cluster size, and `/google/spanner/bin/spanner` commands (DDL and ISO
+GQL).
 
-### Local Caching, Virtual Workspaces, and Server Storage
+## Security defaults
 
-Enabling the per-user [local caching daemon](daemon/) routes workspace traffic over a local socket and serves warm commit, tree, symlink, file, view, and operation reads from memory and local disk. Pairing with [jj-vfs](https://github.com/jj-vcs/jj-vfs) mounts trees on demand without downloading untouched files.
+`deploy/charts/jj-server/values.schema.json` and the Helm templates enforce three
+security defaults:
 
-On the server, the metadata store and the blob store are independent choices; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
+-   **Strict authentication**: `security.authMode` stays set to `"strict"`.
+-   **Pod security**: Control-plane pods run with UID/GID `65532:65532`,
+    `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+    `capabilities.drop: [ALL]`, and `seccompProfile.type: RuntimeDefault`.
+-   **Connection guard for Postgres**: When `storage.datastore=postgres`, the
+    chart enforces `server.replicas * server.dbMaxConns + meta.replicas *
+    meta.maxConns + 10 <= storage.postgres.cnpg.maxConnections` (default
+    `210 <= 250`).
 
-## Documentation
+## Verification
 
-Guides for running the server:
+Run the offline scripts and tests that verify Helm charts, schemas, security,
+and Rust control-plane services:
 
-* **[Running on PostgreSQL and S3-Compatible Storage](docs/postgres.md):** Start a local PostgreSQL and MinIO stack in containers, then point the server at your own database and bucket.
-* **[Running on Google Cloud](docs/google-cloud.md):** Deploy to Cloud Run, Compute Engine, or GKE with Cloud Spanner and Cloud Storage.
-* **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
-* **[Developer and Deployment Guide](docs/development-and-deployment.md):** Workspace crate layout, building and running tests, local Docker/Podman and Kubernetes topologies, and cloud deployment workflows.
-* **[Observability](docs/observability.md):** The `/metrics`, `/statz`, and `/perfz` endpoints, every Prometheus metric with its labels, and what the server does not measure yet.
+```bash
+# Control-plane Helm matrix, negative guards, and Spanner Omni dry-run
+./deploy/validate_helm.sh
 
-Design and internals:
+# Infrastructure, optional bazel-build subchart, and config parity checks
+./deploy/validate_infra_helm.sh
 
-* **[System Design](docs/design.md):** End-to-end architecture, how independent projects and shared repository pools work, pluggable `jj_lib` storage backends, life of a command, client workflows, and future directions.
-* **[Design Decisions](docs/decisions/README.md):** Why core boundaries exist, which designs were rejected, and the invariants across storage, reconciliation, process boundaries, hierarchy, portability, and access control.
-* **[Data Model and Storage Layout](docs/data-model.md):** Domain entities (projects, repositories, operations, views, workspaces, commits, trees, and blobs), canonical hashing, comparison with local Git storage, and database schemas.
-* **[Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md):** Separating graph metadata from file byte streams, Spanner table layout, lock-free operation-head concurrency, and cross-region replication-lag recovery.
+# Rust operator (manager + jjserver-seed) and Helm golden parity unit tests
+cargo test --manifest-path operator/Cargo.toml --workspace --locked
 
-Project:
+# Rust jj-meta provenance tests (skip absent external Spanner/PGAdapter backends)
+JJSERVER_ALLOW_MISSING_BACKENDS=1 cargo test --manifest-path jj-meta/Cargo.toml --workspace --locked
+```
 
-* **[Roadmap](docs/roadmap.md):** Feature matrix of what is available on main, what is in progress, and what is planned.
-* **[Contributing](docs/contributing.md):** Contribution workflow and Contributor License Agreement (CLA) details.
+## CI/CD
+
+GitHub Actions workflows under `.github/workflows/` verify every pull request
+and push to `main`. Jobs cover hygiene, Rust crates, static musl builds, Go
+modules, Helm v3 charts, and the 14 core and demo harness container images:
+
+-   `.github/workflows/ci.yml`: parallel test and lint gates that run
+    `./tools/ci.sh`.
+-   `.github/workflows/license-headers.yml`: pull-request check for Apache 2.0
+    license headers on changed source files.
+-   `.github/workflows/containers.yml`: Buildx verification (and optional tag
+    publish steps via `vars.CONTAINER_REGISTRY`) across core and demo harness
+    images.
+-   `.github/dependabot.yml`: weekly dependency updates for Actions, Cargo, Go
+    modules, and Dockerfiles.
+
+Run the same stages locally before you push:
+
+```bash
+# Full local CI parity run (or pass --hygiene, --rust, --rust-musl, --go, --helm)
+make ci
+./tools/ci.sh --hygiene --helm
+
+# List or build all container images locally
+./tools/build_all_images.sh --list
+make build-images BUILD_IMAGES_ARGS="--dry-run"
+```
+
+Read [Build, test, and CI](docs/BUILDING.md) for full prerequisites, the image
+build matrix, and the optional downstream build overlay.
+
+## Guides and benchmark suites
+
+-   [Architecture guide](docs/ARCHITECTURE.md): System topology, client flavors,
+    storage backends, provenance graph, remote builds, and security boundaries.
+-   [Quick start](QUICKSTART.md): Workstation demo and deployment with Helm v3.
+-   [Build, test, and CI](docs/BUILDING.md): Full build instructions, container
+    image matrix, GitHub Actions workflows, and `make ci` parity.
+-   [Contribute to JJ Server](CONTRIBUTING.md): Component map for JJ, host loop,
+    `kind` cluster, and 1-node cluster on GKE with Agent Substrate.
+-   [Deploy guide](deploy/README.md) and
+    [Helm chart reference](deploy/charts/jj-server/README.md): Reference for
+    chart values and verification scripts.
+-   [GCP and Substrate setup script](infra/setup_gcp_demo.sh): Turnkey script
+    for GCP IAM roles, APIs, GKE 1.37+ node pools, and Agent Substrate `v1.0.1`.
+-   [Demo and benchmark harness](demo-harness/README.md): Sandbox images,
+    `demo-agentd`, optional `demo-subagent-broker`, and benchmark suites under
+    `demo-harness/` (separate from core `jj-server` tests):
+    -   [Max-parallelism benchmark](demo-harness/max_parallel_bench/README.md):
+        Symmetric parallelism harness (`demo-harness/max_parallel_bench/`) for
+        `substrate` actors and `k8s` gVisor pods.
+    -   [Linux kernel replay suite](demo-harness/linux_kernel_replay/README.md):
+        Side-by-side replay (`demo-harness/linux_kernel_replay/`) of
+        `torvalds/linux` commits on Spanner Graph and PostgreSQL 17.
+-   [Modality matrix benchmark](tests/modality_matrix/README.md): Live benchmark
+    of 4 modalities across `substrate` and `k8s` with `jj` and `jj-lite`.
+-   [Spanner Graph E2E suite](tests/spanner_graph_e2e/README.md): Live
+    verification of `spanner-graph` and `MetaProvenanceGraph` on Spanner Omni.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE); see [Contributing](docs/contributing.md#source-code-headers) for the required source-file copyright header.
+This project uses the [Apache License, Version 2.0](LICENSE). Read
+[the license header rules](CONTRIBUTING.md#source-code-headers) for the
+required copyright notice in source files.

@@ -1,0 +1,46 @@
+[package]
+name = "jj"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Standalone Jujutsu CLI backed by jj-server gRPC stores (jj-cli + jj-lib)"
+
+[lib]
+name = "jj"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jj"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+jj-client-common = { path = "../jj-client-common" }
+jjserver-proto = { path = "../../proto/jjserver-proto" }
+futures = "0.3"
+hex = "0.4"
+hyper-util = { version = "0.1", features = ["tokio"] }
+jj-cli = { version = "0.43.0", default-features = false, features = ["git"] }
+jj-lib = "0.43.0"
+lru = "0.12"
+parking_lot = "0.12"
+prost = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1.39", features = ["full"] }
+tonic = { version = "0.12", features = ["transport", "tls", "tls-webpki-roots", "gzip"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Keep client/jj as a standalone workspace so client/jj-lite stays free of jj-lib.
+[workspace]

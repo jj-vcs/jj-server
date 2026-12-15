@@ -1,0 +1,34 @@
+{{- if and (eq .Values.storage.datastore "postgres") .Values.storage.postgres.cnpg.enabled }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $cnpg := .Values.storage.postgres.cnpg }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $cnpg.name }}
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  instances: {{ int $cnpg.instances }}
+  imageName: {{ $cnpg.imageName }}
+  postgresql:
+    parameters:
+      max_connections: {{ $cnpg.maxConnections | quote }}
+      shared_buffers: {{ $cnpg.sharedBuffers | quote }}
+      effective_cache_size: {{ $cnpg.effectiveCacheSize | quote }}
+      wal_compression: {{ $cnpg.walCompression | quote }}
+  bootstrap:
+    initdb:
+      database: {{ $cnpg.database }}
+      owner: {{ $cnpg.owner }}
+  storage:
+    size: {{ $cnpg.storageSize }}
+    storageClass: {{ $cnpg.storageClass }}
+  resources:
+{{ toYaml $cnpg.resources | indent 4 }}
+{{- if $cnpg.nodeSelector }}
+  affinity:
+    nodeSelector:
+{{ toYaml $cnpg.nodeSelector | indent 6 }}
+{{- end }}
+{{- end }}

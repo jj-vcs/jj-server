@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Demo harness task bootstrap: /usr/local/bin/demo-init (zero-copy FUSE / direct mount;
+# demo and benchmark test harness, not core jj-server).
+# Validates JJ_SERVER_* variables and JJ_SERVER_CLIENT_MODE (`jj-lite` or `jj`), initializes
+# the jj-server workspace via FUSE (`JJ_SERVER_MOUNT_MODE=fuse`, supported for both `jj-lite`
+# and `jj` via `jj-vfs --jj-client` + `jjserver-vfs`) or direct mode
+# (`JJ_SERVER_MOUNT_MODE=direct`), and emits exact JSON line
+# `{"event":"ready","repo":"...","ms":...,"mount_mode":"...","client_mode":"..."}` on stdout.
+set -euo pipefail
+
+missing=()
+for var_name in JJ_SERVER_URL JJ_SERVER_PROJECT JJ_SERVER_REPO; do
+  if [[ -z "${!var_name:-}" ]]; then
+    missing+=("${var_name}")
+  fi
+done
+
+if [[ "${#missing[@]}" -gt 0 ]]; then
+  printf 'demo-init: missing required environment variable(s): %s\n' "${missing[*]}" >&2
+  exit 2
+fi
+
+CLIENT_MODE="${JJ_SERVER_CLIENT_MODE:-jj}"
+case "${CLIENT_MODE}" in
+  jj-lite|jj)
+    ;;
+  *)
+    printf 'demo-init: unsupported JJ_SERVER_CLIENT_MODE %q (expected jj-lite or jj)\n' "${CLIENT_MODE}" >&2
+    exit 2
+    ;;
+esac
+
+MOUNT_MODE="${JJ_SERVER_MOUNT_MODE:-direct}"
+case "${MOUNT_MODE}" in
+  fuse|direct)
+    ;;
+  *)
+    printf 'demo-init: unsupported JJ_SERVER_MOUNT_MODE %q (expected fuse or direct)\n' "${MOUNT_MODE}" >&2
+    exit 2
+    ;;
+esac
+
+# Honor JJ_SERVER_CLIENT_MODE even when invoked directly by demo-agentd (bypassing entrypoint.sh).
+JJ_BIN_DIR="${JJ_SERVER_CLIENT_BIN_DIR:-/usr/local/bin}"
+JJ_LITE_BIN="${JJ_BIN_DIR}/jj-lite"
+JJ_CLIENT_BIN="${JJ_BIN_DIR}/jj-client"
+if [[ -n "${JJ_SERVER_CLIENT_BIN_DIR:-}" || -x "${JJ_LITE_BIN}" || -x "${JJ_CLIENT_BIN}" ]]; then
+  if [[ "${CLIENT_MODE}" == "jj" ]]; then
+    if [[ ! -x "${JJ_CLIENT_BIN}" ]]; then
+      printf 'demo-init: JJ_SERVER_CLIENT_MODE=jj requested, but %s is not installed (use demo-agent-jj image)\n' \
+        "${JJ_CLIENT_BIN}" >&2
+      exit 2
+    fi
+    JJ_SELECTED="${JJ_CLIENT_BIN}"
+  else
+    if [[ ! -x "${JJ_LITE_BIN}" ]]; then
+      printf 'demo-init: JJ_SERVER_CLIENT_MODE=jj-lite requested, but %s is not installed (use demo-agent-jj-lite image)\n' \
+        "${JJ_LITE_BIN}" >&2
+      exit 2
+    fi
+    JJ_SELECTED="${JJ_LITE_BIN}"
+  fi
+  if [[ -z "${JJ_BIN:-}" || "${JJ_BIN}" == "${JJ_LITE_BIN}" || "${JJ_BIN}" == "${JJ_CLIENT_BIN}" || "${JJ_BIN}" == "${JJ_BIN_DIR}/jj" ]]; then
+    export JJ_BIN="${JJ_SELECTED}"
+  fi
+fi
+
+if [[ "${CLIENT_MODE}" == "jj" ]]; then
+  export JJ_USER="${JJ_USER:-JJ Server Agent}"
+  export JJ_EMAIL="${JJ_EMAIL:-agent@jj-server.local}"
+fi
+
+now_us() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local sec="${EPOCHREALTIME%.*}"
+    local frac="${EPOCHREALTIME#*.}000000"
+    frac="${frac:0:6}"
+    printf '%s\n' "$(( 10#${sec} * 1000000 + 10#${frac} ))"
+  else
+    python3 - <<'PY'
+import time
+print(int(time.monotonic() * 1_000_000))
+PY
+  fi
+}
+
+start_us="${JJ_SERVER_VFS_START_US:-$(now_us)}"
+
+WORKSPACE_DIR="${WORKSPACE_DIR:-${JJ_SERVER_WORKSPACE:-${1:-/workspace}}}"
+BASE_COMMIT="${JJ_SERVER_BASE:-}"
+JJ_CMD="${JJ_BIN:-jj}"
+
+printf 'demo-init: client_mode=%s mount_mode=%s bin=%s\n' "${CLIENT_MODE}" "${MOUNT_MODE}" "${JJ_CMD}" >&2
+
+mkdir -p "${WORKSPACE_DIR}"
+
+if [[ "${MOUNT_MODE}" == "fuse" ]]; then
+  if [[ "${JJ_SERVER_IN_VFS_NS:-0}" == "1" && -n "${JJ_SERVER_VFS_SOCKET:-}" ]] || [[ "${CLIENT_MODE}" == "jj" && -n "${JJ_SERVER_VFS_SOCKET:-}" && -S "${JJ_SERVER_VFS_SOCKET}" ]]; then
+    # Already inside `jj-vfs run`'s mounted user+mount namespace (started by demo-load/demo-feature)
+    # or attached to an existing `jj-vfs --jj-client` control socket.
+    for _ in $(seq 1 200); do
+      if [[ -S "${JJ_SERVER_VFS_SOCKET}" ]] || [[ "${CLIENT_MODE}" == "jj-lite" && -f "${WORKSPACE_DIR}/.jj/jj-server.json" ]]; then
+        break
+      fi
+      sleep 0.01
+    done
+    if [[ "${CLIENT_MODE}" == "jj" ]]; then
+      if [[ ! -S "${JJ_SERVER_VFS_SOCKET}" ]]; then
+        printf 'demo-init: timed out waiting for jj-vfs control socket %s\n' "${JJ_SERVER_VFS_SOCKET}" >&2
+        exit 1
+      fi
+      if [[ ! -f "${WORKSPACE_DIR}/.jj/working_copy/type" ]]; then
+        init_args=(
+          server init
+          --vfs-socket "${JJ_SERVER_VFS_SOCKET}"
+          --server "${JJ_SERVER_URL}"
+          --project "${JJ_SERVER_PROJECT}"
+          --repo "${JJ_SERVER_REPO}"
+        )
+        if [[ -n "${BASE_COMMIT}" ]]; then
+          init_args+=(--base "${BASE_COMMIT}")
+        fi
+        if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+          init_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+        fi
+        init_args+=("${WORKSPACE_DIR}")
+        "${JJ_CMD}" "${init_args[@]}" >&2
+      fi
+    fi
+  elif [[ "${CLIENT_MODE}" == "jj" || -n "${JJ_VFS_BIN:-}" || -n "${JJ_SERVER_VFS_BIN:-}" || "${JJ_SERVER_FUSE_DRIVER:-}" == "jj-vfs" ]]; then
+    VFS_CMD="${JJ_VFS_BIN:-${JJ_SERVER_VFS_BIN:-$(command -v jj-vfs 2>/dev/null || true)}}"
+    if [[ -z "${VFS_CMD}" ]]; then
+      if [[ "${CLIENT_MODE}" == "jj" ]]; then
+        printf 'demo-init: JJ_SERVER_CLIENT_MODE=jj with JJ_SERVER_MOUNT_MODE=fuse requires jj-vfs\n' >&2
+        exit 2
+      fi
+      VFS_CMD="jj-vfs"
+    fi
+    VFS_STATE_DIR="${JJ_SERVER_VFS_STATE_DIR:-${TMPDIR:-/tmp}/jj-vfs-init-$$}"
+    mkdir -p "${VFS_STATE_DIR}"
+    VFS_READY_FILE="${VFS_STATE_DIR}/ready.json"
+    VFS_SOCK="${JJ_SERVER_VFS_SOCKET:-${VFS_STATE_DIR}/vfs.sock}"
+    VFS_LOG="${VFS_STATE_DIR}/vfs.log"
+    rm -f "${VFS_READY_FILE}"
+
+    vfs_args=(
+      mount
+      --server "${JJ_SERVER_URL}"
+      --project "${JJ_SERVER_PROJECT}"
+      --repo "${JJ_SERVER_REPO}"
+      --state-dir "${VFS_STATE_DIR}"
+      --control-socket "${VFS_SOCK}"
+      --ready-file "${VFS_READY_FILE}"
+    )
+    if [[ "${CLIENT_MODE}" == "jj" ]]; then
+      vfs_args+=(--jj-client)
+    fi
+    if [[ -n "${BASE_COMMIT}" ]]; then
+      vfs_args+=(--base "${BASE_COMMIT}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+      vfs_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SIZE_BYTES:-}" ]]; then
+      vfs_args+=(--cache-size-bytes "${JJ_SERVER_CACHE_SIZE_BYTES}")
+    fi
+    if [[ -n "${JJ_SERVER_IGNORE_PATTERNS:-}" ]]; then
+      vfs_args+=(--ignore-patterns "${JJ_SERVER_IGNORE_PATTERNS}")
+    fi
+    if [[ "${JJ_SERVER_VFS_NO_USERNS:-0}" == "1" ]]; then
+      vfs_args+=(--no-userns)
+    fi
+    vfs_args+=("${WORKSPACE_DIR}")
+
+    "${VFS_CMD}" "${vfs_args[@]}" >/dev/null 2>"${VFS_LOG}" &
+    VFS_PID=$!
+    vfs_ready=0
+    for _ in $(seq 1 500); do
+      if [[ -f "${VFS_READY_FILE}" ]]; then
+        vfs_ready=1
+        break
+      fi
+      if ! kill -0 "${VFS_PID}" 2>/dev/null; then
+        if wait "${VFS_PID}"; then
+          vfs_ready=1
+          break
+        else
+          rc=$?
+          cat "${VFS_LOG}" >&2 || true
+          exit "${rc}"
+        fi
+      fi
+      sleep 0.02
+    done
+    if (( vfs_ready == 0 )); then
+      kill "${VFS_PID}" 2>/dev/null || true
+      wait "${VFS_PID}" 2>/dev/null || true
+      cat "${VFS_LOG}" >&2 || true
+      printf 'demo-init: timed out waiting for jj-vfs ready file %s\n' "${VFS_READY_FILE}" >&2
+      exit 1
+    fi
+    if [[ "${CLIENT_MODE}" == "jj" ]]; then
+      export JJ_SERVER_VFS_SOCKET="${VFS_SOCK}"
+      if [[ ! -f "${WORKSPACE_DIR}/.jj/working_copy/type" ]]; then
+        init_args=(
+          server init
+          --vfs-socket "${VFS_SOCK}"
+          --server "${JJ_SERVER_URL}"
+          --project "${JJ_SERVER_PROJECT}"
+          --repo "${JJ_SERVER_REPO}"
+        )
+        if [[ -n "${BASE_COMMIT}" ]]; then
+          init_args+=(--base "${BASE_COMMIT}")
+        fi
+        if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+          init_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+        fi
+        init_args+=("${WORKSPACE_DIR}")
+        "${JJ_CMD}" "${init_args[@]}" >&2
+      fi
+    fi
+  else
+    init_args=(
+      server init
+      --mount
+      --server "${JJ_SERVER_URL}"
+      --project "${JJ_SERVER_PROJECT}"
+      --repo "${JJ_SERVER_REPO}"
+    )
+    if [[ -n "${BASE_COMMIT}" ]]; then
+      init_args+=(--base "${BASE_COMMIT}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+      init_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+    fi
+    if [[ -n "${JJ_SERVER_CACHE_SIZE_BYTES:-}" ]]; then
+      init_args+=(--cache-size-bytes "${JJ_SERVER_CACHE_SIZE_BYTES}")
+    fi
+    if [[ -n "${JJ_SERVER_IGNORE_PATTERNS:-}" ]]; then
+      init_args+=(--ignore-patterns "${JJ_SERVER_IGNORE_PATTERNS}")
+    fi
+    init_args+=("${WORKSPACE_DIR}")
+    "${JJ_CMD}" "${init_args[@]}" >&2
+  fi
+else
+  init_args=(
+    server init
+    --server "${JJ_SERVER_URL}"
+    --project "${JJ_SERVER_PROJECT}"
+    --repo "${JJ_SERVER_REPO}"
+  )
+  if [[ -n "${BASE_COMMIT}" ]]; then
+    init_args+=(--base "${BASE_COMMIT}")
+  fi
+  if [[ -n "${JJ_SERVER_CACHE_SOCKET:-}" ]]; then
+    init_args+=(--cache-socket "${JJ_SERVER_CACHE_SOCKET}")
+  fi
+  init_args+=("${WORKSPACE_DIR}")
+  "${JJ_CMD}" "${init_args[@]}" >&2
+fi
+
+end_us="$(now_us)"
+elapsed_us=$(( end_us - start_us ))
+if (( elapsed_us < 0 )); then
+  elapsed_us=0
+fi
+elapsed_ms=$(( (elapsed_us + 500) / 1000 ))
+
+if [[ "${JJ_SERVER_REPO}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+  printf '{"event":"ready","repo":"%s","ms":%d,"mount_mode":"%s","client_mode":"%s"}\n' \
+    "${JJ_SERVER_REPO}" "${elapsed_ms}" "${MOUNT_MODE}" "${CLIENT_MODE}"
+else
+  DEMO_INIT_MS="${elapsed_ms}" JJ_SERVER_RESOLVED_MOUNT_MODE="${MOUNT_MODE}" JJ_SERVER_RESOLVED_CLIENT_MODE="${CLIENT_MODE}" python3 - <<'PY'
+import json
+import os
+print(
+    json.dumps(
+        {
+            "event": "ready",
+            "repo": os.environ["JJ_SERVER_REPO"],
+            "ms": int(os.environ["DEMO_INIT_MS"]),
+            "mount_mode": os.environ["JJ_SERVER_RESOLVED_MOUNT_MODE"],
+            "client_mode": os.environ["JJ_SERVER_RESOLVED_CLIENT_MODE"],
+        },
+        separators=(",", ":"),
+    )
+)
+PY
+fi

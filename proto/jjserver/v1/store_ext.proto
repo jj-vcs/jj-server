@@ -1,0 +1,306 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jjserver.v1;
+
+import "jjserver/v1/admin.proto";
+import "commit_store/backend.proto";
+import "commit_store/op_store.proto";
+
+option go_package = "jjserver.io/jjserver/proto/gen/go/jjserver/v1;jjserverv1";
+
+// StoreExt provides additive Commit Store storage extension RPCs for `jj`
+// clients and lock-free multi-writer operation reconciliation without modifying
+// upstream `commit_store.{backend,op_store}` protos.
+service StoreExt {
+  // Ensures `repo_id` is registered inside `project_id` without creating a
+  // `jj-lite` server-held working-copy row (`cc_wc_state`), and returns the
+  // project's immutable Git object hash format.
+  rpc EnsureRepository(EnsureRepositoryRequest)
+      returns (EnsureRepositoryResponse);
+
+  // Reconciles divergent sibling operation heads using CAS-guarded
+  // `compare_and_swap_op_heads`. Single-head repos return immediately with zero
+  // write transactions. Returns:
+  // - PERMISSION_DENIED when `repo_id` is listed in
+  // `RECONCILE_OP_HEADS_BLOCKED_REPOS`
+  // - FAILED_PRECONDITION when server-side reconciliation caps (256 heads,
+  //   100,000 edges, 200,000 propagation steps) are exceeded so `jj` clients
+  //   can fall back to local `jj-lib` reconciliation
+  // - ABORTED if CAS retries (up to 3 attempts) are exhausted by concurrent
+  // writers
+  rpc ReconcileOpHeads(ReconcileOpHeadsRequest)
+      returns (ReconcileOpHeadsResponse);
+
+  // Writes a batch of backend and operation-store items with
+  // write-before-publish blob staging and deterministic primary-key-sorted
+  // persistence.
+  rpc BatchWrite(BatchWriteRequest) returns (BatchWriteResponse);
+
+  // Resolves an even- or odd-length hex commit ID prefix against
+  // `cc_commit_extras` and the project's virtual zero-filled root commit ID
+  // using a bounded byte-range query (`>= low AND < high LIMIT 3`).
+  rpc ResolveCommitPrefix(ResolveCommitPrefixRequest)
+      returns (ResolveCommitPrefixResponse);
+
+  // Resolves an even- or odd-length hex operation ID prefix against
+  // `cc_operations` and the repository's virtual zero-filled root operation ID
+  // using a bounded byte-range query (`>= low AND < high LIMIT 3`).
+  rpc ResolveOperationPrefix(ResolveOperationPrefixRequest)
+      returns (ResolveOperationPrefixResponse);
+
+  // Allocates a stateless chunked upload session for large file blobs (>4 MiB).
+  rpc InitiateChunkedFileWrite(InitiateChunkedFileWriteRequest)
+      returns (InitiateChunkedFileWriteResponse);
+
+  // Stages an idempotent byte-offset chunk (<= 1 MiB) for an active upload
+  // session.
+  rpc WriteFileChunk(WriteFileChunkRequest) returns (WriteFileChunkResponse);
+
+  // Validates chunk contiguity, computes Git object ID + content SHA-256 in two
+  // bounded passes, promotes the blob into `ObjectStore`, and cleans up staged
+  // chunks.
+  rpc FinalizeChunkedFileWrite(FinalizeChunkedFileWriteRequest)
+      returns (FinalizeChunkedFileWriteResponse);
+
+  // Performs best-effort cleanup of staged chunks and metadata for an aborted
+  // upload.
+  rpc AbortChunkedFileWrite(AbortChunkedFileWriteRequest)
+      returns (AbortChunkedFileWriteResponse);
+}
+
+message EnsureRepositoryRequest {
+  string project_id = 1;
+  string repo_id = 2;
+}
+
+message EnsureRepositoryResponse {
+  string project_id = 1;
+  string repo_id = 2;
+  ObjectFormat object_format = 3;
+  // True if the repository row was newly created; false if already registered
+  // in `project_id`.
+  bool created = 4;
+}
+
+message ReconcileOpHeadsRequest {
+  // Optional project cross-check; when non-empty, must match `repo_id`'s
+  // project.
+  string project_id = 1;
+  string repo_id = 2;
+}
+
+message ReconcileOpHeadsResponse {
+  // Winning 16-byte operation ID after single-head shortcut or CAS
+  // reconciliation.
+  bytes op_head_id = 1;
+  // False on the zero-write single-head fast path; true when multiple heads
+  // were merged.
+  bool reconciled = 2;
+  // Number of operation heads observed (1 on single-head fast path, >= 2 when
+  // merged).
+  uint32 merged_head_count = 3;
+}
+
+message BatchWriteFileItem {
+  oneof content {
+    // Inline raw blob payload (0 bytes permitted for empty file).
+    bytes raw_content = 1;
+    // Upload key returned by `InitiateChunkedFileWrite` for large blobs (>4
+    // MiB).
+    string upload_key = 2;
+  }
+  // Optional client-computed Git blob digest verified before persistence.
+  optional bytes expected_id = 3;
+}
+
+message BatchWriteSymlinkItem {
+  string target = 1;
+  optional bytes expected_id = 2;
+}
+
+message BatchWriteTreeItem {
+  repeated commit_store.backend.TreeEntry entries = 1;
+  optional bytes expected_id = 2;
+  // Optional verbatim raw Git tree body (without the `"tree <len>\0"` framing
+  // header). When set, `entries` may be empty; the server frames
+  // `"tree <len>\0" + raw_git_tree`, hashes SHA-1/SHA-256, checks
+  // `expected_id`, parses raw binary Git tree entries (including `100644`,
+  // `100755`, historical `100xxx`, `120000`, `40000`/`040000`, and `160000`
+  // gitlink submodules) for graph edges, and persists `raw_git_tree` verbatim.
+  optional bytes raw_git_tree = 3;
+}
+
+message BatchWriteCommitItem {
+  commit_store.backend.Commit commit = 1;
+  optional bytes expected_id = 2;
+  // Optional verbatim raw Git commit body (without the `"commit <len>\0"`
+  // framing header). When set, `commit` may be omitted or partial; the server
+  // frames `"commit <len>\0" + raw_git_commit`, hashes SHA-1/SHA-256, checks
+  // `expected_id`, parses `tree`, all `parent` lines (up to 1024), `author`,
+  // `committer`, arbitrary headers (`mergetag`, `gpgsig`, `encoding`,
+  // `change-id`, `jj:trees`, `jj:conflict-labels`), and raw commit body into
+  // `CommitExtras` (deriving a deterministic 16-byte `change_id` from SHA-256
+  // of the commit OID if absent), and persists `raw_git_commit` verbatim.
+  optional bytes raw_git_commit = 3;
+}
+
+message BatchWriteViewItem {
+  commit_store.op_store.View view = 1;
+  optional bytes expected_id = 2;
+}
+
+message BatchWriteOperationItem {
+  commit_store.op_store.Operation operation = 1;
+  optional bytes expected_id = 2;
+}
+
+message BatchUpdateOpHeadsItem {
+  repeated bytes old_op_head_ids = 1;
+  bytes new_op_head_id = 2;
+}
+
+message BatchWriteItem {
+  oneof item {
+    BatchWriteFileItem file = 1;
+    BatchWriteSymlinkItem symlink = 2;
+    BatchWriteTreeItem tree = 3;
+    BatchWriteCommitItem commit = 4;
+    BatchWriteViewItem view = 5;
+    BatchWriteOperationItem operation = 6;
+    BatchUpdateOpHeadsItem op_heads = 7;
+  }
+}
+
+message BatchUpdateOpHeadsResult {
+  repeated bytes current_op_head_ids = 1;
+}
+
+message BatchWriteResult {
+  oneof result {
+    bytes file_id = 1;
+    bytes symlink_id = 2;
+    bytes tree_id = 3;
+    bytes commit_id = 4;
+    bytes view_id = 5;
+    bytes operation_id = 6;
+    BatchUpdateOpHeadsResult op_heads = 7;
+  }
+}
+
+message BatchWriteRequest {
+  // Optional when `repo_id` is registered; when set, must match `repo_id`'s
+  // project.
+  string project_id = 1;
+  string repo_id = 2;
+  repeated BatchWriteItem items = 3;
+}
+
+message BatchWriteResponse {
+  // Positional 1:1 results matching `BatchWriteRequest.items`.
+  repeated BatchWriteResult results = 1;
+}
+
+message ResolveCommitPrefixRequest {
+  // Project owning the commit objects. Optional if `repo_id` is supplied; when
+  // both are supplied they must agree.
+  string project_id = 1;
+  string repo_id = 2;
+  // Hexadecimal commit ID prefix (1..=40 chars for SHA-1, 1..=64 for SHA-256).
+  string prefix_hex = 3;
+}
+
+message ResolveCommitPrefixResponse {
+  oneof resolution {
+    bytes commit_id = 1;
+    bool ambiguous = 2;
+    bool missing = 3;
+  }
+}
+
+message ResolveOperationPrefixRequest {
+  // Optional project cross-check; when non-empty, must match `repo_id`'s
+  // project.
+  string project_id = 1;
+  string repo_id = 2;
+  // Hexadecimal operation ID prefix (1..=32 chars for 16-byte OperationId).
+  string prefix_hex = 3;
+}
+
+message ResolveOperationPrefixResponse {
+  oneof resolution {
+    bytes operation_id = 1;
+    bool ambiguous = 2;
+    bool missing = 3;
+  }
+}
+
+message InitiateChunkedFileWriteRequest {
+  string project_id = 1;
+  string repo_id = 2;
+  // Optional advisory repository-relative path for server diagnostics.
+  string path = 3;
+}
+
+message InitiateChunkedFileWriteResponse {
+  // Server-minted lowercase hex upload key scoped to `(project_id,
+  // caller_sub)`.
+  string upload_key = 1;
+  // Server-enforced maximum bytes per `WriteFileChunk` call (default 1 MiB).
+  uint64 max_chunk_bytes = 2;
+  // Server-enforced maximum chunks per upload session (default 10,000).
+  uint32 max_chunks = 3;
+}
+
+message WriteFileChunkRequest {
+  string project_id = 1;
+  string repo_id = 2;
+  string upload_key = 3;
+  // Zero-based byte offset within the target file. Retrying the same offset is
+  // idempotent.
+  uint64 offset = 4;
+  // Chunk bytes (must be <= `max_chunk_bytes`, i.e. 1 MiB).
+  bytes content = 5;
+}
+
+message WriteFileChunkResponse {
+  uint64 bytes_written = 1;
+}
+
+message FinalizeChunkedFileWriteRequest {
+  string project_id = 1;
+  string repo_id = 2;
+  string upload_key = 3;
+  // Optional client-computed Git blob digest verified before persisting to
+  // `ObjectStore`.
+  optional bytes expected_file_id = 4;
+}
+
+message FinalizeChunkedFileWriteResponse {
+  bytes file_id = 1;
+  uint64 size_bytes = 2;
+  bytes sha256 = 3;
+}
+
+message AbortChunkedFileWriteRequest {
+  string project_id = 1;
+  string repo_id = 2;
+  string upload_key = 3;
+}
+
+message AbortChunkedFileWriteResponse {
+  bool aborted = 1;
+}

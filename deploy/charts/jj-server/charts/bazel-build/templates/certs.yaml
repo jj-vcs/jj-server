@@ -1,0 +1,206 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.certs.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: bazel-build-selfsigned-issuer
+  namespace: {{ $ns }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-internal-ca
+  namespace: {{ $ns }}
+spec:
+  isCA: true
+  commonName: bazel-build-internal-ca
+  secretName: bazel-build-internal-ca-secret
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: bazel-build-selfsigned-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: bazel-build-ca-issuer
+  namespace: {{ $ns }}
+spec:
+  ca:
+    secretName: bazel-build-internal-ca-secret
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-storage-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-storage-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "*.bazel-build-storage.{{ $ns }}"
+    - "*.bazel-build-storage.{{ $ns }}.svc"
+    - "*.bazel-build-storage.{{ $ns }}.svc.cluster.local"
+    - "bazel-build-storage"
+    - "bazel-build-storage.{{ $ns }}"
+    - "bazel-build-storage.{{ $ns }}.svc"
+    - "bazel-build-storage.{{ $ns }}.svc.cluster.local"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-frontend-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-frontend-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "bazel-build-frontend"
+    - "bazel-build-frontend.{{ $ns }}"
+    - "bazel-build-frontend.{{ $ns }}.svc.cluster.local"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-scheduler-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-scheduler-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "bazel-build-scheduler"
+    - "bazel-build-scheduler.{{ $ns }}"
+    - "bazel-build-scheduler.{{ $ns }}.svc"
+    - "bazel-build-scheduler.{{ $ns }}.svc.cluster.local"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-worker-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-worker-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "bazel-build-worker.{{ $ns }}"
+    - "bazel-build-worker-large.{{ $ns }}"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-portal-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-portal-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "bazel-build-portal"
+    - "bazel-build-portal.{{ $ns }}"
+    - "bazel-build-portal.{{ $ns }}.svc.cluster.local"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bazel-build-remote-asset-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: bazel-build-remote-asset-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - "bazel-build-remote-asset"
+    - "bazel-build-remote-asset.{{ $ns }}"
+    - "bazel-build-remote-asset.{{ $ns }}.svc.cluster.local"
+  issuerRef:
+    name: bazel-build-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}

@@ -1,0 +1,1 @@
+{{- include "jj-server.validate" . -}}

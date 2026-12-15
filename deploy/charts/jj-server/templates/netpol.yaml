@@ -1,0 +1,430 @@
+{{- if .Values.networkPolicies.enabled }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $ds := .Values.storage.datastore }}
+{{- $blob := .Values.storage.blobstore }}
+{{- $bazel := .Values.bazel.enabled }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $emitted := false }}
+{{- if and (eq $ds "postgres") .Values.storage.postgres.cnpg.enabled }}
+{{- $emitted = true }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jjserver-pg-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ .Values.storage.postgres.cnpg.name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - jjserver-migrate
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-migrate
+                  - jj-server-migrate
+                  - jj-meta-migrate
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 5432
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.storage.postgres.cnpg.name }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - port: 5432
+          protocol: TCP
+        - port: 8000
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9187
+          protocol: TCP
+{{- end }}
+{{- if eq $blob "minio" }}
+{{- if $emitted }}
+---
+{{- end }}
+{{- $emitted = true }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: minio-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      v1.min.io/tenant: jjserver-minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              v1.min.io/tenant: jjserver-minio
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: minio-operator
+      ports:
+        - port: 9000
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: minio-app-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app: minio
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: minio-operator
+      ports:
+        - port: 9000
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+{{- end }}
+{{- if eq $mode "k8s" }}
+{{- /* Native K8s sandbox pod isolation (k8s mode only).
+In substrate mode, jj-server/workload=agents|builders pods are Substrate WorkerPool
+pods controlled by Substrate's own NetworkPolicies and per-actor EgressPolicies and
+must retain egress to ate-system (atenet-egress, ate-api, atenet-router). */}}
+{{- if $emitted }}
+---
+{{- end }}
+{{- $emitted = true }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-sandbox-egress
+  namespace: {{ $agentsNs }}
+  labels:
+    jj-server/workload: agents
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      jj-server/workload: agents
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 50051
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: jj-meta
+      ports:
+        - port: 50053
+          protocol: TCP
+{{- if $bazel }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: bazel-build
+      ports:
+        - port: 50056
+          protocol: TCP
+{{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: {{ int .Values.agentRuntime.directGeminiPort }}
+          protocol: TCP
+{{- if $bazel }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-sandbox-policy
+  namespace: {{ $buildNs }}
+  labels:
+    jj-server/workload: builders
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      jj-server/workload: builders
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: bazel-build
+      ports:
+        - port: {{ int .Values.orchestrator.k8s.builderPort }}
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 50051
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+      ports:
+        - port: 8980
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - remote-asset
+                  - bazel-build-remote-asset
+      ports:
+        - port: 8986
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - portal
+                  - bazel-build-portal
+      ports:
+        - port: 8082
+          protocol: TCP
+{{- if .Values.orchestrator.k8s.disableRbe }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and .Values.demoHarness.subagentBroker.enabled (eq $mode "substrate") }}
+{{- if $emitted }}
+---
+{{- end }}
+{{- $emitted = true }}
+{{- $brokerPort := int .Values.demoHarness.subagentBroker.port }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-subagent-broker-policy
+  namespace: {{ $systemNs }}
+  labels:
+    app: demo-subagent-broker
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/component: demo-harness
+spec:
+  podSelector:
+    matchLabels:
+      app: demo-subagent-broker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+      ports:
+        - port: {{ $brokerPort }}
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+        - port: 8444
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $systemNs }}
+          podSelector:
+            matchLabels:
+              app: jj-meta
+      ports:
+        - port: 50053
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+{{- end }}
+{{- end }}

@@ -1,0 +1,440 @@
+# Default values for the jj-server application Helm chart.
+#
+# Defaults:
+#   orchestrator.mode = "substrate" (override with --set orchestrator.mode=k8s)
+#   client.flavor     = "jj"        (override with --set client.flavor=jj-lite)
+#   bazel.enabled     = true        (override with --set bazel.enabled=false)
+#   storage.datastore = "postgres"  (sqlite | postgres | spanner-postgres | spanner-graph)
+#   storage.blobstore = "minio"     (local | minio | gcs)
+#
+# Container images:
+#   This project does not publish prebuilt project container images. Build and
+#   push images to your own registry with ./tools/build_all_images.sh and
+#   ./build/bazel-build-rbe/runner/build_and_push_runner.sh, then pass
+#   --set global.imageRegistry=<YOUR_REGISTRY>. Public upstream images
+#   (upstream RBE subchart images, CloudNativePG, Debian, BusyBox, OTel Collector, PGAdapter)
+#   remain pinned as defaults.
+#
+# Examples:
+#   helm template jj-server deploy/charts/jj-server --set global.imageRegistry=<YOUR_REGISTRY>
+#   helm template jj-server deploy/charts/jj-server --set global.imageRegistry=<YOUR_REGISTRY> --set bazel.enabled=false
+#   helm template jj-server deploy/charts/jj-server --set global.imageRegistry=<YOUR_REGISTRY> --set storage.datastore=spanner-graph --set storage.blobstore=gcs --set storage.gcs.bucket=my-bucket
+#   helm template jj-server deploy/charts/jj-server --set global.imageRegistry=<YOUR_REGISTRY> --set orchestrator.mode=k8s --set client.flavor=jj-lite
+#   helm template jj-server deploy/charts/jj-server --set global.imageRegistry=<YOUR_REGISTRY> --set demoHarness.subagentBroker.enabled=true --set agentRuntime.geminiApiKeyCredentialUri=secret://jj-server/gemini-api-key
+
+# Global values propagated to both the parent jj-server chart and embedded
+# bazel-build subchart (registry/tag and single-namespace isolated installs).
+global:
+  imageRegistry: ""
+  imageTag: ""
+  namespaceOverride: ""
+  systemNamespace: ""
+  buildNamespace: ""
+  masterCidr: ""
+  proxySubnetCidrs: []
+
+# Top-level Bazel & bazel-build toggle.
+# When false, omits the embedded bazel-build subchart, bazel-build coordinator,
+# build namespace/builder SA/RBAC, server.bazelCas mirroring, operator bazelCas
+# spec, and bazel-build NetworkPolicies, and sets BAZEL_ENABLED=false on
+# jj-server.
+bazel:
+  enabled: true
+
+# Embedded bazel-build subchart defaults (gated by condition: bazel.enabled).
+# The subchart itself runs free of Substrate (ate-system) references;
+# parent jj-server templates render mode-specific bazel-build ConfigMaps and
+# Substrate-only bazel-build JWKS/NetworkPolicies when orchestrator.mode=substrate
+# so single-flag --set orchestrator.mode=k8s emits zero Substrate references.
+bazel-build:
+  orchestrator:
+    mode: "k8s"
+  parentManagedConfigs: true
+
+# Set namespaceOverride (e.g. --set namespaceOverride=jjs-matrix-1 or
+# --set global.namespaceOverride=jjs-matrix-1) to isolate namespaced resources
+# and ClusterRole/ClusterRoleBinding names from a live jj-server-system release.
+namespaceOverride: ""
+
+namespaces:
+  create: true
+  # Leave empty to use namespaceOverride (if set) or canonical defaults
+  # (jj-server-system, jj-server-agents, jj-server-build).
+  system: ""
+  agents: ""
+  build: ""
+
+# Required for project-built images unless every enabled component sets an
+# explicit repository/builderImage override. Prefer global.imageRegistry so the
+# embedded bazel-build subchart inherits the same registry for bazel-build-runner.
+imageRegistry: ""
+imageTag: "v0.1.0"
+
+orchestrator:
+  # Supported values: "substrate" (default) | "k8s"
+  mode: "substrate"
+  substrate:
+    actorJwtIssuer: "https://idp.ate-system.svc"
+    servicednsCaSigner: "servicedns.podcert.ate.dev/identity"
+    servicednsCaCanaryLabel: "live"
+    podIdentitySigner: "podidentity.podcert.ate.dev/identity"
+    ateApiAudience: "api.ate-system.svc"
+    ateSystemNamespace: "ate-system"
+    substrateEndpoint: "api.ate-system.svc.cluster.local:443"
+    buildSubstrateEndpoint: "api.ate-system.svc:443"
+    agentRouterUrl: "https://atenet-router.ate-system.svc"
+    demoAgentdPort: 8090
+    routerUrl: "https://atenet-router.ate-system.svc:8444"
+    routerHost: "bazel-buildd"
+    routerTargetPort: "8080"
+    builderAtespace: "jj-server-build"
+    builderTemplate: "jj-server-builder"
+    agentAtespace: "jj-server-agents"
+    useAteTemplates: true
+  k8s:
+    # Defaults to resolved agents namespace (jj-server-agents or namespaceOverride).
+    namespace: ""
+    # Defaults to resolved build namespace (jj-server-build or namespaceOverride).
+    builderNamespace: ""
+    useAgentSandboxCrd: false
+    useSandboxClaim: false
+    crdGroup: "agents.x-k8s.io"
+    crdVersion: "v1alpha1"
+    crdPlural: "sandboxes"
+    templateName: ""
+    # Leave empty to resolve <imageRegistry>/jj-server-builder:<imageTag>.
+    builderImage: ""
+    builderPort: 8080
+    # Optional fallback alias; agentServiceAccount takes precedence.
+    serviceAccount: ""
+    agentServiceAccount: "jj-server-agent"
+    builderServiceAccount: "jj-server-builder"
+    tokenAudience: "jj-server"
+    runtimeClass: ""
+    # Shared nodeSelector override applied to both agent and builder sandboxes when set.
+    nodeSelector: ""
+    agentNodeSelector: "jj-server/pool=workers"
+    builderNodeSelector: "jj-server/pool=builders"
+    disableRbe: false
+
+client:
+  # Supported values: "jj" (default) | "jj-lite"
+  flavor: "jj"
+  # Leave empty to auto-derive: "direct" for jj, "fuse" for jj-lite.
+  # Combining client.flavor=jj with client.mountMode=fuse is rejected.
+  mountMode: ""
+  agentImage:
+    # Leave repository empty to auto-select <imageRegistry>/demo-agent-jj
+    # (for jj) or <imageRegistry>/demo-agent-jj-lite (for jj-lite).
+    repository: ""
+    tag: ""
+    digest: ""
+  cacheDaemon:
+    enabled: true
+    # Set deployDaemonSet=false when reusing an existing node-wide jj-cache DaemonSet
+    # while keeping JJ_SERVER_CACHE_SOCKET enabled.
+    deployDaemonSet: true
+    socketPath: "/run/jj-cache/jj-cache.sock"
+    socketMode: "0666"
+    hostSocketDir: "/run/jj-cache"
+    hostDiskDir: "/var/cache/jj-cache"
+    memBytes: 536870912
+    diskBytes: 17179869184
+    authCacheTtlSecs: 5
+    rustLog: "jj_cache=info"
+    image:
+      repository: ""
+      tag: ""
+      digest: ""
+    initImage:
+      repository: "docker.io/library/debian"
+      tag: "bookworm-slim"
+      digest: ""
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "768Mi"
+      limits:
+        memory: "1Gi"
+  workspaceMount:
+    baseCommitId: "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    cacheSizeBytes: 268435456
+    ignorePatterns:
+      - "__pycache__"
+      - ".pytest_cache"
+      - "bazel-*"
+
+# Hardened production security invariants enforced by values.schema.json and _helpers.tpl.
+security:
+  authMode: "strict"
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  seccompProfileType: "RuntimeDefault"
+  actorJwtAudience: "jj-server"
+  commitTokenSecretName: "jjserver-commit-token-secret"
+
+storage:
+  # Supported values: "postgres" (default) | "sqlite" | "spanner-postgres" | "spanner-graph"
+  datastore: "postgres"
+  # Supported values: "minio" (default) | "local" | "gcs"
+  blobstore: "minio"
+  sqlite:
+    path: "/var/lib/jj-server/jjserver.sqlite"
+  postgres:
+    # Leave secretName empty to auto-select jjserver-pg-app.
+    secretName: ""
+    secretKey: "uri"
+    cnpg:
+      enabled: true
+      name: "jjserver-pg"
+      instances: 2
+      imageName: "ghcr.io/cloudnative-pg/postgresql:17@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e"
+      # Connection budget: server.replicas * server.dbMaxConns + meta.replicas * meta.maxConns + adminReservedConns <= maxConnections.
+      # Default: 4 * 40 + 2 * 20 + 10 = 210 <= 250.
+      maxConnections: 250
+      adminReservedConns: 10
+      sharedBuffers: "4GB"
+      effectiveCacheSize: "12GB"
+      walCompression: "on"
+      database: "jjserver"
+      owner: "jjserver"
+      storageSize: "100Gi"
+      storageClass: "premium-rwo"
+      nodeSelector:
+        jj-server/pool: "data"
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+        limits:
+          memory: "16Gi"
+  spanner:
+    endpoint: "http://spanner.spanner-ns.svc.cluster.local:15000"
+    database: "instances/default/databases/jjserver"
+    graphName: "JjServerMetadataGraph"
+    metaGraphName: "MetaProvenanceGraph"
+    namespace: "spanner-ns"
+    port: 15000
+    pgAdapter:
+      enabled: true
+      replicas: 2
+      # Leave secretName empty to auto-select jjserver-spanner-pg-app.
+      secretName: ""
+      secretKey: "uri"
+      image:
+        repository: "gcr.io/cloud-spanner-pg-adapter/pgadapter"
+        tag: "v0.56.4"
+        digest: ""
+      projectId: "my-gcp-project"
+      instanceId: "jj-server-spanner"
+      databaseId: "jjserver"
+      nodeSelector:
+        jj-server/pool: "data"
+      resources:
+        requests:
+          cpu: "1"
+          memory: "2Gi"
+        limits:
+          memory: "4Gi"
+  local:
+    path: "/var/lib/jj-server/blobs"
+    metaPath: "/var/lib/jj-meta/payloads"
+  minio:
+    # Leave empty to derive http://minio.<systemNs>.svc.cluster.local:80
+    endpoint: ""
+    bucket: "jjserver-blobs"
+    metaBucket: "jjserver-meta-payloads"
+    region: "us-east-1"
+    credentialsSecretName: "jjserver-minio-creds"
+  gcs:
+    # Required non-empty when storage.blobstore=gcs.
+    bucket: ""
+    # Optional override bucket for jj-meta payloads; defaults to storage.gcs.bucket.
+    metaBucket: ""
+    prefix: ""
+    metaPrefix: "meta-payloads"
+    endpoint: "https://storage.googleapis.com"
+    credentialsSecretRef: ""
+    credentialsSecretKey: "credentials.json"
+    accessTokenSecretRef: ""
+    accessTokenSecretKey: "token"
+    serviceAccountAnnotation: ""
+
+server:
+  enabled: true
+  replicas: 4
+  dbMaxConns: 40
+  dbTablePrefix: "cc_"
+  objectFormat: "sha1"
+  enableWorkspacesApi: true
+  enableStoreApi: true
+  objectCacheMaxBytes: 2147483648
+  objectCacheMaxItemBytes: 16777216
+  grpcMaxMessageBytes: 268435456
+  blobInlineThresholdBytes: 16384
+  workspacesMaxPendingBytes: 67108864
+  workspacesFlushTimeoutSeconds: 10
+  workspacesIdleTtlSeconds: 86400
+  migrateJobEnabled: true
+  bazelCas:
+    enabled: true
+    # Leave empty to derive http://bazel-build-frontend.<buildNs>.svc.cluster.local:8990
+    endpoint: ""
+    # Leave empty to derive grpc://bazel-build-frontend.<buildNs>.svc.cluster.local:8990
+    crEndpoint: ""
+    instanceName: "jj-server"
+    tokenAudience: "jj-server-build"
+    uploaders: 64
+    queueBytes: 268435456
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  nodeSelector:
+    jj-server/pool: "data"
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "3"
+      memory: "6Gi"
+  pdb:
+    enabled: true
+    minAvailable: 3
+
+meta:
+  enabled: true
+  replicas: 2
+  maxConns: 20
+  tablePrefix: "meta_"
+  retentionDays: 60
+  inlineThresholdBytes: 32768
+  migrateJobEnabled: true
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  nodeSelector:
+    jj-server/pool: "data"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "1Gi"
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+build:
+  enabled: true
+  replicas: 2
+  builderPoolCapacity: 10
+  requireMirrorTree: true
+  prewarmAfterWarm: false
+  warmTimeout: "45m"
+  buildTimeout: "30m"
+  shutdownGrace: "5m"
+  commitTokenMintViaAdmin: true
+  commitTokenTtl: "30m"
+  jjMetaAttempts: 8
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  nodeSelector:
+    jj-server/pool: "system"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "256Mi"
+    limits:
+      memory: "1Gi"
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+operator:
+  enabled: true
+  replicas: 1
+  emitCustomResources: true
+  emitSeedAndGcJobs: true
+  projectId: "demo-workload"
+  integrationRepoId: "demo-workload-integration"
+  taskRepoTtlSeconds: 86400
+  seedPath: "/seed/demo-workload.tar.gz"
+  warmTargets:
+    - "//..."
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  seedImage:
+    repository: ""
+    tag: ""
+    digest: ""
+  nodeSelector:
+    jj-server/pool: "system"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+agentRuntime:
+  # Supported values: "agy" (default, available to users) | "jetski" (works only for Google-internal testing)
+  mode: "agy"
+  # Supported values: "default" | "swarm-multiway-merge-test"
+  workloadMode: "default"
+  # Supported values: "direct-gemini" (direct ATE HTTPS egress to generativelanguage.googleapis.com:443)
+  llmRoute: "direct-gemini"
+  directGeminiHost: "generativelanguage.googleapis.com"
+  directGeminiPort: 443
+  # Substrate credential URI injected as x-goog-api-key by ATE egress.
+  geminiApiKeyCredentialUri: ""
+
+demoHarness:
+  # Default Gemini model available to users in "agy" mode.
+  agyModel: "gemini-4-hydrogen"
+  subagentBroker:
+    enabled: false
+    replicas: 1
+    port: 8095
+    maxDepth: 1
+    maxChildrenPerParent: 16
+    maxGlobalActive: 64
+    childTtlSeconds: 1800
+    templateMemoryMb: 1536
+    audience: "jj-server-subagents"
+    agentTemplate: "demo-agent-agy"
+    pullPolicy: "IfNotPresent"
+    image:
+      repository: ""
+      tag: ""
+      digest: ""
+    nodeSelector:
+      jj-server/pool: "system"
+    resources:
+      requests:
+        cpu: "250m"
+        memory: "256Mi"
+      limits:
+        cpu: "1"
+        memory: "512Mi"
+
+network:
+  masterCidr: "172.16.0.32/28"
+  proxySubnetCidrs:
+    - "10.129.0.0/23"
+
+networkPolicies:
+  enabled: true
+  nodeLocalDnsCidr: "169.254.20.10/32"

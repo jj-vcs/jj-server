@@ -1,0 +1,33 @@
+[package]
+name = "jj-lite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight jj-server CLI (jj-lite, gRPC-only client)"
+
+[lib]
+name = "jj_lite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jj-lite"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+jj-client-common.workspace = true
+jjserver-proto.workspace = true
+hex.workspace = true
+prost.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+jj-client-common = { workspace = true, features = ["test-support"] }

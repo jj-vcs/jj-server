@@ -1,0 +1,328 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.jwks.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $isSubstrate := include "bazel-build.isSubstrate" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $gkeJwksUri := include "bazel-build.gkeJwksUri" . }}
+{{- $actorJwtIssuer := include "bazel-build.actorJwtIssuer" . }}
+{{- if .Values.jwks.includePlaceholders }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-ate-idp
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+binaryData:
+  ate-idp.json: eyJrZXlzIjpbXX0=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-gke
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+binaryData:
+  gke.json: eyJrZXlzIjpbXX0=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-google
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+binaryData:
+  google.json: eyJrZXlzIjpbXX0=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-developers
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+data:
+  developers.json: '{"developers":[]}'
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-jwks-sync-config
+  namespace: {{ $ns }}
+data:
+{{- if $isSubstrate }}
+{{- $ateIdpCfg := .Files.Get "files/ate-idp.jsonnet" | replace "configMapNamespace: 'jj-server-build'" (printf "configMapNamespace: '%s'" $ns) | replace "'https://idp.ate-system.svc/openid/v1/jwks'" (printf "'%s/openid/v1/jwks'" (trimSuffix "/" (replace "'" "\\'" $actorJwtIssuer))) }}
+  ate-idp.jsonnet: |
+{{ $ateIdpCfg | trimSuffix "\n" | indent 4 }}
+{{- end }}
+{{- $gkeCfg := .Files.Get "files/gke.jsonnet" | replace "configMapNamespace: 'jj-server-build'" (printf "configMapNamespace: '%s'" $ns) | replace "std.extVar('GKE_JWKS_URI')" (printf "(if std.extVar('GKE_JWKS_URI') != '' then std.extVar('GKE_JWKS_URI') else '%s')" (replace "'" "\\'" $gkeJwksUri)) }}
+  gke.jsonnet: |
+{{ $gkeCfg | trimSuffix "\n" | indent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jwks-sync
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jwks-sync
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames:
+      - bazel-build-jwks-ate-idp
+      - bazel-build-jwks-gke
+      - bazel-build-jwks-google
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jwks-sync
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jwks-sync
+subjects:
+  - kind: ServiceAccount
+    name: jwks-sync
+    namespace: {{ $ns }}
+{{- if $isSubstrate }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: jwks-ate-idp
+  namespace: {{ $ns }}
+  labels:
+    app: jwks-ate-idp
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: jwks-ate-idp
+            app.kubernetes.io/part-of: bazel-build
+            app.kubernetes.io/component: jwks
+        spec:
+          serviceAccountName: jwks-sync
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          nodeSelector:
+            jj-server/pool: system
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync-jwks
+              image: {{ .Values.images.syncJwks }}
+              args:
+                - /config/ate-idp.jsonnet
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: servicedns-ca
+                  mountPath: /var/run/servicedns-ca
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: bazel-build-jwks-sync-config
+            - name: servicedns-ca
+              projected:
+                sources:
+                  - clusterTrustBundle:
+                      signerName: servicedns.podcert.ate.dev/identity
+                      labelSelector:
+                        matchLabels:
+                          podcert.ate.dev/canarying: live
+                      path: trust-bundle.pem
+{{- end }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: jwks-gke
+  namespace: {{ $ns }}
+  labels:
+    app: jwks-gke
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: jwks-gke
+            app.kubernetes.io/part-of: bazel-build
+            app.kubernetes.io/component: jwks
+        spec:
+          serviceAccountName: jwks-sync
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          nodeSelector:
+            jj-server/pool: system
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync-jwks
+              image: {{ .Values.images.syncJwks }}
+              args:
+                - /config/gke.jsonnet
+              env:
+                - name: GKE_JWKS_URI
+                  value: {{ $gkeJwksUri | quote }}
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: bazel-build-jwks-sync-config
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-jwks-sync-policy
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: bazel-build
+    app.kubernetes.io/component: jwks
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+{{- if $isSubstrate }}
+          - jwks-ate-idp
+{{- end }}
+          - jwks-gke
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: {{ include "bazel-build.masterCidr" . }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+{{- if $isSubstrate }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: ate-idp-server
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+{{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+{{- end }}
+{{- end }}

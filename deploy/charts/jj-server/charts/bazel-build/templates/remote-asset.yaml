@@ -1,0 +1,232 @@
+{{- include "bazel-build.validate" . -}}
+{{- if .Values.remoteAsset.enabled }}
+{{- $ns := include "bazel-build.namespace" . }}
+{{- $isSubstrate := include "bazel-build.isSubstrate" . }}
+{{- $netpol := include "bazel-build.networkPoliciesEnabled" . }}
+{{- $gkeIssuer := include "bazel-build.gkeIssuer" . }}
+{{- $actorJwtIssuer := include "bazel-build.actorJwtIssuer" . }}
+{{- if not .Values.parentManagedConfigs }}
+{{- $raRaw := ternary (.Files.Get "files/remote-asset.jsonnet") (.Files.Get "files/remote-asset-k8s.jsonnet") (ne $isSubstrate "") }}
+{{- $raCfg := $raRaw | replace "std.extVar('GKE_ISSUER')" (printf "(if std.extVar('GKE_ISSUER') != '' then std.extVar('GKE_ISSUER') else '%s')" (replace "'" "\\'" $gkeIssuer)) }}
+{{- if ne $isSubstrate "" }}
+{{- $raCfg = $raCfg | replace "'https://idp.ate-system.svc'" (printf "'%s'" (replace "'" "\\'" $actorJwtIssuer)) | replace "'actor/jj-server-build/" (printf "'actor/%s/" (replace "'" "\\'" $ns)) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-remote-asset-config
+  namespace: {{ $ns }}
+data:
+  remote-asset.jsonnet: |
+{{ $raCfg | trimSuffix "\n" | indent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build-remote-asset
+  namespace: {{ $ns }}
+  labels:
+    app: remote-asset
+spec:
+  replicas: {{ .Values.remoteAsset.replicas }}
+  selector:
+    matchLabels:
+      app: remote-asset
+  template:
+    metadata:
+      labels:
+        app: remote-asset
+    spec:
+      nodeSelector:
+        jj-server/pool: cas
+      containers:
+        - name: remote-asset
+          image: {{ .Values.images.remoteAsset }}
+          args:
+            - /config/remote-asset.jsonnet
+          env:
+            - name: GKE_ISSUER
+              value: {{ $gkeIssuer | quote }}
+          ports:
+            - name: grpc
+              containerPort: 8986
+              protocol: TCP
+            - name: diagnostics
+              containerPort: 9980
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9980
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: jwks
+              mountPath: /jwks
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-common-libsonnet
+                  items:
+                    - key: common.libsonnet
+                      path: common.libsonnet
+              - configMap:
+                  name: bazel-build-topology-libsonnet
+                  items:
+                    - key: topology.libsonnet
+                      path: topology.libsonnet
+              - configMap:
+                  name: bazel-build-remote-asset-config
+                  items:
+                    - key: remote-asset.jsonnet
+                      path: remote-asset.jsonnet
+        - name: certs
+          secret:
+            secretName: bazel-build-remote-asset-tls
+        - name: jwks
+          projected:
+            sources:
+              - configMap:
+                  name: bazel-build-jwks-ate-idp
+                  items:
+                    - key: ate-idp.json
+                      path: ate-idp.json
+              - configMap:
+                  name: bazel-build-jwks-gke
+                  items:
+                    - key: gke.json
+                      path: gke.json
+        - name: tmp
+          emptyDir:
+            sizeLimit: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-remote-asset
+  namespace: {{ $ns }}
+  labels:
+    app: remote-asset
+spec:
+  type: ClusterIP
+  selector:
+    app: remote-asset
+  ports:
+    - name: grpc
+      port: 8986
+      targetPort: grpc
+      protocol: TCP
+{{- if $netpol }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-remote-asset-policy
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - remote-asset
+          - bazel-build-remote-asset
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+      ports:
+        - port: 8986
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9980
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - storage
+                  - bazel-build-storage
+      ports:
+        - port: 8981
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: otel-collector
+      ports:
+        - port: 4317
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 80
+          protocol: TCP
+{{- end }}
+{{- end }}

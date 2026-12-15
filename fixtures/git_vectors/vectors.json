@@ -1,0 +1,298 @@
+{
+  "blobs": [
+    {
+      "name": "empty_blob",
+      "content_utf8": "",
+      "content_hex": "",
+      "expected_sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "hello_blob",
+      "content_utf8": "hello world\n",
+      "content_hex": "",
+      "expected_sha1": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad",
+      "expected_sha256": "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"
+    },
+    {
+      "name": "exec_script",
+      "content_utf8": "#!/bin/sh\nset -eu\necho jj-server\n",
+      "content_hex": "",
+      "expected_sha1": "9f8ce2cdb6e70d2ed0a48f0b0b53b9f24c1b7d27",
+      "expected_sha256": "fc36152e1817fa4bf26cefa8a9ae9aebebface0b3f6a2bd7935dc001454feea6"
+    },
+    {
+      "name": "symlink_target",
+      "content_utf8": "../shared/target.txt",
+      "content_hex": "",
+      "expected_sha1": "fc2b142f15a55f234d25ce623526c477f2cee3c8",
+      "expected_sha256": "ade5f4d12a81565de89be51ef43c5339fb6b0b035bde3c0ecb72e1904dd677d9"
+    },
+    {
+      "name": "sub_file",
+      "content_utf8": "nested content\n",
+      "content_hex": "",
+      "expected_sha1": "ca281f5b2bf39e11a5e9db3d0bcb9aa03d9e0152",
+      "expected_sha256": "54e274cfb7517422ccec200034fd3ac33bde683bb9ae7c729872226f921ae1f2"
+    },
+    {
+      "name": "binary_payload",
+      "content_utf8": "",
+      "content_hex": "000102feff1020",
+      "expected_sha1": "2da4f620ac3d68bf075f0b98f67e41c4a4299830",
+      "expected_sha256": "de6798afbc1c3a2f60036b4d33f10d4a5667913cc096c500cbed02dd7d6821f2"
+    }
+  ],
+  "trees": [
+    {
+      "name": "empty_tree",
+      "entries": [],
+      "sorted_names": [],
+      "expected_sha1": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    },
+    {
+      "name": "nested_child_tree",
+      "entries": [
+        {
+          "name": "nested.txt",
+          "mode": "100644",
+          "oid": "ca281f5b2bf39e11a5e9db3d0bcb9aa03d9e0152"
+        }
+      ],
+      "sorted_names": [
+        "nested.txt"
+      ],
+      "expected_sha1": "765b5b497b4554beda728601b66f80d82404727a"
+    },
+    {
+      "name": "tricky_sort_a_dir",
+      "entries": [
+        {
+          "name": "a0",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        },
+        {
+          "name": "a",
+          "mode": "40000",
+          "oid": "765b5b497b4554beda728601b66f80d82404727a"
+        },
+        {
+          "name": "a.txt",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        },
+        {
+          "name": "a-b",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        }
+      ],
+      "sorted_names": [
+        "a-b",
+        "a.txt",
+        "a",
+        "a0"
+      ],
+      "expected_sha1": "21a3b6566de21ef7603ee1d1b22a9337cf20c911"
+    },
+    {
+      "name": "tricky_sort_foo_dir_modes",
+      "entries": [
+        {
+          "name": "run.sh",
+          "mode": "100755",
+          "oid": "9f8ce2cdb6e70d2ed0a48f0b0b53b9f24c1b7d27"
+        },
+        {
+          "name": "link.txt",
+          "mode": "120000",
+          "oid": "fc2b142f15a55f234d25ce623526c477f2cee3c8"
+        },
+        {
+          "name": "foo",
+          "mode": "40000",
+          "oid": "765b5b497b4554beda728601b66f80d82404727a"
+        },
+        {
+          "name": "foo.txt",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        },
+        {
+          "name": "foo-bar",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        }
+      ],
+      "sorted_names": [
+        "foo-bar",
+        "foo.txt",
+        "foo",
+        "link.txt",
+        "run.sh"
+      ],
+      "expected_sha1": "6f990b6659d0cf4ec1dab6bb52b0fb4dc275ff2b"
+    },
+    {
+      "name": "tricky_sort_foo_file",
+      "entries": [
+        {
+          "name": "foo.txt",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        },
+        {
+          "name": "foo-bar",
+          "mode": "100644",
+          "oid": "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+        },
+        {
+          "name": "foo",
+          "mode": "100644",
+          "oid": "ca281f5b2bf39e11a5e9db3d0bcb9aa03d9e0152"
+        }
+      ],
+      "sorted_names": [
+        "foo",
+        "foo-bar",
+        "foo.txt"
+      ],
+      "expected_sha1": "ba117e0af9467f690e489a3a9a90dee40d1c095a"
+    }
+  ],
+  "commits": [
+    {
+      "name": "root_commit_omits_zero_parent",
+      "spec": {
+        "tree": "21a3b6566de21ef7603ee1d1b22a9337cf20c911",
+        "parents": [
+          "0000000000000000000000000000000000000000"
+        ],
+        "author": {
+          "name": "Alice",
+          "email": "alice@example.com",
+          "unix_seconds": 1700000000,
+          "tz_offset_minutes": 0
+        },
+        "committer": {
+          "name": "Alice",
+          "email": "alice@example.com",
+          "unix_seconds": 1700000000,
+          "tz_offset_minutes": 0
+        },
+        "change_id": "zyxwvutsrqponmlkzyxwvutsrqponmlk",
+        "message": "Initial root commit\n"
+      },
+      "expected_sha1": "4d2db374bdc39032deaa86dc302541aed0a4d4ad"
+    },
+    {
+      "name": "single_parent_negative_tz",
+      "spec": {
+        "tree": "6f990b6659d0cf4ec1dab6bb52b0fb4dc275ff2b",
+        "parents": [
+          "4d2db374bdc39032deaa86dc302541aed0a4d4ad"
+        ],
+        "author": {
+          "name": "Bob",
+          "email": "bob@example.com",
+          "unix_seconds": 1700000100,
+          "tz_offset_minutes": -420
+        },
+        "committer": {
+          "name": "Bob",
+          "email": "bob@example.com",
+          "unix_seconds": 1700000105,
+          "tz_offset_minutes": -420
+        },
+        "change_id": "yyxxwwvvuuttssrrqqppoonnmmllkkzz",
+        "message": "Add executable and symlink\n"
+      },
+      "expected_sha1": "2162af364ff2b61745dd1239958f575e717e46d2"
+    },
+    {
+      "name": "side_b_positive_half_hour_tz",
+      "spec": {
+        "tree": "ba117e0af9467f690e489a3a9a90dee40d1c095a",
+        "parents": [
+          "4d2db374bdc39032deaa86dc302541aed0a4d4ad"
+        ],
+        "author": {
+          "name": "Carol",
+          "email": "carol@example.com",
+          "unix_seconds": 1700000200,
+          "tz_offset_minutes": 330
+        },
+        "committer": {
+          "name": "Carol",
+          "email": "carol@example.com",
+          "unix_seconds": 1700000200,
+          "tz_offset_minutes": 330
+        },
+        "change_id": "klmnopqrstuvwxyzklmnopqrstuvwxyz",
+        "message": "Alternative foo file branch\n"
+      },
+      "expected_sha1": "937a14ad9149906605de1fd65b5d91296691ca6e"
+    },
+    {
+      "name": "multi_parent_merge_commit",
+      "spec": {
+        "tree": "6f990b6659d0cf4ec1dab6bb52b0fb4dc275ff2b",
+        "parents": [
+          "2162af364ff2b61745dd1239958f575e717e46d2",
+          "937a14ad9149906605de1fd65b5d91296691ca6e"
+        ],
+        "author": {
+          "name": "Merge Bot",
+          "email": "bot@example.com",
+          "unix_seconds": 1700000300,
+          "tz_offset_minutes": 0
+        },
+        "committer": {
+          "name": "Merge Bot",
+          "email": "bot@example.com",
+          "unix_seconds": 1700000300,
+          "tz_offset_minutes": 0
+        },
+        "change_id": "ppppuuuuoooottttnnnnssssmmmmrrrr",
+        "message": "Merge 2 agent heads\n"
+      },
+      "expected_sha1": "9cf045fc2d10b16f7fc2ed18400988cb830c76e3"
+    },
+    {
+      "name": "conflicted_commit_with_jj_trees",
+      "spec": {
+        "tree": "5d448a6de780b2188eea0db87a3983258a4062c9",
+        "parents": [
+          "2162af364ff2b61745dd1239958f575e717e46d2",
+          "937a14ad9149906605de1fd65b5d91296691ca6e"
+        ],
+        "author": {
+          "name": "Merge Bot",
+          "email": "bot@example.com",
+          "unix_seconds": 1700000400,
+          "tz_offset_minutes": 0
+        },
+        "committer": {
+          "name": "Merge Bot",
+          "email": "bot@example.com",
+          "unix_seconds": 1700000400,
+          "tz_offset_minutes": 0
+        },
+        "change_id": "ppppuuuuoooottttnnnnssssmmmmrrrr",
+        "jj_trees": [
+          "6f990b6659d0cf4ec1dab6bb52b0fb4dc275ff2b",
+          "21a3b6566de21ef7603ee1d1b22a9337cf20c911",
+          "ba117e0af9467f690e489a3a9a90dee40d1c095a"
+        ],
+        "conflict_labels": [
+          "yyxxwwvv 2162af36 \"Add executable and symlink\"",
+          "zyxwvuts 4d2db374 \"Initial root commit\"",
+          "klmnopqr 937a14ad \"Alternative foo file branch\""
+        ],
+        "message": "Conflicted merge commit\n"
+      },
+      "expected_sha1": "5ccdcd7e205835d2aa22dd88673c841dfb5bc2ab"
+    }
+  ]
+}

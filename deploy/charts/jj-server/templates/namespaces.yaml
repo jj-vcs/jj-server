@@ -1,0 +1,26 @@
+{{- if .Values.namespaces.create }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $bazel := .Values.bazel.enabled }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $nsList := list $agentsNs $systemNs }}
+{{- if $bazel }}
+{{- $nsList = list $agentsNs $buildNs $systemNs }}
+{{- end }}
+{{- $uniqueNamespaces := $nsList | uniq }}
+{{- range $idx, $ns := $uniqueNamespaces }}
+{{- if gt $idx 0 }}
+---
+{{- end }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+{{- if and (eq $mode "substrate") (eq $ns $systemNs) }}
+    ate.dev/api-access: "true"
+{{- end }}
+{{- end }}
+{{- end }}

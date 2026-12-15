@@ -1,0 +1,31 @@
+[package]
+name = "jj-server-operator-seed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline seed archive importer and task-repo GC CLI for jj-server-operator"
+
+[lib]
+name = "jj_server_operator_seed"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jjserver-seed"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+flate2.workspace = true
+jjserver-proto.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-stream.workspace = true

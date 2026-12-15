@@ -1,0 +1,144 @@
+# In-cluster RBAC and Job template for executing W1 + W2 benchmarks with zero workstation WAN latency.
+#
+# Customize `--track=k8s` (Track 1) or `--track=substrate` (Track 2), `--run-id`, and
+# `--agent-image` before applying.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: max-parallel-bench-driver
+  namespace: jj-server-system
+  labels:
+    app: max-parallel-bench-driver
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: max-parallel-bench-driver
+  labels:
+    app.kubernetes.io/part-of: jj-server
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["clustertrustbundles"]
+    verbs: ["get", "list"]
+  - apiGroups: ["certificates.k8s.io"]
+    resources: ["podcertificaterequests"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: max-parallel-bench-driver
+  labels:
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: max-parallel-bench-driver
+subjects:
+  - kind: ServiceAccount
+    name: max-parallel-bench-driver
+    namespace: jj-server-system
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: max-parallel-bench-track1-k8s
+  namespace: jj-server-system
+  labels:
+    app: max-parallel-bench-driver
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: max-parallel-bench-driver
+        app.kubernetes.io/part-of: jj-server
+        app.kubernetes.io/managed-by: max-parallel-bench
+    spec:
+      serviceAccountName: max-parallel-bench-driver
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bench-driver
+          image: us-central1-docker.pkg.dev/my-gcp-project/jj-server/max-parallel-bench:v0.1.0
+          args:
+            - all
+            - --allow-live
+            - --in-cluster
+            - --track=k8s
+            - --run-id=mpb-k8s-01
+            - --project=linux-max-parallel
+            - --repo=torvalds-linux
+            - --base-commit=d06ce6f1eb5eeffd4ebcfde345dc34a98131d106
+            - --levels=50,100,250,500
+            - --commits-per-worker=10
+            - --arities=16,32
+            - --k8s-runtime-class=gvisor
+            - --k8s-cpu-request=500m
+            - --k8s-mem-request=512Mi
+            - --k8s-cpu-limit=1000m
+            - --k8s-mem-limit=1536Mi
+            - --out-dir=/tmp/mpb-out
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: jjserver-pg-app
+                  key: uri
+            - name: MINIO_ENDPOINT
+              value: "http://minio.jj-server-system.svc.cluster.local:80"
+            - name: MINIO_BUCKET
+              value: "jjserver-blobs"
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: jjserver-minio-creds
+                  key: accessKey
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: jjserver-minio-creds
+                  key: secretKey
+            - name: GIT_SERVER_URL
+              value: "http://git-server.jj-server-system.svc.cluster.local:8080"
+            - name: GIT_UPSTREAM_BASE_REF
+              value: "refs/heads/upstream-base"
+            - name: GIT_UPSTREAM_BASE_OID
+              value: "8f89357faa07f99e1b5a9e5a0a92357e29c3e6f1"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

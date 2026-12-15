@@ -1,0 +1,106 @@
+apiVersion: jjserver.io/v1alpha1
+kind: JjServer
+metadata:
+  name: default
+  namespace: jj-server-system
+spec:
+  image: REGISTRY/jj-server/jj-server@sha256:DIGEST
+  replicas: 4
+  nodeSelector:
+    jj-server/pool: data
+  objectFormat: sha1
+  database:
+    driver: postgres
+    dsnSecretRef:
+      name: jjserver-pg-app
+      key: uri
+    tablePrefix: cc_
+    maxConns: 40
+  blobStore:
+    endpoint: http://minio.jj-server-system.svc.cluster.local:80
+    bucket: jjserver-blobs
+    inlineThresholdBytes: 16384
+    credentialsSecretRef:
+      name: jjserver-minio-creds
+  objectCache:
+    maxBytes: 2Gi
+  workspaces:
+    maxPendingBytes: 64Mi
+    flushTimeoutSeconds: 10
+    idleTTLSeconds: 86400
+  bazelCas:
+    endpoint: grpc://bazel-build-frontend.jj-server-build.svc.cluster.local:8990
+    instanceName: jj-server
+    tokenAudience: jj-server-build
+    uploaders: 64
+    queueBytes: 256Mi
+  auth:
+    actorJwt:
+      issuer: https://idp.ate-system.svc
+      audience: jj-server
+    serviceAccounts:
+    - jj-server-system/seed
+    - jj-server-system/bazel-build
+    - jj-server-system/jj-server-operator
+  metaServiceRef:
+    name: default
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjMeta
+metadata:
+  name: default
+  namespace: jj-server-system
+spec:
+  image: REGISTRY/jj-server/jj-meta@sha256:DIGEST
+  replicas: 2
+  database:
+    driver: postgres
+    dsnSecretRef:
+      name: jjserver-pg-app
+      key: uri
+    tablePrefix: meta_
+    maxConns: 20
+  payloadStore:
+    endpoint: http://minio.jj-server-system.svc.cluster.local:80
+    bucket: jjserver-meta-payloads
+    inlineThresholdBytes: 32768
+    credentialsSecretRef:
+      name: jjserver-minio-creds
+  retentionDays: 60
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjRepository
+metadata:
+  name: demo-workload
+  namespace: jj-server-system
+spec:
+  projectId: demo-workload
+  objectFormat: sha1
+  serverRef:
+    name: default
+  metaRef:
+    name: default
+  seed:
+    image: REGISTRY/jj-server/seed-source@sha256:DIGEST
+    path: /seed/demo-workload.tar.gz
+  integrationRepoId: demo-workload-integration
+  taskRepoTTLSeconds: 86400
+  build:
+    warmTargets:
+    - //...
+---
+apiVersion: jjserver.io/v1alpha1
+kind: JjVfs
+metadata:
+  name: workspace-mount
+  namespace: jj-server-system
+spec:
+  mode: fuse
+  repositoryRef:
+    name: demo-workload
+  cacheSizeBytes: 268435456
+  ignorePatterns:
+  - __pycache__
+  - .pytest_cache
+  - bazel-*
+  cacheSocketPath: /run/jj-cache/jj-cache.sock

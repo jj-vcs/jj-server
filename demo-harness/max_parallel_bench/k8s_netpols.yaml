@@ -1,0 +1,227 @@
+# Least-privilege additive NetworkPolicies for JJ Server Max-Parallelism Benchmarks.
+#
+# Admits:
+#   1. Track 1 gVisor Pods in `jj-server-agents` -> `jj-server:50051` and `jj-meta:50053`.
+#   2. In-cluster `max-parallel-bench-driver` Job in `jj-server-system` ->
+#      `jj-server:50051,50052`, `jj-meta:50053`, `git-server:8080`, `jjserver-pg:5432`,
+#      `jjserver-minio:80,9000`, and (for Track 2) `api.ate-system.svc:443` +
+#      `atenet-router.ate-system.svc:8444`.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-jj-server-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jj-server-agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: max-parallel-bench
+      ports:
+        - protocol: TCP
+          port: 50051
+    - from:
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 50051
+        - protocol: TCP
+          port: 50052
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-jj-meta-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-meta
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jj-server-agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: max-parallel-bench
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 50053
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-driver-pg-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: jjserver-pg
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-driver-minio-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      v1.min.io/tenant: jjserver-minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 9000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-driver-minio-app-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 9000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-driver-git-server-ingress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: git-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: max-parallel-bench-driver
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mpb-driver-egress
+  namespace: jj-server-system
+  labels:
+    app.kubernetes.io/part-of: jj-server
+    app.kubernetes.io/managed-by: max-parallel-bench
+spec:
+  podSelector:
+    matchLabels:
+      app: max-parallel-bench-driver
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 50051
+        - protocol: TCP
+          port: 50052
+        - protocol: TCP
+          port: 50053
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8444
+    # Kubernetes API server access for in-cluster REST Pod/NetworkPolicy/TokenRequest/PCR calls.
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443

@@ -1,0 +1,48 @@
+# Default values for jj-server-infra.
+#
+# Toggle orchestration mode at deploy time:
+#   helm template jj-server-infra deploy/charts/jj-server-infra                         # substrate (default)
+#   helm template jj-server-infra deploy/charts/jj-server-infra --set orchestrator.mode=k8s
+#
+# Toggle individual infra components:
+#   --set pools.enabled=true|false
+#   --set netpol.enabled=true|false
+
+orchestrator:
+  # Supported values: "substrate" (default) | "k8s".
+  # In "k8s" mode, all Substrate WorkerPool and ate-system/ate.dev
+  # references are omitted and NetworkPolicies target standard K8s sandbox labels.
+  mode: substrate
+  k8s:
+    agentsNamespace: jj-server-agents
+    buildNamespace: jj-server-build
+
+pools:
+  enabled: true
+  namespace: jj-server-agents
+  namespaces:
+    create: true
+    agents: jj-server-agents
+    build: jj-server-build
+    system: jj-server-system
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
+  agents:
+    # 14 replicas = 2 workers/node * 7 workers nodes (override to 50 for 25 nodes / 1,000 actors).
+    replicas: 14
+    nodePool: workers
+    cpuRequest: "2"
+    memory: 8Gi
+  builders:
+    # 10 replicas = 2 workers/node * 5 builders nodes = 60 concurrent 4 GiB builders.
+    replicas: 10
+    nodePool: builders
+    cpuRequest: "3"
+    memory: 28Gi
+
+netpol:
+  enabled: true
+  includeSystem: true
+  includeBuild: true
+  systemNamespace: jj-server-system
+  buildNamespace: jj-server-build
+  agentsNamespace: jj-server-agents

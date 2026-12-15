@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "bazel-build Helm chart values",
+  "type": "object",
+  "required": ["namespace", "orchestrator", "images", "certs", "storage", "scheduler", "workers", "frontend", "remoteAsset", "jwks", "observability", "gateway"],
+  "properties": {
+    "global": {
+      "type": "object",
+      "properties": {
+        "imageRegistry": { "type": "string" },
+        "imageTag": { "type": "string" },
+        "namespaceOverride": { "type": "string" },
+        "systemNamespace": { "type": "string" },
+        "buildNamespace": { "type": "string" },
+        "networkPoliciesEnabled": { "type": "boolean" },
+        "masterCidr": { "type": "string" },
+        "proxySubnetCidrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "namespace": { "type": "string", "minLength": 1 },
+    "systemNamespace": { "type": "string", "minLength": 1 },
+    "nodeLocalDnsCidr": { "type": "string", "minLength": 1 },
+    "network": {
+      "type": "object",
+      "properties": {
+        "masterCidr": { "type": "string", "minLength": 1 },
+        "proxySubnetCidrs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "networkPolicies": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "parentManagedConfigs": { "type": "boolean" },
+    "orchestrator": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["substrate", "k8s"] },
+        "substrate": {
+          "type": "object",
+          "properties": {
+            "actorJwtIssuer": { "type": "string" }
+          }
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "properties": {
+        "runner": {
+          "type": "string",
+          "pattern": "^(|(docker://)?.+@sha256:[0-9a-f]{64})$"
+        },
+        "runnerDigest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "@sha256:[0-9a-f]{64}$"
+      }
+    },
+    "certs": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
+    "storage": { "type": "object", "properties": { "enabled": { "type": "boolean" }, "replicas": { "type": "integer", "minimum": 1 } } },
+    "scheduler": { "type": "object", "properties": { "enabled": { "type": "boolean" }, "replicas": { "type": "integer", "minimum": 1 } } },
+    "workers": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "small": { "type": "object", "properties": { "replicas": { "type": "integer", "minimum": 0 } } },
+        "large": { "type": "object", "properties": { "replicas": { "type": "integer", "minimum": 0 } } }
+      }
+    },
+    "frontend": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 1 },
+        "gkeIssuer": { "type": "string" },
+        "ciServiceAccount": { "type": "string" }
+      }
+    },
+    "remoteAsset": { "type": "object", "properties": { "enabled": { "type": "boolean" }, "replicas": { "type": "integer", "minimum": 1 } } },
+    "jwks": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "includePlaceholders": { "type": "boolean" },
+        "actorJwtIssuer": { "type": "string" },
+        "gkeIssuer": { "type": "string" },
+        "gkeJwksUri": { "type": "string" }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "includePortalPg": { "type": "boolean" },
+        "gcpProject": { "type": "string", "minLength": 1 },
+        "gcpZone": { "type": "string", "minLength": 1 },
+        "clusterName": { "type": "string", "minLength": 1 },
+        "otelGcpServiceAccount": { "type": "string" }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "properties": {
+        "alb": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "buildHost": { "type": "string", "minLength": 1 },
+            "proxySubnetCidrs": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "jwks": { "type": "object", "properties": { "enabled": { "type": "boolean" } } }
+      }
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{{- include "jj-server-infra.validate" . -}}
+{{- if .Values.pools.enabled }}
+{{- $isSubstrate := include "jj-server-infra.isSubstrate" . }}
+{{- if .Values.pools.namespaces.create }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.pools.namespaces.agents }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.pools.namespaces.build }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.pools.namespaces.system }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+{{- if $isSubstrate }}
+    ate.dev/api-access: "true"
+{{- end }}
+{{- end }}
+{{- if $isSubstrate }}
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: agents
+  namespace: {{ .Values.pools.namespace }}
+  labels:
+    jj-server/workload: agents
+spec:
+  replicas: {{ .Values.pools.agents.replicas }}
+  workerImage: {{ .Values.pools.workerImage }}
+  sandboxClasses:
+    - name: gvisor
+  template:
+    labels:
+      jj-server/workload: agents
+    nodeSelector:
+      jj-server/pool: {{ .Values.pools.agents.nodePool }}
+    resources:
+      requests:
+        cpu: {{ .Values.pools.agents.cpuRequest | quote }}
+        memory: {{ .Values.pools.agents.memory }}
+      limits:
+        memory: {{ .Values.pools.agents.memory }}
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: builders
+  namespace: {{ .Values.pools.namespace }}
+  labels:
+    jj-server/workload: builders
+spec:
+  replicas: {{ .Values.pools.builders.replicas }}
+  workerImage: {{ .Values.pools.workerImage }}
+  sandboxClasses:
+    - name: gvisor
+  template:
+    labels:
+      jj-server/workload: builders
+    nodeSelector:
+      jj-server/pool: {{ .Values.pools.builders.nodePool }}
+    resources:
+      requests:
+        cpu: {{ .Values.pools.builders.cpuRequest | quote }}
+        memory: {{ .Values.pools.builders.memory }}
+      limits:
+        memory: {{ .Values.pools.builders.memory }}
+{{- end }}
+{{- end }}

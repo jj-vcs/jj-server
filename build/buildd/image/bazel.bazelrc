@@ -1,0 +1,4 @@
+startup --max_idle_secs=0
+startup --host_jvm_args=-Xmx2g
+common --registry=file:///opt/bcr
+common --registry=https://bcr.bazel.build

@@ -1,0 +1,152 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package google.spanner.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/rpc/status.proto";
+import "google/spanner/v1/commit_response.proto";
+import "google/spanner/v1/mutation.proto";
+import "google/spanner/v1/result_set.proto";
+import "google/spanner/v1/transaction.proto";
+import "google/spanner/v1/type.proto";
+
+// Minimal self-contained subset of google.spanner.v1.Spanner covering
+// multiplexed sessions, transactions, SQL/GQL queries, batch DML, and commits.
+service Spanner {
+  rpc CreateSession(CreateSessionRequest) returns (Session);
+  rpc GetSession(GetSessionRequest) returns (Session);
+  rpc DeleteSession(DeleteSessionRequest) returns (google.protobuf.Empty);
+  rpc ExecuteSql(ExecuteSqlRequest) returns (ResultSet);
+  rpc ExecuteStreamingSql(ExecuteSqlRequest) returns (stream PartialResultSet);
+  rpc ExecuteBatchDml(ExecuteBatchDmlRequest) returns (ExecuteBatchDmlResponse);
+  rpc BeginTransaction(BeginTransactionRequest) returns (Transaction);
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  rpc Rollback(RollbackRequest) returns (google.protobuf.Empty);
+}
+
+message CreateSessionRequest {
+  string database = 1;
+  Session session = 2;
+}
+
+message Session {
+  string name = 1;
+  map<string, string> labels = 2;
+  google.protobuf.Timestamp create_time = 3;
+  google.protobuf.Timestamp approximate_last_use_time = 4;
+  string creator_role = 5;
+  bool multiplexed = 6;
+}
+
+message GetSessionRequest {
+  string name = 1;
+}
+
+message DeleteSessionRequest {
+  string name = 1;
+}
+
+message RequestOptions {
+  enum Priority {
+    PRIORITY_UNSPECIFIED = 0;
+    PRIORITY_LOW = 1;
+    PRIORITY_MEDIUM = 2;
+    PRIORITY_HIGH = 3;
+  }
+
+  Priority priority = 1;
+  string request_tag = 2;
+  string transaction_tag = 3;
+}
+
+message ExecuteSqlRequest {
+  enum QueryMode {
+    NORMAL = 0;
+    PLAN = 1;
+    PROFILE = 2;
+    WITH_STATS = 3;
+    WITH_PLAN_AND_STATS = 4;
+  }
+
+  message QueryOptions {
+    string optimizer_version = 1;
+    string optimizer_statistics_package = 2;
+  }
+
+  string session = 1;
+  TransactionSelector transaction = 2;
+  string sql = 3;
+  google.protobuf.Struct params = 4;
+  map<string, Type> param_types = 5;
+  bytes resume_token = 6;
+  QueryMode query_mode = 7;
+  bytes partition_token = 8;
+  int64 seqno = 9;
+  QueryOptions query_options = 10;
+  RequestOptions request_options = 11;
+  bool data_boost_enabled = 16;
+  bool last_statement = 17;
+}
+
+message ExecuteBatchDmlRequest {
+  message Statement {
+    string sql = 1;
+    google.protobuf.Struct params = 2;
+    map<string, Type> param_types = 3;
+  }
+
+  string session = 1;
+  TransactionSelector transaction = 2;
+  repeated Statement statements = 3;
+  int64 seqno = 4;
+  RequestOptions request_options = 5;
+  bool last_statements = 6;
+}
+
+message ExecuteBatchDmlResponse {
+  repeated ResultSet result_sets = 1;
+  google.rpc.Status status = 2;
+  MultiplexedSessionPrecommitToken precommit_token = 3;
+}
+
+message BeginTransactionRequest {
+  string session = 1;
+  TransactionOptions options = 2;
+  RequestOptions request_options = 3;
+  Mutation mutation_key = 4;
+}
+
+message CommitRequest {
+  string session = 1;
+  oneof transaction {
+    bytes transaction_id = 2;
+    TransactionOptions single_use_transaction = 3;
+  }
+  repeated Mutation mutations = 4;
+  bool return_commit_stats = 5;
+  RequestOptions request_options = 6;
+  google.protobuf.Duration max_commit_delay = 8;
+  MultiplexedSessionPrecommitToken precommit_token = 9;
+}
+
+message RollbackRequest {
+  string session = 1;
+  bytes transaction_id = 2;
+}

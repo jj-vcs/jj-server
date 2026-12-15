@@ -1,0 +1,79 @@
+[package]
+name = "jj-server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Commit Store and server-side jj-lib execution server for jj-server"
+
+[[bin]]
+name = "jj-server"
+path = "src/main.rs"
+
+[features]
+default = []
+permissive-auth = []
+
+[dependencies]
+jjserver-proto = { path = "../proto/jjserver-proto" }
+jj-lib = "0.43.0"
+gix = "0.85.0"
+
+tokio = { version = "1.39", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = { version = "0.12", features = ["tls", "tls-roots", "gzip", "transport"] }
+tonic-health = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+
+axum = "0.7"
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+deadpool-postgres = "0.14"
+postgres-types = { version = "0.2", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+jsonwebtoken = "9"
+
+opentelemetry = { version = "0.27", features = ["metrics"] }
+opentelemetry_sdk = { version = "0.27", features = ["metrics", "rt-tokio"] }
+
+async-trait = "0.1"
+bytes = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dashmap = "6"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+itertools = "0.13"
+lru = "0.12"
+parking_lot = "0.12"
+pollster = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+tonic-build = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2.0"
+predicates = "3.1"

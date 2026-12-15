@@ -1,0 +1,254 @@
+# In-cluster Git Smart HTTP server for jj-server 1:1 SHA-1 parity verification.
+# Deploy via ./deploy/git-server/deploy.sh so IMAGE_REGISTRY and IMAGE_TAG from
+# .env replace the placeholder image reference before applying with kubectl.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: git-server
+  namespace: jj-server-system
+  labels:
+    app: git-server
+    app.kubernetes.io/name: git-server
+    app.kubernetes.io/part-of: jj-server
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: git-server-data
+  namespace: jj-server-system
+  labels:
+    app: git-server
+    app.kubernetes.io/name: git-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: premium-rwo
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: git-server
+  namespace: jj-server-system
+  labels:
+    app: git-server
+    app.kubernetes.io/name: git-server
+    app.kubernetes.io/component: git-mirror
+    app.kubernetes.io/part-of: jj-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: git-server
+  template:
+    metadata:
+      labels:
+        app: git-server
+        app.kubernetes.io/name: git-server
+        app.kubernetes.io/component: git-mirror
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: git-server
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        jj-server/pool: data
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: git-server
+          image: us-central1-docker.pkg.dev/my-gcp-project/jj-server/git-server:v0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: GIT_PROJECT_ROOT
+              value: /var/lib/git
+            - name: GIT_HTTP_EXPORT_ALL
+              value: "1"
+            - name: GIT_SERVER_LISTEN
+              value: ":8080"
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: git-data
+              mountPath: /var/lib/git
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: git-data
+          persistentVolumeClaim:
+            claimName: git-server-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: git-server
+  namespace: jj-server-system
+  labels:
+    app: git-server
+    app.kubernetes.io/name: git-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: git-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: git-server-ingress
+  namespace: jj-server-system
+  labels:
+    app: git-server
+    app.kubernetes.io/name: git-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: git-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jj-server-agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# Least-privilege additive NetworkPolicies admitting app=git-sync pods/Jobs in
+# jj-server-system to read committed objects from CNPG PG17 (:5432) and MinIO (:80/:9000).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: git-sync-pg-ingress
+  namespace: jj-server-system
+  labels:
+    app: git-sync
+    app.kubernetes.io/name: git-sync
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: jjserver-pg
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: git-sync
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: git-sync-minio-ingress
+  namespace: jj-server-system
+  labels:
+    app: git-sync
+    app.kubernetes.io/name: git-sync
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      v1.min.io/tenant: jjserver-minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: git-sync
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: git-sync-minio-app-ingress
+  namespace: jj-server-system
+  labels:
+    app: git-sync
+    app.kubernetes.io/name: git-sync
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: git-sync
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+

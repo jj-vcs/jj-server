@@ -1,0 +1,388 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: jjservers.jjserver.io
+spec:
+  group: jjserver.io
+  names:
+    kind: JjServer
+    listKind: JjServerList
+    plural: jjservers
+    shortNames:
+    - jjsrv
+    singular: jjserver
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.readyReplicas
+      name: Replicas
+      type: integer
+    - jsonPath: .status.endpoint
+      name: Endpoint
+      type: string
+    - jsonPath: .status.schemaVersion
+      name: Schema
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: JjServer is the Schema for the jjservers API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: JjServerSpec defines the desired state of JjServer.
+            properties:
+              auth:
+                description: Auth configures caller authentication for actors and
+                  Kubernetes ServiceAccounts.
+                properties:
+                  actorJwt:
+                    description: ActorJwt configures optional OIDC actor JWT verification.
+                    properties:
+                      audience:
+                        description: Audience is the required JWT audience claim (e.g.
+                          "jj-server").
+                        type: string
+                      issuer:
+                        description: Issuer is the optional OIDC issuer URL (e.g. "https://issuer.example.com").
+                        type: string
+                    type: object
+                  serviceAccounts:
+                    description: ServiceAccounts lists "<namespace>/<name>" Kubernetes
+                      ServiceAccounts permitted via TokenReview.
+                    items:
+                      type: string
+                    type: array
+                type: object
+              bazelCas:
+                description: BazelCas configures asynchronous CAS blob mirroring to
+                  bazel-build.
+                properties:
+                  endpoint:
+                    description: Endpoint is the gRPC address of the bazel-build frontend
+                      CAS listener.
+                    type: string
+                  instanceName:
+                    description: InstanceName is the Remote Execution API instance
+                      name used for CAS uploads (e.g. "jj-server").
+                    type: string
+                  queueBytes:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: QueueBytes caps the bounded in-memory upload queue
+                      size before dropping blobs (e.g. "256Mi").
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  tokenAudience:
+                    description: TokenAudience is the projected ServiceAccount token
+                      audience sent to bazel-build.
+                    type: string
+                  uploaders:
+                    description: Uploaders is the number of concurrent background
+                      CAS upload workers.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              bazelEnabled:
+                default: true
+                description: BazelEnabled enables Bazel/bazel-build CAS mirroring integration
+                  (defaults to true).
+                type: boolean
+              blobStore:
+                description: BlobStore configures object storage (local, minio, or
+                  gcs) for blobs above InlineThresholdBytes.
+                properties:
+                  backend:
+                    default: minio
+                    description: Backend selects the blob store implementation (local,
+                      minio, or gcs; defaults to minio).
+                    enum:
+                    - local
+                    - minio
+                    - gcs
+                    type: string
+                  bucket:
+                    description: Bucket is the target bucket name (required for minio
+                      and gcs).
+                    type: string
+                  credentialsSecretRef:
+                    description: CredentialsSecretRef references the Secret holding
+                      S3/MinIO credentials (required for minio) or optional GCS service
+                      account JSON.
+                    properties:
+                      name:
+                        description: Name of the referent within the same namespace.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  endpoint:
+                    description: Endpoint is the HTTP(S) URL of the S3/MinIO endpoint
+                      (required for minio) or optional GCS API endpoint override.
+                    type: string
+                  gcsPrefix:
+                    description: GCSPrefix is an optional object key prefix prepended
+                      to all GCS objects when backend is gcs.
+                    type: string
+                  inlineThresholdBytes:
+                    description: InlineThresholdBytes is the maximum byte size stored
+                      inline in metadata storage before spilling to object storage.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  localPath:
+                    description: LocalPath is the container filesystem directory used
+                      when backend is local.
+                    type: string
+                type: object
+              database:
+                description: Database configures metadata database storage.
+                properties:
+                  driver:
+                    description: Driver selects the metadata database backend (sqlite,
+                      postgres, spanner-postgres, spanner-pg, or spanner-graph).
+                    enum:
+                    - sqlite
+                    - postgres
+                    - spanner-postgres
+                    - spanner-pg
+                    - spanner-graph
+                    type: string
+                  dsnSecretRef:
+                    description: DSNSecretRef references the Secret key holding the
+                      PostgreSQL connection URI (required for postgres and spanner-postgres).
+                    properties:
+                      key:
+                        description: Key of the Secret to select from.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret in the same namespace.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  maxConns:
+                    description: MaxConns caps the SQL connection pool size per replica.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  spannerDatabase:
+                    description: SpannerDatabase sets the Spanner database resource
+                      path when driver is spanner-graph.
+                    type: string
+                  spannerEndpoint:
+                    description: SpannerEndpoint sets the Spanner Omni or Cloud Spanner
+                      gRPC endpoint when driver is spanner-graph.
+                    type: string
+                  spannerGraphName:
+                    description: SpannerGraphName overrides the Spanner Property Graph
+                      name.
+                    type: string
+                  sqlitePath:
+                    description: SQLitePath sets the local database file path when
+                      driver is sqlite.
+                    type: string
+                  tablePrefix:
+                    description: TablePrefix sets the SQL table prefix (e.g. "cc_"
+                      or "meta_").
+                    type: string
+                required:
+                - driver
+                type: object
+              image:
+                description: Image is the container image reference for the Rust jj-server
+                  binary.
+                minLength: 1
+                type: string
+              metaServiceRef:
+                description: MetaServiceRef references the companion JjMeta resource
+                  in the same namespace.
+                properties:
+                  name:
+                    description: Name of the referent within the same namespace.
+                    type: string
+                required:
+                - name
+                type: object
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: NodeSelector constrains jj-server pods to nodes with
+                  matching labels.
+                type: object
+              objectCache:
+                description: ObjectCache configures the in-process immutable object
+                  LRU cache.
+                properties:
+                  maxBytes:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: MaxBytes is the maximum memory capacity of the in-process
+                      object cache (e.g. "2Gi").
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+              objectFormat:
+                default: sha1
+                description: ObjectFormat sets the default Git object hash format
+                  ("sha1" or "sha256").
+                enum:
+                - sha1
+                - sha256
+                type: string
+              replicas:
+                default: 4
+                description: Replicas is the desired number of jj-server pods.
+                format: int32
+                minimum: 0
+                type: integer
+              workspaces:
+                description: Workspaces configures server-held working copy limits
+                  and timeouts.
+                properties:
+                  flushTimeoutSeconds:
+                    description: FlushTimeoutSeconds is how long RunActions waits
+                      for changes up to min_seq to arrive.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  idleTTLSeconds:
+                    description: IdleTTLSeconds is the idle duration after which inactive
+                      server-held workspace state is garbage collected.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxPendingBytes:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: MaxPendingBytes caps pending WriteChanges bytes per
+                      workspace before requiring a snapshot (e.g. "64Mi").
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+            required:
+            - blobStore
+            - database
+            - image
+            - objectFormat
+            type: object
+          status:
+            description: JjServerStatus defines the observed state of JjServer.
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of JjServer state (Ready, Progressing, Degraded).
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              endpoint:
+                description: Endpoint is the in-cluster gRPC address serving workspaces
+                  and commit-store RPCs.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration reflects the metadata.generation most
+                  recently observed by the controller.
+                format: int64
+                type: integer
+              readyReplicas:
+                description: ReadyReplicas is the number of jj-server pods currently
+                  ready.
+                format: int32
+                type: integer
+              schemaVersion:
+                description: SchemaVersion is the latest SQL migration version applied
+                  to the database.
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

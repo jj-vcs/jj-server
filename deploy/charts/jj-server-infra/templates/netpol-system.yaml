@@ -1,0 +1,322 @@
+{{- include "jj-server-infra.validate" . -}}
+{{- if and .Values.netpol.enabled .Values.netpol.includeSystem }}
+{{- $isSubstrate := include "jj-server-infra.isSubstrate" . }}
+{{- $sysNs := .Values.netpol.systemNamespace }}
+{{- $agNs := .Values.netpol.agentsNamespace }}
+{{- $bldNs := .Values.netpol.buildNamespace }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jj-server-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-server
+  policyTypes:
+    - Ingress
+  ingress:
+    # Workspaces, BackendService, OpStoreService (:50051)
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $agNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $bldNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+        - podSelector:
+            matchLabels:
+              app: jjserver-seed
+        - podSelector:
+            matchLabels:
+              app: jj-cache
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-seed
+                  - seed
+      ports:
+        - port: 50051
+          protocol: TCP
+    # Admin RPCs & /statz (:50052)
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server-operator
+                  - bazel-build
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 50052
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jj-meta-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-meta
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $agNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: agents
+{{- end }}
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - bazel-build
+                  - jjserver-seed
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-seed
+                  - seed
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 50053
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jjserver-pg-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: jjserver-pg
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - jjserver-migrate
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-migrate
+                  - jj-server-migrate
+                  - jj-meta-migrate
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 5432
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: jjserver-pg
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - port: 5432
+          protocol: TCP
+        - port: 8000
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gmp-system
+      ports:
+        - port: 9187
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: minio-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      v1.min.io/tenant: jjserver-minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              v1.min.io/tenant: jjserver-minio
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: minio-operator
+      ports:
+        - port: 9000
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: minio-app-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: minio
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server
+                  - jj-meta
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - minio-bootstrap
+                  - jjserver-minio-bootstrap
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app: minio
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: minio-operator
+      ports:
+        - port: 9000
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-ingress
+  namespace: {{ $sysNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: bazel-build
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+{{- if $isSubstrate }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $agNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: agents
+{{- end }}
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server-operator
+                  - jjserver-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 50056
+          protocol: TCP
+{{- end }}

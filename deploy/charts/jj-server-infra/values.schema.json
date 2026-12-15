@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "jj-server-infra Helm chart values",
+  "type": "object",
+  "required": ["orchestrator", "pools", "netpol"],
+  "properties": {
+    "orchestrator": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["substrate", "k8s"]
+        },
+        "k8s": {
+          "type": "object",
+          "properties": {
+            "agentsNamespace": { "type": "string", "minLength": 1 },
+            "buildNamespace": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "pools": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespace": { "type": "string", "minLength": 1 },
+        "namespaces": {
+          "type": "object",
+          "properties": {
+            "create": { "type": "boolean" },
+            "agents": { "type": "string", "minLength": 1 },
+            "build": { "type": "string", "minLength": 1 },
+            "system": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        },
+        "workerImage": { "type": "string", "pattern": "@sha256:[0-9a-f]{64}$" },
+        "agents": {
+          "type": "object",
+          "properties": {
+            "replicas": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "builders": {
+          "type": "object",
+          "properties": {
+            "replicas": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "netpol": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "includeSystem": { "type": "boolean" },
+        "includeBuild": { "type": "boolean" },
+        "systemNamespace": { "type": "string", "minLength": 1 },
+        "buildNamespace": { "type": "string", "minLength": 1 },
+        "agentsNamespace": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

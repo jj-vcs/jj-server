@@ -1,0 +1,657 @@
+{{- if .Values.server.enabled }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $ds := .Values.storage.datastore }}
+{{- $blob := .Values.storage.blobstore }}
+{{- $bazel := .Values.bazel.enabled }}
+{{- $bazelCas := include "jj-server.bazelCasEnabled" . }}
+{{- $usesDbSecret := include "jj-server.usesDatabaseSecret" . }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $agentSA := include "jj-server.agentServiceAccount" . }}
+{{- $builderSA := include "jj-server.builderServiceAccount" . }}
+{{- $dbSecretName := include "jj-server.databaseSecretName" . }}
+{{- $dbSecretKey := include "jj-server.databaseSecretKey" . }}
+{{- $minioEndpoint := include "jj-server.minioEndpoint" . }}
+{{- $casEndpoint := include "jj-server.bazelCasEndpoint" . }}
+{{- $allowedSAs := list
+  (printf "%s/seed" $systemNs)
+  (printf "%s/jjserver-seed" $systemNs)
+  (printf "%s/jj-server-operator" $systemNs)
+  (printf "%s/jjserver-check" $systemNs)
+  (printf "%s/%s" $agentsNs $agentSA)
+}}
+{{- if $bazel }}
+{{- $allowedSAs = append $allowedSAs (printf "%s/bazel-build" $systemNs) }}
+{{- $allowedSAs = append $allowedSAs (printf "%s/%s" $buildNs $builderSA) }}
+{{- end }}
+{{- $projectAllowlist := list
+  (printf "system:serviceaccount:%s:seed" $systemNs)
+  (printf "system:serviceaccount:%s:jjserver-seed" $systemNs)
+  (printf "system:serviceaccount:%s:jj-server-operator" $systemNs)
+  (printf "system:serviceaccount:%s:jjserver-check" $systemNs)
+  (printf "system:serviceaccount:%s:%s" $agentsNs $agentSA)
+}}
+{{- if $bazel }}
+{{- $projectAllowlist = append $projectAllowlist (printf "system:serviceaccount:%s:bazel-build" $systemNs) }}
+{{- $projectAllowlist = append $projectAllowlist (printf "system:serviceaccount:%s:%s" $buildNs $builderSA) }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jj-server
+  namespace: {{ $systemNs }}
+{{- if and (eq $blob "gcs") .Values.storage.gcs.serviceAccountAnnotation }}
+  annotations:
+    iam.gke.io/gcp-service-account: {{ .Values.storage.gcs.serviceAccountAnnotation | quote }}
+{{- end }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seed
+  namespace: {{ $systemNs }}
+  labels:
+    app: jjserver-seed
+    app.kubernetes.io/name: jjserver-seed
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "jj-server.serverAuthDelegatorName" . }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: jj-server
+    namespace: {{ $systemNs }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jj-server-config
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+data:
+  ORCHESTRATOR_MODE: {{ $mode | quote }}
+  BAZEL_ENABLED: {{ $bazel | quote }}
+  ENABLE_WORKSPACES_API: {{ .Values.server.enableWorkspacesApi | quote }}
+  ENABLE_STORE_API: {{ .Values.server.enableStoreApi | quote }}
+  STORE_BACKEND: {{ $ds | quote }}
+  JJ_SERVER_STORE: {{ $ds | quote }}
+  DB_DRIVER: {{ $ds | quote }}
+{{- if eq $ds "sqlite" }}
+  SQLITE_PATH: {{ .Values.storage.sqlite.path | quote }}
+{{- else if eq $ds "spanner-graph" }}
+  SPANNER_ENDPOINT: {{ .Values.storage.spanner.endpoint | quote }}
+  SPANNER_DATABASE: {{ .Values.storage.spanner.database | quote }}
+  SPANNER_GRAPH_NAME: {{ .Values.storage.spanner.graphName | quote }}
+{{- else }}
+  DB_TABLE_PREFIX: {{ .Values.server.dbTablePrefix | quote }}
+  DB_MAX_CONNS: {{ int .Values.server.dbMaxConns | quote }}
+{{- if eq $ds "spanner-postgres" }}
+  PG_DISABLE_PREPARED_CACHE: "true"
+{{- end }}
+{{- end }}
+  JJ_SERVER_AUTH_MODE: {{ .Values.security.authMode | quote }}
+  JJ_SERVER_INDEX_DIR: "/var/cache/jj-index"
+  OBJECT_FORMAT: {{ .Values.server.objectFormat | quote }}
+  GRPC_MAX_MESSAGE_BYTES: {{ int64 .Values.server.grpcMaxMessageBytes | quote }}
+  BLOB_STORE_BACKEND: {{ $blob | quote }}
+{{- if eq $blob "local" }}
+  BLOB_STORE_DIR: {{ .Values.storage.local.path | quote }}
+  LOCAL_BLOB_DIR: {{ .Values.storage.local.path | quote }}
+{{- else if eq $blob "gcs" }}
+  GCS_BUCKET: {{ .Values.storage.gcs.bucket | quote }}
+  GCS_ENDPOINT: {{ .Values.storage.gcs.endpoint | quote }}
+{{- if .Values.storage.gcs.prefix }}
+  GCS_PREFIX: {{ .Values.storage.gcs.prefix | quote }}
+{{- end }}
+{{- if .Values.storage.gcs.credentialsSecretRef }}
+  GOOGLE_APPLICATION_CREDENTIALS: {{ printf "/var/run/secrets/gcs/%s" .Values.storage.gcs.credentialsSecretKey | quote }}
+{{- end }}
+{{- else }}
+  BLOB_STORE_ENDPOINT: {{ $minioEndpoint | quote }}
+  BLOB_STORE_BUCKET: {{ .Values.storage.minio.bucket | quote }}
+  BLOB_STORE_REGION: {{ .Values.storage.minio.region | quote }}
+  S3_ENDPOINT: {{ $minioEndpoint | quote }}
+  S3_BUCKET: {{ .Values.storage.minio.bucket | quote }}
+  S3_REGION: {{ .Values.storage.minio.region | quote }}
+{{- end }}
+  BLOB_INLINE_THRESHOLD_BYTES: {{ int64 .Values.server.blobInlineThresholdBytes | quote }}
+  OBJECT_CACHE_MAX_BYTES: {{ int64 .Values.server.objectCacheMaxBytes | quote }}
+  OBJECT_CACHE_MAX_ITEM_BYTES: {{ int64 .Values.server.objectCacheMaxItemBytes | quote }}
+  WORKSPACES_MAX_PENDING_BYTES: {{ int64 .Values.server.workspacesMaxPendingBytes | quote }}
+  WORKSPACES_FLUSH_TIMEOUT_SECONDS: {{ int64 .Values.server.workspacesFlushTimeoutSeconds | quote }}
+  WORKSPACES_IDLE_TTL_SECONDS: {{ int64 .Values.server.workspacesIdleTtlSeconds | quote }}
+{{- if $bazelCas }}
+  BAZEL_CAS_ENDPOINT: {{ $casEndpoint | quote }}
+  BAZEL_CAS_INSTANCE_NAME: {{ .Values.server.bazelCas.instanceName | quote }}
+  BAZEL_CAS_TOKEN_AUDIENCE: {{ .Values.server.bazelCas.tokenAudience | quote }}
+  BAZEL_CAS_TOKEN_PATH: "/var/run/secrets/tokens/jj-server-build"
+  BAZEL_CAS_UPLOADERS: {{ int .Values.server.bazelCas.uploaders | quote }}
+  BAZEL_CAS_QUEUE_BYTES: {{ int64 .Values.server.bazelCas.queueBytes | quote }}
+{{- end }}
+{{- if eq $mode "substrate" }}
+  ACTOR_JWT_ISSUER: {{ .Values.orchestrator.substrate.actorJwtIssuer | quote }}
+  ACTOR_JWT_CA_CERT_PATH: "/run/servicedns-ca/trust-bundle.pem"
+{{- end }}
+  ACTOR_JWT_AUDIENCE: {{ .Values.security.actorJwtAudience | quote }}
+  ALLOWED_SERVICE_ACCOUNTS: {{ join "," $allowedSAs | quote }}
+  JJ_SERVER_PROJECT_SA_ALLOWLIST: {{ printf "*=%s" (join "," $projectAllowlist) | quote }}
+  META_SERVICE_NAME: "default"
+{{- if and .Values.server.migrateJobEnabled (ne $ds "sqlite") }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jj-server-migrate
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server-migrate
+    app.kubernetes.io/name: jj-server-migrate
+    app.kubernetes.io/part-of: jj-server
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app: jj-server-migrate
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: jj-server
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+{{- if .Values.server.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.server.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.server.image "name" "jj-server") }}
+          args:
+            - "--migrate-only"
+          envFrom:
+            - configMapRef:
+                name: jj-server-config
+{{- if $usesDbSecret }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecretName }}
+                  key: {{ $dbSecretKey }}
+{{- end }}
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              memory: "512Mi"
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jj-server
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+    jjserver.io/jjserver: default
+spec:
+  replicas: {{ int .Values.server.replicas }}
+  selector:
+    matchLabels:
+      app: jj-server
+  template:
+    metadata:
+      labels:
+        app: jj-server
+        app.kubernetes.io/name: jj-server
+        app.kubernetes.io/part-of: jj-server
+        jjserver.io/jjserver: default
+    spec:
+      serviceAccountName: jj-server
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+{{- if .Values.server.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.server.nodeSelector | indent 8 }}
+{{- end }}
+      securityContext:
+{{ include "jj-server.podSecurityContextWithFsGroup" . | indent 8 }}
+      containers:
+        - name: jj-server
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.server.image "name" "jj-server") }}
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: admin
+              containerPort: 50052
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: jj-server-config
+          env:
+{{- if $usesDbSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecretName }}
+                  key: {{ $dbSecretKey }}
+{{- end }}
+{{- if eq $blob "minio" }}
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.minio.credentialsSecretName }}
+                  key: accessKey
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.minio.credentialsSecretName }}
+                  key: secretKey
+{{- else if and (eq $blob "gcs") .Values.storage.gcs.accessTokenSecretRef }}
+            - name: GCS_ACCESS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.gcs.accessTokenSecretRef }}
+                  key: {{ .Values.storage.gcs.accessTokenSecretKey }}
+{{- end }}
+            - name: JJ_SERVER_COMMIT_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.commitTokenSecretName }}
+                  key: secret
+          volumeMounts:
+{{- if $bazelCas }}
+            - name: cas-sa-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+{{- end }}
+            - name: jj-index
+              mountPath: /var/cache/jj-index
+            - name: tmp
+              mountPath: /tmp
+{{- if eq $ds "sqlite" }}
+            - name: sqlite-data
+              mountPath: {{ dir .Values.storage.sqlite.path }}
+{{- end }}
+{{- if eq $blob "local" }}
+            - name: local-blobs
+              mountPath: {{ .Values.storage.local.path }}
+{{- end }}
+{{- if and (eq $blob "gcs") .Values.storage.gcs.credentialsSecretRef }}
+            - name: gcs-credentials
+              mountPath: /var/run/secrets/gcs
+              readOnly: true
+{{- end }}
+{{- if eq $mode "substrate" }}
+            - name: servicedns-ca
+              mountPath: /run/servicedns-ca
+              readOnly: true
+{{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 50052
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 50052
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+{{ toYaml .Values.server.resources | indent 12 }}
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+      volumes:
+{{- if $bazelCas }}
+        - name: cas-sa-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.server.bazelCas.tokenAudience }}
+                  expirationSeconds: 3600
+                  path: jj-server-build
+{{- end }}
+        - name: jj-index
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+{{- if eq $ds "sqlite" }}
+        - name: sqlite-data
+          emptyDir: {}
+{{- end }}
+{{- if eq $blob "local" }}
+        - name: local-blobs
+          emptyDir: {}
+{{- end }}
+{{- if and (eq $blob "gcs") .Values.storage.gcs.credentialsSecretRef }}
+        - name: gcs-credentials
+          secret:
+            secretName: {{ .Values.storage.gcs.credentialsSecretRef }}
+{{- end }}
+{{- if eq $mode "substrate" }}
+        - name: servicedns-ca
+          projected:
+            defaultMode: 420
+            sources:
+              - clusterTrustBundle:
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: {{ .Values.orchestrator.substrate.servicednsCaCanaryLabel }}
+                  path: trust-bundle.pem
+                  signerName: {{ .Values.orchestrator.substrate.servicednsCaSigner }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: jj-server
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: 50051
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+    - name: admin
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server-admin
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server-admin
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: jj-server
+  ports:
+    - name: admin
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-server-admin-headless
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server-admin-headless
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: jj-server
+  ports:
+    - name: admin
+      port: 50052
+      targetPort: 50052
+      protocol: TCP
+{{- if .Values.server.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: jj-server
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  minAvailable: {{ int .Values.server.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: jj-server
+{{- end }}
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jj-server-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $agentsNs }}
+{{- if $bazel }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $buildNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: builders
+{{- end }}
+        - podSelector:
+            matchLabels:
+              app: jjserver-seed
+        - podSelector:
+            matchLabels:
+              app: jj-cache
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-seed
+                  - seed
+{{- if eq $mode "substrate" }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- end }}
+      ports:
+        - port: 50051
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server-operator
+{{- if $bazel }}
+                  - bazel-build
+{{- end }}
+                  - jjserver-check
+                  - jjserver-make-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-check
+                  - make-check
+      ports:
+        - port: 50052
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jj-server-egress
+  namespace: {{ $systemNs }}
+  labels:
+    app: jj-server
+    app.kubernetes.io/name: jj-server
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: jj-server
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+{{- if eq $ds "postgres" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.storage.postgres.cnpg.name }}
+      ports:
+        - port: 5432
+          protocol: TCP
+{{- else if eq $ds "spanner-postgres" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: spanner-pgadapter
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.storage.spanner.namespace }}
+      ports:
+        - port: {{ int .Values.storage.spanner.port }}
+          protocol: TCP
+{{- else if eq $ds "spanner-graph" }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.storage.spanner.namespace }}
+      ports:
+        - port: {{ int .Values.storage.spanner.port }}
+          protocol: TCP
+{{- end }}
+{{- if eq $blob "minio" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              v1.min.io/tenant: jjserver-minio
+        - podSelector:
+            matchLabels:
+              app: minio
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+{{- else if eq $blob "gcs" }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 988
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: gke-metadata-server
+      ports:
+        - port: 988
+          protocol: TCP
+{{- end }}
+{{- if $bazel }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $buildNs }}
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - frontend
+                  - bazel-build-frontend
+      ports:
+        - port: 8990
+          protocol: TCP
+{{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+{{- if eq $mode "substrate" }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}

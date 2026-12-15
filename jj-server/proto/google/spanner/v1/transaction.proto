@@ -1,0 +1,81 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package google.spanner.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+message TransactionOptions {
+  message ReadWrite {
+    enum ReadLockMode {
+      READ_LOCK_MODE_UNSPECIFIED = 0;
+      PESSIMISTIC = 1;
+      OPTIMISTIC = 2;
+    }
+
+    ReadLockMode read_lock_mode = 1;
+    bytes multiplexed_session_previous_transaction_id = 2;
+  }
+
+  message PartitionedDml {}
+
+  message ReadOnly {
+    oneof timestamp_bound {
+      bool strong = 1;
+      google.protobuf.Timestamp min_read_timestamp = 2;
+      google.protobuf.Duration max_staleness = 3;
+      google.protobuf.Timestamp read_timestamp = 4;
+      google.protobuf.Duration exact_staleness = 5;
+    }
+
+    bool return_read_timestamp = 6;
+  }
+
+  enum IsolationLevel {
+    ISOLATION_LEVEL_UNSPECIFIED = 0;
+    SERIALIZABLE = 1;
+    REPEATABLE_READ = 2;
+  }
+
+  oneof mode {
+    ReadWrite read_write = 1;
+    ReadOnly read_only = 2;
+    PartitionedDml partitioned_dml = 3;
+  }
+
+  bool exclude_txn_from_change_streams = 5;
+  IsolationLevel isolation_level = 6;
+}
+
+message Transaction {
+  bytes id = 1;
+  google.protobuf.Timestamp read_timestamp = 2;
+  MultiplexedSessionPrecommitToken precommit_token = 3;
+}
+
+message TransactionSelector {
+  oneof selector {
+    TransactionOptions single_use = 1;
+    bytes id = 2;
+    TransactionOptions begin = 3;
+  }
+}
+
+message MultiplexedSessionPrecommitToken {
+  bytes precommit_token = 1;
+  int32 seq_num = 2;
+}

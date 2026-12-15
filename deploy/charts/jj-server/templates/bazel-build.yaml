@@ -1,0 +1,475 @@
+{{- if include "jj-server.buildEnabled" . }}
+{{- $mode := .Values.orchestrator.mode }}
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $agentSA := include "jj-server.agentServiceAccount" . }}
+{{- $builderSA := include "jj-server.builderServiceAccount" . }}
+{{- $builderNodeSelector := include "jj-server.builderNodeSelector" . }}
+{{- $egressCmName := include "jj-server.buildEgressConfigMapName" . }}
+{{- $allowedSAs := list
+  (printf "%s/jj-server-operator" $systemNs)
+  (printf "%s/bazel-build" $systemNs)
+  (printf "%s/seed" $systemNs)
+  (printf "%s/jjserver-make-check" $systemNs)
+  (printf "%s/%s" $agentsNs $agentSA)
+}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bazel-build
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "jj-server.buildAuthDelegatorName" . }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: bazel-build
+    namespace: {{ $systemNs }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bazel-build-jjrepository-reader
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+rules:
+  - apiGroups: ["jjserver.io"]
+    resources: ["jjrepositories"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bazel-build-jjrepository-reader
+  namespace: {{ $systemNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bazel-build-jjrepository-reader
+subjects:
+  - kind: ServiceAccount
+    name: bazel-build
+    namespace: {{ $systemNs }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bazel-build-config
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+data:
+  LISTEN_ADDR: ":50056"
+  ADMIN_LISTEN_ADDR: ":8081"
+  AUTH_MODE: {{ .Values.security.authMode | quote }}
+  ORCHESTRATOR_MODE: {{ $mode | quote }}
+  ORCHESTRATOR_BACKEND: {{ $mode | quote }}
+{{- if eq $mode "substrate" }}
+  ACTOR_JWT_ISSUER: {{ .Values.orchestrator.substrate.actorJwtIssuer | quote }}
+  ACTOR_JWT_CA_CERT_PATH: "/run/servicedns-ca/trust-bundle.pem"
+  SUBSTRATE_MODE: "grpc"
+  SUBSTRATE_ENDPOINT: {{ .Values.orchestrator.substrate.buildSubstrateEndpoint | quote }}
+  SUBSTRATE_CA_FILE: "/run/servicedns-ca/trust-bundle.pem"
+  SUBSTRATE_TOKEN_FILE: "/var/run/secrets/ateapi/token"
+  ROUTER_URL: {{ .Values.orchestrator.substrate.routerUrl | quote }}
+  ROUTER_HOST: {{ .Values.orchestrator.substrate.routerHost | quote }}
+  ROUTER_TARGET_PORT: {{ .Values.orchestrator.substrate.routerTargetPort | quote }}
+  ROUTER_CA_FILE: "/run/servicedns-ca/trust-bundle.pem"
+  ROUTER_CLIENT_CERT_FILE: "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
+  BUILDER_ATESPACE: {{ .Values.orchestrator.substrate.builderAtespace | quote }}
+  BUILDER_TEMPLATE: {{ .Values.orchestrator.substrate.builderTemplate | quote }}
+  BUILDER_EGRESS_POLICY_FILE: "/etc/bazel-build/builder-egress-policy.json"
+{{- else }}
+  K8S_SANDBOX_NAMESPACE: {{ $buildNs | quote }}
+  K8S_SANDBOX_USE_AGENT_SANDBOX_CRD: {{ .Values.orchestrator.k8s.useAgentSandboxCrd | quote }}
+  K8S_SANDBOX_USE_SANDBOX_CLAIM: {{ .Values.orchestrator.k8s.useSandboxClaim | quote }}
+  K8S_SANDBOX_CRD_GROUP: {{ .Values.orchestrator.k8s.crdGroup | quote }}
+  K8S_SANDBOX_CRD_VERSION: {{ .Values.orchestrator.k8s.crdVersion | quote }}
+  K8S_SANDBOX_CRD_PLURAL: {{ .Values.orchestrator.k8s.crdPlural | quote }}
+{{- if .Values.orchestrator.k8s.templateName }}
+  K8S_SANDBOX_TEMPLATE_NAME: {{ .Values.orchestrator.k8s.templateName | quote }}
+{{- end }}
+  K8S_SANDBOX_BUILDER_IMAGE: {{ include "jj-server.builderImage" . | quote }}
+  K8S_SANDBOX_BUILDER_PORT: {{ int .Values.orchestrator.k8s.builderPort | quote }}
+  K8S_SANDBOX_SERVICE_ACCOUNT: {{ $builderSA | quote }}
+  K8S_SANDBOX_TOKEN_AUDIENCE: {{ .Values.orchestrator.k8s.tokenAudience | quote }}
+  K8S_SANDBOX_JJ_SERVER_URL: {{ printf "http://jj-server.%s.svc.cluster.local:50051" $systemNs | quote }}
+  K8S_SANDBOX_DISABLE_RBE: {{ .Values.orchestrator.k8s.disableRbe | quote }}
+{{- if .Values.orchestrator.k8s.runtimeClass }}
+  K8S_SANDBOX_RUNTIME_CLASS: {{ .Values.orchestrator.k8s.runtimeClass | quote }}
+{{- end }}
+{{- if $builderNodeSelector }}
+  K8S_SANDBOX_NODE_SELECTOR: {{ $builderNodeSelector | quote }}
+{{- end }}
+{{- end }}
+  ACTOR_JWT_AUDIENCE: {{ .Values.security.actorJwtAudience | quote }}
+  SERVICE_ACCOUNT_AUDIENCE: {{ .Values.security.actorJwtAudience | quote }}
+  ALLOWED_SERVICE_ACCOUNTS: {{ join "," $allowedSAs | quote }}
+  BUILDER_POOL_CAPACITY: {{ int .Values.build.builderPoolCapacity | quote }}
+  REQUIRE_MIRROR_TREE: {{ .Values.build.requireMirrorTree | quote }}
+  PREWARM_AFTER_WARM: {{ .Values.build.prewarmAfterWarm | quote }}
+  WARM_TIMEOUT: {{ .Values.build.warmTimeout | quote }}
+  BUILD_TIMEOUT: {{ .Values.build.buildTimeout | quote }}
+  SHUTDOWN_GRACE: {{ .Values.build.shutdownGrace | quote }}
+  JJ_SERVER_TOKEN_FILE: "/var/run/secrets/tokens/jj-server"
+  JJ_SERVER_ADMIN_URL: {{ printf "http://jj-server-admin.%s.svc.cluster.local:50052" $systemNs | quote }}
+  COMMIT_TOKEN_MINT_VIA_ADMIN: {{ .Values.build.commitTokenMintViaAdmin | quote }}
+  COMMIT_TOKEN_TTL: {{ .Values.build.commitTokenTtl | quote }}
+  JJ_META_URL: {{ printf "http://jj-meta.%s.svc.cluster.local:50053" $systemNs | quote }}
+  JJ_META_ATTEMPTS: {{ int .Values.build.jjMetaAttempts | quote }}
+  JJREPOSITORY_NAMESPACE: {{ $systemNs | quote }}
+{{- if eq $mode "substrate" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $egressCmName }}
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+data:
+  builder-egress-policy.json: |
+{{ include "jj-server.buildEgressPolicyJson" . | indent 4 }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bazel-build
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+spec:
+  replicas: {{ int .Values.build.replicas }}
+  selector:
+    matchLabels:
+      app: bazel-build
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: bazel-build
+        app.kubernetes.io/name: bazel-build
+        app.kubernetes.io/part-of: jj-server
+    spec:
+      serviceAccountName: bazel-build
+      enableServiceLinks: false
+{{- if .Values.build.nodeSelector }}
+      nodeSelector:
+{{ toYaml .Values.build.nodeSelector | indent 8 }}
+{{- end }}
+      terminationGracePeriodSeconds: 330
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: bazel-build
+      securityContext:
+{{ include "jj-server.podSecurityContext" . | indent 8 }}
+      containers:
+        - name: bazel-build
+          image: {{ include "jj-server.resolveImage" (dict "root" . "image" .Values.build.image "name" "bazel-build") }}
+          ports:
+            - name: grpc
+              containerPort: 50056
+              protocol: TCP
+            - name: admin
+              containerPort: 8081
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: bazel-build-config
+          volumeMounts:
+            - name: tokens
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+{{- if eq $mode "substrate" }}
+            - name: ate-token
+              mountPath: /var/run/secrets/ateapi
+              readOnly: true
+            - name: servicedns-ca
+              mountPath: /run/servicedns-ca
+              readOnly: true
+            - name: podidentity
+              mountPath: /run/podidentity.podcert.ate.dev
+              readOnly: true
+            - name: egress
+              mountPath: /etc/bazel-build
+              readOnly: true
+{{- end }}
+          readinessProbe:
+            grpc:
+              port: 50056
+              service: jjserver.build.v1.Builds
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+{{ toYaml .Values.build.resources | indent 12 }}
+          securityContext:
+{{ include "jj-server.containerSecurityContext" . | indent 12 }}
+      volumes:
+        - name: tokens
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.security.actorJwtAudience }}
+                  expirationSeconds: 3600
+                  path: jj-server
+{{- if eq $mode "substrate" }}
+        - name: ate-token
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.orchestrator.substrate.ateApiAudience }}
+                  expirationSeconds: 3600
+                  path: token
+        - name: servicedns-ca
+          projected:
+            defaultMode: 420
+            sources:
+              - clusterTrustBundle:
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: {{ .Values.orchestrator.substrate.servicednsCaCanaryLabel }}
+                  path: trust-bundle.pem
+                  signerName: {{ .Values.orchestrator.substrate.servicednsCaSigner }}
+        - name: podidentity
+          projected:
+            defaultMode: 420
+            sources:
+              - podCertificate:
+                  credentialBundlePath: credential-bundle.pem
+                  keyType: ECDSAP256
+                  signerName: {{ .Values.orchestrator.substrate.podIdentitySigner }}
+        - name: egress
+          configMap:
+            name: {{ $egressCmName }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: bazel-build
+  ports:
+    - name: grpc
+      port: 50056
+      targetPort: 50056
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-build-admin
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build-admin
+    app.kubernetes.io/part-of: jj-server
+spec:
+  type: ClusterIP
+  selector:
+    app: bazel-build
+  ports:
+    - name: admin
+      port: 8081
+      targetPort: 8081
+      protocol: TCP
+{{- if .Values.build.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: bazel-build
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+spec:
+  minAvailable: {{ int .Values.build.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app: bazel-build
+{{- end }}
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-ingress
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: bazel-build
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $agentsNs }}
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server-operator
+                  - jjserver-check
+                  - jjserver-make-check
+        - podSelector:
+            matchExpressions:
+              - key: batch.kubernetes.io/job-name
+                operator: In
+                values:
+                  - jjserver-check
+                  - make-check
+{{- if eq $mode "substrate" }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+{{- end }}
+      ports:
+        - port: 50056
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - jj-server-operator
+                  - jjserver-make-check
+                  - m6-gate-runner
+      ports:
+        - port: 8081
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-build-egress
+  namespace: {{ $systemNs }}
+  labels:
+    app: bazel-build
+    app.kubernetes.io/name: bazel-build
+    app.kubernetes.io/part-of: jj-server
+spec:
+  podSelector:
+    matchLabels:
+      app: bazel-build
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: {{ .Values.networkPolicies.nodeLocalDnsCidr }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: jj-server
+      ports:
+        - port: 50052
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app: jj-meta
+      ports:
+        - port: 50053
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $buildNs }}
+          podSelector:
+            matchLabels:
+              jj-server/workload: builders
+      ports:
+        - port: {{ int .Values.orchestrator.k8s.builderPort }}
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+{{- if eq $mode "substrate" }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.orchestrator.substrate.ateSystemNamespace }}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+        - port: 8444
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}

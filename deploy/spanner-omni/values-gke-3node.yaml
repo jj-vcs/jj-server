@@ -1,0 +1,55 @@
+# Spanner Omni v2.0.0 Helm values for a 3-node single-zone GKE deployment.
+#
+# Chart:   oci://us-docker.pkg.dev/spanner-omni/charts/spanner-omni --version 2.0.0
+# Image:   us-docker.pkg.dev/spanner-omni/images/spanner-omni-server:2026.r5.2
+# Zone:    us-central1-a (3 servers, 3 root servers, ClusterIP on port 15000)
+#
+# Chart v2.0.0 defaults appVersion to 2026.r4-lts.3, so image.repository and
+# image.tag must be pinned explicitly to 2026.r5.2 for ISO GQL / Spanner Graph.
+# Never set skipPrepareUpgrade: true; run the official Helm chart lifecycle.
+
+global:
+  platform: gke
+  insecureMode: true
+
+image:
+  repository: us-docker.pkg.dev/spanner-omni/images/spanner-omni-server
+  tag: "2026.r5.2"
+
+service:
+  type: ClusterIP
+
+serviceAnnotations: {}
+
+# Upstream Spanner Omni chart key: disables the Spanner Omni UI pod (`spanner-omni-ui`).
+console:
+  enabled: false
+
+deployment:
+  singleServer: false
+  replicasPerZone: 3
+  rootServersPerZone: 3
+
+locations:
+  - name: us-central1
+    zones:
+      - name: us-central1-a
+        shortName: a
+
+resources:
+  cpu: 4
+  memory: 16Gi
+
+dataStorageClass: premium-rwo
+logsStorageClass: standard-rwo
+
+storage:
+  data:
+    size: "100Gi"
+  logs:
+    size: "20Gi"
+
+monitoring:
+  enabled: false
+
+skipPrepareUpgrade: false

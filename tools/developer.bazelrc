@@ -1,0 +1,28 @@
+# Workstation -> bazel-build external Gateway access (Spec Section 5.10 item 6d).
+#
+# Replace <BUILD_HOST> with the provisioned external Gateway hostname using
+# tools/render_remote_bazelrc.sh (without modifying tracked files) or pass
+# --bazelrc=<rendered_file> with --config=remote (developer) or --config=ci.
+#
+# Optional credential helper environment variables:
+#   JJ_SERVER_AUDIENCE=<audience>
+#   JJ_SERVER_IMPERSONATE_SA=<service-account-email>
+
+# Developer remote execution & caching (Workstation -> GKE Gateway :443 -> bazel-build-frontend :8970)
+build:remote --remote_executor=grpcs://<BUILD_HOST>
+build:remote --remote_instance_name=jj-server/dev
+build:remote --credential_helper=<BUILD_HOST>=%workspace%/tools/credential-helper.sh
+build:remote --remote_download_outputs=minimal
+build:remote --remote_cache_compression
+build:remote --noremote_upload_local_results
+build:remote --remote_timeout=600
+build:remote --remote_retries=5
+
+# CI remote execution & caching (requires CI service account + JJ_SERVER_AUDIENCE)
+build:ci --remote_executor=grpcs://<BUILD_HOST>
+build:ci --remote_instance_name=jj-server
+build:ci --credential_helper=<BUILD_HOST>=%workspace%/tools/credential-helper.sh
+build:ci --remote_download_outputs=minimal
+build:ci --remote_cache_compression
+build:ci --remote_timeout=600
+build:ci --remote_retries=5

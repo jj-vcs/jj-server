@@ -1,0 +1,407 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Wire-compatible subset of Agent Substrate v1.0.1 Control API (Apache-2.0)
+// matching substrate.ateapi.v1 field numbers and RPC paths on ate-api-server.
+syntax = "proto3";
+
+package substrate.ateapi.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "jjserver.io/jjserver/demo-harness/demo-subagent-broker/internal/substrate/wireproto;substratev1";
+
+service Control {
+  // Returns the current state of an Actor resource.
+  rpc GetActor(GetActorRequest) returns (Actor);
+  // Creates a new Actor sandbox in the target atespace.
+  rpc CreateActor(CreateActorRequest) returns (Actor);
+  // Suspends a running Actor sandbox.
+  rpc SuspendActor(SuspendActorRequest) returns (SuspendActorResponse);
+  // Resumes a suspended Actor sandbox.
+  rpc ResumeActor(ResumeActorRequest) returns (ResumeActorResponse);
+  // Deletes an Actor sandbox and releases its resources.
+  rpc DeleteActor(DeleteActorRequest) returns (Actor);
+
+  // Returns the EgressPolicy attached to an Actor.
+  rpc GetActorEgressPolicy(GetActorEgressPolicyRequest) returns (EgressPolicy);
+  // Creates an EgressPolicy for an Actor.
+  rpc CreateActorEgressPolicy(CreateActorEgressPolicyRequest)
+      returns (EgressPolicy);
+  // Updates an existing Actor EgressPolicy.
+  rpc UpdateActorEgressPolicy(UpdateActorEgressPolicyRequest)
+      returns (EgressPolicy);
+  // Deletes an Actor EgressPolicy.
+  rpc DeleteActorEgressPolicy(DeleteActorEgressPolicyRequest)
+      returns (EgressPolicy);
+
+  // Creates a warm snapshot Tag from an Actor.
+  rpc CreateTag(CreateTagRequest) returns (Tag);
+  // Returns metadata for a snapshot Tag.
+  rpc GetTag(GetTagRequest) returns (Tag);
+  // Deletes a snapshot Tag.
+  rpc DeleteTag(DeleteTagRequest) returns (Tag);
+
+  // Returns an ActorTemplate definition.
+  rpc GetActorTemplate(GetActorTemplateRequest) returns (ActorTemplate);
+  // Creates an ActorTemplate definition.
+  rpc CreateActorTemplate(CreateActorTemplateRequest) returns (ActorTemplate);
+}
+
+message ObjectRef {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ResourceMetadata {
+  string atespace = 1;
+  string name = 2;
+  string uid = 3;
+  int64 version = 4;
+  google.protobuf.Timestamp create_time = 5;
+  google.protobuf.Timestamp update_time = 6;
+  google.protobuf.Timestamp delete_time = 7;
+}
+
+message Selector {
+  map<string, string> match_labels = 1;
+}
+
+message ObjectSnapshot {
+  string snapshot_uri = 1;
+}
+
+enum SnapshotOwner {
+  SNAPSHOT_OWNER_UNSPECIFIED = 0;
+  SNAPSHOT_OWNER_ACTOR = 1;
+  SNAPSHOT_OWNER_TAG = 2;
+}
+
+enum SnapshotStorageState {
+  SNAPSHOT_STORAGE_STATE_UNSPECIFIED = 0;
+  SNAPSHOT_STORAGE_STATE_PENDING = 1;
+  SNAPSHOT_STORAGE_STATE_COMPLETED = 2;
+}
+
+message SnapshotStorage {
+  SnapshotStorageState state = 1;
+  ObjectSnapshot object = 2;
+}
+
+message Snapshot {
+  string uuid = 1;
+  int32 generation = 2;
+  SnapshotOwner owner = 3;
+  SnapshotFidelity fidelity = 4;
+  string actor_template_uid = 5;
+  string locality = 6;
+  SnapshotStorage durable_snapshot = 7;
+}
+
+enum TagScope {
+  TAG_SCOPE_UNSPECIFIED = 0;
+  TAG_SCOPE_ATESPACE = 1;
+  TAG_SCOPE_PUBLISHED = 2;
+}
+
+message TagStatus {
+  Snapshot snapshot = 1;
+  string actor_template_uid = 2;
+}
+
+message Tag {
+  ResourceMetadata metadata = 1;
+  TagStatus status = 2;
+  TagScope scope = 3;
+  ObjectRef source_actor = 4;
+}
+
+enum ActorState {
+  ACTOR_STATE_UNSPECIFIED = 0;
+  ACTOR_STATE_RESUMING = 1;
+  ACTOR_STATE_RUNNING = 2;
+  ACTOR_STATE_SUSPENDING = 3;
+  ACTOR_STATE_SUSPENDED = 4;
+  ACTOR_STATE_CRASHED = 5;
+  ACTOR_STATE_DELETING = 6;
+  ACTOR_STATE_REVERTING = 7;
+}
+
+message ActorCrash {
+  string message = 1;
+  google.protobuf.Timestamp crash_time = 2;
+}
+
+message ActorStatus {
+  ActorState state = 1;
+  ActorCrash crash = 4;
+  string assigned_node = 5;
+  repeated Snapshot snapshots = 6;
+  int32 last_assigned_generation = 7;
+}
+
+message Actor {
+  ResourceMetadata metadata = 1;
+  ObjectRef actor_template = 2;
+  Selector worker_selector = 3;
+  ObjectRef source_tag = 4;
+  ActorStatus status = 5;
+}
+
+message EgressPolicy {
+  ResourceMetadata metadata = 1;
+  repeated EgressRule rules = 2;
+}
+
+message EgressRule {
+  HttpRule http = 1;
+  HttpsRule https = 2;
+  TlsPassthroughRule tls_passthrough = 3;
+}
+
+message HttpRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message HttpsRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message TlsPassthroughRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+}
+
+message Ports {
+  AllPorts all = 1;
+  repeated int32 numbers = 2;
+}
+
+message AllPorts {}
+
+message HttpRuleEffects {
+  repeated CredentialHeader replace_headers = 1;
+}
+
+message CredentialHeader {
+  string header = 1;
+  string prefix = 2;
+  string credential_uri = 3;
+  ActorJwtSource actor_jwt = 4;
+}
+
+message ActorJwtSource {
+  repeated string audiences = 1;
+  int64 expiration_seconds = 2;
+}
+
+enum SnapshotFidelity {
+  SNAPSHOT_FIDELITY_UNSPECIFIED = 0;
+  SNAPSHOT_FIDELITY_VOLUMES = 1;
+  SNAPSHOT_FIDELITY_ROOTFS = 2;
+  SNAPSHOT_FIDELITY_MEMORY = 3;
+}
+
+enum GoldenSnapshotMode {
+  GOLDEN_SNAPSHOT_MODE_UNSPECIFIED = 0;
+  GOLDEN_SNAPSHOT_MODE_ENABLED = 1;
+  GOLDEN_SNAPSHOT_MODE_DISABLED = 2;
+}
+
+message GoldenSnapshotConfig {
+  GoldenSnapshotMode mode = 1;
+}
+
+message SnapshotConfig {
+  string storage_location = 1;
+  SnapshotFidelity preferred_fidelity = 2;
+  GoldenSnapshotConfig golden_snapshot_config = 3;
+}
+
+message Resources {
+  int64 cpu_millicores = 1;
+  int64 memory_bytes = 2;
+}
+
+message ResourceRequirements {
+  Resources limits = 1;
+}
+
+message Capabilities {
+  repeated string add = 1;
+  repeated string drop = 2;
+}
+
+message SecurityContext {
+  Capabilities capabilities = 1;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message HttpGetAction {
+  string path = 1;
+  int32 port = 2;
+}
+
+message WakeupProbe {
+  HttpGetAction http_get = 1;
+  int32 timeout_seconds = 2;
+}
+
+message VolumeMount {
+  string name = 1;
+  string mount_path = 2;
+}
+
+message Container {
+  string name = 1;
+  string image = 2;
+  repeated string command = 3;
+  repeated string args = 4;
+  repeated EnvVar env = 5;
+  WakeupProbe wakeup_probe = 6;
+  repeated VolumeMount volume_mounts = 7;
+  SecurityContext security_context = 8;
+  ResourceRequirements resources = 9;
+}
+
+message DurableDirVolumeSource {}
+
+message ImageVolumeSource {
+  string reference = 1;
+}
+
+message TrustBundleDataSource {
+  repeated string names = 1;
+  string path = 2;
+}
+
+message SystemInfoDataSource {
+  TrustBundleDataSource trust_bundle = 2;
+}
+
+message SystemInfoVolumeSource {
+  repeated SystemInfoDataSource data_sources = 1;
+}
+
+message Volume {
+  string name = 1;
+  DurableDirVolumeSource durable_dir = 2;
+  SystemInfoVolumeSource system_info = 4;
+  ImageVolumeSource image = 5;
+}
+
+message ActorTemplate {
+  ResourceMetadata metadata = 1;
+  Selector worker_selector = 2;
+  repeated Container containers = 3;
+  repeated Volume volumes = 4;
+  SnapshotConfig snapshot_config = 5;
+  ResourceRequirements resources = 6;
+}
+
+enum DurabilityMode {
+  DURABILITY_MODE_UNSPECIFIED = 0;
+  DURABILITY_MODE_SYNCHRONOUS = 1;
+  DURABILITY_MODE_ASYNCHRONOUS = 2;
+}
+
+message SuspendOptions {
+  DurabilityMode mode = 1;
+}
+
+message DeleteOptions {
+  int64 version = 1;
+  string uid = 2;
+}
+
+message GetActorRequest {
+  ObjectRef actor = 1;
+}
+
+message CreateActorRequest {
+  Actor actor = 1;
+}
+
+message SuspendActorRequest {
+  ObjectRef actor = 1;
+  SuspendOptions options = 2;
+}
+
+message SuspendActorResponse {
+  Actor actor = 1;
+}
+
+message ResumeActorRequest {
+  ObjectRef actor = 1;
+}
+
+message ResumeActorResponse {
+  Actor actor = 1;
+  bool resumed = 2;
+}
+
+message DeleteActorRequest {
+  ObjectRef actor = 1;
+  DeleteOptions options = 2;
+}
+
+message GetActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+}
+
+message CreateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message UpdateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message DeleteActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+  DeleteOptions options = 3;
+}
+
+message CreateTagRequest {
+  Tag tag = 1;
+}
+
+message GetTagRequest {
+  ObjectRef tag = 1;
+}
+
+message DeleteTagRequest {
+  ObjectRef tag = 1;
+  DeleteOptions options = 2;
+}
+
+message GetActorTemplateRequest {
+  ObjectRef actor_template = 1;
+}
+
+message CreateActorTemplateRequest {
+  ActorTemplate actor_template = 1;
+}

@@ -1,0 +1,69 @@
+{{- $systemNs := include "jj-server.systemNamespace" . }}
+{{- $agentsNs := include "jj-server.agentsNamespace" . }}
+{{- $buildNs := include "jj-server.buildNamespace" . }}
+{{- $agentSA := include "jj-server.agentServiceAccount" . }}
+{{- $builderSA := include "jj-server.builderServiceAccount" . }}
+{{- $bazel := .Values.bazel.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $agentSA }}
+  namespace: {{ $agentsNs }}
+  labels:
+    app: {{ $agentSA }}
+    jj-server/workload: agents
+    app.kubernetes.io/part-of: jj-server
+automountServiceAccountToken: false
+{{- if $bazel }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $builderSA }}
+  namespace: {{ $buildNs }}
+  labels:
+    app: {{ $builderSA }}
+    jj-server/workload: builders
+    app.kubernetes.io/part-of: jj-server
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bazel-build-sandbox-manager
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "pods/status"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bazel-build-sandbox-manager
+  namespace: {{ $buildNs }}
+  labels:
+    app.kubernetes.io/part-of: jj-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bazel-build-sandbox-manager
+subjects:
+  - kind: ServiceAccount
+    name: bazel-build
+    namespace: {{ $systemNs }}
+{{- end }}

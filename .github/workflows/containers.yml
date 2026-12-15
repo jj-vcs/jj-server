@@ -1,0 +1,471 @@
+# Upstream CI builds container images for verification only (`push: false`) and
+# never publishes official project images. Downstream forks and users push to
+# their own registry by setting repository variable `vars.CONTAINER_REGISTRY`
+# (and optional `CONTAINER_REGISTRY_USERNAME` / `CONTAINER_REGISTRY_PASSWORD`).
+name: Containers
+
+on:
+  pull_request:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag override (defaults to ref name or sha)"
+        required: false
+        default: "dev"
+        type: string
+      push:
+        description: "Push built images when vars.CONTAINER_REGISTRY is set"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-core-images:
+    name: Verify (${{ matrix.name }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: jj-server
+            dockerfile: jj-server/Dockerfile
+            context: .
+          - name: jj-cache
+            dockerfile: jj-cache/Dockerfile
+            context: .
+          # Static musl Rust -> gcr.io/distroless/static-debian12:nonroot (Buildx mode=max caches Cargo layers)
+          - name: jj-meta
+            dockerfile: jj-meta/Dockerfile
+            context: .
+            cache_scope: jj-meta-rust
+          - name: jj-server-operator
+            dockerfile: operator/deploy/Dockerfile
+            context: .
+            cache_scope: jj-server-operator-rust
+          - name: seed-source
+            dockerfile: operator/seed-source/Dockerfile
+            context: operator/seed-source
+          - name: bazel-build
+            dockerfile: build/bazel-build/image/Dockerfile
+            context: .
+          - name: bazel-build-runner
+            dockerfile: build/bazel-build-rbe/runner/Dockerfile
+            context: build/bazel-build-rbe/runner
+          - name: bazel-build-admin
+            dockerfile: build/bazel-build-rbe/scheduler/bazel-build-admin/Dockerfile
+            context: build/bazel-build-rbe/scheduler/bazel-build-admin
+          - name: git-server
+            dockerfile: deploy/git-server/Dockerfile
+            context: deploy/git-server
+          - name: git-sync
+            dockerfile: tools/git-sync/Dockerfile
+            context: tools/git-sync
+          - name: demo-subagent-broker
+            dockerfile: demo-harness/demo-subagent-broker/Dockerfile
+            context: demo-harness/demo-subagent-broker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve PR verification image tag
+        id: meta
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          tag="pr-${GITHUB_SHA::12}"
+          if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* ]] || [[ ! "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag" >&2
+            exit 1
+          fi
+          echo "tags=localhost/jj-server/${IMAGE_NAME}:${tag}" >> "${GITHUB_OUTPUT}"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope || matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope || matrix.name }}
+
+  publish-core-images:
+    name: Build (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: jj-server
+            dockerfile: jj-server/Dockerfile
+            context: .
+          - name: jj-cache
+            dockerfile: jj-cache/Dockerfile
+            context: .
+          # Static musl Rust -> gcr.io/distroless/static-debian12:nonroot (Buildx mode=max caches Cargo layers)
+          - name: jj-meta
+            dockerfile: jj-meta/Dockerfile
+            context: .
+            cache_scope: jj-meta-rust
+          - name: jj-server-operator
+            dockerfile: operator/deploy/Dockerfile
+            context: .
+            cache_scope: jj-server-operator-rust
+          - name: seed-source
+            dockerfile: operator/seed-source/Dockerfile
+            context: operator/seed-source
+          - name: bazel-build
+            dockerfile: build/bazel-build/image/Dockerfile
+            context: .
+          - name: bazel-build-runner
+            dockerfile: build/bazel-build-rbe/runner/Dockerfile
+            context: build/bazel-build-rbe/runner
+          - name: bazel-build-admin
+            dockerfile: build/bazel-build-rbe/scheduler/bazel-build-admin/Dockerfile
+            context: build/bazel-build-rbe/scheduler/bazel-build-admin
+          - name: git-server
+            dockerfile: deploy/git-server/Dockerfile
+            context: deploy/git-server
+          - name: git-sync
+            dockerfile: tools/git-sync/Dockerfile
+            context: tools/git-sync
+          - name: demo-subagent-broker
+            dockerfile: demo-harness/demo-subagent-broker/Dockerfile
+            context: demo-harness/demo-subagent-broker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve image tag and push policy
+        id: meta
+        env:
+          CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUSH: ${{ inputs.push }}
+          IMAGE_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          raw_registry="${CONTAINER_REGISTRY:-}"
+          if [[ "${raw_registry}" == *$'\n'* || "${raw_registry}" == *$'\r'* ]]; then
+            echo "::error::Invalid CONTAINER_REGISTRY (contains newline)" >&2
+            exit 1
+          fi
+          registry="${raw_registry%/}"
+          if [[ -n "${registry}" && ! "${registry}" =~ ^[a-z0-9][a-z0-9._:/-]{0,255}$ ]]; then
+            echo "::error::Invalid CONTAINER_REGISTRY (must match ^[a-z0-9][a-z0-9._:/-]{0,255}$)" >&2
+            exit 1
+          fi
+
+          tag="${REF_NAME:-}"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG:-}" ]]; then
+            tag="${INPUT_TAG}"
+          fi
+          if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* ]] || [[ ! "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$)" >&2
+            exit 1
+          fi
+
+          push="false"
+          if [[ -n "${registry}" && ( "${EVENT_NAME}" == "push" || "${INPUT_PUSH:-}" == "true" ) ]]; then
+            push="true"
+          fi
+          if [[ -n "${registry}" ]]; then
+            full_tag="${registry}/${IMAGE_NAME}:${tag}"
+            registry_host="${registry%%/*}"
+          else
+            full_tag="localhost/jj-server/${IMAGE_NAME}:${tag}"
+            registry_host=""
+          fi
+          {
+            echo "push=${push}"
+            echo "tags=${full_tag}"
+            echo "registry_host=${registry_host}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Log in to container registry
+        if: steps.meta.outputs.push == 'true' && steps.meta.outputs.registry_host != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ secrets.CONTAINER_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.CONTAINER_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.cache_scope || matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope || matrix.name }}
+
+  verify-staged-musl-images:
+    name: Verify staged musl images (builder & demo agents)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-musl-target
+      OUT_DIR: ${{ runner.temp }}/musl-bin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain and protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            musl-tools protobuf-compiler libprotobuf-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> ${{ runner.temp }}/cargo-musl-target
+            jj-vfs -> ${{ runner.temp }}/cargo-musl-target
+            client/jj -> ${{ runner.temp }}/cargo-musl-target
+          key: containers-rust-musl
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+          cache-dependency-path: "**/go.sum"
+      - name: Build static musl client binaries
+        run: ./client/build_musl.sh
+      - name: Resolve PR verification image tags
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="pr-${GITHUB_SHA::12}"
+          if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* ]] || [[ ! "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag" >&2
+            exit 1
+          fi
+          prefix="localhost/jj-server"
+          {
+            echo "builder_tag=${prefix}/jj-server-builder:${tag}"
+            echo "demo_agent_lite_tag=${prefix}/demo-agent-jj-lite:${tag}"
+            echo "demo_agent_jj_tag=${prefix}/demo-agent-jj:${tag}"
+          } >> "${GITHUB_OUTPUT}"
+      - uses: docker/setup-buildx-action@v3
+      - name: Stage jj-server-builder context
+        run: |
+          JJ_CLI_BIN="${OUT_DIR}/jj-lite" \
+          JJ_SERVER_SYNC_BIN="${OUT_DIR}/jj-sync" \
+            ./build/buildd/image/build_image.sh --stage-only --stage-dir "${RUNNER_TEMP}/builder-stage"
+      - name: Build jj-server-builder
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/builder-stage
+          file: ${{ runner.temp }}/builder-stage/image/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: ${{ steps.meta.outputs.builder_tag }}
+          cache-from: type=gha,scope=jj-server-builder
+          cache-to: type=gha,mode=max,scope=jj-server-builder
+      - name: Stage demo-agent-jj-lite context
+        env:
+          DEMO_AGENT_LITE_TAG: ${{ steps.meta.outputs.demo_agent_lite_tag }}
+        run: |
+          ./demo-harness/stage_and_build.sh \
+            --flavor jj-lite \
+            --jj-lite-bin "${OUT_DIR}/jj-lite" \
+            --sync-bin "${OUT_DIR}/jj-sync" \
+            --vfs-bin "${OUT_DIR}/jj-vfs" \
+            --image "${DEMO_AGENT_LITE_TAG}" \
+            --stage-only "${RUNNER_TEMP}/demo-agent-lite-stage"
+      - name: Build demo-agent-jj-lite
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/demo-agent-lite-stage
+          file: ${{ runner.temp }}/demo-agent-lite-stage/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: ${{ steps.meta.outputs.demo_agent_lite_tag }}
+          cache-from: type=gha,scope=demo-agent-jj-lite
+          cache-to: type=gha,mode=max,scope=demo-agent-jj-lite
+      - name: Stage demo-agent-jj context
+        env:
+          DEMO_AGENT_JJ_TAG: ${{ steps.meta.outputs.demo_agent_jj_tag }}
+        run: |
+          ./demo-harness/stage_and_build.sh \
+            --flavor jj \
+            --jj-lite-bin "${OUT_DIR}/jj-lite" \
+            --jj-bin "${OUT_DIR}/jj" \
+            --sync-bin "${OUT_DIR}/jj-sync" \
+            --vfs-bin "${OUT_DIR}/jj-vfs" \
+            --image "${DEMO_AGENT_JJ_TAG}" \
+            --stage-only "${RUNNER_TEMP}/demo-agent-jj-stage"
+      - name: Build demo-agent-jj
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/demo-agent-jj-stage
+          file: ${{ runner.temp }}/demo-agent-jj-stage/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: ${{ steps.meta.outputs.demo_agent_jj_tag }}
+          cache-from: type=gha,scope=demo-agent-jj
+          cache-to: type=gha,mode=max,scope=demo-agent-jj
+
+  publish-staged-musl-images:
+    name: Build staged musl images (builder & demo agents)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-musl-target
+      OUT_DIR: ${{ runner.temp }}/musl-bin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain and protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            musl-tools protobuf-compiler libprotobuf-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> ${{ runner.temp }}/cargo-musl-target
+            jj-vfs -> ${{ runner.temp }}/cargo-musl-target
+            client/jj -> ${{ runner.temp }}/cargo-musl-target
+          key: containers-rust-musl
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+          cache-dependency-path: "**/go.sum"
+      - name: Build static musl client binaries
+        run: ./client/build_musl.sh
+      - name: Resolve image tags and push policy
+        id: meta
+        env:
+          CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          raw_registry="${CONTAINER_REGISTRY:-}"
+          if [[ "${raw_registry}" == *$'\n'* || "${raw_registry}" == *$'\r'* ]]; then
+            echo "::error::Invalid CONTAINER_REGISTRY (contains newline)" >&2
+            exit 1
+          fi
+          registry="${raw_registry%/}"
+          if [[ -n "${registry}" && ! "${registry}" =~ ^[a-z0-9][a-z0-9._:/-]{0,255}$ ]]; then
+            echo "::error::Invalid CONTAINER_REGISTRY (must match ^[a-z0-9][a-z0-9._:/-]{0,255}$)" >&2
+            exit 1
+          fi
+
+          tag="${REF_NAME:-}"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG:-}" ]]; then
+            tag="${INPUT_TAG}"
+          fi
+          if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* ]] || [[ ! "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$)" >&2
+            exit 1
+          fi
+
+          push="false"
+          if [[ -n "${registry}" && ( "${EVENT_NAME}" == "push" || "${INPUT_PUSH:-}" == "true" ) ]]; then
+            push="true"
+          fi
+          prefix="${registry:-localhost/jj-server}"
+          registry_host=""
+          if [[ -n "${registry}" ]]; then
+            registry_host="${registry%%/*}"
+          fi
+          {
+            echo "push=${push}"
+            echo "registry_host=${registry_host}"
+            echo "builder_tag=${prefix}/jj-server-builder:${tag}"
+            echo "demo_agent_lite_tag=${prefix}/demo-agent-jj-lite:${tag}"
+            echo "demo_agent_jj_tag=${prefix}/demo-agent-jj:${tag}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Log in to container registry
+        if: steps.meta.outputs.push == 'true' && steps.meta.outputs.registry_host != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ secrets.CONTAINER_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.CONTAINER_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Stage jj-server-builder context
+        run: |
+          JJ_CLI_BIN="${OUT_DIR}/jj-lite" \
+          JJ_SERVER_SYNC_BIN="${OUT_DIR}/jj-sync" \
+            ./build/buildd/image/build_image.sh --stage-only --stage-dir "${RUNNER_TEMP}/builder-stage"
+      - name: Build jj-server-builder
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/builder-stage
+          file: ${{ runner.temp }}/builder-stage/image/Dockerfile
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.builder_tag }}
+          cache-from: type=gha,scope=jj-server-builder
+          cache-to: type=gha,mode=max,scope=jj-server-builder
+      - name: Stage demo-agent-jj-lite context
+        env:
+          DEMO_AGENT_LITE_TAG: ${{ steps.meta.outputs.demo_agent_lite_tag }}
+        run: |
+          ./demo-harness/stage_and_build.sh \
+            --flavor jj-lite \
+            --jj-lite-bin "${OUT_DIR}/jj-lite" \
+            --sync-bin "${OUT_DIR}/jj-sync" \
+            --vfs-bin "${OUT_DIR}/jj-vfs" \
+            --image "${DEMO_AGENT_LITE_TAG}" \
+            --stage-only "${RUNNER_TEMP}/demo-agent-lite-stage"
+      - name: Build demo-agent-jj-lite
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/demo-agent-lite-stage
+          file: ${{ runner.temp }}/demo-agent-lite-stage/Dockerfile
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.demo_agent_lite_tag }}
+          cache-from: type=gha,scope=demo-agent-jj-lite
+          cache-to: type=gha,mode=max,scope=demo-agent-jj-lite
+      - name: Stage demo-agent-jj context
+        env:
+          DEMO_AGENT_JJ_TAG: ${{ steps.meta.outputs.demo_agent_jj_tag }}
+        run: |
+          ./demo-harness/stage_and_build.sh \
+            --flavor jj \
+            --jj-lite-bin "${OUT_DIR}/jj-lite" \
+            --jj-bin "${OUT_DIR}/jj" \
+            --sync-bin "${OUT_DIR}/jj-sync" \
+            --vfs-bin "${OUT_DIR}/jj-vfs" \
+            --image "${DEMO_AGENT_JJ_TAG}" \
+            --stage-only "${RUNNER_TEMP}/demo-agent-jj-stage"
+      - name: Build demo-agent-jj
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/demo-agent-jj-stage
+          file: ${{ runner.temp }}/demo-agent-jj-stage/Dockerfile
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.demo_agent_jj_tag }}
+          cache-from: type=gha,scope=demo-agent-jj
+          cache-to: type=gha,mode=max,scope=demo-agent-jj

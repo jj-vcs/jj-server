@@ -1,8 +1,66 @@
-/target
-/.jj-server
-/bin
-**/*.rs.bk
-*.pdb
+# Local project tracking and environment secrets (never commit)
+project_config.json
+.env
+.env.*
+!.env.example
+*.env.local
 
-# Personal Claude Code settings; shared ones live in .claude/settings.json.
-/.claude/settings.local.json
+# Python
+# Note: Do not ignore `build/` globally — top-level `build/`, `proto/**/build/`,
+# and `jj-server/proto/build/` are tracked source and proto directories.
+dist/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.eggs/
+
+# Terraform
+.terraform/
+*.tfstate*
+.terraform.lock.hcl
+
+# Rust / Node
+target/
+node_modules/
+
+# General editor and OS artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+*.bak
+
+# Local internal build overlay (Option B: never commit to GitHub)
+BUILD
+**/BUILD
+OWNERS
+**/OWNERS
+METADATA
+**/METADATA
+copy.bara.sky
+**/copy.bara.sky
+google_internal/
+.google3/
+*.google3.bzl
+blaze-*
+
+# Benchmark reports and local measurement outputs
+REPORT.md
+**/REPORT.md
+SWARM_MERGE_REPORT.md
+**/SWARM_MERGE_REPORT.md
+tests/m9/LOCAL_BENCHMARKS.md
+jj-server/PERF.md
+tests/m9/e*/local_*.json
+tests/m7b/results/
+
+# Temporary GCP dev-VM build and test scaffolding (never commit)
+.dev-vm/
+dev-vm/
+*.dev-vm.sh

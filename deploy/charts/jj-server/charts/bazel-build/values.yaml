@@ -1,0 +1,109 @@
+# Default values for bazel-build.
+#
+# By default, renders the full M4 bazel-build core stack (60 resources: certs,
+# jwks, observability, storage, scheduler, frontend, workers, remote-asset) and
+# leaves M11 external gateway components opt-in (gateway.alb.enabled=false,
+# gateway.jwks.enabled=false).
+
+namespace: jj-server-build
+systemNamespace: jj-server-system
+nodeLocalDnsCidr: 169.254.20.10/32
+
+network:
+  masterCidr: "172.16.0.32/28"
+  proxySubnetCidrs:
+    - "10.129.0.0/23"
+
+networkPolicies:
+  enabled: true
+
+# When true (set by the parent jj-server chart), parent jj-server renders
+# ConfigMap/bazel-build-frontend-config and ConfigMap/bazel-build-remote-asset-config according
+# to parent orchestrator.mode so single-flag --set orchestrator.mode=k8s emits
+# zero Substrate references.
+parentManagedConfigs: false
+
+orchestrator:
+  # Supported values: "substrate" (default) | "k8s".
+  mode: substrate
+  substrate:
+    actorJwtIssuer: "https://idp.ate-system.svc"
+
+# Container images:
+# All upstream RBE (ghcr.io/buildbarn/*), BusyBox, OpenTelemetry Collector, and
+# CloudNativePG PostgreSQL images are public upstream images pinned by digest.
+# Only bazel-build-runner is built by this project and must be pushed to your
+# own registry (./build/bazel-build-rbe/runner/build_and_push_runner.sh push
+# <YOUR_REGISTRY>/bazel-build-runner:ubuntu24.04) and configured via
+# --set global.imageRegistry=<YOUR_REGISTRY> or --set images.runner=<REF>.
+images:
+  storage: ghcr.io/buildbarn/bb-storage:20261102T091443Z-ca3d8b4@sha256:fecab707a842ee1915f2eea06810a1eb2eacc876d498648c67ba32230717f212
+  scheduler: ghcr.io/buildbarn/bb-scheduler:20261102T094740Z-c9ba98c@sha256:50789bdae47ee83905c059f88adbf22c9253139883723f76fbed27def8b0c566
+  worker: ghcr.io/buildbarn/bb-worker:20261102T094740Z-c9ba98c@sha256:ba07db89d5cd6ae750497a38037abe127426c771a55c8a3da48c4205b929a32a
+  runnerInstaller: ghcr.io/buildbarn/bb-runner-installer:20261102T094740Z-c9ba98c@sha256:3242e966d6de8a8d514db34e9e741b08f242200f23ad6094295915906acc26d5
+  # Leave empty to resolve <global.imageRegistry>/bazel-build-runner@<runnerDigest>.
+  runner: ""
+  # Deterministic crane mutate digest produced by build/bazel-build-rbe/runner/build_and_push_runner.sh.
+  runnerDigest: "sha256:76b8fd31c6cc3de3a409b1abc7188409f76931c0b9889bf90c28dd6e869f759c"
+  remoteAsset: ghcr.io/buildbarn/bb-remote-asset:20261103T155306Z-e72be5e@sha256:1915a3570f34be3b3fb7c623e171933d03861794a398b76fdd53f4d978bafbd0
+  portal: ghcr.io/buildbarn/bb-portal:20261102T100250Z-a4bd618@sha256:3909227c87369b75290391347bc481e9a21b31c034110a73dee71d3b5139e0ce
+  syncJwks: ghcr.io/buildbarn/sync-jwks-to-configmap:20261102T091443Z-ca3d8b4@sha256:f28103520663fd0c926ed3a2263f48069fd5e867dd2203e7f94905d1277b1e89
+  busybox: docker.io/library/busybox:1.37.0-uclibc@sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072
+  otelCollector: docker.io/otel/opentelemetry-collector-contrib:0.140.0@sha256:ffc818ee108d0b934fd14207fd87ff247c9b64f344ed349d0b66c166c18a2312
+  portalPostgres: ghcr.io/cloudnative-pg/postgresql:17@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e
+
+certs:
+  enabled: true
+
+storage:
+  enabled: true
+  replicas: 4
+
+scheduler:
+  enabled: true
+  replicas: 1
+
+workers:
+  enabled: true
+  small:
+    replicas: 240
+  large:
+    replicas: 8
+
+frontend:
+  enabled: true
+  replicas: 3
+  gkeIssuer: "https://container.googleapis.com/v1/projects/my-gcp-project/locations/us-central1-a/clusters/jj-server"
+  ciServiceAccount: "jj-server-ci@my-gcp-project.iam.gserviceaccount.com"
+
+remoteAsset:
+  enabled: true
+  replicas: 1
+
+jwks:
+  enabled: true
+  includePlaceholders: true
+  # Optional alias for orchestrator.substrate.actorJwtIssuer (substrate mode).
+  actorJwtIssuer: ""
+  # Optional alias for frontend.gkeIssuer; when set, also derives gkeJwksUri unless gkeJwksUri is overridden.
+  gkeIssuer: ""
+  gkeJwksUri: "https://container.googleapis.com/v1/projects/my-gcp-project/locations/us-central1-a/clusters/jj-server/jwks"
+
+observability:
+  enabled: true
+  includePortalPg: true
+  gcpProject: my-gcp-project
+  gcpZone: "us-central1-a"
+  clusterName: "jj-server"
+  otelGcpServiceAccount: bazel-build-otel@my-gcp-project.iam.gserviceaccount.com
+
+gateway:
+  alb:
+    enabled: false
+    buildHost: build.jj-server.example.com
+    certMapName: bazel-build-external-certmap
+    securityPolicyName: bazel-build-cloud-armor-policy
+    # Optional override; defaults to network.proxySubnetCidrs when empty.
+    proxySubnetCidrs: []
+  jwks:
+    enabled: false

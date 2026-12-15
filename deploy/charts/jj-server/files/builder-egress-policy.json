@@ -1,0 +1,102 @@
+{
+  "metadata": {
+    "atespace": "jj-server-build",
+    "name": "default"
+  },
+  "rules": [
+    {
+      "http": {
+        "hostnames": [
+          "jj-server.jj-server-system.svc.cluster.local",
+          "jj-server.jj-server-system.svc"
+        ],
+        "ports": {
+          "numbers": [
+            50051
+          ]
+        },
+        "effects": {
+          "replaceHeaders": [
+            {
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "actorJwt": {
+                "audiences": [
+                  "jj-server"
+                ],
+                "expirationSeconds": 900
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "http": {
+        "hostnames": [
+          "bazel-build-frontend.jj-server-build.svc.cluster.local",
+          "bazel-build-frontend.jj-server-build.svc"
+        ],
+        "ports": {
+          "numbers": [
+            8980
+          ]
+        },
+        "effects": {
+          "replaceHeaders": [
+            {
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "actorJwt": {
+                "audiences": [
+                  "jj-server-build"
+                ],
+                "expirationSeconds": 900
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "http": {
+        "hostnames": [
+          "bazel-build-remote-asset.jj-server-build.svc.cluster.local",
+          "bazel-build-remote-asset.jj-server-build.svc"
+        ],
+        "ports": {
+          "numbers": [
+            8986
+          ]
+        },
+        "effects": {
+          "replaceHeaders": [
+            {
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "actorJwt": {
+                "audiences": [
+                  "jj-server-build"
+                ],
+                "expirationSeconds": 900
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "http": {
+        "hostnames": [
+          "bazel-build-portal-bes.jj-server-build.svc.cluster.local",
+          "bazel-build-portal-bes.jj-server-build.svc"
+        ],
+        "ports": {
+          "numbers": [
+            8082
+          ]
+        }
+      }
+    }
+  ]
+}

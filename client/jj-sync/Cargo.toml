@@ -1,0 +1,33 @@
+[package]
+name = "jj-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "File sync daemon streaming workspace changes to jj-server via WriteChanges"
+
+[[bin]]
+name = "jj-sync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+jj-client-common.workspace = true
+jjserver-proto.workspace = true
+hex.workspace = true
+ignore.workspace = true
+inotify.workspace = true
+libc.workspace = true
+prost.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+jj-client-common = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
