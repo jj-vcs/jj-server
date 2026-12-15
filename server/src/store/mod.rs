@@ -902,6 +902,21 @@ pub trait BlobStore: Send + Sync + 'static {
 
     async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>>;
 
+    /// Reads the range of a blob that starts at `offset` and runs for `length` bytes, or
+    /// returns `None` if the store does not hold the blob.
+    ///
+    /// Every range read (this, [`BlobStore::get_blob_range_with_record`] and
+    /// [`BlobStore::get_blob_range_stream`]) follows this contract, which the shared store
+    /// tests check on every backend:
+    ///
+    /// - `length == None` and `length == Some(0)` both read to the end;
+    /// - a range running past the end returns the shorter remainder, also when
+    ///   `offset + length` overflows `u64`;
+    /// - `offset == len` returns empty bytes, and `offset > len` fails with
+    ///   [`StoreError::OutOfRange`], whatever the length;
+    /// - a missing blob returns `None` for every range that would succeed on a present one,
+    ///   which `CompositeStore` reports as data loss. Past the end it may return `None` or
+    ///   `OutOfRange`: `CompositeStore` rejects those offsets before it calls the store.
     async fn get_blob_range(
         &self,
         blob_id: &[u8],
@@ -915,7 +930,8 @@ pub trait BlobStore: Send + Sync + 'static {
     }
 
     /// Reads a blob slice using an already-fetched [`BlobRecord`] so replication-aware
-    /// coordinators can route origin fallback without a second metadata lookup.
+    /// coordinators can route origin fallback without a second metadata lookup. Follows the
+    /// range contract of [`BlobStore::get_blob_range`].
     async fn get_blob_range_with_record(
         &self,
         record: &BlobRecord,
@@ -926,7 +942,9 @@ pub trait BlobStore: Send + Sync + 'static {
     }
 
     /// Streams a byte range of `record` in non-empty frames of at most 64 KiB into a bounded
-    /// channel.
+    /// channel, so an empty range sends no frame. Follows the range contract of
+    /// [`BlobStore::get_blob_range`]; a read that fails with [`StoreError::OutOfRange`] sends
+    /// no data first.
     ///
     /// The default implementation fetches at most 4 MiB per window via
     /// [`BlobStore::get_blob_range_with_record`], validates returned byte counts against

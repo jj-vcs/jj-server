@@ -12,24 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Range-read contract for any `BlobStore`, run by `run_blob_store_contract_tests`, so
-//! every backend in that suite gets it. Each case goes through `get_blob_range`,
-//! `get_blob_range_with_record` and `get_blob_range_stream`, on an empty blob, a small
-//! one, one that spans more than one stream frame, and one that spans more than one read
-//! window of the default `get_blob_range_stream`:
-//!
-//! Blobs of up to 10,000 bytes are read again through records with `inline_content`.
-//!
-//! - `offset == len` returns empty bytes;
-//! - `offset > len` fails with `OutOfRange`, whatever the length;
-//! - `length == None` and `length == Some(0)` both read to the end;
-//! - a range running past the end returns the shorter remainder, also when
-//!   `offset + length` overflows `u64`;
-//! - a stream sends frames of 1 to 64 KiB, so an empty range sends none and the larger
-//!   blobs take more than one, and a read that fails with `OutOfRange` sends no data first;
-//! - a missing blob returns `None` for every range that would succeed on a present one,
-//!   which `CompositeStore` reports as data loss. Past the end it may return `None` or
-//!   `OutOfRange`: `CompositeStore` rejects those offsets before it calls the store.
+//! Range-read contract for any `BlobStore`, documented on `BlobStore::get_blob_range` and
+//! run by `run_blob_store_contract_tests`, so every backend in that suite gets it. Each case
+//! goes through `get_blob_range`, `get_blob_range_with_record` and `get_blob_range_stream`,
+//! on an empty blob, a small one, one that spans more than one stream frame, and one that
+//! spans more than one read window of the default `get_blob_range_stream`. Blobs of up to
+//! 10,000 bytes are read again through records with `inline_content`, and
+//! `run_peer_only_blob_range_tests` reads blobs that only a `ReplicatedBlobStore` peer holds.
 
 use std::ops::Range;
 use std::sync::Arc;
