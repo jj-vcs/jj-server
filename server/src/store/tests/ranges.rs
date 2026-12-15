@@ -15,15 +15,16 @@
 //! Range-read contract for any `BlobStore`, run by `run_blob_store_contract_tests`, so
 //! every backend in that suite gets it. Each case goes through `get_blob_range`,
 //! `get_blob_range_with_record` and `get_blob_range_stream`, on an empty blob, a small
-//! one and one that spans more than one stream frame:
+//! one, one that spans more than one stream frame, and one that spans more than one read
+//! window of the default `get_blob_range_stream`:
 //!
 //! - `offset == len` returns empty bytes;
 //! - `offset > len` fails with `OutOfRange`;
 //! - `length == None` and `length == Some(0)` both read to the end;
 //! - a range running past the end returns the shorter remainder, also when
 //!   `offset + length` overflows `u64`;
-//! - a stream sends frames of 1 to 64 KiB, so an empty range sends none and the largest
-//!   blob takes more than one, and a read that fails with `OutOfRange` sends no data first;
+//! - a stream sends frames of 1 to 64 KiB, so an empty range sends none and the larger
+//!   blobs take more than one, and a read that fails with `OutOfRange` sends no data first;
 //! - a missing blob returns `None` for every range that would succeed on a present one,
 //!   which `CompositeStore` reports as data loss. Past the end it may return `None` or
 //!   `OutOfRange`: `CompositeStore` rejects those offsets before it calls the store.
@@ -34,10 +35,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jj_server_common::{FILE_ID_LENGTH, FILE_STREAM_CHUNK_SIZE};
 
-use super::super::{BlobRecord, BlobStore, StoreError, StoreResult};
+use super::super::{BLOB_READ_WINDOW_BYTES, BlobRecord, BlobStore, StoreError, StoreResult};
 
-/// Blob sizes to check: empty, smaller than a frame, and a bit over one frame.
-const BLOB_LENS: [usize; 3] = [0, 10_000, FILE_STREAM_CHUNK_SIZE + 1_000];
+const WINDOW: usize = BLOB_READ_WINDOW_BYTES as usize;
+
+/// Blob sizes to check: empty, smaller than a frame, a bit over one frame, and a bit over
+/// one read window.
+const BLOB_LENS: [usize; 4] = [0, 10_000, FILE_STREAM_CHUNK_SIZE + 1_000, WINDOW + 1_000];
 
 const MISSING_ID: [u8; FILE_ID_LENGTH] = [0xcd; FILE_ID_LENGTH];
 
@@ -139,8 +143,11 @@ fn ok_cases(len: usize) -> Vec<OkCase> {
     let mid = len / 3;
     let last = len.saturating_sub(1);
     let near_end = len.saturating_sub(10);
-    // On the largest blob this read takes more than one frame from a non-zero start.
+    // On the larger blobs this read takes more than one frame from a non-zero start.
     let inner = len.min(500);
+    // On the largest blob these reads take exactly one window, or one window and one byte.
+    let one_window = len.saturating_sub(WINDOW);
+    let window_and_byte = len.saturating_sub(WINDOW + 1);
     vec![
         case(0, None, 0..len),
         case(inner, None, inner..len),
@@ -153,6 +160,10 @@ fn ok_cases(len: usize) -> Vec<OkCase> {
         case(mid, Some(u64::MAX), mid..len),
         case(len, None, len..len),
         case(len, Some(10), len..len),
+        case(0, Some(WINDOW as u64), 0..len.min(WINDOW)),
+        case(0, Some(WINDOW as u64 + 1), 0..len.min(WINDOW + 1)),
+        case(one_window, None, one_window..len),
+        case(window_and_byte, None, window_and_byte..len),
     ]
 }
 
