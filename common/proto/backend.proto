@@ -242,6 +242,44 @@ service BackendService {
   // - Mid-batch storage errors abort before `publish` runs; already-persisted
   //   immutable content-addressed objects remain harmlessly unreachable and
   //   retrying the request is idempotent.
+  //
+  // Status Codes (in addition to those of the service):
+  // - `INVALID_ARGUMENT`: More than 2,000 objects; a missing `commit`,
+  //   `publish.view`, or `publish.operation`; a supplied digest that doesn't
+  //   match its object; a cycle among the batch's trees or commits; a virtual
+  //   root commit or operation ID listed next to other parents; a
+  //   `publish.operation.view_id` that is neither empty nor the hash of
+  //   `publish.view`; or a malformed commit, view, or operation. All of this is
+  //   checked before anything is written. A storage backend may also reject a
+  //   value with this code (for example a tree entry name over 1,024 bytes on
+  //   Cloud Spanner) after objects of earlier stages were stored.
+  // - `NOT_FOUND`: `project_id` is neither a registered project nor a
+  //   registered repository (whose project is then used), or `publish.repo_id`
+  //   is unregistered.
+  // - `FAILED_PRECONDITION`: A tree references a file, symlink, or subtree, or
+  //   a commit references a root tree or parent commit, that is neither in the
+  //   batch nor stored in the project (submodule commits and conflict IDs in a
+  //   tree are not checked); `publish` references an unpersisted commit or
+  //   parent operation; `publish.repo_id` belongs to another project
+  //   (`PERMISSION_DENIED` if the caller may not access that project); or it is
+  //   quarantined via the per-repository reconciliation kill switch. This call
+  //   didn't publish the operation, but an earlier attempt may have.
+  // - `RESOURCE_EXHAUSTED`: Besides the size limits above, the storage backend
+  //   is out of capacity, such as disk space or connections, which can
+  //   happen at any stage.
+  // - `DATA_LOSS`: Stored metadata that the batch needs is malformed, such as
+  //   the operation heads of `publish.repo_id`. Can happen at any stage.
+  // - `INTERNAL`: The storage backend failed in a way that no other code
+  //   describes, such as a failed SQLite query. Can happen at any stage.
+  // - `ABORTED` is not returned: `publish` is additive and lock-free, like
+  //   `PublishOperation` without `workspace`, so stale `old_op_head_ids` don't
+  //   fail it.
+  //
+  // References are checked when their stage runs, and the state of
+  // `publish.repo_id` again when publishing, so except where noted above, a
+  // failed call may leave objects of the batch stored. A retry is safe
+  // after any failure, with `publish` too: an operation that is already
+  // published is not published twice.
   rpc BatchWrite(BatchWriteRequest) returns (BatchWriteResponse);
 }
 
