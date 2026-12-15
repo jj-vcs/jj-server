@@ -57,7 +57,7 @@ fn estimated_cached_tree_bytes(entries: &[TreeEntry]) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TreeCacheWriteOutcome {
+pub(super) enum TreeCacheWriteOutcome {
     Cached,
     SkippedLegacyDigestMismatch,
     SkippedOther,
@@ -103,28 +103,35 @@ impl DaemonProxy {
         }
     }
 
-    async fn cache_written_tree(
+    /// Caches a tree that jj-server accepted through `WriteTree` or `BatchWrite` as `tree_id`.
+    /// `entries` may be in any order. Skips a tree that has too many entries or is too large for
+    /// the cache, has an invalid or duplicate entry name, doesn't match `tree_id` (legacy
+    /// entries), or has a file whose size isn't known locally. Also skips it if the cache was
+    /// purged since `cache_epoch`.
+    pub(super) async fn cache_written_tree(
         &self,
         scope: &CacheScope,
         tree_id: &[u8],
-        mut sorted_entries: Vec<TreeEntry>,
+        mut entries: Vec<TreeEntry>,
         cache_epoch: u64,
     ) -> TreeCacheWriteOutcome {
-        if sorted_entries.len() > self.inner.max_cached_tree_entries {
+        if entries.len() > self.inner.max_cached_tree_entries {
             return TreeCacheWriteOutcome::SkippedOther;
         }
-        sorted_entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        if validate_sorted_tree_entries(&sorted_entries).is_err() {
+        // Must store entries in strict `RepoPathComponent` UTF-8 byte order
+        // (`"foo" < "foo.rs"`) expected by `jj_lib::backend::Tree::from_sorted_entries`.
+        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        if validate_sorted_tree_entries(&entries).is_err() {
             return TreeCacheWriteOutcome::SkippedOther;
         }
-        if !legacy_tree_digest_matches(&sorted_entries, tree_id) {
+        if !legacy_tree_digest_matches(&entries, tree_id) {
             tracing::warn!(
-                "skipping BatchWrite tree write-through cache for {}: legacy entries do not match upstream tree_id",
+                "skipping tree write-through cache for {}: legacy entries do not match upstream tree_id",
                 hex::encode(tree_id),
             );
             return TreeCacheWriteOutcome::SkippedLegacyDigestMismatch;
         }
-        let file_ids: Vec<Vec<u8>> = sorted_entries
+        let file_ids: Vec<Vec<u8>> = entries
             .iter()
             .filter_map(
                 |entry| match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
@@ -140,7 +147,7 @@ impl DaemonProxy {
             .await;
         let mut size_iter = sizes.into_iter();
         let mut all_file_sizes_known = true;
-        for entry in &mut sorted_entries {
+        for entry in &mut entries {
             if let Some(tree_value::Value::File(f)) =
                 entry.value.as_mut().and_then(|v| v.value.as_mut())
             {
@@ -154,7 +161,7 @@ impl DaemonProxy {
         if all_file_sizes_known {
             let cached_tree = ReadTreeResponse {
                 tree_id: tree_id.to_vec(),
-                entries: sorted_entries,
+                entries,
                 next_page_token: String::new(),
             };
             if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes

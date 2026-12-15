@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use jj_server_common::backend::{
-    ReadTreeRequest, ReadTreeResponse, TreeEntry, WriteTreeRequest, WriteTreeResponse, tree_value,
+    ReadTreeRequest, ReadTreeResponse, TreeEntry, WriteTreeRequest, WriteTreeResponse,
 };
 use prost::Message;
 use tonic::metadata::MetadataMap;
@@ -606,65 +606,9 @@ impl DaemonProxy {
             auth_snap,
         );
         let res = resp.into_inner();
-        if let Some(mut sorted_entries) = entries_for_cache {
-            // Must store entries in strict `RepoPathComponent` UTF-8 byte order
-            // (`"foo" < "foo.rs"`) expected by `jj_lib::backend::Tree::from_sorted_entries`.
-            sorted_entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-            if validate_sorted_tree_entries(&sorted_entries).is_ok() {
-                if !legacy_tree_digest_matches(&sorted_entries, &res.tree_id) {
-                    tracing::warn!(
-                        "skipping WriteTree write-through cache for {}: legacy entries do not match upstream tree_id",
-                        hex::encode(&res.tree_id),
-                    );
-                } else {
-                    let file_ids: Vec<Vec<u8>> = sorted_entries
-                        .iter()
-                        .filter_map(|entry| {
-                            match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
-                                Some(tree_value::Value::File(f)) => Some(f.id.clone()),
-                                _ => None,
-                            }
-                        })
-                        .collect();
-                    let sizes = self
-                        .inner
-                        .cache
-                        .blob_sizes_async(scope.clone(), file_ids)
-                        .await;
-                    let mut size_iter = sizes.into_iter();
-                    let mut all_file_sizes_known = true;
-                    for entry in &mut sorted_entries {
-                        if let Some(tree_value::Value::File(f)) =
-                            entry.value.as_mut().and_then(|v| v.value.as_mut())
-                        {
-                            if let Some(sz) = size_iter.next().flatten() {
-                                f.size_bytes = Some(sz);
-                            } else {
-                                all_file_sizes_known = false;
-                            }
-                        }
-                    }
-                    if all_file_sizes_known {
-                        let cached_tree = ReadTreeResponse {
-                            tree_id: res.tree_id.clone(),
-                            entries: sorted_entries,
-                            next_page_token: String::new(),
-                        };
-                        if cached_tree.encoded_len() <= self.inner.max_cached_tree_bytes {
-                            self.inner
-                                .cache
-                                .put_write_through_if_epoch_async(
-                                    scope,
-                                    ObjectKind::Tree,
-                                    res.tree_id.clone(),
-                                    Bytes::from(cached_tree.encode_to_vec()),
-                                    Some(cache_epoch),
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
+        if let Some(entries) = entries_for_cache {
+            self.cache_written_tree(&scope, &res.tree_id, entries, cache_epoch)
+                .await;
         }
         self.maybe_flush_stats();
         Ok(Response::new(res))
