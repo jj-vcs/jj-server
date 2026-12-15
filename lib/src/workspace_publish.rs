@@ -62,6 +62,8 @@ pub enum WorkspacePublish {
 /// Publishes `operation`, which must be written to the server (its view too, or staged in the
 /// shared write batcher), and moves `workspace`'s record to it in the same server transaction,
 /// from `expected_operation_id` (empty: the record must not exist yet).
+/// The commit and trees that `workspace` names must be written too, or staged before `operation`:
+/// what was staged after it isn't flushed.
 /// `workspace.operation_id` must be `operation`'s id; an empty `workspace.commit_id` is taken
 /// from the view's working-copy commit for the workspace. The calls to the server (the read of
 /// the view if it isn't staged, the flush of staged writes, and the publish) must finish within
@@ -116,7 +118,8 @@ pub async fn publish_operation_with_workspace(
             if let Some(batcher) = &batcher
                 && batcher.has_pending_writes()
             {
-                batcher.flush_all().await?;
+                // Not what other threads staged since: its rejection would fail this publish.
+                batcher.flush_operation(operation_id.clone()).await?;
             }
             let mut request = tonic::Request::new(PublishOperationRequest {
                 repo_id: config.repo_id.clone(),

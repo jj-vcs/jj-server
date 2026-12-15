@@ -26,8 +26,16 @@
 //! Deduplicates repeated writes within a batch, serves read-your-writes lookups for staged
 //! objects, serializes flushes off the short-lived state mutex, and falls back transparently
 //! to legacy per-object RPCs when an older server returns `UNIMPLEMENTED`.
+//!
+//! A staged operation may already have been shown to the user (`--no-integrate-operation`), so
+//! what is staged after it never shares a request with it: the operation and everything staged
+//! before it become a segment of their own, and segments are sent oldest first. A rejection then
+//! drops the rejected segment and what depends on it, never an operation in another segment that
+//! doesn't. A segment may hold writes of several threads, and those share its fate.
+//! A flush sends what was staged when it started; what other threads stage meanwhile waits for
+//! a flush of its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -37,7 +45,7 @@ use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jj_server_common::backend::{
     BatchCommitItem, BatchPublishOperation, BatchSymlinkItem, BatchTreeItem, BatchWriteRequest,
     Commit, TreeEntry, WriteCommitRequest, WriteFileChunk, WriteFileItem, WriteFileRequest,
-    WriteFilesRequest, WriteSymlinkRequest, WriteTreeRequest,
+    WriteFilesRequest, WriteSymlinkRequest, WriteTreeRequest, tree_value,
 };
 use jj_server_common::op_store::{
     Operation, PublishOperationRequest, UpdateOpHeadsRequest, View, WriteOperationRequest,
@@ -66,6 +74,9 @@ pub(crate) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
 const _: () = assert!(MAX_BATCH_REQUEST_ENCODED_BYTES <= jj_server_common::MAX_GRPC_MESSAGE_BYTES);
 /// Proactive client-side total object flush threshold (below server's 2,000-object cap).
 const CLIENT_MAX_BATCH_OBJECTS: usize = 1_000;
+/// How many operations sent without being published the batcher remembers. Forgetting one only
+/// makes its publish send everything staged first.
+const MAX_SENT_OPERATIONS: usize = 1_024;
 /// Bounded concurrency for legacy per-object fallback uploads.
 const FALLBACK_CONCURRENCY: usize = 16;
 
@@ -197,9 +208,9 @@ pub fn flush_all_write_batches() -> Result<(), Box<dyn std::error::Error + Send 
     flush_matching_write_batches(|b| b.has_pending_writes())
 }
 
-/// Synchronously flushes registered batchers that hold staged operations whose flush has not
-/// already failed (for example, an already-announced `--no-integrate-operation` snapshot
-/// when a subsequent CLI step exits non-zero).
+/// Synchronously flushes registered batchers that hold staged operations, other than ones whose
+/// publish failed (for example, an already-announced `--no-integrate-operation` snapshot when a
+/// subsequent CLI step exits non-zero).
 pub fn flush_all_staged_operations() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     flush_matching_write_batches(|b| b.has_staged_operations_to_flush())
 }
@@ -225,6 +236,8 @@ struct StagedTree {
     entries: Vec<TreeEntry>,
 }
 
+/// Staged writes taken out of [`BatchState`]'s current layers: being sent, or waiting as an
+/// earlier segment.
 #[derive(Default)]
 struct InFlightBatch {
     files: Vec<StagedFile>,
@@ -239,9 +252,40 @@ struct InFlightBatch {
     views_by_id: HashMap<Vec<u8>, View>,
     operations: Vec<(Vec<u8>, Operation)>,
     operations_by_id: HashMap<Vec<u8>, Operation>,
+    /// [`Self::estimate_total_bytes`] while this is an earlier segment, which counts towards the
+    /// flush thresholds.
+    segment_bytes: usize,
+    /// Position among the earlier segments, in the order they were sealed. Kept when the segment
+    /// goes back after a failed flush.
+    seq: u64,
 }
 
 impl InFlightBatch {
+    fn total_objects(&self) -> usize {
+        self.files.len() + self.symlinks.len() + self.trees.len() + self.commits.len()
+    }
+
+    fn estimate_total_bytes(&self) -> usize {
+        let files = self
+            .files
+            .iter()
+            .map(|f| estimate_file_bytes(&f.path, &f.content));
+        let symlinks = self
+            .symlinks
+            .iter()
+            .map(|s| estimate_symlink_bytes(&s.path, &s.target));
+        let trees = self
+            .trees
+            .iter()
+            .map(|t| estimate_tree_bytes(&t.path, &t.entries));
+        let commits = self.commits.iter().map(estimate_commit_bytes);
+        files
+            .chain(symlinks)
+            .chain(trees)
+            .chain(commits)
+            .fold(0, usize::saturating_add)
+    }
+
     fn is_empty(&self) -> bool {
         self.files.is_empty()
             && self.symlinks.is_empty()
@@ -250,7 +294,160 @@ impl InFlightBatch {
             && self.views.is_empty()
             && self.operations.is_empty()
     }
+
+    /// The payloads to send; the batch itself stays readable meanwhile.
+    fn to_send(&self) -> DrainedBatch {
+        (
+            DrainedObjects {
+                files: self.files.clone(),
+                symlinks: self.symlinks.clone(),
+                trees: self.trees.clone(),
+                commits: self.commits.clone(),
+            },
+            self.views.clone(),
+            self.operations.clone(),
+        )
+    }
+
+    /// Drops everything that depends on `rejected`, directly or through other dropped items,
+    /// and adds it to `rejected`. Batches must come in the order they were staged. An item of
+    /// this batch that was staged again after the rejected copy is here to be sent, so what
+    /// depends on it stays.
+    fn drop_dependents(&mut self, rejected: &mut RejectedIds) {
+        for file_id in self.files_by_id.keys() {
+            rejected.files.remove(file_id);
+        }
+        for symlink_id in self.symlinks_by_id.keys() {
+            rejected.symlinks.remove(symlink_id);
+        }
+        self.trees.retain(|tree| {
+            let keep = !rejected.has_dependency_of_tree(&tree.entries);
+            if !keep {
+                self.trees_by_id.remove(&tree.tree_id);
+            }
+            rejected.trees.set(&tree.tree_id, !keep);
+            keep
+        });
+        self.commits.retain(|commit| {
+            let keep = !rejected.has_dependency_of_commit(commit);
+            if !keep {
+                self.commits_by_id.remove(&commit.commit_id);
+            }
+            rejected.commits.set(&commit.commit_id, !keep);
+            keep
+        });
+        self.views.retain(|(view_id, view)| {
+            let keep = !rejected.has_dependency_of_view(view);
+            if !keep {
+                self.views_by_id.remove(view_id);
+            }
+            rejected.views.set(view_id, !keep);
+            keep
+        });
+        self.operations.retain(|(op_id, op)| {
+            let keep = !rejected.has_dependency_of_operation(op);
+            if !keep {
+                self.operations_by_id.remove(op_id);
+            }
+            rejected.operations.set(op_id, !keep);
+            keep
+        });
+    }
 }
+
+#[derive(Default)]
+struct IdSet(HashSet<Vec<u8>>);
+
+impl IdSet {
+    fn set(&mut self, id: &[u8], present: bool) {
+        if present {
+            self.0.insert(id.to_vec());
+        } else {
+            self.0.remove(id);
+        }
+    }
+
+    fn remove(&mut self, id: &[u8]) {
+        self.0.remove(id);
+    }
+
+    fn contains(&self, id: &[u8]) -> bool {
+        self.0.contains(id)
+    }
+}
+
+/// The ids of a permanently rejected batch and of what was dropped because of it.
+#[derive(Default)]
+struct RejectedIds {
+    files: IdSet,
+    symlinks: IdSet,
+    trees: IdSet,
+    commits: IdSet,
+    views: IdSet,
+    operations: IdSet,
+}
+
+impl RejectedIds {
+    fn new(batch: InFlightBatch) -> Self {
+        Self {
+            files: IdSet(batch.files_by_id.into_keys().collect()),
+            symlinks: IdSet(batch.symlinks_by_id.into_keys().collect()),
+            trees: IdSet(batch.trees_by_id.into_keys().collect()),
+            commits: IdSet(batch.commits_by_id.into_keys().collect()),
+            views: IdSet(batch.views_by_id.into_keys().collect()),
+            operations: IdSet(batch.operations_by_id.into_keys().collect()),
+        }
+    }
+
+    fn has_dependency_of_tree(&self, entries: &[TreeEntry]) -> bool {
+        entries.iter().any(|entry| {
+            match entry.value.as_ref().and_then(|value| value.value.as_ref()) {
+                Some(tree_value::Value::File(file)) => self.files.contains(&file.id),
+                Some(tree_value::Value::SymlinkId(id)) => self.symlinks.contains(id),
+                Some(tree_value::Value::TreeId(id)) => self.trees.contains(id),
+                _ => false,
+            }
+        })
+    }
+
+    fn has_dependency_of_commit(&self, commit: &Commit) -> bool {
+        commit.root_tree_id.iter().any(|id| self.trees.contains(id))
+            || commit
+                .parent_commit_ids
+                .iter()
+                .any(|id| self.commits.contains(id))
+    }
+
+    fn has_dependency_of_view(&self, view: &View) -> bool {
+        let remote_targets = view
+            .remote_bookmarks
+            .values()
+            .filter_map(|remote_ref| remote_ref.target.as_ref());
+        let targets = view.local_bookmarks.values().chain(remote_targets);
+        view.head_ids
+            .iter()
+            .chain(view.wc_commit_ids.values())
+            .chain(
+                targets.flat_map(|t| t.removes.iter().chain(&t.adds).map(|term| &term.commit_id)),
+            )
+            .any(|id| self.commits.contains(id))
+    }
+
+    fn has_dependency_of_operation(&self, op: &Operation) -> bool {
+        self.views.contains(&op.view_id)
+            || op.parents.iter().any(|id| self.operations.contains(id))
+            || op.commit_predecessors.iter().any(|p| {
+                self.commits.contains(&p.commit_id)
+                    || p.predecessor_ids.iter().any(|id| self.commits.contains(id))
+            })
+    }
+}
+
+type DrainedBatch = (
+    DrainedObjects,
+    Vec<(Vec<u8>, View)>,
+    Vec<(Vec<u8>, Operation)>,
+);
 
 #[derive(Default)]
 struct BatchState {
@@ -275,7 +472,18 @@ struct BatchState {
     operations_by_id: HashMap<Vec<u8>, Operation>,
 
     in_flight: InFlightBatch,
-    last_flush_failed: bool,
+    /// Segments sealed by [`Self::seal_operations`], oldest first. Everything here was staged
+    /// after `in_flight` and before the layers above.
+    earlier: VecDeque<InFlightBatch>,
+    /// The `seq` of the segment sealed last; the first one gets 1.
+    last_seq: u64,
+    /// Operations whose publish failed and that are still staged. The command that made them
+    /// reported the failure, so they are no reason to flush on a non-zero exit. If another
+    /// operation is, the flush sends them too: the server then has them, unpublished.
+    failed_publishes: HashSet<Vec<u8>>,
+    /// The last [`MAX_SENT_OPERATIONS`] operations that are on the server, with all they depend
+    /// on, but that this batcher hasn't published.
+    sent_operations: VecDeque<Vec<u8>>,
 }
 
 impl BatchState {
@@ -290,7 +498,157 @@ impl BatchState {
             && self.commits.is_empty()
             && self.views.is_empty()
             && self.operations.is_empty()
+            && self.earlier.is_empty()
             && self.in_flight.is_empty()
+    }
+
+    /// Finds an object in the earlier segments or the batch being sent.
+    fn find_taken<T>(&self, find: impl Fn(&InFlightBatch) -> Option<&T>) -> Option<&T> {
+        self.earlier
+            .iter()
+            .chain(std::iter::once(&self.in_flight))
+            .find_map(find)
+    }
+
+    fn is_operation_pending(&self, op_id: &[u8]) -> bool {
+        self.operations_by_id.contains_key(op_id)
+            || self.find_taken(|b| b.operations_by_id.get(op_id)).is_some()
+    }
+
+    /// Moves every staged layer out, leaving nothing staged.
+    fn take_staged(&mut self) -> InFlightBatch {
+        self.staged_file_bytes = 0;
+        self.staged_total_bytes = 0;
+        InFlightBatch {
+            files: std::mem::take(&mut self.files),
+            files_by_id: std::mem::take(&mut self.files_by_id),
+            symlinks: std::mem::take(&mut self.symlinks),
+            symlinks_by_id: std::mem::take(&mut self.symlinks_by_id),
+            trees: std::mem::take(&mut self.trees),
+            trees_by_id: std::mem::take(&mut self.trees_by_id),
+            commits: std::mem::take(&mut self.commits),
+            commits_by_id: std::mem::take(&mut self.commits_by_id),
+            views: std::mem::take(&mut self.views),
+            views_by_id: std::mem::take(&mut self.views_by_id),
+            operations: std::mem::take(&mut self.operations),
+            operations_by_id: std::mem::take(&mut self.operations_by_id),
+            segment_bytes: 0,
+            seq: 0,
+        }
+    }
+
+    /// Makes `batch` what is staged. Nothing else may be.
+    fn set_staged(&mut self, batch: InFlightBatch) {
+        self.files = batch.files;
+        self.files_by_id = batch.files_by_id;
+        self.symlinks = batch.symlinks;
+        self.symlinks_by_id = batch.symlinks_by_id;
+        self.trees = batch.trees;
+        self.trees_by_id = batch.trees_by_id;
+        self.commits = batch.commits;
+        self.commits_by_id = batch.commits_by_id;
+        self.views = batch.views;
+        self.views_by_id = batch.views_by_id;
+        self.operations = batch.operations;
+        self.operations_by_id = batch.operations_by_id;
+        self.recompute_bytes();
+    }
+
+    /// Objects staged now or waiting in earlier segments.
+    fn unsent_objects(&self) -> usize {
+        self.earlier
+            .iter()
+            .fold(self.total_objects(), |n, b| n + b.total_objects())
+    }
+
+    /// Estimated bytes of the objects that [`Self::unsent_objects`] counts.
+    fn unsent_bytes(&self) -> usize {
+        self.earlier.iter().fold(self.staged_total_bytes, |n, b| {
+            n.saturating_add(b.segment_bytes)
+        })
+    }
+
+    /// Call before staging an object or a view: if an operation is staged, it and everything
+    /// staged before it become a segment of their own, so that a rejection of what follows can't
+    /// take the operation with it. An operation staged right after another one needs no new
+    /// segment: operations are written one by one, in order.
+    fn seal_operations(&mut self) {
+        if !self.operations.is_empty() {
+            self.seal_all();
+        }
+    }
+
+    /// Makes `segment` the last earlier segment, unless it is empty. Returns the `seq` of the
+    /// last one: a flush that starts now sends the segments up to it.
+    fn push_segment(&mut self, mut segment: InFlightBatch) -> u64 {
+        if !segment.is_empty() {
+            self.last_seq += 1;
+            segment.seq = self.last_seq;
+            segment.segment_bytes = segment.estimate_total_bytes();
+            self.earlier.push_back(segment);
+        }
+        self.last_seq
+    }
+
+    /// Seals everything staged. Like the other `seal_*` methods, returns the `seq` up to which
+    /// the caller's flush has to send.
+    fn seal_all(&mut self) -> u64 {
+        let segment = self.take_staged();
+        self.push_segment(segment)
+    }
+
+    /// Seals the staged files. Returns `None` if there are none.
+    fn seal_files(&mut self) -> Option<u64> {
+        if self.files.is_empty() {
+            return None;
+        }
+        let segment = InFlightBatch {
+            files: std::mem::take(&mut self.files),
+            files_by_id: std::mem::take(&mut self.files_by_id),
+            ..Default::default()
+        };
+        self.recompute_bytes();
+        Some(self.push_segment(segment))
+    }
+
+    /// Seals the staged files, symlinks, trees and commits.
+    fn seal_objects(&mut self) -> u64 {
+        let mut segment = self.take_staged();
+        let rest = InFlightBatch {
+            views: std::mem::take(&mut segment.views),
+            views_by_id: std::mem::take(&mut segment.views_by_id),
+            operations: std::mem::take(&mut segment.operations),
+            operations_by_id: std::mem::take(&mut segment.operations_by_id),
+            ..Default::default()
+        };
+        self.set_staged(rest);
+        self.push_segment(segment)
+    }
+
+    /// Seals what has to be on the server before the operation `op_id` can be published: up to
+    /// the segment that holds it, nothing if it was sent already, and everything staged if this
+    /// batcher doesn't know it.
+    fn seal_for_publish(&mut self, op_id: &[u8]) -> u64 {
+        let segment = self
+            .earlier
+            .iter()
+            .find(|b| b.operations_by_id.contains_key(op_id));
+        if let Some(segment) = segment {
+            segment.seq
+        } else if !self.operations_by_id.contains_key(op_id)
+            && self.sent_operations.iter().any(|id| id == op_id)
+        {
+            0
+        } else {
+            self.seal_all()
+        }
+    }
+
+    /// Starts sending the oldest earlier segment if its `seq` is at most `last`.
+    fn begin_flush_segment(&mut self, last: u64) -> Option<DrainedBatch> {
+        debug_assert!(self.in_flight.is_empty());
+        self.in_flight = self.earlier.pop_front_if(|segment| segment.seq <= last)?;
+        Some(self.in_flight.to_send())
     }
 
     fn recompute_bytes(&mut self) {
@@ -313,169 +671,85 @@ impl BatchState {
         self.staged_total_bytes = total;
     }
 
-    fn begin_flush_files(&mut self) -> Vec<StagedFile> {
-        debug_assert!(self.in_flight.is_empty());
-        let files = std::mem::take(&mut self.files);
-        let files_by_id = std::mem::take(&mut self.files_by_id);
-        self.in_flight.files = files.clone();
-        self.in_flight.files_by_id = files_by_id;
-        self.recompute_bytes();
-        files
-    }
-
-    fn begin_flush_objects(&mut self) -> DrainedObjects {
-        debug_assert!(self.in_flight.is_empty());
-        self.staged_file_bytes = 0;
-        self.staged_total_bytes = 0;
-        let files = std::mem::take(&mut self.files);
-        let symlinks = std::mem::take(&mut self.symlinks);
-        let trees = std::mem::take(&mut self.trees);
-        let commits = std::mem::take(&mut self.commits);
-        self.in_flight.files = files.clone();
-        self.in_flight.files_by_id = std::mem::take(&mut self.files_by_id);
-        self.in_flight.symlinks = symlinks.clone();
-        self.in_flight.symlinks_by_id = std::mem::take(&mut self.symlinks_by_id);
-        self.in_flight.trees = trees.clone();
-        self.in_flight.trees_by_id = std::mem::take(&mut self.trees_by_id);
-        self.in_flight.commits = commits.clone();
-        self.in_flight.commits_by_id = std::mem::take(&mut self.commits_by_id);
-        DrainedObjects {
-            files,
-            symlinks,
-            trees,
-            commits,
-        }
-    }
-
-    fn begin_flush_all(
-        &mut self,
-    ) -> (
-        DrainedObjects,
-        Vec<(Vec<u8>, View)>,
-        Vec<(Vec<u8>, Operation)>,
-    ) {
-        debug_assert!(self.in_flight.is_empty());
-        let objects = self.begin_flush_objects();
-        let views = std::mem::take(&mut self.views);
-        let operations = std::mem::take(&mut self.operations);
-        self.in_flight.views = views.clone();
-        self.in_flight.views_by_id = std::mem::take(&mut self.views_by_id);
-        self.in_flight.operations = operations.clone();
-        self.in_flight.operations_by_id = std::mem::take(&mut self.operations_by_id);
-        (objects, views, operations)
-    }
-
     fn clear_in_flight(&mut self) {
-        self.in_flight = InFlightBatch::default();
+        for (op_id, _) in std::mem::take(&mut self.in_flight).operations {
+            self.remember_sent_operation(op_id);
+        }
     }
 
-    /// Drops permanently rejected in-flight payloads along with any staged layers that may
-    /// depend on them, recomputing byte counters for any independent staged items that remain.
+    fn remember_sent_operation(&mut self, op_id: Vec<u8>) {
+        self.failed_publishes.remove(&op_id);
+        if self.sent_operations.len() == MAX_SENT_OPERATIONS {
+            self.sent_operations.pop_front();
+        }
+        self.sent_operations.push_back(op_id);
+    }
+
+    /// The server has the in-flight objects, so a later failure of this flush no longer concerns
+    /// them or what depends on them.
+    fn in_flight_objects_sent(&mut self) {
+        let batch = std::mem::take(&mut self.in_flight);
+        self.in_flight = InFlightBatch {
+            views: batch.views,
+            views_by_id: batch.views_by_id,
+            operations: batch.operations,
+            operations_by_id: batch.operations_by_id,
+            seq: batch.seq,
+            ..Default::default()
+        };
+    }
+
+    /// Like [`Self::in_flight_objects_sent`], for one view.
+    fn in_flight_view_sent(&mut self, view_id: &[u8]) {
+        self.in_flight.views.retain(|(id, _)| id != view_id);
+        self.in_flight.views_by_id.remove(view_id);
+    }
+
+    /// Like [`Self::in_flight_objects_sent`], for one operation.
+    fn in_flight_operation_sent(&mut self, op_id: &[u8]) {
+        self.in_flight.operations.retain(|(id, _)| id != op_id);
+        self.in_flight.operations_by_id.remove(op_id);
+        self.remember_sent_operation(op_id.to_vec());
+    }
+
+    /// Drops permanently rejected in-flight payloads along with everything staged that depends on
+    /// them, so that nothing is sent whose dependencies the server lacks. What doesn't depend on
+    /// them stays: another thread may have staged it, and already announced its operation.
+    /// Operations staged before the rejected payloads are not here any more: their segment was
+    /// sent first.
     fn drop_in_flight_and_dependents(&mut self) {
-        let inflight = std::mem::take(&mut self.in_flight);
-        let clear_trees = !inflight.files.is_empty()
-            || !inflight.symlinks.is_empty()
-            || !inflight.trees.is_empty();
-        let clear_commits = clear_trees || !inflight.commits.is_empty();
-        let clear_views = clear_commits;
-        let clear_operations =
-            clear_views || !inflight.views.is_empty() || !inflight.operations.is_empty();
-
-        if clear_trees {
-            self.trees.clear();
-            self.trees_by_id.clear();
-        }
-        if clear_commits {
-            self.commits.clear();
-            self.commits_by_id.clear();
-        }
-        if clear_views {
-            self.views.clear();
-            self.views_by_id.clear();
-        }
-        if clear_operations {
-            self.operations.clear();
-            self.operations_by_id.clear();
-        }
-        self.recompute_bytes();
+        let mut rejected = RejectedIds::new(std::mem::take(&mut self.in_flight));
+        self.earlier.retain_mut(|segment| {
+            segment.drop_dependents(&mut rejected);
+            segment.segment_bytes = segment.estimate_total_bytes();
+            !segment.is_empty()
+        });
+        let mut staged = self.take_staged();
+        staged.drop_dependents(&mut rejected);
+        self.set_staged(staged);
+        let mut failed_publishes = std::mem::take(&mut self.failed_publishes);
+        failed_publishes.retain(|op_id| self.is_operation_pending(op_id));
+        self.failed_publishes = failed_publishes;
     }
 
-    /// Restores failed in-flight items ahead of any items staged while the flush ran, keeping
-    /// the original bottom-up and chronological order intact even if duplicate IDs were staged
-    /// concurrently.
+    /// Puts failed in-flight items back ahead of everything staged since, in their original
+    /// order. They stay a segment of their own if anything was: were they rejected later, they
+    /// would otherwise take an operation staged since with them.
     fn restore_in_flight(&mut self) {
-        let inflight = std::mem::take(&mut self.in_flight);
-        if !inflight.files.is_empty() {
-            let later = std::mem::take(&mut self.files);
-            self.files_by_id.clear();
-            self.staged_file_bytes = 0;
-            for f in inflight.files.into_iter().chain(later) {
-                if !self.files_by_id.contains_key(&f.file_id) {
-                    self.staged_file_bytes = self.staged_file_bytes.saturating_add(f.content.len());
-                    self.files_by_id
-                        .insert(f.file_id.clone(), f.content.clone());
-                    self.files.push(f);
-                }
-            }
+        let mut in_flight = std::mem::take(&mut self.in_flight);
+        if in_flight.is_empty() {
+            return;
         }
-        if !inflight.symlinks.is_empty() {
-            let later = std::mem::take(&mut self.symlinks);
-            self.symlinks_by_id.clear();
-            for s in inflight.symlinks.into_iter().chain(later) {
-                if !self.symlinks_by_id.contains_key(&s.symlink_id) {
-                    self.symlinks_by_id
-                        .insert(s.symlink_id.clone(), s.target.clone());
-                    self.symlinks.push(s);
-                }
-            }
+        if self.is_empty() {
+            self.set_staged(in_flight);
+        } else {
+            in_flight.segment_bytes = in_flight.estimate_total_bytes();
+            self.earlier.push_front(in_flight);
         }
-        if !inflight.trees.is_empty() {
-            let later = std::mem::take(&mut self.trees);
-            self.trees_by_id.clear();
-            for t in inflight.trees.into_iter().chain(later) {
-                if !self.trees_by_id.contains_key(&t.tree_id) {
-                    self.trees_by_id
-                        .insert(t.tree_id.clone(), t.entries.clone());
-                    self.trees.push(t);
-                }
-            }
-        }
-        if !inflight.commits.is_empty() {
-            let later = std::mem::take(&mut self.commits);
-            self.commits_by_id.clear();
-            for c in inflight.commits.into_iter().chain(later) {
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    self.commits_by_id.entry(c.commit_id.clone())
-                {
-                    e.insert(c.clone());
-                    self.commits.push(c);
-                }
-            }
-        }
-        if !inflight.views.is_empty() {
-            let later = std::mem::take(&mut self.views);
-            self.views_by_id.clear();
-            for (vid, v) in inflight.views.into_iter().chain(later) {
-                if !self.views_by_id.contains_key(&vid) {
-                    self.views_by_id.insert(vid.clone(), v.clone());
-                    self.views.push((vid, v));
-                }
-            }
-        }
-        if !inflight.operations.is_empty() {
-            let later = std::mem::take(&mut self.operations);
-            self.operations_by_id.clear();
-            for (oid, o) in inflight.operations.into_iter().chain(later) {
-                if !self.operations_by_id.contains_key(&oid) {
-                    self.operations_by_id.insert(oid.clone(), o.clone());
-                    self.operations.push((oid, o));
-                }
-            }
-        }
-        self.recompute_bytes();
     }
 }
 
+#[derive(Default)]
 struct DrainedObjects {
     files: Vec<StagedFile>,
     symlinks: Vec<StagedSymlink>,
@@ -592,6 +866,7 @@ impl std::fmt::Debug for BatchState {
             .field("commits", &self.commits.len())
             .field("views", &self.views.len())
             .field("operations", &self.operations.len())
+            .field("earlier", &self.earlier.len())
             .finish()
     }
 }
@@ -657,9 +932,8 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.total_objects() > 0
-            && state.staged_total_bytes.saturating_add(additional_bytes)
-                > self.max_batch_total_bytes
+        state.unsent_objects() > 0
+            && state.unsent_bytes().saturating_add(additional_bytes) > self.max_batch_total_bytes
     }
 
     pub fn has_pending_writes(&self) -> bool {
@@ -670,13 +944,19 @@ impl WriteBatcher {
         !state.is_empty()
     }
 
+    /// Whether any operation is staged other than ones whose publish failed.
     pub fn has_staged_operations_to_flush(&self) -> bool {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !state.last_flush_failed
-            && (!state.operations.is_empty() || !state.in_flight.operations.is_empty())
+        let is_flushable = |op_id: &Vec<u8>| !state.failed_publishes.contains(op_id);
+        state.operations_by_id.keys().any(is_flushable)
+            || state
+                .earlier
+                .iter()
+                .chain(std::iter::once(&state.in_flight))
+                .any(|b| b.operations_by_id.keys().any(is_flushable))
     }
 
     pub fn stage_file(&self, file_id: Vec<u8>, path: String, content: Bytes) -> FlushKind {
@@ -684,7 +964,13 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.files_by_id.contains_key(&file_id) {
+        if !state.files_by_id.contains_key(&file_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.files_by_id.contains_key(&file_id))
+        {
+            state.seal_operations();
             let est = estimate_file_bytes(&path, &content);
             state.staged_file_bytes = state.staged_file_bytes.saturating_add(content.len());
             state.staged_total_bytes = state.staged_total_bytes.saturating_add(est);
@@ -695,8 +981,8 @@ impl WriteBatcher {
                 content,
             });
         }
-        if state.total_objects() >= CLIENT_MAX_BATCH_OBJECTS
-            || state.staged_total_bytes >= self.max_batch_total_bytes
+        if state.unsent_objects() >= CLIENT_MAX_BATCH_OBJECTS
+            || state.unsent_bytes() >= self.max_batch_total_bytes
         {
             FlushKind::Objects
         } else if state.files.len() >= CLIENT_MAX_BATCH_FILES
@@ -731,7 +1017,13 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.symlinks_by_id.contains_key(&symlink_id) {
+        if !state.symlinks_by_id.contains_key(&symlink_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.symlinks_by_id.contains_key(&symlink_id))
+        {
+            state.seal_operations();
             let est = estimate_symlink_bytes(&path, &target);
             state.staged_total_bytes = state.staged_total_bytes.saturating_add(est);
             state
@@ -743,8 +1035,8 @@ impl WriteBatcher {
                 target,
             });
         }
-        state.total_objects() >= CLIENT_MAX_BATCH_OBJECTS
-            || state.staged_total_bytes >= self.max_batch_total_bytes
+        state.unsent_objects() >= CLIENT_MAX_BATCH_OBJECTS
+            || state.unsent_bytes() >= self.max_batch_total_bytes
     }
 
     pub async fn stage_symlink_or_flush(
@@ -768,7 +1060,13 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.trees_by_id.contains_key(&tree_id) {
+        if !state.trees_by_id.contains_key(&tree_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.trees_by_id.contains_key(&tree_id))
+        {
+            state.seal_operations();
             let est = estimate_tree_bytes(&path, &entries);
             state.staged_total_bytes = state.staged_total_bytes.saturating_add(est);
             state.trees_by_id.insert(tree_id.clone(), entries.clone());
@@ -778,8 +1076,8 @@ impl WriteBatcher {
                 entries,
             });
         }
-        state.total_objects() >= CLIENT_MAX_BATCH_OBJECTS
-            || state.staged_total_bytes >= self.max_batch_total_bytes
+        state.unsent_objects() >= CLIENT_MAX_BATCH_OBJECTS
+            || state.unsent_bytes() >= self.max_batch_total_bytes
     }
 
     pub async fn stage_tree_or_flush(
@@ -804,14 +1102,20 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let std::collections::hash_map::Entry::Vacant(e) = state.commits_by_id.entry(commit_id) {
+        if !state.commits_by_id.contains_key(&commit_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.commits_by_id.contains_key(&commit_id))
+        {
+            state.seal_operations();
             let est = estimate_commit_bytes(&commit);
-            e.insert(commit.clone());
+            state.commits_by_id.insert(commit_id, commit.clone());
             state.staged_total_bytes = state.staged_total_bytes.saturating_add(est);
             state.commits.push(commit);
         }
-        state.total_objects() >= CLIENT_MAX_BATCH_OBJECTS
-            || state.staged_total_bytes >= self.max_batch_total_bytes
+        state.unsent_objects() >= CLIENT_MAX_BATCH_OBJECTS
+            || state.unsent_bytes() >= self.max_batch_total_bytes
     }
 
     pub async fn stage_commit_or_flush(
@@ -835,7 +1139,13 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.views_by_id.contains_key(&view_id) {
+        if !state.views_by_id.contains_key(&view_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.views_by_id.contains_key(&view_id))
+        {
+            state.seal_operations();
             state.views_by_id.insert(view_id.clone(), view.clone());
             state.views.push((view_id, view));
         }
@@ -846,8 +1156,12 @@ impl WriteBatcher {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.operations_by_id.contains_key(&op_id) {
-            state.last_flush_failed = false;
+        if !state.operations_by_id.contains_key(&op_id)
+            && !state
+                .earlier
+                .iter()
+                .any(|b| b.operations_by_id.contains_key(&op_id))
+        {
             state.operations_by_id.insert(op_id.clone(), op.clone());
             state.operations.push((op_id, op));
         }
@@ -861,7 +1175,7 @@ impl WriteBatcher {
         state
             .files_by_id
             .get(file_id)
-            .or_else(|| state.in_flight.files_by_id.get(file_id))
+            .or_else(|| state.find_taken(|b| b.files_by_id.get(file_id)))
             .cloned()
     }
 
@@ -873,7 +1187,7 @@ impl WriteBatcher {
         state
             .symlinks_by_id
             .get(symlink_id)
-            .or_else(|| state.in_flight.symlinks_by_id.get(symlink_id))
+            .or_else(|| state.find_taken(|b| b.symlinks_by_id.get(symlink_id)))
             .cloned()
     }
 
@@ -885,7 +1199,7 @@ impl WriteBatcher {
         state
             .trees_by_id
             .get(tree_id)
-            .or_else(|| state.in_flight.trees_by_id.get(tree_id))
+            .or_else(|| state.find_taken(|b| b.trees_by_id.get(tree_id)))
             .cloned()
     }
 
@@ -897,7 +1211,7 @@ impl WriteBatcher {
         state
             .commits_by_id
             .get(commit_id)
-            .or_else(|| state.in_flight.commits_by_id.get(commit_id))
+            .or_else(|| state.find_taken(|b| b.commits_by_id.get(commit_id)))
             .cloned()
     }
 
@@ -909,7 +1223,7 @@ impl WriteBatcher {
         state
             .views_by_id
             .get(view_id)
-            .or_else(|| state.in_flight.views_by_id.get(view_id))
+            .or_else(|| state.find_taken(|b| b.views_by_id.get(view_id)))
             .cloned()
     }
 
@@ -921,7 +1235,7 @@ impl WriteBatcher {
         state
             .operations_by_id
             .get(op_id)
-            .or_else(|| state.in_flight.operations_by_id.get(op_id))
+            .or_else(|| state.find_taken(|b| b.operations_by_id.get(op_id)))
             .cloned()
     }
 
@@ -935,49 +1249,130 @@ impl WriteBatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &res {
-            Ok(_) => {
-                state.last_flush_failed = false;
-                state.clear_in_flight();
-            }
+            Ok(_) => state.clear_in_flight(),
             Err(_) if best_effort => {
                 // Best-effort flushes (such as workspace sync before `UpdateWorkspace`) restore
-                // staged writes without setting `last_flush_failed`, so an authoritative flush
+                // staged writes even if they were rejected for good, so an authoritative flush
                 // (`update_op_heads`, `flush_all_write_batches`, or `flush_all_staged_operations`)
                 // still surfaces errors or persists announced operations.
                 state.restore_in_flight();
             }
             Err(err) if is_permanent_rejection(err.as_ref()) => {
-                // Drop permanently rejected payloads and any staged layers that may depend on
-                // them so they never poison subsequent operations in long-lived callers.
-                state.last_flush_failed = true;
+                // Drop permanently rejected payloads and what depends on them so they never
+                // poison subsequent operations in long-lived callers.
                 state.drop_in_flight_and_dependents();
             }
-            Err(_) => {
-                state.last_flush_failed = true;
-                state.restore_in_flight();
-            }
+            Err(_) => state.restore_in_flight(),
         }
         res
     }
 
+    /// Takes the state lock for a moment.
+    fn with_state<T>(&self, f: impl FnOnce(&mut BatchState) -> T) -> T {
+        f(&mut self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Sends the earlier segments with a `seq` of at most `last` one by one, oldest first. `last`
+    /// is fixed when the flush starts, so what other threads stage during it can't keep it going.
+    /// The caller must hold `flush_lock`.
+    ///
+    /// A rejection of a segment's content doesn't stop the flush, since what is left doesn't
+    /// depend on what was rejected, and at exit there is no other flush to send it. The first
+    /// error is returned at the end, and later ones are logged. Any other error stops the flush
+    /// and leaves the rest for another one.
+    async fn flush_segments(
+        &self,
+        last: u64,
+        deadline: Option<(Duration, tokio::time::Instant)>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let best_effort = deadline.is_some();
+        let mut first_err = None;
+        while let Some(segment) = self.with_state(|state| state.begin_flush_segment(last)) {
+            let in_flight_guard = InFlightGuard::new(self);
+            let res = self.send_unpublished(segment, deadline).await;
+            if let Err(err) = in_flight_guard.finish(res, best_effort) {
+                let go_on = !best_effort && is_content_rejection(err.as_ref());
+                if first_err.is_some() {
+                    tracing::warn!(%err, "another batch of staged writes failed in the same flush");
+                } else {
+                    first_err = Some(err);
+                }
+                if !go_on {
+                    break;
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Sends objects, then views, then operations, without publishing any operation.
+    async fn send_unpublished(
+        &self,
+        (objects, views, operations): DrainedBatch,
+        deadline: Option<(Duration, tokio::time::Instant)>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let send = async {
+            if !objects.is_empty() {
+                self.send_objects_and_optional_publish(objects, None, None)
+                    .await?;
+                self.with_state(BatchState::in_flight_objects_sent);
+            }
+            if !views.is_empty() || !operations.is_empty() {
+                let mut op_client = connect_op_store_client(self.server_url.clone()).await?;
+                for (expected_view_id, view) in views {
+                    let returned = op_client
+                        .write_view(WriteViewRequest {
+                            repo_id: self.repo_id.clone(),
+                            view: Some(view),
+                        })
+                        .await?
+                        .into_inner()
+                        .view_id;
+                    verify_object_id("WriteView", &returned, &expected_view_id)?;
+                    self.with_state(|state| state.in_flight_view_sent(&expected_view_id));
+                }
+                for (expected_op_id, op) in operations {
+                    let returned = op_client
+                        .write_operation(WriteOperationRequest {
+                            repo_id: self.repo_id.clone(),
+                            operation: Some(op),
+                        })
+                        .await?
+                        .into_inner()
+                        .operation_id;
+                    verify_object_id("WriteOperation", &returned, &expected_op_id)?;
+                    self.with_state(|state| state.in_flight_operation_sent(&expected_op_id));
+                }
+            }
+            Ok(())
+        };
+        match deadline {
+            Some((timeout, deadline)) => tokio::time::timeout_at(deadline, send)
+                .await
+                .map_err(|_| format!("WriteBatcher flush timed out after {timeout:?}"))?,
+            None => send.await,
+        }
+    }
+
     /// Synchronously flushes staged files via `WriteFiles` (falling back to per-file RPCs on
-    /// `UNIMPLEMENTED`).
+    /// `UNIMPLEMENTED`), after any earlier segments.
     pub async fn flush_files(
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
-            let files = {
-                let mut state = this
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.begin_flush_files()
+            let Some(last) = this.with_state(BatchState::seal_files) else {
+                let last = this.with_state(|state| state.last_seq);
+                return this.flush_segments(last, None).await;
             };
-            if files.is_empty() {
-                return Ok(());
-            }
+            this.flush_segments(last - 1, None).await?;
+            let (DrainedObjects { files, .. }, ..) = this
+                .with_state(|state| state.begin_flush_segment(last))
+                .unwrap_or_default();
             let in_flight_guard = InFlightGuard::new(&this);
             let res = this.send_files_chunked(files).await;
             in_flight_guard.finish(res, false)
@@ -986,28 +1381,16 @@ impl WriteBatcher {
     }
 
     /// Synchronously flushes staged backend objects (files, symlinks, trees, commits) without
-    /// publishing views or operation heads.
+    /// publishing views or operation heads. Earlier segments go first, with their views and
+    /// operations.
     pub async fn flush_objects(
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
-            let objects = {
-                let mut state = this
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.begin_flush_objects()
-            };
-            if objects.is_empty() {
-                return Ok(());
-            }
-            let in_flight_guard = InFlightGuard::new(&this);
-            let res = this
-                .send_objects_and_optional_publish(objects, None, None)
-                .await;
-            in_flight_guard.finish(res, false)
+            let last = this.with_state(BatchState::seal_objects);
+            this.flush_segments(last, None).await
         })
         .await
     }
@@ -1021,7 +1404,7 @@ impl WriteBatcher {
 
     /// Best-effort synchronous flush of all staged objects, views, and unpublished operations
     /// within `timeout`, restoring staged items on any error (including permanent rejections)
-    /// without marking `last_flush_failed` and releasing `flush_lock` when done.
+    /// and releasing `flush_lock` when done.
     pub async fn flush_all_with_timeout(
         self: &Arc<Self>,
         timeout: Duration,
@@ -1043,7 +1426,6 @@ impl WriteBatcher {
         self: &Arc<Self>,
         timeout: Option<(Duration, Option<tokio::time::Instant>)>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let best_effort = timeout.is_some();
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
             let deadline =
@@ -1058,67 +1440,50 @@ impl WriteBatcher {
                     })?,
                 None => this.flush_lock.lock().await,
             };
-            let (objects, views, operations) = {
-                let mut state = this
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.begin_flush_all()
-            };
-            if objects.is_empty() && views.is_empty() && operations.is_empty() {
-                return Ok(());
-            }
-            let in_flight_guard = InFlightGuard::new(&this);
-            let flush_fut = async {
-                if !objects.is_empty() {
-                    this.send_objects_and_optional_publish(objects, None, None)
-                        .await?;
-                }
-                if !views.is_empty() || !operations.is_empty() {
-                    let mut op_client = connect_op_store_client(this.server_url.clone()).await?;
-                    for (expected_view_id, view) in views {
-                        let returned = op_client
-                            .write_view(WriteViewRequest {
-                                repo_id: this.repo_id.clone(),
-                                view: Some(view),
-                            })
-                            .await?
-                            .into_inner()
-                            .view_id;
-                        verify_object_id("WriteView", &returned, &expected_view_id)?;
-                    }
-                    for (expected_op_id, op) in operations {
-                        let returned = op_client
-                            .write_operation(WriteOperationRequest {
-                                repo_id: this.repo_id.clone(),
-                                operation: Some(op),
-                            })
-                            .await?
-                            .into_inner()
-                            .operation_id;
-                        verify_object_id("WriteOperation", &returned, &expected_op_id)?;
-                    }
-                }
-                Ok(())
-            };
-            let res = match deadline {
-                Some((d, dl)) => match tokio::time::timeout_at(dl, flush_fut).await {
-                    Ok(inner) => inner,
-                    Err(_) => Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
-                        "WriteBatcher flush timed out after {d:?}"
-                    ))),
-                },
-                None => flush_fut.await,
-            };
-            in_flight_guard.finish(res, best_effort)
+            let last = this.with_state(BatchState::seal_all);
+            this.flush_segments(last, deadline).await
+        })
+        .await
+    }
+
+    /// Synchronously flushes what has to be on the server before the operation `op_id` can be
+    /// published, the operation included. What was staged after it stays staged.
+    pub(crate) async fn flush_operation(
+        self: &Arc<Self>,
+        op_id: Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let this = Arc::clone(self);
+        run_on_shared_runtime(async move {
+            let _guard = this.flush_lock.lock().await;
+            let last = this.with_state(|state| state.seal_for_publish(&op_id));
+            this.flush_segments(last, None).await
         })
         .await
     }
 
     /// Synchronously flushes all staged objects, views, and operations and publishes
     /// `new_op_head_id` in one `BatchWrite` RPC when possible, falling back to `PublishOperation`
-    /// and legacy per-object RPCs when older servers return `UNIMPLEMENTED`.
+    /// and legacy per-object RPCs when older servers return `UNIMPLEMENTED`. Operations staged
+    /// before other writes of this transaction go first, in segments of their own.
     pub async fn flush_and_publish(
+        self: &Arc<Self>,
+        old_op_head_ids: Vec<Vec<u8>>,
+        new_op_head_id: Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let res = self
+            .flush_and_publish_inner(old_op_head_ids, new_op_head_id.clone())
+            .await;
+        self.with_state(|state| {
+            if res.is_ok() {
+                state.sent_operations.retain(|id| *id != new_op_head_id);
+            } else if state.is_operation_pending(&new_op_head_id) {
+                state.failed_publishes.insert(new_op_head_id);
+            }
+        });
+        res
+    }
+
+    async fn flush_and_publish_inner(
         self: &Arc<Self>,
         old_op_head_ids: Vec<Vec<u8>>,
         new_op_head_id: Vec<u8>,
@@ -1126,13 +1491,11 @@ impl WriteBatcher {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
-            let (objects, mut views, mut operations) = {
-                let mut state = this
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.begin_flush_all()
-            };
+            let last = this.with_state(|state| state.seal_for_publish(&new_op_head_id));
+            this.flush_segments(last.saturating_sub(1), None).await?;
+            let (objects, mut views, mut operations) = this
+                .with_state(|state| state.begin_flush_segment(last))
+                .unwrap_or_default();
             let in_flight_guard = InFlightGuard::new(&this);
 
             let res = async {
@@ -1155,34 +1518,8 @@ impl WriteBatcher {
                         };
                         // Flush any earlier unpublished views/ops before the published op.
                         if !views.is_empty() || !operations.is_empty() {
-                            if !objects.is_empty() {
-                                this.send_objects_and_optional_publish(objects, None, None)
-                                    .await?;
-                            }
-                            let mut op_client =
-                                connect_op_store_client(this.server_url.clone()).await?;
-                            for (expected_vid, v) in views {
-                                let returned = op_client
-                                    .write_view(WriteViewRequest {
-                                        repo_id: this.repo_id.clone(),
-                                        view: Some(v),
-                                    })
-                                    .await?
-                                    .into_inner()
-                                    .view_id;
-                                verify_object_id("WriteView", &returned, &expected_vid)?;
-                            }
-                            for (expected_oid, o) in operations {
-                                let returned = op_client
-                                    .write_operation(WriteOperationRequest {
-                                        repo_id: this.repo_id.clone(),
-                                        operation: Some(o),
-                                    })
-                                    .await?
-                                    .into_inner()
-                                    .operation_id;
-                                verify_object_id("WriteOperation", &returned, &expected_oid)?;
-                            }
+                            this.send_unpublished((objects, views, operations), None)
+                                .await?;
                             return this
                                 .publish_op_with_fallback(
                                     target_view,
@@ -1211,33 +1548,9 @@ impl WriteBatcher {
                 }
 
                 // General fallback: flush staged objects, views, and operations, then UpdateOpHeads.
-                if !objects.is_empty() {
-                    this.send_objects_and_optional_publish(objects, None, None)
-                        .await?;
-                }
+                this.send_unpublished((objects, views, operations), None)
+                    .await?;
                 let mut op_client = connect_op_store_client(this.server_url.clone()).await?;
-                for (expected_vid, view) in views {
-                    let returned = op_client
-                        .write_view(WriteViewRequest {
-                            repo_id: this.repo_id.clone(),
-                            view: Some(view),
-                        })
-                        .await?
-                        .into_inner()
-                        .view_id;
-                    verify_object_id("WriteView", &returned, &expected_vid)?;
-                }
-                for (expected_oid, op) in operations {
-                    let returned = op_client
-                        .write_operation(WriteOperationRequest {
-                            repo_id: this.repo_id.clone(),
-                            operation: Some(op),
-                        })
-                        .await?
-                        .into_inner()
-                        .operation_id;
-                    verify_object_id("WriteOperation", &returned, &expected_oid)?;
-                }
                 op_client
                     .update_op_heads(UpdateOpHeadsRequest {
                         repo_id: this.repo_id.clone(),
@@ -1723,23 +2036,32 @@ impl WriteBatcher {
     }
 }
 
+/// The gRPC code of `err` or of the first of its sources that has one.
+fn grpc_code(err: &(dyn std::error::Error + 'static)) -> Option<tonic::Code> {
+    std::iter::successors(Some(err), |err| err.source())
+        .find_map(|err| err.downcast_ref::<tonic::Status>())
+        .map(tonic::Status::code)
+}
+
 fn is_permanent_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(e) = current {
-        if let Some(status) = e.downcast_ref::<tonic::Status>() {
-            return matches!(
-                status.code(),
-                tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::PermissionDenied
-                    | tonic::Code::NotFound
-                    | tonic::Code::OutOfRange
-                    | tonic::Code::DataLoss
-            );
-        }
-        current = e.source();
-    }
-    false
+    is_content_rejection(err)
+        || matches!(
+            grpc_code(err),
+            Some(tonic::Code::PermissionDenied | tonic::Code::NotFound | tonic::Code::DataLoss)
+        )
+}
+
+/// Whether the server refused what was sent, rather than the client's access or the repository,
+/// which would fail any other batch too.
+fn is_content_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        grpc_code(err),
+        Some(
+            tonic::Code::InvalidArgument
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::OutOfRange
+        )
+    )
 }
 
 fn verify_object_id_list<'a>(
@@ -1842,8 +2164,11 @@ mod tests {
         fail_next_batch_write: Arc<AtomicBool>,
         stall_next_batch_write: Arc<AtomicBool>,
         batch_write_stalled: Arc<tokio::sync::Notify>,
+        resume_batch_write: Arc<tokio::sync::Notify>,
         next_batch_write_error_code: Arc<Mutex<Option<tonic::Code>>>,
         reject_batch_write_permanently: Arc<AtomicBool>,
+        /// Permanently rejects every `BatchWrite` that carries this file.
+        reject_batch_write_with_file: Arc<Mutex<Option<Vec<u8>>>>,
         reject_write_files_permanently: Arc<AtomicBool>,
         corrupt_batch_write_file_id: Arc<AtomicBool>,
         corrupt_batch_write_commit_id: Arc<AtomicBool>,
@@ -1854,6 +2179,7 @@ mod tests {
         stored_trees: Arc<Mutex<HashSet<Vec<u8>>>>,
         stored_commits: Arc<Mutex<HashSet<Vec<u8>>>>,
         stored_views: Arc<Mutex<HashSet<Vec<u8>>>>,
+        written_ops: Arc<Mutex<Vec<Vec<u8>>>>,
         batch_write_calls: Arc<AtomicUsize>,
         write_files_calls: Arc<AtomicUsize>,
         write_file_stream_calls: Arc<AtomicUsize>,
@@ -2093,7 +2419,7 @@ mod tests {
             self.batch_write_calls.fetch_add(1, Ordering::SeqCst);
             if self.stall_next_batch_write.swap(false, Ordering::SeqCst) {
                 self.batch_write_stalled.notify_one();
-                std::future::pending::<()>().await;
+                self.resume_batch_write.notified().await;
             }
             if self.fail_next_batch_write.swap(false, Ordering::SeqCst) {
                 return Err(Status::unavailable("injected transient failure"));
@@ -2108,6 +2434,12 @@ mod tests {
                 return Err(Status::unimplemented("old server"));
             }
             let r = req.into_inner();
+            let rejected_file = self.reject_batch_write_with_file.lock().unwrap().clone();
+            if rejected_file.is_some()
+                && r.files.iter().any(|f| f.expected_file_id == rejected_file)
+            {
+                return Err(Status::invalid_argument("injected rejection of one file"));
+            }
             let total_inline_bytes = r
                 .files
                 .iter()
@@ -2288,6 +2620,7 @@ mod tests {
                 ));
             }
             let op_id = crate::op_store::hash_operation(&op).unwrap();
+            self.written_ops.lock().unwrap().push(op_id.clone());
             Ok(Response::new(WriteOperationResponse {
                 operation_id: op_id,
             }))
@@ -2700,7 +3033,8 @@ mod tests {
             entries: Vec::new(),
         });
 
-        let _drained = state.begin_flush_objects();
+        let last = state.seal_objects();
+        let _drained = state.begin_flush_segment(last).unwrap();
         // Simulate a concurrent write staging a duplicate child_id while the flush is in flight.
         state.trees_by_id.insert(child_id.clone(), Vec::new());
         state.trees.push(StagedTree {
@@ -2710,12 +3044,16 @@ mod tests {
         });
 
         state.restore_in_flight();
-        let restored_ids: Vec<Vec<u8>> = state.trees.iter().map(|t| t.tree_id.clone()).collect();
+        let ids = |trees: &[StagedTree]| -> Vec<Vec<u8>> {
+            trees.iter().map(|t| t.tree_id.clone()).collect()
+        };
+        assert_eq!(state.earlier.len(), 1);
         assert_eq!(
-            restored_ids,
-            vec![child_id, parent_id],
+            ids(&state.earlier[0].trees),
+            vec![child_id.clone(), parent_id],
             "child tree must remain ahead of parent tree after restore"
         );
+        assert_eq!(ids(&state.trees), vec![child_id]);
     }
 
     #[tokio::test]
@@ -2990,6 +3328,485 @@ mod tests {
         assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 0);
     }
 
+    const BAD_FILE_ID: [u8; 20] = [0xee; 20];
+
+    /// A server that checks dependencies and rejects every batch with [`BAD_FILE_ID`].
+    fn server_rejecting_bad_file() -> CountingMockServer {
+        CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            enforce_dependencies: true,
+            reject_batch_write_with_file: Arc::new(Mutex::new(Some(BAD_FILE_ID.to_vec()))),
+            ..Default::default()
+        }
+    }
+
+    fn stage_bad_file(batcher: &WriteBatcher) {
+        batcher.stage_file(
+            BAD_FILE_ID.to_vec(),
+            "bad.txt".to_string(),
+            Bytes::from_static(b"bad"),
+        );
+    }
+
+    /// Stages an operation with a file, tree, commit and view of its own, as a
+    /// `--no-integrate-operation` snapshot does, and returns its id. `tag` fills the object ids.
+    fn stage_operation_with_objects(batcher: &WriteBatcher, tag: u8) -> Vec<u8> {
+        let file_id = vec![tag; 20];
+        let tree_id = vec![tag + 1; 20];
+        let commit_id = vec![tag + 2; 20];
+        let entry = TreeEntry {
+            name: "good.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: file_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+            ..Default::default()
+        };
+        let (view_id, view, op_id, op) =
+            make_test_view_and_op(commit_id.clone(), &format!("op {tag}"));
+        batcher.stage_file(file_id, "good.txt".to_string(), Bytes::from_static(b"good"));
+        batcher.stage_tree(tree_id.clone(), String::new(), vec![entry]);
+        batcher.stage_commit(commit_id.clone(), make_test_commit(commit_id, tree_id));
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(op_id.clone(), op);
+        op_id
+    }
+
+    /// What `jj` does with an operation it has printed when a later step fails: flush it at exit
+    /// if the batcher says there is something to flush.
+    async fn flush_at_failed_exit(batcher: &Arc<WriteBatcher>) {
+        if batcher.has_staged_operations_to_flush() {
+            batcher.flush_all().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn announced_operation_survives_rejection_of_a_later_batch() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        // The operation's objects reach the server; only its view and itself stay staged.
+        batcher.flush_objects().await.unwrap();
+
+        stage_bad_file(&batcher);
+        let err = batcher.flush_objects().await.unwrap_err();
+        assert!(err.to_string().contains("injected rejection of one file"));
+        flush_at_failed_exit(&batcher).await;
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id]);
+        assert!(!batcher.has_pending_writes());
+    }
+
+    #[tokio::test]
+    async fn announced_operation_survives_rejection_of_objects_staged_with_its_own() {
+        for flush in ["files", "objects", "all"] {
+            let server = server_rejecting_bad_file();
+            server
+                .reject_write_files_permanently
+                .store(flush == "files", Ordering::SeqCst);
+            let url = spawn_counting_server(server.clone()).await;
+            let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+            let op_id = stage_operation_with_objects(&batcher, 0x10);
+            stage_bad_file(&batcher);
+            let res = match flush {
+                "files" => batcher.flush_files().await,
+                "objects" => batcher.flush_objects().await,
+                _ => batcher.flush_all().await,
+            };
+            res.expect_err("the later file must be rejected");
+            flush_at_failed_exit(&batcher).await;
+            assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id], "{flush}");
+            assert!(!batcher.has_pending_writes(), "{flush}");
+        }
+    }
+
+    #[tokio::test]
+    async fn announced_operation_survives_rejection_of_a_later_publish() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let announced = stage_operation_with_objects(&batcher, 0x10);
+        stage_bad_file(&batcher);
+        let published = stage_operation_with_objects(&batcher, 0x20);
+        let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        batcher
+            .flush_and_publish(vec![root], published)
+            .await
+            .expect_err("the later transaction must be rejected");
+        flush_at_failed_exit(&batcher).await;
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![announced]);
+        assert!(!batcher.has_pending_writes());
+    }
+
+    #[tokio::test]
+    async fn announced_operation_is_flushed_at_exit_after_a_transient_failure() {
+        for flush in ["objects", "all", "publish"] {
+            let server = CountingMockServer {
+                support_batch_write: true,
+                support_write_files: true,
+                support_publish_op: true,
+                enforce_dependencies: true,
+                fail_next_batch_write: Arc::new(AtomicBool::new(true)),
+                ..Default::default()
+            };
+            let url = spawn_counting_server(server.clone()).await;
+            let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+            let announced = stage_operation_with_objects(&batcher, 0x10);
+            let res = match flush {
+                "objects" => batcher.flush_objects().await,
+                "all" => batcher.flush_all().await,
+                _ => {
+                    let published = stage_operation_with_objects(&batcher, 0x20);
+                    let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+                    batcher.flush_and_publish(vec![root], published).await
+                }
+            };
+            res.expect_err("the injected failure must surface");
+            assert!(batcher.has_staged_operations_to_flush(), "{flush}");
+            flush_at_failed_exit(&batcher).await;
+            assert_eq!(
+                server.written_ops.lock().unwrap().first(),
+                Some(&announced),
+                "{flush}"
+            );
+        }
+    }
+
+    /// Writes staged after the published operation (by another thread) stay staged for their own
+    /// flush, and reads find objects in an earlier segment.
+    #[tokio::test]
+    async fn publish_leaves_writes_staged_after_its_operation() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        stage_bad_file(&batcher);
+        assert!(batcher.get_staged_file(&[0x10; 20]).is_some());
+        assert!(batcher.get_staged_operation(&op_id).is_some());
+        // Already waiting in the earlier segment, so not staged twice.
+        batcher.stage_file(
+            vec![0x10; 20],
+            "good.txt".to_string(),
+            Bytes::from_static(b"good"),
+        );
+        assert_eq!(batcher.staged_file_count(), 1);
+
+        let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        batcher.flush_and_publish(vec![root], op_id).await.unwrap();
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 0);
+        assert!(batcher.get_staged_file(&BAD_FILE_ID).is_some());
+        assert!(batcher.get_staged_file(&[0x10; 20]).is_none());
+        assert!(!batcher.has_staged_operations_to_flush());
+    }
+
+    /// A failed segment goes back in front of what was staged after it, still on its own.
+    #[tokio::test]
+    async fn failed_segment_keeps_its_place_and_its_operation_apart() {
+        let server = server_rejecting_bad_file();
+        server.fail_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let first = stage_operation_with_objects(&batcher, 0x10);
+        let second = stage_operation_with_objects(&batcher, 0x20);
+        stage_bad_file(&batcher);
+        batcher
+            .flush_objects()
+            .await
+            .expect_err("the injected failure must surface");
+        assert_eq!(batcher.state.lock().unwrap().earlier.len(), 3);
+
+        let err = batcher.flush_objects().await.unwrap_err();
+        assert!(err.to_string().contains("injected rejection of one file"));
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![first, second]);
+        assert!(!batcher.has_pending_writes());
+    }
+
+    /// A flush that is cancelled or runs out of time while an earlier segment is being sent
+    /// loses nothing and keeps the segments apart.
+    #[tokio::test]
+    async fn interrupted_flush_of_an_earlier_segment_restores_it() {
+        for best_effort in [true, false] {
+            let server = server_rejecting_bad_file();
+            server.stall_next_batch_write.store(true, Ordering::SeqCst);
+            let url = spawn_counting_server(server.clone()).await;
+            let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+            let first = stage_operation_with_objects(&batcher, 0x10);
+            let second = stage_operation_with_objects(&batcher, 0x20);
+            stage_bad_file(&batcher);
+            let timeout = Duration::from_millis(200);
+            if best_effort {
+                let err = batcher.flush_all_with_timeout(timeout).await.unwrap_err();
+                assert!(err.to_string().contains("timed out"));
+            } else {
+                let stalled = Arc::clone(&server.batch_write_stalled);
+                let task = tokio::spawn({
+                    let batcher = Arc::clone(&batcher);
+                    async move { batcher.flush_all().await }
+                });
+                stalled.notified().await;
+                task.abort();
+                task.await.unwrap_err();
+                // The flush runs on the shared runtime and stops shortly after its caller.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while batcher.has_in_flight_writes() || !batcher.is_flush_lock_free() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(!batcher.has_in_flight_writes());
+            assert_eq!(batcher.state.lock().unwrap().earlier.len(), 3);
+            assert!(batcher.get_staged_file(&BAD_FILE_ID).is_some());
+
+            batcher.flush_all().await.unwrap_err();
+            assert_eq!(*server.written_ops.lock().unwrap(), vec![first, second]);
+            assert!(!batcher.has_pending_writes());
+        }
+    }
+
+    /// Objects waiting in earlier segments count towards the flush thresholds.
+    #[tokio::test]
+    async fn earlier_segments_count_towards_the_flush_thresholds() {
+        let batcher = WriteBatcher::new("http://127.0.0.1:1", "proj-1", "repo-1");
+        stage_operation_with_objects(&batcher, 0x10);
+        let segment_bytes = batcher.state.lock().unwrap().staged_total_bytes;
+        let batcher = batcher.with_max_batch_total_bytes(segment_bytes + 1);
+        assert!(!batcher.would_exceed_total_bytes(1));
+        assert_eq!(
+            batcher.stage_file(vec![0x50; 20], "a".to_string(), Bytes::from_static(b"a")),
+            FlushKind::Objects
+        );
+        let mut state = batcher.state.lock().unwrap();
+        assert_eq!(state.earlier.len(), 1);
+        assert_eq!(state.earlier[0].segment_bytes, segment_bytes);
+        assert_eq!(state.earlier[0].estimate_total_bytes(), segment_bytes);
+        assert_eq!(state.unsent_objects(), 4);
+        // A segment that goes back after a failed flush counts again.
+        let last = state.last_seq;
+        state.begin_flush_segment(last).unwrap();
+        assert_eq!(state.unsent_objects(), 1);
+        state.restore_in_flight();
+        assert_eq!(state.earlier[0].segment_bytes, segment_bytes);
+    }
+
+    /// A rejected segment takes what depends on it along, so the batcher isn't stuck with it.
+    /// Unrelated operations staged later, as by another thread, still reach the server.
+    #[tokio::test]
+    async fn rejected_segment_drops_only_what_depends_on_it() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_bad_file(&batcher);
+        let rejected = stage_operation_with_objects(&batcher, 0x10);
+        let unrelated = stage_operation_with_objects(&batcher, 0x20);
+        // On top of the rejected commit, with a tree that isn't rejected.
+        let mut child = make_test_commit(vec![0x42; 20], vec![0x21; 20]);
+        child.parent_commit_ids = vec![vec![0x12; 20]];
+        batcher.stage_commit(vec![0x42; 20], child);
+        let (view_id, view, child_op_id, child_op) = make_test_view_and_op(vec![0x42; 20], "child");
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(child_op_id.clone(), child_op);
+        // On top of the rejected operation, with a view that isn't rejected.
+        let (view_id, view, _, mut op) = make_test_view_and_op(vec![0x22; 20], "on rejected");
+        op.parents = vec![rejected.clone()];
+        let on_rejected = crate::op_store::hash_operation(&op).unwrap();
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(on_rejected.clone(), op);
+        // With the rejected commit only among its predecessors.
+        let (view_id, view, _, mut op) = make_test_view_and_op(vec![0x22; 20], "rewrite");
+        op.commit_predecessors = vec![CommitPredecessors {
+            commit_id: vec![0x22; 20],
+            predecessor_ids: vec![vec![0x12; 20]],
+        }];
+        let rewrite = crate::op_store::hash_operation(&op).unwrap();
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(rewrite.clone(), op);
+        let last = stage_operation_with_objects(&batcher, 0x30);
+
+        // One flush sends the rest too: at exit there is no second one.
+        let err = batcher.flush_all().await.unwrap_err();
+        assert!(err.to_string().contains("injected rejection of one file"));
+        for dropped in [&rejected, &child_op_id, &on_rejected, &rewrite] {
+            assert!(batcher.get_staged_operation(dropped).is_none());
+        }
+        assert!(batcher.get_staged_commit(&[0x42; 20]).is_none());
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![unrelated, last]);
+        assert!(!batcher.has_pending_writes());
+    }
+
+    /// Publishing an operation that another flush already sent doesn't send, or fail on, what
+    /// other threads have staged since.
+    #[tokio::test]
+    async fn publish_of_a_sent_operation_sends_nothing_else() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        batcher.flush_all().await.unwrap();
+        stage_bad_file(&batcher);
+        let other = stage_operation_with_objects(&batcher, 0x20);
+        stage_operation_with_objects(&batcher, 0x30);
+
+        let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        batcher
+            .flush_and_publish(vec![root], op_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(server.update_op_heads_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id]);
+        assert!(batcher.get_staged_file(&BAD_FILE_ID).is_some());
+        assert!(batcher.get_staged_operation(&other).is_some());
+        assert!(batcher.state.lock().unwrap().sent_operations.is_empty());
+    }
+
+    /// A refusal that isn't about the content, such as of access, doesn't cost the segments that
+    /// weren't sent yet.
+    #[tokio::test]
+    async fn denied_access_leaves_later_segments_staged() {
+        let server = server_rejecting_bad_file();
+        *server.next_batch_write_error_code.lock().unwrap() = Some(tonic::Code::PermissionDenied);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_operation_with_objects(&batcher, 0x10);
+        let second = stage_operation_with_objects(&batcher, 0x20);
+        let third = stage_operation_with_objects(&batcher, 0x30);
+        batcher.flush_all().await.unwrap_err();
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 1);
+        assert!(batcher.has_staged_operations_to_flush());
+        batcher.flush_all().await.unwrap();
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![second, third]);
+    }
+
+    /// Objects that reached the server don't count as rejected when a later step of the same
+    /// flush is.
+    #[test]
+    fn rejected_view_or_operation_keeps_dependents_of_sent_objects() {
+        for view_sent in [false, true] {
+            let batcher = WriteBatcher::new("http://127.0.0.1:1", "proj-1", "repo-1");
+            let rejected = stage_operation_with_objects(&batcher, 0x10);
+            let mut state = batcher.state.lock().unwrap();
+            let last = state.seal_all();
+            let (_, views, _) = state.begin_flush_segment(last).unwrap();
+            state.in_flight_objects_sent();
+            if view_sent {
+                state.in_flight_view_sent(&views[0].0);
+            }
+            // Another thread builds on the commit that was just sent.
+            drop(state);
+            let mut child = make_test_commit(vec![0x42; 20], vec![0x11; 20]);
+            child.parent_commit_ids = vec![vec![0x12; 20]];
+            batcher.stage_commit(vec![0x42; 20], child);
+            let (view_id, view, op_id, op) = make_test_view_and_op(vec![0x42; 20], "child");
+            batcher.stage_view(view_id, view);
+            batcher.stage_operation(op_id.clone(), op);
+
+            batcher
+                .state
+                .lock()
+                .unwrap()
+                .drop_in_flight_and_dependents();
+            assert!(batcher.get_staged_operation(&rejected).is_none());
+            assert!(batcher.get_staged_operation(&op_id).is_some());
+            assert!(batcher.get_staged_commit(&[0x42; 20]).is_some());
+        }
+    }
+
+    /// A batch that goes back after a failed flush stays apart from an operation staged
+    /// meanwhile, so its later rejection can't take the operation with it.
+    #[tokio::test]
+    async fn restored_batch_stays_apart_from_an_operation_staged_meanwhile() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_bad_file(&batcher);
+        {
+            let mut state = batcher.state.lock().unwrap();
+            let last = state.seal_all();
+            state.begin_flush_segment(last).unwrap();
+        }
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        batcher.state.lock().unwrap().restore_in_flight();
+
+        batcher.flush_all().await.unwrap_err();
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id]);
+        assert!(!batcher.has_pending_writes());
+    }
+
+    /// What other threads stage while a flush runs waits for a flush of its own.
+    #[tokio::test]
+    async fn flush_sends_only_what_was_staged_when_it_started() {
+        for flush in ["files", "objects", "all", "operation", "publish"] {
+            let server = server_rejecting_bad_file();
+            server.stall_next_batch_write.store(true, Ordering::SeqCst);
+            let url = spawn_counting_server(server.clone()).await;
+            let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+            stage_operation_with_objects(&batcher, 0x10);
+            let last = stage_operation_with_objects(&batcher, 0x20);
+            let sends_everything = !["operation", "publish"].contains(&flush);
+            if sends_everything {
+                let own_file = Bytes::from_static(b"own");
+                batcher.stage_file(vec![0x50; 20], "own.txt".to_string(), own_file);
+            }
+            let task = tokio::spawn({
+                let batcher = Arc::clone(&batcher);
+                async move {
+                    match flush {
+                        "files" => batcher.flush_files().await,
+                        "objects" => batcher.flush_objects().await,
+                        "all" => batcher.flush_all().await,
+                        "operation" => batcher.flush_operation(last).await,
+                        _ => {
+                            let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+                            batcher.flush_and_publish(vec![root], last).await
+                        }
+                    }
+                }
+            });
+            server.batch_write_stalled.notified().await;
+            let later = stage_operation_with_objects(&batcher, 0x30);
+            stage_bad_file(&batcher);
+            let latest = stage_operation_with_objects(&batcher, 0x40);
+            server.resume_batch_write.notify_one();
+            task.await
+                .unwrap()
+                .unwrap_or_else(|err| panic!("{flush}: {err}"));
+
+            let stored_files = server.stored_files.lock().unwrap().clone();
+            assert_eq!(
+                stored_files.contains(&vec![0x50; 20]),
+                sends_everything,
+                "{flush}"
+            );
+            for later_file in [0x30, 0x40, 0xee] {
+                assert!(!stored_files.contains(&vec![later_file; 20]), "{flush}");
+            }
+            for op_id in [&later, &latest] {
+                assert!(batcher.get_staged_operation(op_id).is_some(), "{flush}");
+            }
+        }
+    }
+
     #[test]
     fn drop_in_flight_and_dependents_clears_only_dependent_layers_and_recomputes_bytes() {
         let populate_all = |state: &mut BatchState| {
@@ -3027,14 +3844,23 @@ mod tests {
             state.recompute_bytes();
         };
 
-        // Case 1: in-flight tree dropped -> clears trees, commits, views, operations; keeps files + symlinks.
+        // Case 1: in-flight file dropped -> clears the tree with it and all above; keeps files + symlinks.
         let mut state = BatchState::default();
         populate_all(&mut state);
-        state.in_flight.trees.push(StagedTree {
-            tree_id: vec![0x10; 20],
-            path: "child".to_string(),
-            entries: Vec::new(),
-        });
+        state.trees[0].entries = vec![TreeEntry {
+            name: "bad.txt".to_string(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: vec![0x10; 20],
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        }];
+        state
+            .in_flight
+            .files_by_id
+            .insert(vec![0x10; 20], Bytes::from_static(b"bad"));
         state.drop_in_flight_and_dependents();
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
@@ -3048,13 +3874,14 @@ mod tests {
             estimate_file_bytes("f.txt", b"hello") + estimate_symlink_bytes("s", "tgt")
         );
 
-        // Case 2: in-flight commit dropped -> clears commits, views, operations; keeps files, symlinks, trees.
+        // Case 2: in-flight parent commit dropped -> clears commits, views, operations; keeps files, symlinks, trees.
         let mut state = BatchState::default();
         populate_all(&mut state);
-        state
-            .in_flight
-            .commits
-            .push(make_test_commit(vec![0x20; 20], vec![0x03; 20]));
+        state.commits[0].parent_commit_ids = vec![vec![0x20; 20]];
+        state.in_flight.commits_by_id.insert(
+            vec![0x20; 20],
+            make_test_commit(vec![0x20; 20], vec![0x03; 20]),
+        );
         state.drop_in_flight_and_dependents();
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
@@ -3070,11 +3897,12 @@ mod tests {
                 + estimate_tree_bytes("sub", &[])
         );
 
-        // Case 3: in-flight view dropped -> clears operations; keeps files, symlinks, trees, commits, views.
+        // Case 3: in-flight parent operation dropped -> clears operations; keeps all else.
         let mut state = BatchState::default();
         populate_all(&mut state);
-        let (vid, view, _, _) = make_test_view_and_op(vec![0x04; 20], "other");
-        state.in_flight.views.push((vid, view));
+        let (_, _, parent_id, parent) = make_test_view_and_op(vec![0x05; 20], "parent");
+        state.operations[0].1.parents = vec![parent_id.clone()];
+        state.in_flight.operations_by_id.insert(parent_id, parent);
         state.drop_in_flight_and_dependents();
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
@@ -3082,6 +3910,21 @@ mod tests {
         assert_eq!(state.commits.len(), 1);
         assert_eq!(state.views.len(), 1);
         assert!(state.operations.is_empty());
+
+        // Case 4: nothing depends on what was dropped -> keeps everything.
+        let mut state = BatchState::default();
+        populate_all(&mut state);
+        state.in_flight = {
+            let mut other = BatchState::default();
+            other.files_by_id.insert(vec![0x10; 20], Bytes::new());
+            other.trees_by_id.insert(vec![0x11; 20], Vec::new());
+            other.take_staged()
+        };
+        state.drop_in_flight_and_dependents();
+        assert_eq!(state.total_objects(), 4);
+        assert_eq!(state.views.len(), 1);
+        assert_eq!(state.operations.len(), 1);
+        assert_eq!(state.operations_by_id.len(), 1);
     }
 
     #[tokio::test]
@@ -3143,7 +3986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_batcher_tracks_last_flush_failed_for_staged_operations() {
+    async fn write_batcher_does_not_flush_an_operation_at_exit_after_its_publish_failed() {
         let server = CountingMockServer {
             support_batch_write: true,
             support_write_files: true,
@@ -3167,22 +4010,24 @@ mod tests {
         let (view_id, view, op_id, op) =
             make_test_view_and_op(jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(), "unpub op");
         batcher.stage_view(view_id, view);
-        batcher.stage_operation(op_id, op);
+        batcher.stage_operation(op_id.clone(), op);
         assert!(batcher.has_staged_operations_to_flush());
 
+        let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let err = batcher
-            .flush_all()
+            .flush_and_publish(vec![root], op_id)
             .await
             .expect_err("injected transient failure must surface");
         assert!(err.to_string().contains("injected transient failure"));
         assert!(batcher.has_pending_writes());
         assert!(
             !batcher.has_staged_operations_to_flush(),
-            "batcher whose flush already failed must not be re-flushed on non-zero exit"
+            "an operation whose publish was reported as failed must not be flushed on non-zero exit"
         );
 
-        // Explicit retry clears the failure flag and drains pending writes.
+        // An explicit retry drains pending writes and forgets the failure.
         batcher.flush_all().await.unwrap();
+        assert!(batcher.state.lock().unwrap().failed_publishes.is_empty());
         assert!(!batcher.has_pending_writes());
         assert!(!batcher.has_staged_operations_to_flush());
 
@@ -3422,7 +4267,8 @@ mod tests {
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _drained = {
                 let mut state = batcher.state.lock().unwrap();
-                state.begin_flush_objects()
+                let last = state.seal_objects();
+                state.begin_flush_segment(last).unwrap()
             };
             let _guard = InFlightGuard::new(&batcher);
             assert!(batcher.has_in_flight_writes());
@@ -3435,10 +4281,11 @@ mod tests {
             batcher.get_staged_file(&file_id),
             Some(Bytes::from_static(b"cancel-me"))
         );
-        // Next begin_flush_objects must pass debug_assert!(self.in_flight.is_empty()).
+        // Next begin_flush_segment must pass debug_assert!(self.in_flight.is_empty()).
         let drained = {
             let mut state = batcher.state.lock().unwrap();
-            let d = state.begin_flush_objects();
+            let last = state.seal_objects();
+            let (d, ..) = state.begin_flush_segment(last).unwrap();
             state.restore_in_flight();
             d
         };
