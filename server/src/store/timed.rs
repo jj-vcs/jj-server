@@ -40,7 +40,10 @@ use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 use tokio::sync::mpsc;
 
-use super::{BlobRecord, BlobStore, CommitId, MetadataStore, OpId, StoreResult, TreeEntry};
+use super::{
+    BlobRecord, BlobStore, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreResult,
+    TreeEntry,
+};
 use crate::metrics::ServerMetrics;
 
 /// Records the duration of one store call when dropped. It borrows the wrapper's metrics, so a
@@ -792,10 +795,11 @@ impl MetadataStore for TimedMetadataStore {
         repo_id: &str,
         expected_project_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<bool> {
+        receipt: Option<&RequestReceipt>,
+    ) -> StoreResult<Receipted<bool>> {
         let _timer = self.time("delete_workspace_for_project");
         self.inner
-            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
             .await
     }
 }
