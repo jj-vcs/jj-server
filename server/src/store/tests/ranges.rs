@@ -18,8 +18,10 @@
 //! one, one that spans more than one stream frame, and one that spans more than one read
 //! window of the default `get_blob_range_stream`:
 //!
+//! Blobs of up to 10,000 bytes are read again through records with `inline_content`.
+//!
 //! - `offset == len` returns empty bytes;
-//! - `offset > len` fails with `OutOfRange`;
+//! - `offset > len` fails with `OutOfRange`, whatever the length;
 //! - `length == None` and `length == Some(0)` both read to the end;
 //! - a range running past the end returns the shorter remainder, also when
 //!   `offset + length` overflows `u64`;
@@ -42,6 +44,9 @@ const WINDOW: usize = BLOB_READ_WINDOW_BYTES as usize;
 /// Blob sizes to check: empty, smaller than a frame, a bit over one frame, and a bit over
 /// one read window.
 const BLOB_LENS: [usize; 4] = [0, 10_000, FILE_STREAM_CHUNK_SIZE + 1_000, WINDOW + 1_000];
+
+/// Blobs up to this size are also read through records that carry their content inline.
+const MAX_INLINE_LEN: usize = 10_000;
 
 const MISSING_ID: [u8; FILE_ID_LENGTH] = [0xcd; FILE_ID_LENGTH];
 
@@ -133,6 +138,18 @@ struct OkCase {
     expected: Range<usize>,
 }
 
+/// Offsets past the end, each with every kind of length, since S3 and Cloud Storage build
+/// a different `Range` header for `Some`.
+fn out_of_range_cases(len: usize) -> Vec<(u64, Option<u64>)> {
+    let mut cases = Vec::new();
+    for offset in [len as u64 + 1, u64::MAX] {
+        for length in [None, Some(0), Some(1), Some(u64::MAX)] {
+            cases.push((offset, length));
+        }
+    }
+    cases
+}
+
 fn ok_cases(len: usize) -> Vec<OkCase> {
     let case = |offset: usize, length, expected| OkCase {
         offset: offset as u64,
@@ -160,6 +177,7 @@ fn ok_cases(len: usize) -> Vec<OkCase> {
         case(mid, Some(u64::MAX), mid..len),
         case(len, None, len..len),
         case(len, Some(10), len..len),
+        case(len, Some(0), len..len),
         case(0, Some(WINDOW as u64), 0..len.min(WINDOW)),
         case(0, Some(WINDOW as u64 + 1), 0..len.min(WINDOW + 1)),
         case(one_window, None, one_window..len),
@@ -172,19 +190,28 @@ fn ok_cases(len: usize) -> Vec<OkCase> {
 pub(crate) async fn run_blob_range_contract_tests(blobs: Arc<dyn BlobStore>) {
     for (i, len) in BLOB_LENS.into_iter().enumerate() {
         let blob_id = [0xa0 + i as u8; FILE_ID_LENGTH];
-        check_blob(&blobs, &blob_id, len).await;
+        let data = content(len);
+        blobs
+            .put_blob(&blob_id, Bytes::from(data.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("put_blob of {len} bytes: {err:?}"));
+        let present = record(blobs.as_ref(), &blob_id, len);
+        check_blob(&blobs, &present, &data).await;
+        check_missing_blob(&blobs, &record(blobs.as_ref(), &MISSING_ID, len)).await;
+        if len <= MAX_INLINE_LEN {
+            let inline = BlobRecord {
+                inline_content: Some(Bytes::from(data.clone())),
+                ..present
+            };
+            check_blob(&blobs, &inline, &data).await;
+        }
     }
 }
 
-async fn check_blob(blobs: &Arc<dyn BlobStore>, blob_id: &[u8], len: usize) {
-    let data = content(len);
-    blobs
-        .put_blob(blob_id, Bytes::from(data.clone()))
-        .await
-        .unwrap_or_else(|err| panic!("put_blob of {len} bytes: {err:?}"));
-    let present = record(blobs.as_ref(), blob_id, len);
-    let missing = record(blobs.as_ref(), &MISSING_ID, len);
-
+/// Checks every range of `record`'s blob, whose content is `data`.
+async fn check_blob(blobs: &Arc<dyn BlobStore>, record: &BlobRecord, data: &[u8]) {
+    let len = data.len();
+    let inline = record.inline_content.is_some();
     for read in READS {
         for OkCase {
             offset,
@@ -192,36 +219,45 @@ async fn check_blob(blobs: &Arc<dyn BlobStore>, blob_id: &[u8], len: usize) {
             expected,
         } in ok_cases(len)
         {
-            let at = format!("{read:?} of {len} bytes at offset {offset} length {length:?}");
-            let got = read_range(blobs, read, &present, offset, length)
+            let at = format!(
+                "{read:?} of {len} bytes (inline {inline}) at offset {offset} length {length:?}"
+            );
+            let got = read_range(blobs, read, record, offset, length)
                 .await
                 .unwrap_or_else(|err| panic!("{at}: {err:?}"))
                 .unwrap_or_else(|| panic!("{at}: blob was just written"));
             assert_eq!(got[..], data[expected], "{at}");
         }
 
-        let length = None;
-        for offset in [len as u64 + 1, u64::MAX] {
-            let at = format!("{read:?} of {len} bytes at offset {offset} length {length:?}");
-            let result = read_range(blobs, read, &present, offset, length).await;
+        for (offset, length) in out_of_range_cases(len) {
+            let at = format!(
+                "{read:?} of {len} bytes (inline {inline}) at offset {offset} length {length:?}"
+            );
+            let result = read_range(blobs, read, record, offset, length).await;
             assert!(
                 matches!(result, Err(StoreError::OutOfRange(_))),
                 "{at}: {result:?}"
             );
         }
+    }
+}
 
+/// Checks every range of `record`'s blob, which `blobs` does not hold.
+async fn check_missing_blob(blobs: &Arc<dyn BlobStore>, record: &BlobRecord) {
+    let len = record.content_size as usize;
+    for read in READS {
         for OkCase { offset, length, .. } in ok_cases(len) {
             let at = format!(
                 "{read:?} of a missing {len}-byte blob at offset {offset} length {length:?}"
             );
-            let result = read_range(blobs, read, &missing, offset, length).await;
+            let result = read_range(blobs, read, record, offset, length).await;
             assert!(matches!(result, Ok(None)), "{at}: {result:?}");
         }
-        for offset in [len as u64 + 1, u64::MAX] {
+        for (offset, length) in out_of_range_cases(len) {
             let at = format!(
                 "{read:?} of a missing {len}-byte blob at offset {offset} length {length:?}"
             );
-            let result = read_range(blobs, read, &missing, offset, length).await;
+            let result = read_range(blobs, read, record, offset, length).await;
             assert!(
                 matches!(result, Ok(None) | Err(StoreError::OutOfRange(_))),
                 "{at}: {result:?}"
