@@ -74,8 +74,9 @@ pub(crate) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
 const _: () = assert!(MAX_BATCH_REQUEST_ENCODED_BYTES <= jj_server_common::MAX_GRPC_MESSAGE_BYTES);
 /// Proactive client-side total object flush threshold (below server's 2,000-object cap).
 const CLIENT_MAX_BATCH_OBJECTS: usize = 1_000;
-/// How many operations sent without being published the batcher remembers. Forgetting one only
-/// makes its publish send everything staged first.
+/// How many operations sent without being published the batcher remembers. In a long-lived process
+/// that sends more, the oldest are forgotten. Publishing such an operation first sends everything
+/// staged, other threads' writes included, and fails if those are rejected.
 const MAX_SENT_OPERATIONS: usize = 1_024;
 /// How long the flush at exit waits for the server's next answer. It is twice the server's default
 /// deadline for unary RPCs, so such a server gets to answer first even if it is slow. Every answer
@@ -322,9 +323,10 @@ impl InFlightBatch {
     }
 
     /// Drops everything that depends on `rejected`, directly or through other dropped items,
-    /// and adds it to `rejected`. Batches must come in the order they were staged. An item of
-    /// this batch that was staged again after the rejected copy is here to be sent, so what
-    /// depends on it stays.
+    /// and adds it to `rejected`. Batches must come in the order they were staged. It is a single
+    /// pass, so it relies on items being staged after what they refer to, as jj writes them
+    /// (subtrees before their parent tree). An item of this batch that was staged again after the
+    /// rejected copy is here to be sent, so what depends on it stays.
     fn drop_dependents(&mut self, rejected: &mut RejectedIds) {
         for file_id in self.files_by_id.keys() {
             rejected.files.remove(file_id);
@@ -2180,8 +2182,10 @@ fn is_permanent_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
         )
 }
 
-/// Whether the server refused what was sent, rather than the client's access or the repository,
-/// which would fail any other batch too.
+/// Whether the server probably refused what was sent, rather than the client's access or the
+/// repository, which would fail any other batch too. `FAILED_PRECONDITION` can mean either: a
+/// missing dependency, but also a repository that is being deleted or belongs to another project.
+/// It counts as content, so in those cases a flush tries, and drops, every segment.
 fn is_content_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         grpc_code(err),
@@ -3918,6 +3922,49 @@ mod tests {
                 hex::encode(stalled)
             )
         );
+    }
+
+    /// Trees staged later are dropped too if they refer to a rejected file or symlink, directly or
+    /// through a subtree.
+    #[test]
+    fn rejected_file_or_symlink_drops_later_trees_that_refer_to_it() {
+        let tree = |id: u8, value: tree_value::Value| StagedTree {
+            tree_id: vec![id; 20],
+            path: String::new(),
+            entries: vec![TreeEntry {
+                name: "entry".to_string(),
+                value: Some(TreeValue { value: Some(value) }),
+                ..Default::default()
+            }],
+        };
+        let file = |id: u8| {
+            tree_value::Value::File(File {
+                id: vec![id; 20],
+                ..Default::default()
+            })
+        };
+        let trees = [
+            tree(0x10, file(0x01)),
+            tree(0x11, tree_value::Value::TreeId(vec![0x10; 20])),
+            tree(0x12, tree_value::Value::TreeId(vec![0x11; 20])),
+            tree(0x13, tree_value::Value::SymlinkId(vec![0x02; 20])),
+            tree(0x14, file(0x03)),
+        ];
+        let mut batch = InFlightBatch::default();
+        for tree in trees {
+            batch
+                .trees_by_id
+                .insert(tree.tree_id.clone(), tree.entries.clone());
+            batch.trees.push(tree);
+        }
+        let mut rejected = RejectedIds::default();
+        rejected.files.set(&[0x01; 20], true);
+        rejected.symlinks.set(&[0x02; 20], true);
+
+        batch.drop_dependents(&mut rejected);
+        let kept: Vec<&[u8]> = batch.trees.iter().map(|t| t.tree_id.as_slice()).collect();
+        assert_eq!(kept, [[0x14; 20].as_slice()]);
+        assert_eq!(batch.trees_by_id.len(), 1);
     }
 
     /// A lost connection is reported with its cause, whether it is new or from the pool.
