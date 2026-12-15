@@ -274,7 +274,7 @@ The VM setup starts the server without a metrics port.
 
 ### See the Dashboard
 
-On GKE, `up.sh` also runs Grafana with the dashboard [deploy/grafana/jj-server.json](../../grafana/jj-server.json): requests per second, latency percentiles, panics, requests, latency and errors by RPC method, store calls and their latency by backend and method, commits, active workspaces, transaction retries, op heads reconciliation, and the blob store. Grafana has no public address. Point kubectl at the cluster once (`up.sh` already did that for whoever ran it), forward a local port to Grafana and leave that command running, and sign in as `admin` with the password `up.sh` generated in Secret Manager:
+On GKE, `up.sh` also runs Grafana with the dashboard [deploy/grafana/jj-server.json](../../grafana/jj-server.json): requests per second, latency percentiles, panics, requests, latency and errors by RPC method, calls in flight, authentication rejections, workspace phases, store calls and their latency by backend and method, commits, active workspaces, transaction retries, op heads reconciliation, and the blob store. Grafana has no public address. Point kubectl at the cluster once (`up.sh` already did that for whoever ran it), forward a local port to Grafana and leave that command running, and sign in as `admin` with the password `up.sh` generated in Secret Manager:
 
 ```bash
 gcloud container clusters get-credentials jj-gke --region=europe-west3 --project=YOUR_PROJECT
