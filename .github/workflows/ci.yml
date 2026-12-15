@@ -44,9 +44,11 @@ permissions: {}
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Both kept in step with compose.yaml.
+  # Kept in step with compose.yaml.
   GCS_EMULATOR_IMAGE: docker.io/fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
-  MINIO_IMAGE: cgr.dev/chainguard/minio@sha256:b288eaa709ba2f799a39e9a8ceda71a08fabf90109b12c90badba9afff29485c
+  # The S3 server for the tests. MinIO's repository is archived, so CI uses SeaweedFS;
+  # compose.yaml and xtask still run MinIO.
+  SEAWEEDFS_IMAGE: docker.io/chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
 
 jobs:
   fmt:
@@ -117,7 +119,7 @@ jobs:
       # this emulator without fault injection, as testutils does whenever it
       # attaches.
       SPANNER_EMULATOR_HOST: 127.0.0.1:9010
-      # MinIO's default root credentials; the test creates its own bucket.
+      # The keys SeaweedFS is started with below; the test creates its own bucket.
       S3_ENDPOINT: http://127.0.0.1:9000
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: minioadmin
@@ -126,14 +128,14 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Start the GCS emulator and MinIO
+      - name: Start the GCS emulator and SeaweedFS
         # Not service containers: they need command-line arguments.
         run: |
           docker run -d --name gcs-emulator -p 127.0.0.1:4443:4443 "$GCS_EMULATOR_IMAGE" \
             -scheme http -port 4443 -external-url http://127.0.0.1:4443 -backend memory
-          docker run -d --name minio -p 127.0.0.1:9000:9000 --tmpfs /data \
-            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-            "$MINIO_IMAGE" server /data --address :9000
+          docker run -d --name seaweedfs -p 127.0.0.1:9000:8333 --tmpfs /data \
+            -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+            "$SEAWEEDFS_IMAGE" server -s3 -dir=/data
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -142,11 +144,11 @@ jobs:
           for _ in $(seq 60); do
             curl -fsS -o /dev/null http://127.0.0.1:9020/v1/projects/test/instances \
               && curl -fsS -o /dev/null http://127.0.0.1:4443/storage/v1/b \
-              && curl -fsS -o /dev/null http://127.0.0.1:9000/minio/health/live \
+              && curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/ | grep -q 403 \
               && exit 0
             sleep 1
           done
-          echo "::error::the Spanner or GCS emulator or MinIO did not come up"
+          echo "::error::the Spanner or GCS emulator or SeaweedFS did not come up"
           exit 1
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
