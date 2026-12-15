@@ -77,6 +77,12 @@ const CLIENT_MAX_BATCH_OBJECTS: usize = 1_000;
 /// How many operations sent without being published the batcher remembers. Forgetting one only
 /// makes its publish send everything staged first.
 const MAX_SENT_OPERATIONS: usize = 1_024;
+/// How long the flush at exit waits for the server's next answer. It is twice the server's default
+/// deadline for unary RPCs, so such a server gets to answer first even if it is slow. Every answer
+/// starts it anew, so it limits a stall and not how much can be flushed. A `WriteFileStream` counts
+/// as silence until it is done, though the server gives it longer. It is only used for servers
+/// without `WriteFiles`.
+const EXIT_FLUSH_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounded concurrency for legacy per-object fallback uploads.
 const FALLBACK_CONCURRENCY: usize = 16;
 
@@ -187,30 +193,36 @@ fn flush_matching_write_batches(
         return Ok(());
     }
     run_async(move || async move {
-        let mut first_err = None;
+        let several = pending.len() > 1;
+        let mut errors = Vec::new();
         for batcher in pending {
-            if let Err(err) = batcher.flush_all().await
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            if let Err(err) = batcher.flush_at_exit(EXIT_FLUSH_STALL_TIMEOUT).await {
+                errors.push(if several {
+                    format!("repository {}: {err}", batcher.repo_id)
+                } else {
+                    err.to_string()
+                });
             }
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; ").into())
         }
     })
 }
 
 /// Synchronously flushes any remaining staged writes across all registered batchers (for
-/// example, unpublished operations created under `--no-integrate-operation`).
+/// example, unpublished operations created under `--no-integrate-operation`). Gives up on a
+/// server that stops answering. The error names the operations that may not be on the server.
 pub fn flush_all_write_batches() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     flush_matching_write_batches(|b| b.has_pending_writes())
 }
 
 /// Synchronously flushes registered batchers that hold staged operations, other than ones whose
 /// publish failed (for example, an already-announced `--no-integrate-operation` snapshot when a
-/// subsequent CLI step exits non-zero).
+/// subsequent CLI step exits non-zero). Gives up and reports errors like
+/// [`flush_all_write_batches`].
 pub fn flush_all_staged_operations() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     flush_matching_write_batches(|b| b.has_staged_operations_to_flush())
 }
@@ -449,6 +461,22 @@ type DrainedBatch = (
     Vec<(Vec<u8>, Operation)>,
 );
 
+/// How long a flush may take, and what it does with writes that fail for good.
+#[derive(Clone, Copy)]
+enum FlushLimit {
+    /// No limit. Permanently rejected writes are dropped.
+    None,
+    /// Until the server hasn't answered any request for this long. Permanently rejected writes
+    /// are dropped.
+    Stall(Duration),
+    /// Until `deadline`, `timeout` after the flush was asked for. Every write that fails stays
+    /// staged.
+    BestEffort {
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    },
+}
+
 #[derive(Default)]
 struct BatchState {
     files: Vec<StagedFile>,
@@ -513,6 +541,16 @@ impl BatchState {
     fn is_operation_pending(&self, op_id: &[u8]) -> bool {
         self.operations_by_id.contains_key(op_id)
             || self.find_taken(|b| b.operations_by_id.get(op_id)).is_some()
+    }
+
+    /// The ids of the operations that aren't known to be on the server, oldest first.
+    fn pending_operation_ids(&self) -> Vec<Vec<u8>> {
+        std::iter::once(&self.in_flight)
+            .chain(&self.earlier)
+            .flat_map(|batch| &batch.operations)
+            .chain(&self.operations)
+            .map(|(op_id, _)| op_id.clone())
+            .collect()
     }
 
     /// Moves every staged layer out, leaving nothing staged.
@@ -847,6 +885,8 @@ pub struct WriteBatcher {
     server_url: String,
     project_id: String,
     repo_id: String,
+    /// Notified whenever the server answers a request of a flush.
+    server_answered: tokio::sync::Notify,
     max_batch_total_bytes: usize,
     max_request_encoded_bytes: usize,
     state: Mutex<BatchState>,
@@ -881,6 +921,7 @@ impl WriteBatcher {
             server_url: server_url.into(),
             project_id: project_id.into(),
             repo_id: repo_id.into(),
+            server_answered: tokio::sync::Notify::new(),
             max_batch_total_bytes: CLIENT_MAX_BATCH_TOTAL_BYTES,
             max_request_encoded_bytes: MAX_BATCH_REQUEST_ENCODED_BYTES,
             state: Mutex::new(BatchState::default()),
@@ -1281,38 +1322,44 @@ impl WriteBatcher {
     ///
     /// A rejection of a segment's content doesn't stop the flush, since what is left doesn't
     /// depend on what was rejected, and at exit there is no other flush to send it. The first
-    /// error is returned at the end, and later ones are logged. Any other error stops the flush
-    /// and leaves the rest for another one.
+    /// error is returned at the end, and later ones are logged (at exit, all are returned). Any
+    /// other error stops the flush and leaves the rest for another one.
     async fn flush_segments(
         &self,
         last: u64,
-        deadline: Option<(Duration, tokio::time::Instant)>,
+        limit: FlushLimit,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let best_effort = deadline.is_some();
-        let mut first_err = None;
+        let best_effort = matches!(limit, FlushLimit::BestEffort { .. });
+        let mut errors = Vec::new();
         while let Some(segment) = self.with_state(|state| state.begin_flush_segment(last)) {
             let in_flight_guard = InFlightGuard::new(self);
-            let res = self.send_unpublished(segment, deadline).await;
+            let res = self.send_unpublished(segment, limit).await;
             if let Err(err) = in_flight_guard.finish(res, best_effort) {
                 let go_on = !best_effort && is_content_rejection(err.as_ref());
-                if first_err.is_some() {
-                    tracing::warn!(%err, "another batch of staged writes failed in the same flush");
-                } else {
-                    first_err = Some(err);
-                }
+                errors.push(err);
                 if !go_on {
                     break;
                 }
             }
         }
-        first_err.map_or(Ok(()), Err)
+        if errors.len() > 1 && matches!(limit, FlushLimit::Stall(_)) {
+            // The user sees only this error, and the reasons may differ.
+            let errors: Vec<String> = errors.iter().map(|e| describe_error(e.as_ref())).collect();
+            return Err(errors.join("; ").into());
+        }
+        let mut errors = errors.into_iter();
+        let first = errors.next();
+        for err in errors {
+            tracing::warn!(%err, "another batch of staged writes failed in the same flush");
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Sends objects, then views, then operations, without publishing any operation.
     async fn send_unpublished(
         &self,
         (objects, views, operations): DrainedBatch,
-        deadline: Option<(Duration, tokio::time::Instant)>,
+        limit: FlushLimit,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let send = async {
             if !objects.is_empty() {
@@ -1333,6 +1380,7 @@ impl WriteBatcher {
                         .view_id;
                     verify_object_id("WriteView", &returned, &expected_view_id)?;
                     self.with_state(|state| state.in_flight_view_sent(&expected_view_id));
+                    self.server_answered.notify_one();
                 }
                 for (expected_op_id, op) in operations {
                     let returned = op_client
@@ -1345,15 +1393,28 @@ impl WriteBatcher {
                         .operation_id;
                     verify_object_id("WriteOperation", &returned, &expected_op_id)?;
                     self.with_state(|state| state.in_flight_operation_sent(&expected_op_id));
+                    self.server_answered.notify_one();
                 }
             }
             Ok(())
         };
-        match deadline {
-            Some((timeout, deadline)) => tokio::time::timeout_at(deadline, send)
+        match limit {
+            FlushLimit::None => send.await,
+            FlushLimit::Stall(timeout) => {
+                tokio::pin!(send);
+                loop {
+                    tokio::select! {
+                        // An answer that is already here wins over the timer, as after a suspend.
+                        biased;
+                        res = &mut send => return res,
+                        () = self.server_answered.notified() => {}
+                        () = tokio::time::sleep(timeout) => return Err(stalled(timeout).into()),
+                    }
+                }
+            }
+            FlushLimit::BestEffort { timeout, deadline } => tokio::time::timeout_at(deadline, send)
                 .await
-                .map_err(|_| format!("WriteBatcher flush timed out after {timeout:?}"))?,
-            None => send.await,
+                .map_err(|_| timed_out(timeout))?,
         }
     }
 
@@ -1367,9 +1428,9 @@ impl WriteBatcher {
             let _guard = this.flush_lock.lock().await;
             let Some(last) = this.with_state(BatchState::seal_files) else {
                 let last = this.with_state(|state| state.last_seq);
-                return this.flush_segments(last, None).await;
+                return this.flush_segments(last, FlushLimit::None).await;
             };
-            this.flush_segments(last - 1, None).await?;
+            this.flush_segments(last - 1, FlushLimit::None).await?;
             let (DrainedObjects { files, .. }, ..) = this
                 .with_state(|state| state.begin_flush_segment(last))
                 .unwrap_or_default();
@@ -1390,7 +1451,7 @@ impl WriteBatcher {
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
             let last = this.with_state(BatchState::seal_objects);
-            this.flush_segments(last, None).await
+            this.flush_segments(last, FlushLimit::None).await
         })
         .await
     }
@@ -1399,7 +1460,7 @@ impl WriteBatcher {
     pub async fn flush_all(
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.flush_all_inner(None).await
+        self.flush_all_inner(FlushLimit::None).await
     }
 
     /// Best-effort synchronous flush of all staged objects, views, and unpublished operations
@@ -1409,7 +1470,8 @@ impl WriteBatcher {
         self: &Arc<Self>,
         timeout: Duration,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.flush_all_inner(Some((timeout, None))).await
+        self.flush_all_with_deadline(tokio::time::Instant::now() + timeout, timeout)
+            .await
     }
 
     /// Best-effort synchronous flush bounded by an existing `deadline` (using `timeout` in
@@ -1419,29 +1481,62 @@ impl WriteBatcher {
         deadline: tokio::time::Instant,
         timeout: Duration,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.flush_all_inner(Some((timeout, Some(deadline)))).await
+        self.flush_all_inner(FlushLimit::BestEffort { timeout, deadline })
+            .await
+    }
+
+    /// The last flush of a command. Like [`Self::flush_all`], but gives up once the
+    /// server hasn't answered for `stall_timeout`, and its error names the operations that may not
+    /// be on the server. It doesn't name those that an earlier flush dropped: that one reported
+    /// its own error.
+    async fn flush_at_exit(
+        self: &Arc<Self>,
+        stall_timeout: Duration,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pending = self.with_state(|state| state.pending_operation_ids());
+        let Err(err) = self.flush_all_inner(FlushLimit::Stall(stall_timeout)).await else {
+            return Ok(());
+        };
+        // If this flush sent more than `MAX_SENT_OPERATIONS`, the list also names the first of
+        // them, although they are saved. One command doesn't make that many.
+        let unsaved: Vec<String> = self.with_state(|state| {
+            pending
+                .iter()
+                .filter(|op_id| !state.sent_operations.contains(op_id))
+                .map(hex::encode)
+                .collect()
+        });
+        let err = describe_error(err.as_ref());
+        if unsaved.is_empty() {
+            return Err(err.into());
+        }
+        Err(format!(
+            "{err}; these operations may not be on the server: {}",
+            unsaved.join(", ")
+        )
+        .into())
     }
 
     async fn flush_all_inner(
         self: &Arc<Self>,
-        timeout: Option<(Duration, Option<tokio::time::Instant>)>,
+        limit: FlushLimit,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let deadline =
-                timeout.map(|(d, dl)| (d, dl.unwrap_or_else(|| tokio::time::Instant::now() + d)));
-            let _guard = match deadline {
-                Some((d, dl)) => tokio::time::timeout_at(dl, this.flush_lock.lock())
+            let lock = this.flush_lock.lock();
+            let _guard = match limit {
+                FlushLimit::None => Ok(lock.await),
+                FlushLimit::Stall(timeout) => tokio::time::timeout(timeout, lock)
                     .await
-                    .map_err(|_| {
-                        Box::<dyn std::error::Error + Send + Sync>::from(format!(
-                            "WriteBatcher flush timed out after {d:?}"
-                        ))
-                    })?,
-                None => this.flush_lock.lock().await,
-            };
+                    .map_err(|_| format!("another flush didn't finish within {timeout:?}")),
+                FlushLimit::BestEffort { timeout, deadline } => {
+                    tokio::time::timeout_at(deadline, lock)
+                        .await
+                        .map_err(|_| timed_out(timeout))
+                }
+            }?;
             let last = this.with_state(BatchState::seal_all);
-            this.flush_segments(last, deadline).await
+            this.flush_segments(last, limit).await
         })
         .await
     }
@@ -1456,7 +1551,7 @@ impl WriteBatcher {
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
             let last = this.with_state(|state| state.seal_for_publish(&op_id));
-            this.flush_segments(last, None).await
+            this.flush_segments(last, FlushLimit::None).await
         })
         .await
     }
@@ -1492,7 +1587,8 @@ impl WriteBatcher {
         run_on_shared_runtime(async move {
             let _guard = this.flush_lock.lock().await;
             let last = this.with_state(|state| state.seal_for_publish(&new_op_head_id));
-            this.flush_segments(last.saturating_sub(1), None).await?;
+            this.flush_segments(last.saturating_sub(1), FlushLimit::None)
+                .await?;
             let (objects, mut views, mut operations) = this
                 .with_state(|state| state.begin_flush_segment(last))
                 .unwrap_or_default();
@@ -1518,7 +1614,7 @@ impl WriteBatcher {
                         };
                         // Flush any earlier unpublished views/ops before the published op.
                         if !views.is_empty() || !operations.is_empty() {
-                            this.send_unpublished((objects, views, operations), None)
+                            this.send_unpublished((objects, views, operations), FlushLimit::None)
                                 .await?;
                             return this
                                 .publish_op_with_fallback(
@@ -1548,7 +1644,7 @@ impl WriteBatcher {
                 }
 
                 // General fallback: flush staged objects, views, and operations, then UpdateOpHeads.
-                this.send_unpublished((objects, views, operations), None)
+                this.send_unpublished((objects, views, operations), FlushLimit::None)
                     .await?;
                 let mut op_client = connect_op_store_client(this.server_url.clone()).await?;
                 op_client
@@ -1670,7 +1766,9 @@ impl WriteBatcher {
             };
             if req.encoded_len() <= self.max_request_encoded_bytes {
                 let mut client = connect_backend_client(self.server_url.clone()).await?;
-                match client.batch_write(tonic::Request::new(req)).await {
+                let res = client.batch_write(tonic::Request::new(req)).await;
+                self.server_answered.notify_one();
+                match res {
                     Ok(resp) => {
                         let inner = resp.into_inner();
                         verify_object_id_list(
@@ -1753,6 +1851,7 @@ impl WriteBatcher {
                             .into_inner()
                             .symlink_id;
                         verify_object_id("WriteSymlink", &returned, &s.symlink_id)?;
+                        self.server_answered.notify_one();
                         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
                     }
                 })
@@ -1776,6 +1875,7 @@ impl WriteBatcher {
                     .into_inner()
                     .tree_id;
                 verify_object_id("WriteTree", &returned, &t.tree_id)?;
+                self.server_answered.notify_one();
             }
         }
 
@@ -1793,6 +1893,7 @@ impl WriteBatcher {
                     .into_inner()
                     .commit_id;
                 verify_object_id("WriteCommit", &returned, &expected_cid)?;
+                self.server_answered.notify_one();
             }
         }
 
@@ -1935,7 +2036,9 @@ impl WriteBatcher {
                 };
                 if req.encoded_len() <= self.max_request_encoded_bytes {
                     let mut client = connect_backend_client(self.server_url.clone()).await?;
-                    match client.write_files(tonic::Request::new(req)).await {
+                    let res = client.write_files(tonic::Request::new(req)).await;
+                    self.server_answered.notify_one();
+                    match res {
                         Ok(resp) => {
                             let returned = resp.into_inner().file_ids;
                             verify_object_id_list(
@@ -2000,7 +2103,9 @@ impl WriteBatcher {
                                     })
                                     .collect()
                             };
-                            match client.write_file_stream(stream::iter(chunks_iter)).await {
+                            let res = client.write_file_stream(stream::iter(chunks_iter)).await;
+                            self.server_answered.notify_one();
+                            match res {
                                 Ok(resp) => {
                                     let returned = resp.into_inner().file_id;
                                     verify_object_id("WriteFileStream", &returned, &f.file_id)?;
@@ -2025,6 +2130,7 @@ impl WriteBatcher {
                             .into_inner()
                             .file_id;
                         verify_object_id("WriteFile", &returned, &f.file_id)?;
+                        self.server_answered.notify_one();
                         Ok(())
                     }
                 })
@@ -2041,6 +2147,29 @@ fn grpc_code(err: &(dyn std::error::Error + 'static)) -> Option<tonic::Code> {
     std::iter::successors(Some(err), |err| err.source())
         .find_map(|err| err.downcast_ref::<tonic::Status>())
         .map(tonic::Status::code)
+}
+
+fn timed_out(timeout: Duration) -> String {
+    format!("WriteBatcher flush timed out after {timeout:?}")
+}
+
+fn stalled(timeout: Duration) -> String {
+    format!("the server didn't answer for {timeout:?}")
+}
+
+/// `err` for the user: with its causes, but a gRPC status without its details and metadata.
+fn describe_error(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = match err.downcast_ref::<tonic::Status>() {
+        Some(status) => format!("{} ({:?})", status.message(), status.code()),
+        None => err.to_string(),
+    };
+    for cause in std::iter::successors(err.source(), |err| err.source()) {
+        let cause = cause.to_string();
+        if !text.contains(&cause) {
+            text = format!("{text}: {cause}");
+        }
+    }
+    text
 }
 
 fn is_permanent_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -2165,6 +2294,8 @@ mod tests {
         stall_next_batch_write: Arc<AtomicBool>,
         batch_write_stalled: Arc<tokio::sync::Notify>,
         resume_batch_write: Arc<tokio::sync::Notify>,
+        /// How long `WriteCommit` takes.
+        write_commit_delay: Duration,
         next_batch_write_error_code: Arc<Mutex<Option<tonic::Code>>>,
         reject_batch_write_permanently: Arc<AtomicBool>,
         /// Permanently rejects every `BatchWrite` that carries this file.
@@ -2226,6 +2357,7 @@ mod tests {
             req: Request<WriteCommitRequest>,
         ) -> Result<Response<WriteCommitResponse>, Status> {
             self.write_commit_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.write_commit_delay).await;
             let cid = req
                 .into_inner()
                 .commit
@@ -3382,7 +3514,10 @@ mod tests {
     /// if the batcher says there is something to flush.
     async fn flush_at_failed_exit(batcher: &Arc<WriteBatcher>) {
         if batcher.has_staged_operations_to_flush() {
-            batcher.flush_all().await.unwrap();
+            batcher
+                .flush_at_exit(EXIT_FLUSH_STALL_TIMEOUT)
+                .await
+                .unwrap();
         }
     }
 
@@ -3675,6 +3810,170 @@ mod tests {
         assert!(batcher.get_staged_file(&BAD_FILE_ID).is_some());
         assert!(batcher.get_staged_operation(&other).is_some());
         assert!(batcher.state.lock().unwrap().sent_operations.is_empty());
+    }
+
+    /// A server that stops answering doesn't keep `jj` from exiting, and the error names what may
+    /// be lost.
+    #[tokio::test]
+    async fn exit_flush_gives_up_on_a_stalled_server_and_names_the_operations() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let first = stage_operation_with_objects(&batcher, 0x10);
+        let second = stage_operation_with_objects(&batcher, 0x20);
+        let flush = batcher.flush_at_exit(Duration::from_millis(200));
+        let err = tokio::time::timeout(Duration::from_secs(30), flush)
+            .await
+            .expect("the flush must give up by itself")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the server didn't answer for 200ms; these operations may not be on the \
+                 server: {}, {}",
+                hex::encode(first),
+                hex::encode(second)
+            )
+        );
+    }
+
+    /// The limit is on a stall: a slow server that keeps answering gets all the time it needs,
+    /// also within one segment.
+    #[tokio::test]
+    async fn exit_flush_waits_for_a_slow_server_that_keeps_answering() {
+        let server = CountingMockServer {
+            support_publish_op: true,
+            write_commit_delay: Duration::from_millis(1200),
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        for tag in [0x10, 0x20] {
+            let commit = make_test_commit(vec![tag; 20], vec![0x01; 20]);
+            batcher.stage_commit(vec![tag; 20], commit);
+        }
+        let (view_id, view, op_id, op) = make_test_view_and_op(vec![0x20; 20], "slow");
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(op_id.clone(), op);
+        let start = std::time::Instant::now();
+        let limit = Duration::from_secs(2);
+        batcher.flush_at_exit(limit).await.unwrap();
+        assert!(start.elapsed() > limit);
+        assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id]);
+    }
+
+    /// Waiting for another flush isn't reported as a silent server.
+    #[tokio::test]
+    async fn exit_flush_gives_up_waiting_for_another_flush() {
+        let batcher = Arc::new(WriteBatcher::new("http://127.0.0.1:1", "proj-1", "repo-1"));
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        let _other_flush = batcher.flush_lock.lock().await;
+        let err = batcher
+            .flush_at_exit(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "another flush didn't finish within 50ms; these operations may not be on the \
+                 server: {}",
+                hex::encode(op_id)
+            )
+        );
+    }
+
+    /// Every reason is reported, not only the first.
+    #[tokio::test]
+    async fn exit_flush_reports_each_segments_error() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_bad_file(&batcher);
+        let rejected = stage_operation_with_objects(&batcher, 0x10);
+        let stalled = stage_operation_with_objects(&batcher, 0x20);
+        let flush = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move {
+                batcher
+                    .flush_at_exit(Duration::from_secs(1))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        });
+        // Let the first request through to its rejection, and hang on the second.
+        server.batch_write_stalled.notified().await;
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        server.resume_batch_write.notify_one();
+        assert_eq!(
+            flush.await.unwrap().unwrap_err(),
+            format!(
+                "injected rejection of one file (InvalidArgument); the server didn't answer for \
+                 1s; these operations may not be on the server: {}, {}",
+                hex::encode(rejected),
+                hex::encode(stalled)
+            )
+        );
+    }
+
+    /// A lost connection is reported with its cause, whether it is new or from the pool.
+    #[test]
+    fn describe_error_includes_the_causes_of_a_status() {
+        let cause = std::io::Error::other("connection refused");
+        let mut status = Status::unavailable("tcp connect error");
+        status.set_source(Arc::new(cause));
+        assert_eq!(
+            describe_error(&status),
+            "tcp connect error (Unavailable): connection refused"
+        );
+        assert_eq!(
+            describe_error(&Status::invalid_argument("bad")),
+            "bad (InvalidArgument)"
+        );
+    }
+
+    /// The error names only what didn't reach the server.
+    #[tokio::test]
+    async fn exit_flush_error_names_only_unsaved_operations() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let saved_before = stage_operation_with_objects(&batcher, 0x10);
+        stage_bad_file(&batcher);
+        let lost = stage_operation_with_objects(&batcher, 0x20);
+        let saved_after = stage_operation_with_objects(&batcher, 0x30);
+        let err = batcher
+            .flush_at_exit(Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "injected rejection of one file (InvalidArgument); these operations may not be \
+                 on the server: {}",
+                hex::encode(lost)
+            )
+        );
+        assert_eq!(
+            *server.written_ops.lock().unwrap(),
+            vec![saved_before, saved_after]
+        );
+
+        // Objects that no operation needs have nothing to name.
+        stage_bad_file(&batcher);
+        let err = batcher
+            .flush_at_exit(Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "injected rejection of one file (InvalidArgument)"
+        );
     }
 
     /// A refusal that isn't about the content, such as of access, doesn't cost the segments that
