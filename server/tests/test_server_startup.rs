@@ -2351,6 +2351,25 @@ async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
     assert_eq!(info.metadata_store, "memory");
 }
 
+/// `GetServerInfo` reports `--max-file-mb` when it is lower than the blob store's own cap
+/// (256 MiB for the memory store).
+#[tokio::test]
+async fn test_server_info_reports_the_max_file_mb_flag() {
+    let server = testutils::spawn_server_with_args(&["--max-file-mb=64"]).await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid endpoint")
+        .connect()
+        .await
+        .expect("connect to server");
+    let info = jj_server_common::v1::admin_client::AdminClient::new(channel)
+        .get_server_info(Request::new(jj_server_common::v1::GetServerInfoRequest {}))
+        .await
+        .expect("GetServerInfo should succeed")
+        .into_inner();
+    let limits = info.limits.expect("GetServerInfo reports limits");
+    assert_eq!(limits.max_file_bytes, 64 * 1024 * 1024);
+}
+
 #[tokio::test]
 async fn test_server_info_names_the_sqlite_store_and_its_schema() {
     let dir = tempfile::tempdir().expect("temp dir");

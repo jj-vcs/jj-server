@@ -157,6 +157,8 @@ message GetServerInfoResponse {
   // its metadata store, so a deployment check can tell whether two builds
   // expect the same schema; jj-server has no numbered migrations. It covers the
   // file byte for byte, comments included, so any edit to the file changes it.
+  // It does not cover schema steps that the server runs from code, such as the
+  // index that SQLite drops at startup.
   // It does not describe the live database, which may still have an older
   // schema. Empty for the memory store, which has no DDL.
   string expected_schema_digest = 8;
