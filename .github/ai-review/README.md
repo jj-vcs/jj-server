@@ -76,9 +76,11 @@ Within that model:
   `CLAUDE.md` do not load; symlinks pointing outside the checkout removed.
   Reads outside the checkout are set to be blocked
   (`permissions.blockReadsOutsideWorkingDirectories` in `--settings`), but
-  no live run has confirmed that this applies under `--bare`; until one
-  does, the `deny` list is the only confirmed limit, and it does not cover
-  `$HOME` or the runner's work and temp directories.
+  no live run has confirmed that this applies under `--bare`. The `deny`
+  list is the only other limit, and it does not cover `$HOME` or the
+  runner's work and temp directories. Both come from the same `--settings`
+  file, so if that file were not applied, neither would hold: the dry run in
+  Setup checks both.
 - **No install scripts.** Claude Code is installed from its native
   platform package (`@anthropic-ai/claude-code-linux-x64`) with
   `--ignore-scripts`; the API key is not in that step's environment either.
@@ -97,10 +99,16 @@ Within that model:
 
 ## Setup
 
-1. Add the repository secret `ANTHROPIC_API_KEY` (an API key from a Console
+1. Before adding the secret, run the review once by hand with a throwaway
+   key (from a Console workspace with a spend limit), and check that:
+   - the CLI accepts the flags together;
+   - a read of `/proc/self/environ` is refused (the `deny` list);
+   - a read of a file under `$HOME` is refused
+     (`blockReadsOutsideWorkingDirectories`).
+2. Add the repository secret `ANTHROPIC_API_KEY` (an API key from a Console
    workspace with a spend limit).
-2. Create the labels `ai-review` and `no-ai-review`.
-3. Merge. The workflow runs from the next PR whose base contains these files;
+3. Create the labels `ai-review` and `no-ai-review`.
+4. Merge. The workflow runs from the next PR whose base contains these files;
    until then the gate reports "review tool or config missing". Without the
    secret, the gate skips every PR and counts nothing; it only answers a
    re-run label.
