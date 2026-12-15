@@ -308,6 +308,31 @@ async fn retry_loop_handles_extreme_budget_and_backoff_without_overflow() {
 }
 
 #[tokio::test]
+async fn range_reads_of_peer_only_blobs_follow_the_range_contract() {
+    // The local store misses every read, so read-repair copies never serve a later case.
+    let local = Arc::new(ScriptedBlobStore::new("gs://local"));
+    local.miss_first_n_reads.store(u64::MAX, Ordering::SeqCst);
+    let peer = Arc::new(MemoryBlobStore::with_location("gs://peer"));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    metadata.register_project("proj", None).await.unwrap();
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local,
+        vec![peer.clone()],
+        metadata.clone(),
+        ReplicatedBlobStoreConfig::default(),
+    ));
+
+    crate::store::tests::run_peer_only_blob_range_tests(
+        repl.clone(),
+        peer.as_ref(),
+        metadata.as_ref(),
+        "proj",
+    )
+    .await;
+    assert!(repl.stats().origin_fallbacks.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
 async fn has_blob_checks_cache_and_falls_back_to_peers() {
     let local = Arc::new(ScriptedBlobStore::new("gs://local"));
     let peer = Arc::new(ScriptedBlobStore::new("gs://peer"));

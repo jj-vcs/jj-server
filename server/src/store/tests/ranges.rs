@@ -37,7 +37,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jj_server_common::{FILE_ID_LENGTH, FILE_STREAM_CHUNK_SIZE};
 
-use super::super::{BLOB_READ_WINDOW_BYTES, BlobRecord, BlobStore, StoreError, StoreResult};
+use super::super::{
+    BLOB_READ_WINDOW_BYTES, BlobRecord, BlobStore, MetadataStore, StoreError, StoreResult,
+};
 
 const WINDOW: usize = BLOB_READ_WINDOW_BYTES as usize;
 
@@ -205,6 +207,30 @@ pub(crate) async fn run_blob_range_contract_tests(blobs: Arc<dyn BlobStore>) {
             };
             check_blob(&blobs, &inline, &data).await;
         }
+    }
+}
+
+/// Checks the range-read contract on blobs that only `peer` holds, through `replicated`,
+/// which must list `peer` as a peer of a local store that misses every read. Records go
+/// into `metadata` under `project_id`, so reads by blob id find them too.
+pub(crate) async fn run_peer_only_blob_range_tests(
+    replicated: Arc<dyn BlobStore>,
+    peer: &dyn BlobStore,
+    metadata: &dyn MetadataStore,
+    project_id: &str,
+) {
+    for (i, len) in BLOB_LENS.into_iter().enumerate() {
+        let blob_id = [0xb0 + i as u8; FILE_ID_LENGTH];
+        let data = content(len);
+        peer.put_blob(&blob_id, Bytes::from(data.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("put_blob of {len} bytes on the peer: {err:?}"));
+        let peer_only = record(peer, &blob_id, len);
+        metadata
+            .put_blob_record(project_id, &peer_only)
+            .await
+            .unwrap_or_else(|err| panic!("put_blob_record of {len} bytes: {err:?}"));
+        check_blob(&replicated, &peer_only, &data).await;
     }
 }
 

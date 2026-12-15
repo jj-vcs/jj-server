@@ -32,6 +32,7 @@ pub(crate) use ops::{
     run_op_and_workspace_metadata_contract_tests, run_publish_with_workspace_contract_tests,
     run_publish_with_workspace_edge_contract_tests, run_workspace_lost_reply_retry_contract_tests,
 };
+pub(crate) use ranges::run_peer_only_blob_range_tests;
 pub(crate) use repos::run_repo_metadata_contract_tests;
 
 /// Runs the full parameterized `MetadataStore` contract suite (projects/repos, objects,
