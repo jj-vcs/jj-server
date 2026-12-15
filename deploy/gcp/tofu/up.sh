@@ -336,14 +336,14 @@ deploy_to_gke() {
   if ! kubectl --namespace="$namespace" rollout status deployment/otel-collector --timeout=5m; then
     kubectl --namespace="$namespace" get pods -l app=otel-collector -o wide >&2 || true
     echo "warning: the OpenTelemetry Collector is not ready, so no spans reach Cloud Trace; the" \
-      "server runs without it. Each jj command on a client VM that exports spans waits up to 5" \
-      "seconds for it. See:" \
+      "server runs without it. With tracing turned on in a shell on a client VM, each jj" \
+      "command there waits for it, up to 5 seconds. See:" \
       "kubectl --namespace=$namespace describe pods -l app=otel-collector" >&2
   fi
   if ! wait_for_internal_lb "$namespace" otel-collector-internal otel_internal_ip; then
     echo "warning: the OpenTelemetry Collector's internal load balancer did not get its address," \
-      "so no spans of the client VMs reach Cloud Trace, and each jj command there that exports" \
-      "spans waits up to 5 seconds for it. See:" \
+      "so no spans of the client VMs reach Cloud Trace. With tracing turned on in a shell there," \
+      "each jj command waits for it, up to 5 seconds. See:" \
       "kubectl --namespace=$namespace describe service otel-collector-internal" >&2
   fi
 }
