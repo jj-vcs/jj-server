@@ -1418,14 +1418,21 @@ impl SpannerMetadataStore {
             let mut sizes = HashMap::with_capacity(blob_ids.len());
             for chunk in blob_ids.chunks(UNNEST_BATCH_SIZE) {
                 let ids_vec = chunk.to_vec();
+                // Join from the IDs, one key lookup each. With `pb.BlobId IN UNNEST(@ids)`,
+                // Spanner carries the `IN` into the join with `Blobs`, and its CPU time grows
+                // almost with the square of the number of IDs.
                 let stmt = Statement::builder(
                     "SELECT b.BlobId, b.ContentSize
-                     FROM Blobs b
-                     INNER JOIN ProjectBlobs pb ON pb.BlobId = b.BlobId
-                     WHERE pb.ProjectId = @project_id AND pb.BlobId IN UNNEST(@ids)",
+                     FROM UNNEST(@ids) AS id
+                     INNER JOIN ProjectBlobs pb ON pb.ProjectId = @project_id AND pb.BlobId = id
+                     INNER JOIN Blobs b ON b.BlobId = pb.BlobId",
                 )
                 .add_param("project_id", project_id)
-                .add_param("ids", ids_vec);
+                .add_typed_param(
+                    "ids",
+                    ids_vec,
+                    spanner_types::array(spanner_types::bytes()),
+                );
                 let mut rs = self.single_use_query(stmt).await?;
                 while let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? {
                     let bid: Vec<u8> = row.get("BlobId").map_err(map_spanner_err)?;

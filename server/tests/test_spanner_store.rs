@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -88,6 +88,28 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
             .unwrap()
             .as_ref(),
         b"spanner"
+    );
+
+    // Batched sizes: a repeated ID and an unknown one are fine, and a blob of another project
+    // is not found.
+    let beta_file_id = vec![0xac; 20];
+    store
+        .put_file("repo-beta", &beta_file_id, Bytes::from_static(b"beta"))
+        .await
+        .unwrap();
+    let ids = [
+        file_id.clone(),
+        vec![0xad; 20],
+        beta_file_id.clone(),
+        file_id.clone(),
+    ];
+    assert_eq!(
+        meta.get_blob_sizes_batch("repo-alpha", &ids).await.unwrap(),
+        HashMap::from([(file_id.clone(), 17)])
+    );
+    assert_eq!(
+        meta.get_blob_sizes_batch("repo-beta", &ids).await.unwrap(),
+        HashMap::from([(beta_file_id, 4)])
     );
     assert!(matches!(
         store.get_file_range("repo-beta", &file_id, 0, None).await,
