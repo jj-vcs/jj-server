@@ -42,6 +42,7 @@ use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
 
 use super::JjServerBackend;
 use crate::util::run_on_tokio;
+use crate::write_batcher::ObjectKind;
 
 /// Maximum total entries accumulated when assembling a paginated `ReadTree` response,
 /// matching `jj-server-daemon`.
@@ -531,7 +532,8 @@ impl JjServerBackend {
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
             Err(e) => BackendError::Other(e),
-        })?;
+        })
+        .map_err(|err| self.explain_not_found(ObjectKind::Symlink, id.as_bytes(), err))?;
 
         if target.contains('\0') {
             return Err(BackendError::Other(
@@ -703,7 +705,8 @@ impl JjServerBackend {
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
             Err(e) => BackendError::Other(e),
-        })?;
+        })
+        .map_err(|err| self.explain_not_found(ObjectKind::Tree, id.as_bytes(), err))?;
         Ok(proto_entries)
     }
 
@@ -925,6 +928,7 @@ impl JjServerBackend {
         let file_id_bytes = id.to_bytes().to_vec();
         let file_id_hex = id.hex();
         let path_str = optional_repo_path_hint(path);
+        let batcher = self.batcher.clone();
 
         let chunks = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
@@ -976,10 +980,18 @@ impl JjServerBackend {
                 let _client = client;
                 let status_error = |status: tonic::Status| {
                     if status.code() == tonic::Code::NotFound {
+                        let mut source = Some(status.into());
+                        if let Some(batcher) = &batcher {
+                            batcher.explain_not_found(
+                                ObjectKind::File,
+                                &file_id_bytes,
+                                &mut source,
+                            );
+                        }
                         BackendError::ObjectNotFound {
                             object_type: "file".into(),
                             hash: file_id_hex.clone(),
-                            source: Some(status.into()),
+                            source,
                         }
                     } else {
                         BackendError::Other(status.into())
@@ -1102,7 +1114,8 @@ impl JjServerBackend {
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
             Err(e) => BackendError::Other(e),
-        })?;
+        })
+        .map_err(|err| self.explain_not_found(ObjectKind::File, id.as_bytes(), err))?;
 
         Ok(match chunks {
             // A tokio receiver can be polled from any executor.

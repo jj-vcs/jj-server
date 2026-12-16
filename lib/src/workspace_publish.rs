@@ -108,6 +108,7 @@ pub async fn publish_operation_with_workspace(
                     config.repo_id.clone(),
                     &view_id,
                     Some(deadline),
+                    batcher.as_deref(),
                 )
                 .await
                 .map_err(|err| match err.downcast_ref::<tonic::Status>() {

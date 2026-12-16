@@ -49,7 +49,7 @@ use jj_lib::ref_name::{RefNameBuf, RemoteNameBuf, WorkspaceNameBuf};
 use jj_server_common::op_store::*;
 
 use crate::util::{JjServerConfig, run_on_tokio};
-use crate::write_batcher::WriteBatcher;
+use crate::write_batcher::{ObjectKind, WriteBatcher};
 
 fn append_length_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -205,6 +205,7 @@ fn parse_view_id(bytes: &[u8], field: &str) -> OpStoreResult<ViewId> {
 
 /// Reads view `id` with `ReadView`. A view the server doesn't have is
 /// [`OpStoreError::ObjectNotFound`]; other errors from the server are its [`tonic::Status`].
+/// If `batcher` dropped the view because of a rejection, the error's source says so.
 /// With `deadline`, the request carries the time left as its `grpc-timeout`, so the server
 /// gives up at the deadline too.
 pub(crate) async fn read_view_from_server(
@@ -212,6 +213,7 @@ pub(crate) async fn read_view_from_server(
     repo_id: String,
     id: &ViewId,
     deadline: Option<tokio::time::Instant>,
+    batcher: Option<&WriteBatcher>,
 ) -> Result<jj_server_common::op_store::View, Box<dyn std::error::Error + Send + Sync>> {
     let mut request = tonic::Request::new(ReadViewRequest {
         repo_id,
@@ -223,10 +225,14 @@ pub(crate) async fn read_view_from_server(
     let response = match client.read_view(request).await {
         Ok(response) => response.into_inner(),
         Err(status) if status.code() == tonic::Code::NotFound => {
+            let mut source = Some(status.into());
+            if let Some(batcher) = batcher {
+                batcher.explain_not_found(ObjectKind::View, id.as_bytes(), &mut source);
+            }
             return Err(Box::new(OpStoreError::ObjectNotFound {
                 object_type: "view".into(),
                 hash: id.hex(),
-                source: Some(status.into()),
+                source,
             }));
         }
         Err(status) => return Err(Box::new(status)),
@@ -755,10 +761,12 @@ impl OpStore for JjServerOpStore {
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
         let id = id.clone();
+        let batcher = self.batcher.clone();
 
         run_on_tokio(async move {
             let mut client = crate::util::connect_op_store_client(server_url).await?;
-            let proto_view = read_view_from_server(&mut client, repo_id, &id, None).await?;
+            let proto_view =
+                read_view_from_server(&mut client, repo_id, &id, None, batcher.as_deref()).await?;
             Ok(view_from_proto(proto_view)?)
         })
         .await
@@ -804,6 +812,7 @@ impl OpStore for JjServerOpStore {
         let op_id_hex = id.hex();
 
         let requested_id = id.clone();
+        let batcher = self.batcher.clone();
 
         run_on_tokio(async move {
             let mut client = crate::util::connect_op_store_client(server_url).await?;
@@ -816,10 +825,15 @@ impl OpStore for JjServerOpStore {
             {
                 Ok(r) => r,
                 Err(status) if status.code() == tonic::Code::NotFound => {
+                    let mut source = Some(status.into());
+                    if let Some(batcher) = &batcher {
+                        let id = requested_id.as_bytes();
+                        batcher.explain_not_found(ObjectKind::Operation, id, &mut source);
+                    }
                     return Err(Box::new(OpStoreError::ObjectNotFound {
                         object_type: "operation".into(),
                         hash: op_id_hex,
-                        source: Some(status.into()),
+                        source,
                     })
                         as Box<dyn std::error::Error + Send + Sync>);
                 }

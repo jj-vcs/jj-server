@@ -74,6 +74,8 @@ pub(crate) const MAX_BATCH_REQUEST_ENCODED_BYTES: usize = 56 * 1024 * 1024;
 const _: () = assert!(MAX_BATCH_REQUEST_ENCODED_BYTES <= jj_server_common::MAX_GRPC_MESSAGE_BYTES);
 /// Proactive client-side total object flush threshold (below server's 2,000-object cap).
 const CLIENT_MAX_BATCH_OBJECTS: usize = 1_000;
+/// How many permanent rejections the batcher remembers, to explain later reads of what it dropped.
+const MAX_REJECTIONS: usize = 16;
 /// How many operations sent without being published the batcher remembers. In a long-lived process
 /// that sends more, the oldest are forgotten. Publishing such an operation first sends everything
 /// staged, other threads' writes included, and fails if those are rejected.
@@ -390,6 +392,46 @@ impl IdSet {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ObjectKind {
+    File,
+    Symlink,
+    Tree,
+    Commit,
+    View,
+    Operation,
+}
+
+/// A permanent rejection by the server.
+struct Rejection {
+    reason: String,
+    dropped: RejectedIds,
+}
+
+/// Why the server doesn't have an object: this batcher dropped it. The `source` is the server's
+/// answer to the read.
+#[derive(Debug)]
+struct NotSaved {
+    reason: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "it wasn't saved, because the server rejected earlier writes: {}",
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for NotSaved {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|err| err as _)
+    }
+}
+
 /// The ids of a permanently rejected batch and of what was dropped because of it.
 #[derive(Default)]
 struct RejectedIds {
@@ -411,6 +453,31 @@ impl RejectedIds {
             views: IdSet(batch.views_by_id.into_keys().collect()),
             operations: IdSet(batch.operations_by_id.into_keys().collect()),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        [
+            &self.files,
+            &self.symlinks,
+            &self.trees,
+            &self.commits,
+            &self.views,
+            &self.operations,
+        ]
+        .iter()
+        .all(|ids| ids.0.is_empty())
+    }
+
+    fn contains(&self, kind: ObjectKind, id: &[u8]) -> bool {
+        match kind {
+            ObjectKind::File => &self.files,
+            ObjectKind::Symlink => &self.symlinks,
+            ObjectKind::Tree => &self.trees,
+            ObjectKind::Commit => &self.commits,
+            ObjectKind::View => &self.views,
+            ObjectKind::Operation => &self.operations,
+        }
+        .contains(id)
     }
 
     fn has_dependency_of_tree(&self, entries: &[TreeEntry]) -> bool {
@@ -514,6 +581,8 @@ struct BatchState {
     /// The last [`MAX_SENT_OPERATIONS`] operations that are on the server, with all they depend
     /// on, but that this batcher hasn't published.
     sent_operations: VecDeque<Vec<u8>>,
+    /// The last [`MAX_REJECTIONS`] permanent rejections, oldest first.
+    rejections: VecDeque<Rejection>,
 }
 
 impl BatchState {
@@ -756,8 +825,8 @@ impl BatchState {
     /// them, so that nothing is sent whose dependencies the server lacks. What doesn't depend on
     /// them stays: another thread may have staged it, and already announced its operation.
     /// Operations staged before the rejected payloads are not here any more: their segment was
-    /// sent first.
-    fn drop_in_flight_and_dependents(&mut self) {
+    /// sent first. `reason` is kept for later reads of what was dropped.
+    fn drop_in_flight_and_dependents(&mut self, reason: String) {
         let mut rejected = RejectedIds::new(std::mem::take(&mut self.in_flight));
         self.earlier.retain_mut(|segment| {
             segment.drop_dependents(&mut rejected);
@@ -770,6 +839,17 @@ impl BatchState {
         let mut failed_publishes = std::mem::take(&mut self.failed_publishes);
         failed_publishes.retain(|op_id| self.is_operation_pending(op_id));
         self.failed_publishes = failed_publishes;
+        if rejected.is_empty() {
+            // As when an operation that isn't staged is published.
+            return;
+        }
+        if self.rejections.len() == MAX_REJECTIONS {
+            self.rejections.pop_front();
+        }
+        self.rejections.push_back(Rejection {
+            reason,
+            dropped: rejected,
+        });
     }
 
     /// Puts failed in-flight items back ahead of everything staged since, in their original
@@ -1282,6 +1362,29 @@ impl WriteBatcher {
             .cloned()
     }
 
+    /// Call when the server doesn't have an object: if this batcher dropped it because of a
+    /// rejection, puts that in front of `source`, the cause of the error. Only then, since the
+    /// server may have the object after all, as when it was written again.
+    pub(crate) fn explain_not_found(
+        &self,
+        kind: ObjectKind,
+        id: &[u8],
+        source: &mut Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) {
+        let reason = self.with_state(|state| {
+            let mut latest_first = state.rejections.iter().rev();
+            let rejection = latest_first.find(|r| r.dropped.contains(kind, id))?;
+            Some(rejection.reason.clone())
+        });
+        if let Some(reason) = reason {
+            let status = source.take();
+            *source = Some(Box::new(NotSaved {
+                reason,
+                source: status,
+            }));
+        }
+    }
+
     fn finish_flush_result<T>(
         &self,
         res: Result<T, Box<dyn std::error::Error + Send + Sync>>,
@@ -1303,7 +1406,7 @@ impl WriteBatcher {
             Err(err) if is_permanent_rejection(err.as_ref()) => {
                 // Drop permanently rejected payloads and what depends on them so they never
                 // poison subsequent operations in long-lived callers.
-                state.drop_in_flight_and_dependents();
+                state.drop_in_flight_and_dependents(describe_error(err.as_ref()));
             }
             Err(_) => state.restore_in_flight(),
         }
@@ -2261,17 +2364,21 @@ fn verify_publish_ids(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
 
     use futures::Stream;
-    use jj_lib::backend::{Backend as _, CommitId, MillisSinceEpoch, Signature, Timestamp, Tree};
+    use jj_lib::backend::{
+        Backend as _, CommitId, FileId, MillisSinceEpoch, Signature, SymlinkId, Timestamp, Tree,
+        TreeId,
+    };
     use jj_lib::merge::Merge;
     use jj_lib::object_id::ObjectId as _;
     use jj_lib::op_heads_store::OpHeadsStore as _;
     use jj_lib::op_store::{
         OpStore as _, Operation as JjOperation, OperationId, OperationMetadata as JjOpMeta,
-        TimestampRange, View as JjView,
+        TimestampRange, View as JjView, ViewId,
     };
     use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
     use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
@@ -2298,6 +2405,8 @@ mod tests {
         stall_next_batch_write: Arc<AtomicBool>,
         batch_write_stalled: Arc<tokio::sync::Notify>,
         resume_batch_write: Arc<tokio::sync::Notify>,
+        /// `ReadFile` answers with a stream that fails with `NotFound`, not with the status.
+        read_file_fails_in_stream: bool,
         /// How long `WriteCommit` takes.
         write_commit_delay: Duration,
         next_batch_write_error_code: Arc<Mutex<Option<tonic::Code>>>,
@@ -2459,6 +2568,10 @@ mod tests {
             &self,
             _: Request<ReadFileRequest>,
         ) -> Result<Response<Self::ReadFileStream>, Status> {
+            if self.read_file_fails_in_stream {
+                let missing = async { Err(Status::not_found("missing file")) };
+                return Ok(Response::new(Box::pin(futures::stream::once(missing))));
+            }
             Err(Status::not_found("unused"))
         }
         async fn write_file(
@@ -4069,7 +4182,7 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .drop_in_flight_and_dependents();
+                .drop_in_flight_and_dependents("rejected".to_string());
             assert!(batcher.get_staged_operation(&rejected).is_none());
             assert!(batcher.get_staged_operation(&op_id).is_some());
             assert!(batcher.get_staged_commit(&[0x42; 20]).is_some());
@@ -4153,6 +4266,169 @@ mod tests {
         }
     }
 
+    /// Only the last `MAX_REJECTIONS` rejections are remembered.
+    #[test]
+    fn the_oldest_rejection_is_forgotten() {
+        let batcher = WriteBatcher::new("http://127.0.0.1:1", "proj-1", "repo-1");
+        let last = u8::try_from(MAX_REJECTIONS).unwrap();
+        for i in 0..=last {
+            batcher.with_state(|state| {
+                let commit = make_test_commit(vec![i; 20], vec![0x03; 20]);
+                state.in_flight.commits_by_id.insert(vec![i; 20], commit);
+                state.drop_in_flight_and_dependents(format!("rejection {i}"));
+            });
+        }
+        let explain = |id: u8| {
+            let mut source = None;
+            batcher.explain_not_found(ObjectKind::Commit, &[id; 20], &mut source);
+            source.map(|err| err.to_string())
+        };
+        assert_eq!(explain(0), None);
+        assert!(explain(1).unwrap().ends_with("rejection 1"));
+        assert!(
+            explain(last)
+                .unwrap()
+                .ends_with(&format!("rejection {last}"))
+        );
+    }
+
+    /// A `ReadFile` that finds out only while it streams that the file is missing says why, too.
+    #[tokio::test]
+    async fn file_read_that_fails_in_its_stream_reports_the_rejection() {
+        use futures::AsyncReadExt as _;
+
+        let server = CountingMockServer {
+            read_file_fails_in_stream: true,
+            ..server_rejecting_bad_file()
+        };
+        let url = spawn_counting_server(server).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+        let backend = JjServerBackend::from_config(JjServerConfig {
+            server_url: url,
+            repo_id: "repo-1".to_string(),
+            project_id: Some("proj-1".to_string()),
+        })
+        .with_write_batcher(Arc::clone(&batcher));
+        stage_bad_file(&batcher);
+        batcher.flush_all().await.unwrap_err();
+
+        let path = RepoPath::from_internal_string("bad.txt").unwrap();
+        let file_id = FileId::new(BAD_FILE_ID.to_vec());
+        let err: Box<dyn std::error::Error> = match backend.read_file(path, &file_id).await {
+            Ok(mut reader) => {
+                let mut content = Vec::new();
+                reader.read_to_end(&mut content).await.unwrap_err().into()
+            }
+            Err(err) => err.into(),
+        };
+        let mut text = err.to_string();
+        let mut current = err.source();
+        while let Some(err) = current {
+            text.push_str(&format!(": {err}"));
+            current = err.source();
+        }
+        assert!(text.contains("injected rejection of one file"), "{text}");
+    }
+
+    /// Reading what the server rejected, or what was dropped with it, says why it is missing.
+    #[tokio::test]
+    async fn reads_of_rejected_writes_report_the_rejection() {
+        let server = server_rejecting_bad_file();
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+        let backend = JjServerBackend::from_config(JjServerConfig {
+            server_url: url.clone(),
+            repo_id: "repo-1".to_string(),
+            project_id: Some("proj-1".to_string()),
+        })
+        .with_write_batcher(Arc::clone(&batcher));
+        let op_store = JjServerOpStore::new("repo-1".to_string(), url.clone())
+            .with_write_batcher(Arc::clone(&batcher));
+
+        stage_bad_file(&batcher);
+        batcher.stage_symlink(vec![0x15; 20], "link".to_string(), "target".to_string());
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        let view_id = batcher.get_staged_operation(&op_id).unwrap().view_id;
+        // In a segment of its own, so it is dropped because it depends on the rejected batch.
+        let mut child = make_test_commit(vec![0x42; 20], vec![0x21; 20]);
+        child.parent_commit_ids = vec![vec![0x12; 20]];
+        batcher.stage_commit(vec![0x42; 20], child);
+        batcher.flush_all().await.unwrap_err();
+
+        let path = RepoPath::from_internal_string("path").unwrap();
+        let read_commit = async |id: u8| {
+            backend
+                .read_commit(&CommitId::new(vec![id; 20]))
+                .await
+                .unwrap_err()
+        };
+        let errors: Vec<(&str, Box<dyn std::error::Error>)> = vec![
+            ("commit", read_commit(0x12).await.into()),
+            ("child commit", read_commit(0x42).await.into()),
+            (
+                "tree",
+                backend
+                    .read_tree(path, &TreeId::new(vec![0x11; 20]))
+                    .await
+                    .unwrap_err()
+                    .into(),
+            ),
+            (
+                "file",
+                backend
+                    .read_file(path, &FileId::new(vec![0x10; 20]))
+                    .await
+                    .err()
+                    .unwrap()
+                    .into(),
+            ),
+            (
+                "symlink",
+                backend
+                    .read_symlink(path, &SymlinkId::new(vec![0x15; 20]))
+                    .await
+                    .unwrap_err()
+                    .into(),
+            ),
+            (
+                "view",
+                op_store
+                    .read_view(&ViewId::new(view_id))
+                    .await
+                    .unwrap_err()
+                    .into(),
+            ),
+            (
+                "operation",
+                op_store
+                    .read_operation(&OperationId::new(op_id))
+                    .await
+                    .unwrap_err()
+                    .into(),
+            ),
+        ];
+        for (kind, err) in errors {
+            assert!(err.to_string().contains("not found"), "{kind}: {err}");
+            let cause = err.source().unwrap().to_string();
+            assert!(
+                cause.contains("injected rejection of one file"),
+                "{kind}: {cause}"
+            );
+            assert!(crate::util::is_grpc_not_found(err.as_ref()), "{kind}");
+        }
+
+        // A rejection that drops nothing doesn't push this one out.
+        for _ in 0..MAX_REJECTIONS {
+            batcher.with_state(|state| state.drop_in_flight_and_dependents("other".to_string()));
+        }
+        let cause = read_commit(0x12).await.source().unwrap().to_string();
+        assert!(cause.contains("injected rejection of one file"), "{cause}");
+
+        // Anything else that is missing is only missing.
+        let cause = read_commit(0x77).await.source().unwrap().to_string();
+        assert!(!cause.contains("rejected"), "{cause}");
+    }
+
     #[test]
     fn drop_in_flight_and_dependents_clears_only_dependent_layers_and_recomputes_bytes() {
         let populate_all = |state: &mut BatchState| {
@@ -4207,7 +4483,7 @@ mod tests {
             .in_flight
             .files_by_id
             .insert(vec![0x10; 20], Bytes::from_static(b"bad"));
-        state.drop_in_flight_and_dependents();
+        state.drop_in_flight_and_dependents("rejected".to_string());
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
         assert!(state.trees.is_empty());
@@ -4228,7 +4504,7 @@ mod tests {
             vec![0x20; 20],
             make_test_commit(vec![0x20; 20], vec![0x03; 20]),
         );
-        state.drop_in_flight_and_dependents();
+        state.drop_in_flight_and_dependents("rejected".to_string());
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
         assert_eq!(state.trees.len(), 1);
@@ -4249,7 +4525,7 @@ mod tests {
         let (_, _, parent_id, parent) = make_test_view_and_op(vec![0x05; 20], "parent");
         state.operations[0].1.parents = vec![parent_id.clone()];
         state.in_flight.operations_by_id.insert(parent_id, parent);
-        state.drop_in_flight_and_dependents();
+        state.drop_in_flight_and_dependents("rejected".to_string());
         assert_eq!(state.files.len(), 1);
         assert_eq!(state.symlinks.len(), 1);
         assert_eq!(state.trees.len(), 1);
@@ -4266,7 +4542,7 @@ mod tests {
             other.trees_by_id.insert(vec![0x11; 20], Vec::new());
             other.take_staged()
         };
-        state.drop_in_flight_and_dependents();
+        state.drop_in_flight_and_dependents("rejected".to_string());
         assert_eq!(state.total_objects(), 4);
         assert_eq!(state.views.len(), 1);
         assert_eq!(state.operations.len(), 1);

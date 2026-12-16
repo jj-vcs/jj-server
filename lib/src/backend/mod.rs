@@ -54,7 +54,7 @@ use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
 use crate::util::{JjServerConfig, run_async, run_on_tokio};
-use crate::write_batcher::WriteBatcher;
+use crate::write_batcher::{ObjectKind, WriteBatcher};
 
 pub(crate) mod codec;
 mod streaming;
@@ -239,6 +239,21 @@ impl JjServerBackend {
         }
     }
 
+    /// Says why an object is missing if the write batcher dropped it.
+    fn explain_not_found(
+        &self,
+        kind: ObjectKind,
+        id: &[u8],
+        mut err: BackendError,
+    ) -> BackendError {
+        if let Some(batcher) = &self.batcher
+            && let BackendError::ObjectNotFound { source, .. } = &mut err
+        {
+            batcher.explain_not_found(kind, id, source);
+        }
+        err
+    }
+
     pub fn with_write_batcher(mut self, batcher: Arc<WriteBatcher>) -> Self {
         self.batcher = Some(batcher);
         self
@@ -399,7 +414,8 @@ impl Backend for JjServerBackend {
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
             Err(e) => BackendError::Other(e),
-        })?;
+        })
+        .map_err(|err| self.explain_not_found(ObjectKind::Commit, id.as_bytes(), err))?;
 
         codec::verified_commit_from_proto(id, proto_commit)
     }
