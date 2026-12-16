@@ -322,6 +322,28 @@ impl InFlightBatch {
         )
     }
 
+    /// Removes the objects that are also in `sent`. Returns whether there were any.
+    fn remove_objects_of(&mut self, sent: &Self) -> bool {
+        let before = self.total_objects();
+        self.files
+            .retain(|f| !sent.files_by_id.contains_key(&f.file_id));
+        self.files_by_id
+            .retain(|id, _| !sent.files_by_id.contains_key(id));
+        self.symlinks
+            .retain(|s| !sent.symlinks_by_id.contains_key(&s.symlink_id));
+        self.symlinks_by_id
+            .retain(|id, _| !sent.symlinks_by_id.contains_key(id));
+        self.trees
+            .retain(|t| !sent.trees_by_id.contains_key(&t.tree_id));
+        self.trees_by_id
+            .retain(|id, _| !sent.trees_by_id.contains_key(id));
+        self.commits
+            .retain(|c| !sent.commits_by_id.contains_key(&c.commit_id));
+        self.commits_by_id
+            .retain(|id, _| !sent.commits_by_id.contains_key(id));
+        self.total_objects() != before
+    }
+
     /// Drops everything that depends on `rejected`, directly or through other dropped items,
     /// and adds it to `rejected`. Batches must come in the order they were staged. It is a single
     /// pass, so it relies on items being staged after what they refer to, as jj writes them
@@ -712,9 +734,29 @@ impl BatchState {
     }
 
     fn clear_in_flight(&mut self) {
-        for (op_id, _) in std::mem::take(&mut self.in_flight).operations {
+        let sent = std::mem::take(&mut self.in_flight);
+        self.unstage_sent_objects(&sent);
+        for (op_id, _) in sent.operations {
             self.remember_sent_operation(op_id);
         }
+    }
+
+    /// Unstages objects that were staged again while `sent`, which the server now has, was being
+    /// sent. They aren't left out when they are staged: had the server rejected `sent`, they and
+    /// what depends on them would still have to be sent.
+    fn unstage_sent_objects(&mut self, sent: &InFlightBatch) {
+        if sent.total_objects() == 0 {
+            return;
+        }
+        self.earlier.retain_mut(|segment| {
+            if segment.remove_objects_of(sent) {
+                segment.segment_bytes = segment.estimate_total_bytes();
+            }
+            !segment.is_empty()
+        });
+        let mut staged = self.take_staged();
+        staged.remove_objects_of(sent);
+        self.set_staged(staged);
     }
 
     fn remember_sent_operation(&mut self, op_id: Vec<u8>) {
@@ -729,6 +771,7 @@ impl BatchState {
     /// them or what depends on them.
     fn in_flight_objects_sent(&mut self) {
         let batch = std::mem::take(&mut self.in_flight);
+        self.unstage_sent_objects(&batch);
         self.in_flight = InFlightBatch {
             views: batch.views,
             views_by_id: batch.views_by_id,
@@ -4096,6 +4139,123 @@ mod tests {
         batcher.flush_all().await.unwrap_err();
         assert_eq!(*server.written_ops.lock().unwrap(), vec![op_id]);
         assert!(!batcher.has_pending_writes());
+    }
+
+    /// Objects staged again while they are being sent aren't uploaded a second time.
+    #[tokio::test]
+    async fn objects_staged_again_during_a_flush_are_sent_once() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_operation_with_objects(&batcher, 0x10);
+        let task = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_all().await }
+        });
+        server.batch_write_stalled.notified().await;
+        stage_operation_with_objects(&batcher, 0x10);
+        // A later operation on the same commit.
+        let (view_id, view, op_id, op) = make_test_view_and_op(vec![0x12; 20], "later");
+        batcher.stage_view(view_id, view);
+        batcher.stage_operation(op_id.clone(), op);
+        server.resume_batch_write.notify_one();
+        task.await.unwrap().unwrap();
+
+        let unsent = batcher.with_state(|state| (state.unsent_objects(), state.unsent_bytes()));
+        assert_eq!(unsent, (0, 0));
+        batcher.flush_all().await.unwrap();
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 1);
+        assert!(server.written_ops.lock().unwrap().contains(&op_id));
+    }
+
+    /// The same for copies in an earlier segment.
+    #[tokio::test]
+    async fn objects_staged_again_in_a_segment_during_a_flush_are_sent_once() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_operation_with_objects(&batcher, 0x10);
+        let task = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_all().await }
+        });
+        server.batch_write_stalled.notified().await;
+        stage_operation_with_objects(&batcher, 0x10);
+        batcher.with_state(BatchState::seal_all);
+        let sealed: Vec<usize> = batcher.with_state(|state| {
+            let segments = state.earlier.iter();
+            segments.map(InFlightBatch::total_objects).collect()
+        });
+        assert_eq!(sealed, [3]);
+        server.resume_batch_write.notify_one();
+        task.await.unwrap().unwrap();
+
+        let unsent = batcher.with_state(|state| (state.unsent_objects(), state.unsent_bytes()));
+        assert_eq!(unsent, (0, 0));
+        batcher.flush_all().await.unwrap();
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The same for a copy that isn't in a segment yet, when the flush publishes an operation.
+    #[tokio::test]
+    async fn file_staged_again_during_a_publish_is_sent_once() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        let task = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move {
+                let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+                batcher.flush_and_publish(vec![root], op_id).await
+            }
+        });
+        server.batch_write_stalled.notified().await;
+        let content = Bytes::from_static(b"good");
+        batcher.stage_file(vec![0x10; 20], "good.txt".to_string(), content);
+        assert_eq!(batcher.staged_file_count(), 1);
+        server.resume_batch_write.notify_one();
+        task.await.unwrap().unwrap();
+
+        assert!(!batcher.has_pending_writes());
+        let unsent = batcher.with_state(|state| (state.unsent_objects(), state.unsent_bytes()));
+        assert_eq!(unsent, (0, 0));
+    }
+
+    /// The second copy is still sent if the server rejects the batch that has the first one.
+    #[tokio::test]
+    async fn object_staged_again_during_a_rejected_flush_is_sent() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        stage_bad_file(&batcher);
+        stage_operation_with_objects(&batcher, 0x10);
+        let task = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_all().await }
+        });
+        server.batch_write_stalled.notified().await;
+        let op_id = stage_operation_with_objects(&batcher, 0x10);
+        server.resume_batch_write.notify_one();
+        task.await.unwrap().unwrap_err();
+
+        batcher.flush_all().await.unwrap();
+        assert!(
+            server
+                .stored_files
+                .lock()
+                .unwrap()
+                .contains(&vec![0x10; 20])
+        );
+        assert!(server.written_ops.lock().unwrap().contains(&op_id));
     }
 
     /// What other threads stage while a flush runs waits for a flush of its own.
