@@ -1420,12 +1420,15 @@ impl SpannerMetadataStore {
                 let ids_vec = chunk.to_vec();
                 // Join from the IDs, one key lookup each. With `pb.BlobId IN UNNEST(@ids)`,
                 // Spanner carries the `IN` into the join with `Blobs`, and its CPU time grows
-                // almost with the square of the number of IDs.
+                // almost with the square of the number of IDs. The hints keep this plan: another
+                // join order or a hash join could scan all blobs of the project, or all of `Blobs`.
                 let stmt = Statement::builder(
-                    "SELECT b.BlobId, b.ContentSize
+                    "@{FORCE_JOIN_ORDER=TRUE}
+                     SELECT b.BlobId, b.ContentSize
                      FROM UNNEST(@ids) AS id
-                     INNER JOIN ProjectBlobs pb ON pb.ProjectId = @project_id AND pb.BlobId = id
-                     INNER JOIN Blobs b ON b.BlobId = pb.BlobId",
+                     INNER JOIN@{JOIN_METHOD=APPLY_JOIN} ProjectBlobs pb
+                       ON pb.ProjectId = @project_id AND pb.BlobId = id
+                     INNER JOIN@{JOIN_METHOD=APPLY_JOIN} Blobs b ON b.BlobId = pb.BlobId",
                 )
                 .add_param("project_id", project_id)
                 .add_typed_param(

@@ -1207,18 +1207,57 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
         fetched_rec.replicated_locations,
         vec!["loc-a".to_string(), "loc-b".to_string()]
     );
-    let sizes = meta
-        .get_blob_sizes_batch(
-            &proj_a,
-            &[
-                blob_id.clone(),
-                vec![0x72; jj_server_common::FILE_ID_LENGTH],
-            ],
-        )
-        .await
-        .unwrap();
-    assert_eq!(sizes.get(&blob_id), Some(&5));
-    assert_eq!(sizes.len(), 1);
+
+    // Batch sizes: unknown IDs and other projects' blobs are left out, and an ID may repeat.
+    let blob_b_id = vec![0x73; jj_server_common::FILE_ID_LENGTH];
+    let rec_b = BlobRecord {
+        blob_id: blob_b_id.clone(),
+        content_size: 3,
+        inline_content: Some(Bytes::from_static(b"bye")),
+        primary_location: Some("loc-a".to_string()),
+        replicated_locations: vec!["loc-a".to_string()],
+    };
+    meta.put_blob_record(&proj_b, &rec_b).await.unwrap();
+    let ids = [
+        blob_id.clone(),
+        vec![0x72; jj_server_common::FILE_ID_LENGTH],
+        blob_b_id.clone(),
+        blob_id.clone(),
+    ];
+    assert_eq!(
+        meta.get_blob_sizes_batch(&proj_a, &ids).await.unwrap(),
+        HashMap::from([(blob_id.clone(), 5)])
+    );
+    assert_eq!(
+        meta.get_blob_sizes_batch(&proj_b, &ids).await.unwrap(),
+        HashMap::from([(blob_b_id, 3)])
+    );
+
+    // Spanner and PostgreSQL split the IDs into queries of 5,000: have a known ID in each.
+    let mut many: Vec<Vec<u8>> = (0u32..12_000)
+        .map(|i| {
+            let mut id = vec![0xee; jj_server_common::FILE_ID_LENGTH];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            id
+        })
+        .collect();
+    let mut expected = HashMap::new();
+    for (position, byte, content) in [(0, 0x74, "a"), (5_000, 0x75, "bb"), (11_999, 0x76, "ccc")] {
+        let id = vec![byte; jj_server_common::FILE_ID_LENGTH];
+        let rec = BlobRecord {
+            blob_id: id.clone(),
+            content_size: content.len() as u64,
+            inline_content: Some(Bytes::from_static(content.as_bytes())),
+            ..rec_b.clone()
+        };
+        meta.put_blob_record(&proj_a, &rec).await.unwrap();
+        many[position] = id.clone();
+        expected.insert(id, rec.content_size);
+    }
+    assert_eq!(
+        meta.get_blob_sizes_batch(&proj_a, &many).await.unwrap(),
+        expected
+    );
 }
 
 /// Parameterized contract test pinning first-writer-wins immutability ("same id, different
