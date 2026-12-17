@@ -467,9 +467,8 @@ impl ServerOpStore {
 
     /// Charges one read to the active per-request [`OpWalkBudget`], or to the embedded one.
     fn record_op_read(&self) -> OpStoreResult<()> {
-        ACTIVE_OP_WALK_BUDGET
-            .try_with(OpWalkBudget::record_read)
-            .unwrap_or_else(|_| self.budget.record_read())
+        self.active_budget()
+            .record_read()
             .map_err(|e| OpStoreError::Other(Box::new(e)))
     }
 
@@ -491,6 +490,14 @@ impl ServerOpStore {
         }
         let _ = self.repo_verified.set(());
         Ok(())
+    }
+
+    /// Snapshots the active [`OpWalkBudget`] at the `OpStore` trait boundary, preferring the
+    /// per-request task-local override from [`with_op_walk_budget`] over the embedded budget.
+    pub(crate) fn active_budget(&self) -> OpWalkBudget {
+        ACTIVE_OP_WALK_BUDGET
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.budget.clone())
     }
 }
 

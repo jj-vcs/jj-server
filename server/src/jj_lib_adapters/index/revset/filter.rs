@@ -14,21 +14,22 @@
 
 //! Revset predicate filtering and bounded read-only tree/blob diff evaluation for [`ServerIndex`].
 //!
-//! # Read-Only, Resource-Budget, and Truncation Invariants
+//! # Read-Only, Batching, Resource-Budget, and Truncation Invariants
 //! Evaluates `files(...)`, `empty()`, and `diff_lines(...)` iteratively and strictly read-only
-//! without ever calling `store.write_file`; clean file-conflict parent merges resolve in memory.
-//! Enforces per-side byte, cumulative total byte, file/symlink read, tree read, diff entry, and
-//! simplified conflict-term caps via [`RevsetDiffBudget`], failing closed with
-//! [`StoreError::ResourceExhausted`] before exceeding any limit and bounding every store read by
-//! the active RPC deadline. `FilterWithin` preserves upstream `StreamEvent::Ordered` /
-//! `StreamEvent::Unordered` guarantees. `divergent()` uses [`ServerChangeIdIndex`]: returns
-//! `Ok(true)` for divergent indexed changes, flags truncation on the active `IndexWalkBudget`,
-//! returns `Ok(false)` for indexed commits with a single copy in the indexed window (a second
-//! divergent copy beyond the cutoff is not detected), and fails closed with
-//! [`super::super::IndexWalkBudgetExceeded`] for unindexed commits beyond the truncation window.
+//! without calling `store.write_file`; clean conflict merges resolve in memory under
+//! [`RevsetDiffBudget`] caps and the active RPC deadline. Metadata predicates (`description`,
+//! `subject`, `author`, `committer`, `conflict`) adaptively batch candidate protos (`1 -> 4 ->
+//! 16 -> 64`, resetting to `1` on match, capped by remaining `IndexWalkBudget` headroom) with
+//! lazy candidate error buffering and per-commit `JjCommit` reuse; `signed()` and extension
+//! predicates always read via `JjStore` so cached `secure_sig` signatures are never bypassed.
+//! `divergent()` uses [`ServerChangeIdIndex`] with explicit budget propagation: returns `Ok(true)`
+//! for divergent indexed changes; when truncated, records truncation on `IndexWalkBudget`, returns
+//! `Ok(false)` for an indexed commit with a single in-window copy (a twin beyond the 4,096-commit
+//! [`MAX_CHANGE_ID_INDEX_COMMITS`] window is not detected), and fails closed with
+//! [`super::super::IndexWalkBudgetExceeded`] for unindexed commits beyond the window.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,11 +60,55 @@ use jj_lib::tree::Tree;
 
 #[allow(unused_imports)]
 use super::super::MAX_CHANGE_ID_INDEX_COMMITS;
-use super::super::{ServerChangeIdIndex, ServerIndex};
+use super::super::{IndexWalkBudget, ServerChangeIdIndex, ServerIndex, with_index_walk_budget};
 use super::{
-    ContainingHandle, EventStream, RevsetContext, eval_expr_stream, index_err_to_revset_err,
+    AncestorsStepOutcome, AncestorsWalkState, ContainingHandle, EventStream, GENERATION_RANGE_FULL,
+    RevsetContext, StreamEvent, eval_expr_stream, index_err_to_revset_err,
 };
 use crate::store::StoreError;
+
+/// Upper bound on candidate commits fetched in a single adaptive predicate batch.
+const FILTER_PREFETCH_MAX_BATCH: usize = 64;
+
+/// Minimum remaining visit headroom required before adaptive `FilterWithin` prefetching will
+/// speculatively pull more than 1 candidate when the predicate itself can charge `IndexWalkBudget`
+/// (`Set`, `Divergent`, `File`, or `DiffLines`).
+const FILTER_PREFETCH_BUDGET_PRED_MIN_HEADROOM: usize = FILTER_PREFETCH_MAX_BATCH * 4;
+
+/// Result of prefetching a single commit proto in [`ServerIndex::fetch_commits_batch_for_filter`],
+/// preserving lazy per-candidate error surfacing matching `ServerBackend::read_commit`.
+pub(in super::super) enum PrefetchedCommit {
+    Ready(JjCommit),
+    Missing { hash: String, project_id: String },
+    Store(StoreError),
+    DecodeError(String),
+}
+
+impl PrefetchedCommit {
+    fn to_revset_err(&self) -> RevsetEvaluationError {
+        match self {
+            Self::Ready(_) => unreachable!("only called for error variants"),
+            Self::Missing { hash, project_id } => {
+                RevsetEvaluationError::Backend(BackendError::ObjectNotFound {
+                    object_type: "commit".into(),
+                    hash: hash.clone(),
+                    source: Some(
+                        StoreError::ObjectNotFound {
+                            message: format!("commit {hash} not found in project '{project_id}'"),
+                        }
+                        .into(),
+                    ),
+                })
+            }
+            Self::Store(err) => {
+                RevsetEvaluationError::Backend(BackendError::Other(Box::new(err.clone())))
+            }
+            Self::DecodeError(msg) => {
+                RevsetEvaluationError::Backend(BackendError::Other(msg.clone().into()))
+            }
+        }
+    }
+}
 
 /// Maximum uncompressed blob bytes read for one diff side (file or conflict) during revset
 /// `files(...)` / `empty()` / `diff_lines(...)` evaluation (4 MiB).
@@ -397,7 +442,11 @@ pub(super) fn compile_predicate(
                 }
                 ResolvedPredicateExpression::Divergent { visible_heads } => {
                     values.push(CompiledPredicate::Leaf(LeafPredicate::Divergent(Box::new(
-                        ServerChangeIdIndex::from_head_slice(ctx.index.clone(), visible_heads),
+                        ServerChangeIdIndex::from_head_slice_with_budget(
+                            ctx.index.clone(),
+                            visible_heads,
+                            ctx.budget.clone(),
+                        ),
                     ))));
                 }
                 ResolvedPredicateExpression::Set(expr) => {
@@ -445,10 +494,99 @@ pub(super) fn compile_predicate(
         .unwrap_or(CompiledPredicate::Leaf(LeafPredicate::Signed))
 }
 
+/// Returns whether evaluating `pred` unconditionally reaches a commit-metadata proto leaf
+/// (`description`, `subject`, `author`, `committer`, `conflict`) before any short-circuiting
+/// branch in [`eval_compiled_predicate`].
+///
+/// Tracing only `NotIn` and the eagerly evaluated left-hand side (`p1`) of `Union`/`Intersection`
+/// avoids speculative `MetadataStore` batch prefetching when a cheaper or `JjStore`-only LHS guard
+/// (`ParentCount`, `Signed`, `Extension`, `Set`, `Divergent`, `File`, `DiffLines`) can
+/// short-circuit before reading a commit proto.
+fn predicate_needs_commit_proto(mut pred: &CompiledPredicate) -> bool {
+    loop {
+        match pred {
+            CompiledPredicate::Leaf(leaf) => {
+                return matches!(
+                    leaf,
+                    LeafPredicate::Description(_)
+                        | LeafPredicate::Subject(_)
+                        | LeafPredicate::AuthorName(_)
+                        | LeafPredicate::AuthorEmail(_)
+                        | LeafPredicate::AuthorDate(_)
+                        | LeafPredicate::CommitterName(_)
+                        | LeafPredicate::CommitterEmail(_)
+                        | LeafPredicate::CommitterDate(_)
+                        | LeafPredicate::HasConflict
+                );
+            }
+            CompiledPredicate::NotIn(inner) => pred = inner,
+            CompiledPredicate::Union(p1, _) | CompiledPredicate::Intersection(p1, _) => pred = p1,
+        }
+    }
+}
+
+/// Returns whether `pred` contains any leaf whose evaluation can charge `IndexWalkBudget`
+/// (`Set`, `Divergent`, or merge-commit `File` / `DiffLines` common-ancestor walks).
+fn predicate_charges_walk_budget(pred: &CompiledPredicate) -> bool {
+    let mut stack = vec![pred];
+    while let Some(node) = stack.pop() {
+        match node {
+            CompiledPredicate::Leaf(leaf) => match leaf {
+                LeafPredicate::Set(_)
+                | LeafPredicate::Divergent(_)
+                | LeafPredicate::File(_)
+                | LeafPredicate::DiffLines { .. } => return true,
+                LeafPredicate::ParentCount(_)
+                | LeafPredicate::Description(_)
+                | LeafPredicate::Subject(_)
+                | LeafPredicate::AuthorName(_)
+                | LeafPredicate::AuthorEmail(_)
+                | LeafPredicate::AuthorDate(_)
+                | LeafPredicate::CommitterName(_)
+                | LeafPredicate::CommitterEmail(_)
+                | LeafPredicate::CommitterDate(_)
+                | LeafPredicate::HasConflict
+                | LeafPredicate::Signed
+                | LeafPredicate::Extension(_) => {}
+            },
+            CompiledPredicate::NotIn(inner) => stack.push(inner),
+            CompiledPredicate::Union(p1, p2) | CompiledPredicate::Intersection(p1, p2) => {
+                stack.push(p2);
+                stack.push(p1);
+            }
+        }
+    }
+    false
+}
+
+/// Loads `commit_id` once per candidate evaluation, checking the per-commit reuse slot, then the
+/// optional prefetched batch map, then falling back to `get_commit_with_deadline(&ctx.store, ...)`.
+async fn load_commit_for_predicate<'a>(
+    ctx: &RevsetContext,
+    commit_id: &CommitId,
+    prefetched: Option<&HashMap<CommitId, PrefetchedCommit>>,
+    commit_slot: &'a mut Option<JjCommit>,
+) -> Result<&'a JjCommit, RevsetEvaluationError> {
+    if commit_slot.is_none() {
+        let loaded = if let Some(entry) = prefetched.and_then(|map| map.get(commit_id)) {
+            match entry {
+                PrefetchedCommit::Ready(commit) => commit.clone(),
+                err => return Err(err.to_revset_err()),
+            }
+        } else {
+            get_commit_with_deadline(&ctx.store, commit_id).await?
+        };
+        *commit_slot = Some(loaded);
+    }
+    Ok(commit_slot.as_ref().expect("commit_slot populated"))
+}
+
 async fn eval_leaf_predicate(
     ctx: &RevsetContext,
     pred: &LeafPredicate,
     commit_id: &CommitId,
+    prefetched: Option<&HashMap<CommitId, PrefetchedCommit>>,
+    commit_slot: &mut Option<JjCommit>,
 ) -> Result<bool, RevsetEvaluationError> {
     match pred {
         LeafPredicate::ParentCount(range) => {
@@ -460,42 +598,45 @@ async fn eval_leaf_predicate(
             Ok(range.contains(&u32::try_from(node.parents.len()).unwrap_or(u32::MAX)))
         }
         LeafPredicate::Description(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(commit.description()))
         }
         LeafPredicate::Subject(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(commit.description().lines().next().unwrap_or_default()))
         }
         LeafPredicate::AuthorName(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(&commit.author().name))
         }
         LeafPredicate::AuthorEmail(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(&commit.author().email))
         }
         LeafPredicate::AuthorDate(pat) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(pat.matches(&commit.author().timestamp))
         }
         LeafPredicate::CommitterName(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(&commit.committer().name))
         }
         LeafPredicate::CommitterEmail(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(matcher.is_match(&commit.committer().email))
         }
         LeafPredicate::CommitterDate(pat) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(pat.matches(&commit.committer().timestamp))
         }
         LeafPredicate::File(matcher) => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot)
+                .await?
+                .clone();
             has_diff_from_parent(
                 &ctx.store,
                 &ctx.index,
+                &ctx.budget,
                 &commit,
                 matcher.as_ref(),
                 &ctx.diff_budget,
@@ -503,10 +644,13 @@ async fn eval_leaf_predicate(
             .await
         }
         LeafPredicate::DiffLines { text, files, side } => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot)
+                .await?
+                .clone();
             matches_diff_from_parent(
                 &ctx.store,
                 &ctx.index,
+                &ctx.budget,
                 &commit,
                 text,
                 files.as_ref(),
@@ -516,7 +660,7 @@ async fn eval_leaf_predicate(
             .await
         }
         LeafPredicate::HasConflict => {
-            let commit = get_commit_with_deadline(&ctx.store, commit_id).await?;
+            let commit = load_commit_for_predicate(ctx, commit_id, prefetched, commit_slot).await?;
             Ok(commit.has_conflict())
         }
         LeafPredicate::Signed => {
@@ -534,7 +678,7 @@ async fn eval_leaf_predicate(
                 .await
                 .map_err(index_err_to_revset_err)?;
             change_id_index
-                .is_commit_divergent(commit_id, &node.change_id)
+                .is_commit_divergent(&ctx.budget, commit_id, &node.change_id)
                 .await
                 .map_err(index_err_to_revset_err)
         }
@@ -546,6 +690,8 @@ pub(super) async fn eval_compiled_predicate(
     ctx: &RevsetContext,
     pred: &CompiledPredicate,
     commit_id: &CommitId,
+    prefetched: Option<&HashMap<CommitId, PrefetchedCommit>>,
+    commit_slot: &mut Option<JjCommit>,
 ) -> Result<bool, RevsetEvaluationError> {
     enum Cont<'a> {
         Not,
@@ -573,7 +719,9 @@ pub(super) async fn eval_compiled_predicate(
                 curr = p1;
                 continue;
             }
-            CompiledPredicate::Leaf(leaf) => eval_leaf_predicate(ctx, leaf, commit_id).await?,
+            CompiledPredicate::Leaf(leaf) => {
+                eval_leaf_predicate(ctx, leaf, commit_id, prefetched, commit_slot).await?
+            }
         };
         loop {
             match stack.pop() {
@@ -596,25 +744,281 @@ pub(super) async fn eval_compiled_predicate(
     }
 }
 
-pub(super) fn eval_filter_within_stream(
-    ctx: RevsetContext,
+/// Candidate source for adaptive `FilterWithin` batching whose speculative pulls cannot
+/// unboundedly drain `IndexWalkBudget` past `speculative_visit_floor`.
+enum FilterCandidates {
+    /// Materialized into an in-memory `Vec<StreamEvent>` on the first `next()` call; subsequent
+    /// speculative pulls consume 0 walk visits.
+    MaterializedAfterFirst(EventStream),
+    /// `Ancestors` or `Range` with `GENERATION_RANGE_FULL`, driven step-by-step so speculative
+    /// pulls stop before expanding `unwanted_heap`, fetching wide merges, or crossing the floor.
+    AncestorsFull(Box<AncestorsWalkState>),
+}
+
+impl FilterCandidates {
+    async fn next_required(&mut self) -> Result<AncestorsStepOutcome, RevsetEvaluationError> {
+        match self {
+            Self::MaterializedAfterFirst(stream) => match stream.next().await {
+                Some(Ok(ev)) => Ok(AncestorsStepOutcome::Item(ev)),
+                Some(Err(err)) => Err(err),
+                None => Ok(AncestorsStepOutcome::Done),
+            },
+            Self::AncestorsFull(walk) => walk.next_step(None).await,
+        }
+    }
+
+    async fn next_speculative(
+        &mut self,
+        speculative_visit_floor: usize,
+    ) -> Result<AncestorsStepOutcome, RevsetEvaluationError> {
+        match self {
+            Self::MaterializedAfterFirst(stream) => match stream.next().await {
+                Some(Ok(ev)) => Ok(AncestorsStepOutcome::Item(ev)),
+                Some(Err(err)) => Err(err),
+                None => Ok(AncestorsStepOutcome::Done),
+            },
+            Self::AncestorsFull(walk) => walk.next_step(Some(speculative_visit_floor)).await,
+        }
+    }
+}
+
+/// Classifies `candidates_expr` for adaptive commit-proto batching.
+///
+/// Expressions whose `next()` can perform unbounded internal walks per emitted commit
+/// (`Intersection`, `Difference`, `FilterWithin`, `Forks`, `Coalesce`, `Union`, or
+/// generation-ranged `Ancestors`/`Range`) return `Err(expr)` so `eval_filter_within_stream`
+/// evaluates them one candidate at a time without speculative lookahead.
+fn classify_batched_candidates(
+    ctx: &RevsetContext,
     candidates_expr: ResolvedExpression,
-    predicate: ResolvedPredicateExpression,
+) -> Result<FilterCandidates, ResolvedExpression> {
+    match candidates_expr {
+        ResolvedExpression::Ancestors {
+            heads,
+            generation,
+            parents_range,
+        } if generation == GENERATION_RANGE_FULL => Ok(FilterCandidates::AncestorsFull(Box::new(
+            AncestorsWalkState::new_init(ctx.clone(), None, *heads, generation, parents_range),
+        ))),
+        ResolvedExpression::Range {
+            roots,
+            heads,
+            generation,
+            parents_range,
+        } if generation == GENERATION_RANGE_FULL => Ok(FilterCandidates::AncestorsFull(Box::new(
+            AncestorsWalkState::new_init(
+                ctx.clone(),
+                Some(*roots),
+                *heads,
+                generation,
+                parents_range,
+            ),
+        ))),
+        expr @ (ResolvedExpression::Commits(_)
+        | ResolvedExpression::DagRange { .. }
+        | ResolvedExpression::Reachable { .. }
+        | ResolvedExpression::Heads(_)
+        | ResolvedExpression::HeadsRange { .. }
+        | ResolvedExpression::Roots(_)
+        | ResolvedExpression::ForkPoint(_)
+        | ResolvedExpression::MergePoint { .. }
+        | ResolvedExpression::Bisect(_)
+        | ResolvedExpression::HasSize { .. }
+        | ResolvedExpression::Latest { .. }) => Ok(FilterCandidates::MaterializedAfterFirst(
+            eval_expr_stream(ctx.clone(), expr),
+        )),
+        other @ (ResolvedExpression::Ancestors { .. }
+        | ResolvedExpression::Range { .. }
+        | ResolvedExpression::Forks { .. }
+        | ResolvedExpression::Coalesce(_, _)
+        | ResolvedExpression::Union(_, _)
+        | ResolvedExpression::Intersection(_, _)
+        | ResolvedExpression::Difference(_, _)
+        | ResolvedExpression::FilterWithin { .. }) => Err(other),
+    }
+}
+
+fn eval_filter_within_unbatched(
+    ctx: RevsetContext,
+    candidates: EventStream,
+    compiled: CompiledPredicate,
 ) -> EventStream {
-    let compiled = compile_predicate(&ctx, &predicate);
-    let candidates = eval_expr_stream(ctx.clone(), candidates_expr);
     stream::try_unfold(
         (ctx, candidates, compiled),
         |(ctx, mut candidates, compiled)| async move {
             while let Some(ev) = candidates.next().await {
                 let ev = ev?;
-                if eval_compiled_predicate(&ctx, &compiled, ev.commit_id()).await? {
+                let mut commit_slot = None;
+                if eval_compiled_predicate(&ctx, &compiled, ev.commit_id(), None, &mut commit_slot)
+                    .await?
+                {
                     return Ok(Some((ev, (ctx, candidates, compiled))));
                 }
             }
             Ok(None)
         },
     )
+    .boxed_local()
+}
+
+pub(super) fn eval_filter_within_stream(
+    ctx: RevsetContext,
+    candidates_expr: ResolvedExpression,
+    predicate: ResolvedPredicateExpression,
+) -> EventStream {
+    let compiled = compile_predicate(&ctx, &predicate);
+    if !predicate_needs_commit_proto(&compiled) {
+        let candidates = eval_expr_stream(ctx.clone(), candidates_expr);
+        return eval_filter_within_unbatched(ctx, candidates, compiled);
+    }
+    let candidates = match classify_batched_candidates(&ctx, candidates_expr) {
+        Ok(candidates) => candidates,
+        Err(unbounded_expr) => {
+            let candidates = eval_expr_stream(ctx.clone(), unbounded_expr);
+            return eval_filter_within_unbatched(ctx, candidates, compiled);
+        }
+    };
+
+    struct BatchedFilterState {
+        ctx: RevsetContext,
+        candidates: FilterCandidates,
+        compiled: CompiledPredicate,
+        predicate_charges_budget: bool,
+        batch_size: usize,
+        pending: VecDeque<StreamEvent>,
+        prefetched: HashMap<CommitId, PrefetchedCommit>,
+        pending_err: Option<RevsetEvaluationError>,
+        candidates_done: bool,
+    }
+
+    let predicate_charges_budget = predicate_charges_walk_budget(&compiled);
+    let state = BatchedFilterState {
+        ctx,
+        candidates,
+        compiled,
+        predicate_charges_budget,
+        batch_size: 1,
+        pending: VecDeque::new(),
+        prefetched: HashMap::new(),
+        pending_err: None,
+        candidates_done: false,
+    };
+
+    stream::try_unfold(state, |mut st| async move {
+        loop {
+            while let Some(ev) = st.pending.pop_front() {
+                ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
+                let mut commit_slot = None;
+                let matched = eval_compiled_predicate(
+                    &st.ctx,
+                    &st.compiled,
+                    ev.commit_id(),
+                    (!st.prefetched.is_empty()).then_some(&st.prefetched),
+                    &mut commit_slot,
+                )
+                .await?;
+                if matched {
+                    st.batch_size = 1;
+                    return Ok(Some((ev, st)));
+                }
+            }
+
+            st.prefetched.clear();
+            if let Some(err) = st.pending_err.take() {
+                return Err(err);
+            }
+            if st.candidates_done {
+                return Ok(None);
+            }
+
+            let remaining_before = st.ctx.budget.remaining_total_visits();
+            let max_walk = st.ctx.budget.max_walk_commits();
+            let headroom = remaining_before.min(max_walk);
+            let (target_batch, visit_reserve) = if st.predicate_charges_budget {
+                if headroom < FILTER_PREFETCH_BUDGET_PRED_MIN_HEADROOM {
+                    (1, remaining_before)
+                } else {
+                    let max_speculative = remaining_before / 4;
+                    let target = st
+                        .batch_size
+                        .min(max_speculative)
+                        .min(max_walk)
+                        .clamp(1, FILTER_PREFETCH_MAX_BATCH);
+                    (target, remaining_before.saturating_sub(max_speculative))
+                }
+            } else {
+                let max_speculative = remaining_before / 2;
+                let target = st
+                    .batch_size
+                    .min(max_speculative)
+                    .min(max_walk)
+                    .clamp(1, FILTER_PREFETCH_MAX_BATCH);
+                (target, remaining_before.saturating_sub(max_speculative))
+            };
+
+            let mut speculative_visit_floor = visit_reserve;
+            while st.pending.len() < target_batch {
+                let is_first = st.pending.is_empty();
+                let step = if is_first {
+                    st.candidates.next_required().await
+                } else {
+                    st.candidates
+                        .next_speculative(speculative_visit_floor)
+                        .await
+                };
+                match step {
+                    Ok(AncestorsStepOutcome::Item(ev)) => {
+                        st.pending.push_back(ev);
+                        if is_first {
+                            let remaining_after_first = st.ctx.budget.remaining_total_visits();
+                            if st.predicate_charges_budget
+                                && remaining_after_first.min(max_walk)
+                                    < FILTER_PREFETCH_BUDGET_PRED_MIN_HEADROOM
+                            {
+                                break;
+                            }
+                            let speculative_slots = target_batch.saturating_sub(1);
+                            let batch_floor = remaining_after_first
+                                .saturating_sub(speculative_slots.saturating_mul(2));
+                            speculative_visit_floor = visit_reserve.max(batch_floor);
+                        }
+                    }
+                    Ok(AncestorsStepOutcome::SpeculativeBudgetReached) => break,
+                    Ok(AncestorsStepOutcome::Done) => {
+                        st.candidates_done = true;
+                        break;
+                    }
+                    Err(err) => {
+                        st.pending_err = Some(err);
+                        st.candidates_done = true;
+                        break;
+                    }
+                }
+            }
+
+            if st.pending.is_empty() {
+                if let Some(err) = st.pending_err.take() {
+                    return Err(err);
+                }
+                return Ok(None);
+            }
+
+            if st.pending.len() >= 2 {
+                let batch_ids: Vec<CommitId> =
+                    st.pending.iter().map(|ev| ev.commit_id().clone()).collect();
+                st.prefetched = st
+                    .ctx
+                    .index
+                    .fetch_commits_batch_for_filter(&st.ctx.store, &batch_ids)
+                    .await?;
+            }
+
+            st.batch_size = st
+                .batch_size
+                .saturating_mul(4)
+                .min(FILTER_PREFETCH_MAX_BATCH);
+        }
+    })
     .boxed_local()
 }
 
@@ -1256,6 +1660,7 @@ async fn materialize_value_bytes_bounded(
 async fn has_diff_from_parent(
     store: &Arc<JjStore>,
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     commit: &JjCommit,
     matcher: &dyn Matcher,
     diff_budget: &RevsetDiffBudget,
@@ -1272,7 +1677,10 @@ async fn has_diff_from_parent(
 
     let from_tree = await_with_rpc_deadline(
         "revset diff merge parent trees",
-        merge_commit_trees_no_resolve(store, index, &parents),
+        with_index_walk_budget(
+            budget.clone(),
+            merge_commit_trees_no_resolve(store, index, &parents),
+        ),
     )
     .await??;
     let to_tree = commit.tree();
@@ -1320,9 +1728,11 @@ async fn has_diff_from_parent(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn matches_diff_from_parent(
     store: &Arc<JjStore>,
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     commit: &JjCommit,
     text_matcher: &StringMatcher,
     files_matcher: &dyn Matcher,
@@ -1332,7 +1742,10 @@ async fn matches_diff_from_parent(
     let parents = await_with_rpc_deadline("revset diff commit parents", commit.parents()).await??;
     let from_tree = await_with_rpc_deadline(
         "revset diff merge parent trees",
-        merge_commit_trees_no_resolve(store, index, &parents),
+        with_index_walk_budget(
+            budget.clone(),
+            merge_commit_trees_no_resolve(store, index, &parents),
+        ),
     )
     .await??;
     let to_tree = commit.tree();
