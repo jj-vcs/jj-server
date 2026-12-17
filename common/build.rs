@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/workspace.proto");
     println!("cargo:rerun-if-changed=proto/jj_server/v1/workspaces.proto");
     println!("cargo:rerun-if-changed=proto/jj_server/v1/admin.proto");
+    println!("cargo:rerun-if-changed=proto/jj_server/v1/bookmarks.proto");
     ensure_protoc()?;
     tonic_build::configure().compile_protos(
         &[
@@ -45,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "proto/workspace.proto",
             "proto/jj_server/v1/workspaces.proto",
             "proto/jj_server/v1/admin.proto",
+            "proto/jj_server/v1/bookmarks.proto",
         ],
         &["proto"],
     )?;

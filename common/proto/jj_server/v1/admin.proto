@@ -168,7 +168,8 @@ message GetServerInfoResponse {
 // server does not report that limit, not that there is none.
 message ServerLimits {
   // Largest gRPC message, in bytes, that BackendService, OpStoreService,
-  // WorkspaceService and Workspaces send or accept (--grpc-max-message-bytes).
+  // WorkspaceService, Workspaces and Bookmarks send or accept
+  // (--grpc-max-message-bytes).
   uint64 max_message_bytes = 1;
   // Largest gRPC message, in bytes, that Admin sends or accepts: the smaller
   // of max_message_bytes and 4 MiB.

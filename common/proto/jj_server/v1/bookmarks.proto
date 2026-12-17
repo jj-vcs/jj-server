@@ -1,0 +1,365 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jj_server.v1;
+
+// Project-scoped global bookmarks and project main branch (`default_bookmark`)
+// management for `jj-server`.
+//
+// # Isolation and Coordination
+// Global bookmarks live in project-scoped relational storage (`GlobalBookmarks`
+// and `GlobalBookmarkHistory`), completely outside per-repository operation
+// logs and `View`s. Repositories within a project remain isolated; only
+// `SyncGlobalBookmarks` mutates a repository's `View.remote_bookmarks` to
+// project global bookmarks into that repository under a remote name (default
+// `"project"`).
+//
+// # Concurrency, Idempotency, and CAS
+// All bookmark mutations validate commit ancestry outside short database write
+// transactions and commit atomically via compare-and-swap on the bookmark's
+// monotonic `version` and `commit_id`. Repeating `SetGlobalBookmark` with the
+// same `commit_id` (and unchanged description) is an idempotent no-op returning
+// `changed = false` without appending duplicate history. Deleting an absent
+// bookmark (when no conflicting precondition is set) returns `deleted = false`.
+//
+// # Pagination Cursors
+// `ListGlobalBookmarks` uses keyset pagination ordered by UTF-8 byte order of
+// `name` (`page_token` is the last returned bookmark name).
+// `ListGlobalBookmarkHistory` paginates strictly backwards by `version`
+// (`before_version` is exclusive; `next_before_version == 0` marks the end).
+//
+// # Status Codes
+// - `INVALID_ARGUMENT`: malformed project/repo/bookmark/remote name, invalid
+//   hex digest, root commit target, blind non-fast-forward force update without
+//   a CAS precondition, explicit `SyncGlobalBookmarksRequest.names` exceeding
+//   1,000 entries, or missing required fields.
+// - `NOT_FOUND`: unknown project, repository, or bookmark (on point reads /
+//   policy updates).
+// - `FAILED_PRECONDITION`: caller-supplied CAS mismatch (`expected_version`,
+//   `expected_commit_id`, `expected_default_bookmark`,
+//   `expected_base_commit_id`), missing target commit in project, policy
+//   violation (`fast_forward_only`, `disallow_delete`,
+//   `reject_conflicted_commits`, `require_linear_history`), attempting to
+//   delete the project default bookmark, or rebase conflicts in `LandCommit`.
+// - `ABORTED`: transient concurrent CAS race where caller-supplied
+//   preconditions still hold (or on an unpinned update), or retry budget
+//   exhaustion in `LandCommit` / `SyncGlobalBookmarks`.
+// - `PERMISSION_DENIED`: caller lacks project/repository write authorization,
+//   used a read-only `worker-for-actor` credential on a mutating RPC, used a
+//   commit-scoped token (denied on all `Bookmarks` RPCs), or used an
+//   `OidcActor` token under `--auth-enforce-actor-repo-suffix` for
+//   administrative/destructive bookmark mutations (`SetProjectDefaultBookmark`,
+//   `UpdateGlobalBookmarkPolicy`, `DeleteGlobalBookmark`, non-fast-forward
+//   `SetGlobalBookmark`) or explicit `SetGlobalBookmark.initial_policy`.
+// - `RESOURCE_EXHAUSTED`: commit-graph ancestry traversal exceeded server walk
+//   budgets.
+// - `DEADLINE_EXCEEDED`: request gRPC deadline expired.
+service Bookmarks {
+  // GetProjectMain returns the project's effective default bookmark name
+  // (defaulting to `"main"` when unset) and its current global bookmark record
+  // if initialized. Read-only and idempotent.
+  rpc GetProjectMain(GetProjectMainRequest) returns (GetProjectMainResponse);
+
+  // SetProjectDefaultBookmark updates `Projects.default_bookmark` for a project,
+  // optionally checking `expected_default_bookmark` and hardening an existing
+  // target bookmark with mainline defaults.
+  rpc SetProjectDefaultBookmark(SetProjectDefaultBookmarkRequest) returns (SetProjectDefaultBookmarkResponse);
+
+  // GetGlobalBookmark returns a single project-scoped global bookmark.
+  // Fails with NOT_FOUND if the project or bookmark does not exist. Read-only.
+  rpc GetGlobalBookmark(GetGlobalBookmarkRequest) returns (GetGlobalBookmarkResponse);
+
+  // ListGlobalBookmarks lists project-scoped global bookmarks in UTF-8 byte
+  // order of `name`, optionally filtered by `prefix` with keyset pagination.
+  // Read-only.
+  rpc ListGlobalBookmarks(ListGlobalBookmarksRequest) returns (ListGlobalBookmarksResponse);
+
+  // SetGlobalBookmark creates or updates a project-scoped global bookmark under
+  // policy and fast-forward checks, recording a history entry when state
+  // changes. Non-fast-forward moves require `allow_non_fast_forward = true`,
+  // `policy.fast_forward_only = false`, and at least one CAS precondition
+  // (`expected_version` or `expected_commit_id`).
+  rpc SetGlobalBookmark(SetGlobalBookmarkRequest) returns (SetGlobalBookmarkResponse);
+
+  // UpdateGlobalBookmarkPolicy updates the protection policy (and optional
+  // description) of an existing global bookmark, recording a `POLICY_UPDATE`
+  // history entry.
+  rpc UpdateGlobalBookmarkPolicy(UpdateGlobalBookmarkPolicyRequest) returns (UpdateGlobalBookmarkPolicyResponse);
+
+  // DeleteGlobalBookmark deletes a global bookmark and records a `DELETE`
+  // tombstone entry in history. Refuses with FAILED_PRECONDITION if the
+  // bookmark is the project's default bookmark or has `disallow_delete = true`.
+  // Idempotent on absent non-default bookmarks when no conflicting precondition
+  // is supplied (`deleted = false`).
+  rpc DeleteGlobalBookmark(DeleteGlobalBookmarkRequest) returns (DeleteGlobalBookmarkResponse);
+
+  // ListGlobalBookmarkHistory returns reverse-chronological (descending
+  // `version`) mutation history for a global bookmark, surviving deletion and
+  // recreation. Read-only.
+  rpc ListGlobalBookmarkHistory(ListGlobalBookmarkHistoryRequest) returns (ListGlobalBookmarkHistoryResponse);
+
+  // LandCommit advances `target_bookmark` (defaulting to the project's default
+  // bookmark) to `commit_id`, optionally rebasing `commit_id`'s unlanded linear
+  // stack onto the current tip server-side and retrying transient CAS races.
+  // Fails with FAILED_PRECONDITION without modifying the bookmark if rebasing
+  // produces tree conflicts or violates bookmark policies.
+  rpc LandCommit(LandCommitRequest) returns (LandCommitResponse);
+
+  // SyncGlobalBookmarks projects project-scoped global bookmarks into a
+  // repository's `View.remote_bookmarks` under `remote_name` (default
+  // `"project"`), optionally pruning deleted remote bookmarks. Newly projected
+  // bookmarks are written as untracked (`New`) remote refs so local bookmarks
+  // remain untouched; remote bookmarks already explicitly tracked by the
+  // repository preserve `Tracked` state and merge cleanly into the matching
+  // local bookmark (including on `prune = true`).
+  rpc SyncGlobalBookmarks(SyncGlobalBookmarksRequest) returns (SyncGlobalBookmarksResponse);
+}
+
+// Protection policy governing mutations to a project-scoped global bookmark.
+message GlobalBookmarkPolicy {
+  // Reject non-fast-forward moves even when `allow_non_fast_forward` is set.
+  bool fast_forward_only = 1;
+  // Reject `DeleteGlobalBookmark` calls while enabled.
+  bool disallow_delete = 2;
+  // Reject commits whose root tree contains unresolved conflicts.
+  bool reject_conflicted_commits = 3;
+  // Reject merge commits (commits with more than one parent).
+  bool require_linear_history = 4;
+}
+
+// Current state of a project-scoped global bookmark.
+message GlobalBookmark {
+  string project_id = 1;
+  string name = 2;
+  // Lowercase 40-char hex commit ID.
+  string commit_id = 3;
+  // Strictly monotonic per-(project, name) version across creates, updates,
+  // policy updates, and delete/recreate cycles.
+  uint64 version = 4;
+  // True when `name` matches the project's effective default bookmark.
+  bool is_default = 5;
+  GlobalBookmarkPolicy policy = 6;
+  string description = 7;
+  // Server-stamped verified caller subject (`CallerIdentity.subject`).
+  string updated_by = 8;
+  int64 updated_at_unix_ms = 9;
+}
+
+enum GlobalBookmarkEventKind {
+  GLOBAL_BOOKMARK_EVENT_KIND_UNSPECIFIED = 0;
+  CREATE = 1;
+  UPDATE = 2;
+  DELETE = 3;
+  POLICY_UPDATE = 4;
+}
+
+// Immutable audit entry recorded for every state-changing global bookmark
+// mutation.
+message GlobalBookmarkHistoryEntry {
+  // Random UUIDv4 identifier (canonical lowercase hyphenated string).
+  string entry_id = 1;
+  uint64 version = 2;
+  GlobalBookmarkEventKind event_kind = 3;
+  // Previous commit hex ID (empty on CREATE).
+  string old_commit_id = 4;
+  // New commit hex ID (empty on DELETE).
+  string new_commit_id = 5;
+  string updated_by = 6;
+  int64 updated_at_unix_ms = 7;
+  string reason = 8;
+}
+
+message GetProjectMainRequest {
+  string project_id = 1;
+}
+
+message GetProjectMainResponse {
+  string project_id = 1;
+  // Effective default bookmark name (`"main"` when unset).
+  string default_bookmark = 2;
+  // True when a `GlobalBookmark` row currently exists for `default_bookmark`.
+  bool initialized = 3;
+  optional GlobalBookmark bookmark = 4;
+}
+
+message SetProjectDefaultBookmarkRequest {
+  string project_id = 1;
+  string default_bookmark = 2;
+  // Optional CAS precondition on the current effective default bookmark name.
+  optional string expected_default_bookmark = 3;
+  // When true and `default_bookmark` already exists, harden its policy to
+  // mainline defaults (`fast_forward_only`, `disallow_delete`,
+  // `reject_conflicted_commits`).
+  bool apply_mainline_policy = 4;
+}
+
+message SetProjectDefaultBookmarkResponse {
+  string project_id = 1;
+  string default_bookmark = 2;
+  string previous_default_bookmark = 3;
+  bool initialized = 4;
+  optional GlobalBookmark bookmark = 5;
+}
+
+message GetGlobalBookmarkRequest {
+  string project_id = 1;
+  string name = 2;
+}
+
+message GetGlobalBookmarkResponse {
+  GlobalBookmark bookmark = 1;
+}
+
+message ListGlobalBookmarksRequest {
+  string project_id = 1;
+  // Optional UTF-8 name prefix filter.
+  string prefix = 2;
+  // Maximum results per page (defaults to 100 when 0; capped at 1000; the
+  // server may return fewer items with a continuation cursor to stay within
+  // serialized response size limits).
+  uint32 page_size = 3;
+  // Keyset cursor: exclusive UTF-8 bookmark name to resume strictly after.
+  string page_token = 4;
+}
+
+message ListGlobalBookmarksResponse {
+  string default_bookmark = 1;
+  repeated GlobalBookmark bookmarks = 2;
+  // Empty when no further bookmarks exist.
+  string next_page_token = 3;
+}
+
+message SetGlobalBookmarkRequest {
+  string project_id = 1;
+  string name = 2;
+  // Target 40-char hex commit ID (must exist in project and not be root).
+  string commit_id = 3;
+  // Optional CAS version precondition (`0` asserts the bookmark does not exist).
+  optional uint64 expected_version = 4;
+  // Optional CAS commit precondition (empty string asserts absence).
+  optional string expected_commit_id = 5;
+  // Permit non-fast-forward updates when `policy.fast_forward_only` is false
+  // and at least one CAS precondition is provided.
+  bool allow_non_fast_forward = 6;
+  // Initial policy applied only when creating a new bookmark (defaults to
+  // mainline policy when creating the project default bookmark). Rejected with
+  // `PERMISSION_DENIED` for `OidcActor` tokens while
+  // `--auth-enforce-actor-repo-suffix` is enabled.
+  optional GlobalBookmarkPolicy initial_policy = 7;
+  // Optional description to set (preserved on updates when unset).
+  optional string description = 8;
+  // Optional human-readable audit reason stored in history.
+  string reason = 9;
+}
+
+message SetGlobalBookmarkResponse {
+  GlobalBookmark bookmark = 1;
+  // False on idempotent no-ops where commit and description are unchanged.
+  bool changed = 2;
+}
+
+message UpdateGlobalBookmarkPolicyRequest {
+  string project_id = 1;
+  string name = 2;
+  GlobalBookmarkPolicy policy = 3;
+  optional string description = 4;
+  optional uint64 expected_version = 5;
+  string reason = 6;
+}
+
+message UpdateGlobalBookmarkPolicyResponse {
+  GlobalBookmark bookmark = 1;
+}
+
+message DeleteGlobalBookmarkRequest {
+  string project_id = 1;
+  string name = 2;
+  optional uint64 expected_version = 3;
+  optional string expected_commit_id = 4;
+  string reason = 5;
+}
+
+message DeleteGlobalBookmarkResponse {
+  bool deleted = 1;
+  // History tombstone version recorded when `deleted == true`; 0 otherwise.
+  uint64 tombstone_version = 2;
+}
+
+message ListGlobalBookmarkHistoryRequest {
+  string project_id = 1;
+  string name = 2;
+  // Maximum entries per page (defaults to 100 when 0; capped at 1000; the
+  // server may return fewer entries with a continuation cursor to stay within
+  // serialized response size limits).
+  uint32 page_size = 3;
+  // Exclusive upper version bound (`0` starts from the latest version).
+  uint64 before_version = 4;
+}
+
+message ListGlobalBookmarkHistoryResponse {
+  repeated GlobalBookmarkHistoryEntry entries = 1;
+  // Cursor to pass as `before_version` for the next page; `0` when exhausted.
+  uint64 next_before_version = 2;
+}
+
+message LandCommitRequest {
+  string project_id = 1;
+  // Candidate 40-char hex commit ID to land (must exist and be conflict-free).
+  string commit_id = 2;
+  // Target global bookmark (defaults to the project's effective default bookmark
+  // when empty).
+  string target_bookmark = 3;
+  // When true, replay unlanded linear ancestors of `commit_id` onto the current
+  // tip if not already a fast-forward.
+  bool rebase = 4;
+  // Optional CAS precondition on the current target bookmark commit (empty
+  // string asserts the target bookmark is not yet initialized).
+  optional string expected_base_commit_id = 5;
+  // Optional audit reason recorded in history (defaults to `"landed via LandCommit"`).
+  string reason = 6;
+}
+
+message LandCommitResponse {
+  GlobalBookmark bookmark = 1;
+  // Final commit ID pointed to by `bookmark` (differs from `original_commit_id`
+  // when `rebased == true`).
+  string landed_commit_id = 2;
+  string original_commit_id = 3;
+  bool rebased = 4;
+  bool changed = 5;
+  uint32 rebased_commit_count = 6;
+}
+
+message SyncGlobalBookmarksRequest {
+  string project_id = 1;
+  string repo_id = 2;
+  // Remote name in the repository's `View.remote_bookmarks` (defaults to `"project"`).
+  string remote_name = 3;
+  // Optional subset of global bookmark names to sync (syncs all when empty;
+  // capped at 1000 explicit names per request).
+  repeated string names = 4;
+  // When true, remove remote bookmarks under `remote_name` that no longer exist
+  // in `GlobalBookmarks` (scoped to `names` if `names` is non-empty).
+  bool prune = 5;
+}
+
+message SyncGlobalBookmarksResponse {
+  string operation_id = 1;
+  string remote_name = 2;
+  uint32 updated_count = 3;
+  uint32 pruned_count = 4;
+  bool changed = 5;
+}
