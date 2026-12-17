@@ -35,6 +35,9 @@ use super::{
 };
 
 mod objects;
+mod op_heads_rule;
+#[cfg(test)]
+pub(crate) use op_heads_rule::MAX_OP_HEADS_ANCESTOR_WALK;
 mod ops;
 mod workspace;
 
