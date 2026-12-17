@@ -18,17 +18,16 @@
 //! # Concurrency and Merge Invariants
 //! Prunes ancestry and head walks using commit generation numbers, falling back to unpruned
 //! traversal whenever any walked node has unknown generation (`0` / `u64::MAX`) or an
-//! observed parent edge violates monotonicity (`p_gen >= curr_gen`) (assuming arbitrary
-//! corrupt inversions are not hidden at or below `target_gen` / `min_gen`). Enforces
-//! per-walk and aggregate visit budgets via [`with_index_walk_budget`] or embedded
-//! [`IndexWalkBudget`] failing closed with [`IndexWalkBudgetExceeded`], keeps repo-scoped
-//! change-ID indexes bounded to [`MAX_CHANGE_ID_INDEX_COMMITS`], promotes persisted commits
-//! into the bounded commit-graph cache while isolating unpersisted mutations in bounded
-//! [`ServerMutableIndex`] `BTreeMap` overlays until [`ServerIndexStore::write_index`],
-//! optionally layers an `AuthorizedStore`-minted [`ScopedCommitGraphCache`] behind the
-//! per-request LRU cache, spawn-isolates commit-graph storage reads behind
-//! `BACKEND_INDEX_READ_SLOTS` so paused or early-dropped revset streams cannot pin or evict
-//! pooled DB connections, and surfaces missing or malformed rows as [`StoreError::Corruption`].
+//! observed parent edge violates monotonicity (`p_gen >= curr_gen`). Snapshots the active
+//! [`IndexWalkBudget`] once at each `jj_lib` trait entry (`with_index_walk_budget` shim or
+//! embedded budget) and threads it explicitly across revsets, change-ID walks, and operator
+//! ceilings (`latest`, `exactly`, `fork_point`, `merge_point`), failing closed with
+//! [`IndexWalkBudgetExceeded`]. Keeps repo-scoped change-ID indexes bounded to
+//! [`MAX_CHANGE_ID_INDEX_COMMITS`] with budget-free cached maps, isolates unpersisted
+//! mutations in bounded [`ServerMutableIndex`] overlays while caching `committer_timestamp_millis`
+//! per node, layers an optional `AuthorizedStore`-minted [`ScopedCommitGraphCache`] behind the
+//! per-request LRU cache, spawn-isolates storage reads behind dedicated semaphores, and
+//! surfaces missing or malformed rows as [`StoreError::Corruption`].
 
 mod change_id;
 mod revset;
@@ -58,7 +57,10 @@ use jj_lib::revset::{ResolvedExpression, Revset, RevsetContainingFn, RevsetEvalu
 use jj_lib::store::Store as JjStore;
 
 use super::BoundedCache;
-use super::backend::{IsolatedReadKind, ReadCancelToken, run_isolated_metadata_read};
+use super::backend::{
+    BACKEND_COMMIT_READ_SLOTS, IsolatedReadKind, ReadCancelToken, run_isolated_metadata_read,
+    validate_stored_commit,
+};
 use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
 use change_id::{
     ChangeIdIndexCache, MissingCommitPolicy, decode_fetched_commit_batch, new_change_id_index_cache,
@@ -101,6 +103,18 @@ pub const MAX_RECONCILE_TOTAL_COMMIT_VISITS: usize = 65_536;
 /// reconciliation attempt or RPC before failing closed with [`IndexWalkBudgetExceeded`].
 pub const MAX_COMMIT_PREFIX_LOOKUPS: usize = 256;
 
+/// Upfront ceiling on `latest(candidates, count)` before failing closed with
+/// [`IndexWalkBudgetExceeded`].
+pub const MAX_REVSET_LATEST_COUNT: usize = 1_000;
+
+/// Upfront ceiling on `exactly(candidates, count)` before failing closed with
+/// [`IndexWalkBudgetExceeded`].
+pub const MAX_REVSET_HAS_SIZE_COUNT: usize = 1_000;
+
+/// Upfront ceiling on the input commit set passed to `fork_point()` or `merge_point()` before
+/// failing closed with [`IndexWalkBudgetExceeded`].
+pub const MAX_REVSET_FORK_MERGE_POINT_INPUTS: usize = 1_000;
+
 tokio::task_local! {
     static ACTIVE_INDEX_WALK_BUDGET: IndexWalkBudget;
 }
@@ -133,11 +147,15 @@ pub enum IndexWalkBudgetKind {
     CommitVisits,
     PrefixLookups,
     ChangeIdWindow,
+    LatestCount,
+    HasSizeCount,
+    ForkPointInputs,
+    MergePointInputs,
 }
 
 /// Typed error returned inside `IndexError::Other` or `RevsetEvaluationError::Other` when a
-/// `ServerIndex` commit-graph walk, commit-ID prefix lookup, or change-ID index window exceeds
-/// its budget.
+/// `ServerIndex` commit-graph walk, commit-ID prefix lookup, change-ID index window, or revset
+/// operator ceiling exceeds its budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexWalkBudgetExceeded {
     pub limit: usize,
@@ -165,6 +183,34 @@ impl IndexWalkBudgetExceeded {
             kind: IndexWalkBudgetKind::ChangeIdWindow,
         }
     }
+
+    pub const fn latest_count(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::LatestCount,
+        }
+    }
+
+    pub const fn has_size_count(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::HasSizeCount,
+        }
+    }
+
+    pub const fn fork_point_inputs(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::ForkPointInputs,
+        }
+    }
+
+    pub const fn merge_point_inputs(limit: usize) -> Self {
+        Self {
+            limit,
+            kind: IndexWalkBudgetKind::MergePointInputs,
+        }
+    }
 }
 
 impl fmt::Display for IndexWalkBudgetExceeded {
@@ -185,18 +231,42 @@ impl fmt::Display for IndexWalkBudgetExceeded {
                 "divergent() could not verify commit outside the {}-commit change-ID index window; narrow the revset",
                 self.limit
             ),
+            IndexWalkBudgetKind::LatestCount => write!(
+                f,
+                "latest() count exceeded budget of {} commits; request fewer items or narrow the revset",
+                self.limit
+            ),
+            IndexWalkBudgetKind::HasSizeCount => write!(
+                f,
+                "exactly() count exceeded budget of {} commits; request fewer items or narrow the revset",
+                self.limit
+            ),
+            IndexWalkBudgetKind::ForkPointInputs => write!(
+                f,
+                "fork_point() input set exceeded budget of {} commits; narrow the input revset",
+                self.limit
+            ),
+            IndexWalkBudgetKind::MergePointInputs => write!(
+                f,
+                "merge_point() input set exceeded budget of {} commits; narrow the input revset",
+                self.limit
+            ),
         }
     }
 }
 
 impl std::error::Error for IndexWalkBudgetExceeded {}
 
-/// Per-walk, aggregate commit-graph visit, and prefix-lookup limits enforced by [`ServerIndex`].
+/// Per-walk, aggregate commit-graph visit, prefix-lookup, and revset operator limits enforced by
+/// [`ServerIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexWalkLimits {
     pub max_walk_commits: usize,
     pub max_total_walk_visits: usize,
     pub max_prefix_lookups: usize,
+    pub max_latest_count: usize,
+    pub max_has_size_count: usize,
+    pub max_fork_merge_point_inputs: usize,
 }
 
 impl Default for IndexWalkLimits {
@@ -205,6 +275,9 @@ impl Default for IndexWalkLimits {
             max_walk_commits: MAX_ANCESTRY_WALK_COMMITS,
             max_total_walk_visits: MAX_RECONCILE_TOTAL_COMMIT_VISITS,
             max_prefix_lookups: MAX_COMMIT_PREFIX_LOOKUPS,
+            max_latest_count: MAX_REVSET_LATEST_COUNT,
+            max_has_size_count: MAX_REVSET_HAS_SIZE_COUNT,
+            max_fork_merge_point_inputs: MAX_REVSET_FORK_MERGE_POINT_INPUTS,
         }
     }
 }
@@ -311,6 +384,13 @@ impl IndexWalkBudget {
             max_prefix_lookups: ceiling
                 .max_prefix_lookups
                 .min(self.remaining_prefix_lookups()),
+            max_latest_count: ceiling.max_latest_count.min(self.limits.max_latest_count),
+            max_has_size_count: ceiling
+                .max_has_size_count
+                .min(self.limits.max_has_size_count),
+            max_fork_merge_point_inputs: ceiling
+                .max_fork_merge_point_inputs
+                .min(self.limits.max_fork_merge_point_inputs),
         }
     }
 
@@ -423,6 +503,7 @@ impl IndexWalkBudget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CommitGraphNode {
     pub(super) generation: u64,
+    pub(super) committer_timestamp_millis: i64,
     pub(super) change_id: ChangeId,
     pub(super) parents: Vec<CommitId>,
 }
@@ -553,6 +634,7 @@ pub(super) fn root_commit_id() -> CommitId {
 pub(super) fn root_commit_node() -> CommitGraphNode {
     CommitGraphNode {
         generation: 0,
+        committer_timestamp_millis: 0,
         change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
         parents: Vec::new(),
     }
@@ -617,8 +699,14 @@ fn validate_stored_commit_node(
         )));
     }
     let parents = validate_stored_parent_ids(commit_id, &proto_commit.parent_commit_ids)?;
+    let committer_timestamp_millis = proto_commit
+        .committer
+        .as_ref()
+        .and_then(|sig| sig.timestamp.as_ref())
+        .map_or(0, |ts| ts.millis_since_epoch);
     Ok(CommitGraphNode {
         generation,
+        committer_timestamp_millis,
         change_id: ChangeId::from_bytes(&proto_commit.change_id),
         parents,
     })
@@ -975,19 +1063,22 @@ impl ServerIndex {
         &self.budget
     }
 
-    pub(crate) fn check_active_walk_count(
-        &self,
-        walk_visits: usize,
-    ) -> Result<(), IndexWalkBudgetExceeded> {
-        self.with_active_budget(|b| b.check_walk_count(walk_visits))
+    /// Snapshots the active [`IndexWalkBudget`] at a `jj_lib` trait entry point: prefers the
+    /// per-request task-local override from [`with_index_walk_budget`] when present, otherwise
+    /// falls back to the index's embedded budget.
+    pub(crate) fn active_budget(&self) -> IndexWalkBudget {
+        ACTIVE_INDEX_WALK_BUDGET
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.budget.clone())
     }
 
-    pub(crate) fn record_active_aggregate_visit(&self) -> Result<(), IndexWalkBudgetExceeded> {
-        self.with_active_budget(IndexWalkBudget::record_aggregate_visit)
-    }
-
-    pub(crate) fn record_active_prefix_lookup(&self) -> Result<(), IndexWalkBudgetExceeded> {
-        self.with_active_budget(IndexWalkBudget::record_prefix_lookup)
+    /// Returns a shallow clone sharing all caches and overlays with `budget` pinned as its
+    /// embedded budget so trait callbacks executed after a `tokio::spawn` retain request-scoped
+    /// accounting.
+    pub(super) fn with_pinned_budget(&self, budget: IndexWalkBudget) -> Self {
+        let mut cloned = self.clone();
+        cloned.budget = budget;
+        cloned
     }
 
     fn change_id_cache(&self) -> &ChangeIdIndexCache {
@@ -1010,33 +1101,37 @@ impl ServerIndex {
         Ok(())
     }
 
-    pub(super) fn with_active_budget<R>(&self, mut f: impl FnMut(&IndexWalkBudget) -> R) -> R {
-        ACTIVE_INDEX_WALK_BUDGET
-            .try_with(|b| f(b))
-            .unwrap_or_else(|_| f(&self.budget))
-    }
-
-    pub(super) fn record_walk_visit(&self, walk_visits: &mut usize) -> IndexResult<()> {
+    pub(super) fn record_walk_visit_with_budget(
+        budget: &IndexWalkBudget,
+        walk_visits: &mut usize,
+    ) -> IndexResult<()> {
         Self::check_rpc_deadline()?;
-        self.with_active_budget(|b| b.record_walk_visit(walk_visits))
+        budget
+            .record_walk_visit(walk_visits)
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
 
-    pub(super) fn record_aggregate_visit(&self) -> IndexResult<()> {
+    pub(super) fn record_aggregate_visit_with_budget(budget: &IndexWalkBudget) -> IndexResult<()> {
         Self::check_rpc_deadline()?;
-        self.with_active_budget(IndexWalkBudget::record_aggregate_visit)
+        budget
+            .record_aggregate_visit()
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
 
-    pub(super) fn check_walk_count(&self, walk_visits: usize) -> IndexResult<()> {
+    pub(super) fn check_walk_count_with_budget(
+        budget: &IndexWalkBudget,
+        walk_visits: usize,
+    ) -> IndexResult<()> {
         Self::check_rpc_deadline()?;
-        self.with_active_budget(|b| b.check_walk_count(walk_visits))
+        budget
+            .check_walk_count(walk_visits)
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
 
-    pub(super) fn record_prefix_lookup(&self) -> IndexResult<()> {
+    pub(super) fn record_prefix_lookup_with_budget(budget: &IndexWalkBudget) -> IndexResult<()> {
         Self::check_rpc_deadline()?;
-        self.record_active_prefix_lookup()
+        budget
+            .record_prefix_lookup()
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
 
@@ -1338,10 +1433,141 @@ impl ServerIndex {
         Ok(out)
     }
 
+    /// Fetches a batch of commit protos for revset predicate filtering behind
+    /// `BACKEND_COMMIT_READ_SLOTS` and `run_isolated_metadata_read(IsolatedReadKind::Commit, ...)`.
+    ///
+    /// Skips `ROOT_COMMIT_ID` and uncommitted overlay commits (callers fall back to `JjStore`),
+    /// validates every fetched proto via `validate_stored_commit`, opportunistically warms only
+    /// this index's L1 `commit_graph_cache` (never L2), and returns per-commit results so missing
+    /// or corrupt commits surface lazily only when that candidate is evaluated.
+    async fn fetch_commits_batch_for_filter(
+        &self,
+        store: &Arc<JjStore>,
+        ids: &[CommitId],
+    ) -> Result<HashMap<CommitId, revset::PrefetchedCommit>, RevsetEvaluationError> {
+        Self::check_rpc_deadline().map_err(|e| match e {
+            IndexError::Other(source) => RevsetEvaluationError::Other(source),
+            other => RevsetEvaluationError::Other(Box::new(other)),
+        })?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut to_fetch = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for cid in ids {
+            if is_root_commit_id(cid) || self.overlay.contains_key(cid) {
+                continue;
+            }
+            if seen.insert(cid.as_bytes()) {
+                to_fetch.push(cid.clone());
+            }
+        }
+        if to_fetch.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut out = HashMap::with_capacity(to_fetch.len());
+        for chunk in to_fetch.chunks(GRAPH_FETCH_BATCH_SIZE) {
+            Self::check_rpc_deadline().map_err(|e| match e {
+                IndexError::Other(source) => RevsetEvaluationError::Other(source),
+                other => RevsetEvaluationError::Other(Box::new(other)),
+            })?;
+            let miss_bytes: Vec<Vec<u8>> = chunk.iter().map(|c| c.as_bytes().to_vec()).collect();
+            let composite = Arc::clone(&self.store);
+            let repo_id = Arc::clone(&self.repo_id);
+            let project_id_cell = Arc::clone(&self.project_id);
+            let mut fetched = run_isolated_metadata_read(
+                IsolatedReadKind::Commit,
+                &BACKEND_COMMIT_READ_SLOTS,
+                false,
+                self.detached_read_timeout,
+                |e| RevsetEvaluationError::Other(e.into()),
+                move |mut cancel| async move {
+                    let project_id =
+                        resolve_project_id_cell(&composite, &repo_id, &project_id_cell)
+                            .await
+                            .map_err(|e| match e {
+                                IndexError::Other(source) => RevsetEvaluationError::Other(source),
+                                other => RevsetEvaluationError::Other(Box::new(other)),
+                            })?;
+                    if cancel.is_cancelled() {
+                        return Err(RevsetEvaluationError::Other(
+                            StoreError::Unavailable(
+                                "commit batch read cancelled before fetching commits".to_string(),
+                            )
+                            .into(),
+                        ));
+                    }
+                    composite
+                        .get_commits_with_generations_batch_in_project(project_id, &miss_bytes)
+                        .await
+                        .map_err(|e| RevsetEvaluationError::Other(e.into()))
+                },
+            )
+            .await?;
+
+            let project_id = self
+                .resolve_project_id()
+                .await
+                .map_err(|e| match e {
+                    IndexError::Other(source) => RevsetEvaluationError::Other(source),
+                    other => RevsetEvaluationError::Other(Box::new(other)),
+                })?
+                .to_string();
+
+            let mut l1_warm: Vec<(CommitId, CommitGraphNode)> = Vec::with_capacity(chunk.len());
+            for cid in chunk {
+                let Some((mut proto_commit, generation)) = fetched.remove(cid.as_bytes()) else {
+                    out.insert(
+                        cid.clone(),
+                        revset::PrefetchedCommit::Missing {
+                            hash: cid.hex(),
+                            project_id: project_id.clone(),
+                        },
+                    );
+                    continue;
+                };
+                if let Err(err) = validate_stored_commit(cid, &mut proto_commit) {
+                    out.insert(cid.clone(), revset::PrefetchedCommit::Store(err));
+                    continue;
+                }
+                if let Ok(graph_node) = validate_stored_commit_node(cid, &proto_commit, generation)
+                {
+                    l1_warm.push((cid.clone(), graph_node));
+                }
+                match jj_server_lib::backend::commit_from_proto(proto_commit) {
+                    Ok(backend_commit) => {
+                        let jj_commit =
+                            JjCommit::new(Arc::clone(store), cid.clone(), Arc::new(backend_commit));
+                        out.insert(cid.clone(), revset::PrefetchedCommit::Ready(jj_commit));
+                    }
+                    Err(err) => {
+                        out.insert(
+                            cid.clone(),
+                            revset::PrefetchedCommit::DecodeError(err.to_string()),
+                        );
+                    }
+                }
+            }
+            if !l1_warm.is_empty() {
+                let mut cache = self
+                    .commit_graph_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (cid, node) in l1_warm {
+                    cache.insert(cid, node);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Enforces per-walk and aggregate visit budgets for `ids` BEFORE issuing any metadata
     /// store queries, then fetches all nodes in bounded chunks of `GRAPH_FETCH_BATCH_SIZE`.
     pub(super) async fn fetch_commit_nodes_budgeted(
         &self,
+        budget: &IndexWalkBudget,
         ids: &[CommitId],
         walk_visits: &mut usize,
     ) -> IndexResult<HashMap<CommitId, CommitGraphNode>> {
@@ -1349,9 +1575,9 @@ impl ServerIndex {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        self.check_walk_count(walk_visits.saturating_add(ids.len()))?;
+        Self::check_walk_count_with_budget(budget, walk_visits.saturating_add(ids.len()))?;
         for _ in ids {
-            self.record_walk_visit(walk_visits)?;
+            Self::record_walk_visit_with_budget(budget, walk_visits)?;
         }
         self.commit_nodes_batch_chunked(ids).await
     }
@@ -1359,6 +1585,7 @@ impl ServerIndex {
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_parents(
         &self,
+        budget: &IndexWalkBudget,
         commit_id: &CommitId,
         curr_gen: u64,
         min_gen: u64,
@@ -1407,7 +1634,7 @@ impl ServerIndex {
             return Ok(false);
         }
         let fetched = self
-            .fetch_commit_nodes_budgeted(&to_fetch, walk_visits)
+            .fetch_commit_nodes_budgeted(budget, &to_fetch, walk_visits)
             .await?;
         let mut anomaly = false;
         for p in to_fetch {
@@ -1425,12 +1652,13 @@ impl ServerIndex {
 
     async fn heads_unpruned(
         &self,
+        budget: &IndexWalkBudget,
         unique: &[CommitId],
         known_nodes: &mut HashMap<CommitId, CommitGraphNode>,
         walk_visits: &mut usize,
     ) -> IndexResult<Vec<CommitId>> {
         *walk_visits = walk_visits.saturating_add(unique.len());
-        self.check_walk_count(*walk_visits)?;
+        Self::check_walk_count_with_budget(budget, *walk_visits)?;
         let mut remaining: HashSet<CommitId> = unique.iter().cloned().collect();
         let mut visited: HashSet<CommitId> = unique.iter().cloned().collect();
         let mut wave: Vec<CommitId> = unique.to_vec();
@@ -1444,7 +1672,7 @@ impl ServerIndex {
                 .collect();
             if !to_fetch.is_empty() {
                 let fetched = self
-                    .fetch_commit_nodes_budgeted(&to_fetch, walk_visits)
+                    .fetch_commit_nodes_budgeted(budget, &to_fetch, walk_visits)
                     .await?;
                 known_nodes.extend(fetched);
             }
@@ -1471,6 +1699,7 @@ impl ServerIndex {
 
     pub(super) async fn heads_with_monotonicity(
         &self,
+        budget: &IndexWalkBudget,
         candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
     ) -> IndexResult<(Vec<CommitId>, bool)> {
         Self::check_rpc_deadline()?;
@@ -1493,7 +1722,7 @@ impl ServerIndex {
         // `max_walk_commits` unchanged heads still reconcile within `max_total_walk_visits`,
         // while oversized inputs fail with 0 store reads), and fetch in bounded chunks.
         for _ in &unique {
-            self.record_aggregate_visit()?;
+            Self::record_aggregate_visit_with_budget(budget)?;
         }
         let mut known_nodes = self.commit_nodes_batch_chunked(&unique).await?;
         let mut walk_visits = 0usize;
@@ -1519,7 +1748,7 @@ impl ServerIndex {
 
         if has_anomaly {
             let heads = self
-                .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                .heads_unpruned(budget, &unique, &mut known_nodes, &mut walk_visits)
                 .await?;
             return Ok((heads, false));
         }
@@ -1541,6 +1770,7 @@ impl ServerIndex {
                 if curr_gen > min_gen
                     && self
                         .enqueue_parents(
+                            budget,
                             &curr_id,
                             curr_gen,
                             min_gen,
@@ -1552,7 +1782,7 @@ impl ServerIndex {
                         .await?
                 {
                     let unpruned = self
-                        .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                        .heads_unpruned(budget, &unique, &mut known_nodes, &mut walk_visits)
                         .await?;
                     return Ok((unpruned, false));
                 }
@@ -1563,6 +1793,7 @@ impl ServerIndex {
             if cand_gen > min_gen
                 && self
                     .enqueue_parents(
+                        budget,
                         &cand_id,
                         cand_gen,
                         min_gen,
@@ -1574,7 +1805,7 @@ impl ServerIndex {
                     .await?
             {
                 let unpruned = self
-                    .heads_unpruned(&unique, &mut known_nodes, &mut walk_visits)
+                    .heads_unpruned(budget, &unique, &mut known_nodes, &mut walk_visits)
                     .await?;
                 return Ok((unpruned, false));
             }
@@ -1584,6 +1815,102 @@ impl ServerIndex {
         heads.retain(|h| !proper_ancestors.contains_key(h));
         heads.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         Ok((heads, true))
+    }
+
+    pub(super) async fn common_ancestors_with_budget(
+        &self,
+        budget: &IndexWalkBudget,
+        set1: &[CommitId],
+        set2: &[CommitId],
+    ) -> IndexResult<Vec<CommitId>> {
+        if set1.is_empty() || set2.is_empty() {
+            return Ok(Vec::new());
+        }
+        let walk_visits = Arc::new(AtomicUsize::new(0));
+        let record_ca_visit =
+            |walk_budget: &IndexWalkBudget, counter: &AtomicUsize| -> IndexResult<()> {
+                Self::check_rpc_deadline()?;
+                let prev = counter.fetch_add(1, AtomicOrdering::Relaxed);
+                Self::check_walk_count_with_budget(walk_budget, prev.saturating_add(1))?;
+                Self::record_aggregate_visit_with_budget(walk_budget)?;
+                Ok(())
+            };
+
+        let mut all_starts = Vec::with_capacity(set1.len() + set2.len());
+        for c in set1.iter().chain(set2.iter()) {
+            if !is_root_commit_id(c) {
+                record_ca_visit(budget, &walk_visits)?;
+            }
+            all_starts.push(c.clone());
+        }
+        let fetched_starts = self.commit_nodes_batch_chunked(&all_starts).await?;
+        let start1: Vec<GenCommitNode> = set1
+            .iter()
+            .map(|c| {
+                GenCommitNode(
+                    effective_generation(c, fetched_starts[c].generation),
+                    c.clone(),
+                )
+            })
+            .collect();
+        let start2: Vec<GenCommitNode> = set2
+            .iter()
+            .map(|c| {
+                GenCommitNode(
+                    effective_generation(c, fetched_starts[c].generation),
+                    c.clone(),
+                )
+            })
+            .collect();
+
+        let root_id = root_commit_id();
+        let this = self.clone();
+        let budget_for_closure = budget.clone();
+        let walk_visits_for_closure = Arc::clone(&walk_visits);
+        let common_nodes = jj_lib::dag_walk_async::closest_common_nodes(
+            start1,
+            start2,
+            |n: &GenCommitNode| n.1.clone(),
+            move |n: &GenCommitNode| {
+                let this = this.clone();
+                let cid = n.1.clone();
+                let root_id = root_id.clone();
+                let walk_budget = budget_for_closure.clone();
+                let walk_visits = Arc::clone(&walk_visits_for_closure);
+                async move {
+                    if cid == root_id {
+                        return Ok::<Vec<GenCommitNode>, IndexError>(Vec::new());
+                    }
+                    let mut parents = this.commit_node(&cid).await?.parents;
+                    if parents.is_empty() {
+                        parents.push(root_id.clone());
+                    }
+                    for p in &parents {
+                        Self::check_rpc_deadline()?;
+                        if p != &root_id {
+                            let prev = walk_visits.fetch_add(1, AtomicOrdering::Relaxed);
+                            Self::check_walk_count_with_budget(
+                                &walk_budget,
+                                prev.saturating_add(1),
+                            )?;
+                            Self::record_aggregate_visit_with_budget(&walk_budget)?;
+                        }
+                    }
+                    let fetched = this.commit_nodes_batch_chunked(&parents).await?;
+                    let mut out = Vec::with_capacity(parents.len());
+                    for p in parents {
+                        let eff = effective_generation(&p, fetched[&p].generation);
+                        out.push(GenCommitNode(eff, p));
+                    }
+                    Ok(out)
+                }
+            },
+        )
+        .await?;
+        let common_ids: Vec<CommitId> = common_nodes.into_iter().map(|n| n.1).collect();
+        self.heads_with_monotonicity(budget, &mut common_ids.iter())
+            .await
+            .map(|(heads, _)| heads)
     }
 }
 
@@ -1606,6 +1933,7 @@ impl Index for ServerIndex {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<CommitId>> {
         Self::check_rpc_deadline()?;
+        let budget = self.active_budget();
         if prefix.lower_bound_bytes().len() > jj_server_common::COMMIT_ID_LENGTH {
             return Ok(PrefixResolution::NoMatch);
         }
@@ -1624,7 +1952,7 @@ impl Index for ServerIndex {
             {
                 return Ok(PrefixResolution::SingleMatch(exact_id));
             }
-            self.record_prefix_lookup()?;
+            Self::record_prefix_lookup_with_budget(&budget)?;
             return if self.has_id(&exact_id).await? {
                 Ok(PrefixResolution::SingleMatch(exact_id))
             } else {
@@ -1637,7 +1965,7 @@ impl Index for ServerIndex {
             return Ok(PrefixResolution::AmbiguousMatch);
         }
 
-        self.record_prefix_lookup()?;
+        Self::record_prefix_lookup_with_budget(&budget)?;
         let project_id = self.resolve_project_id().await?;
         let store_res = self
             .store
@@ -1674,6 +2002,7 @@ impl Index for ServerIndex {
         descendant_id: &CommitId,
     ) -> IndexResult<bool> {
         Self::check_rpc_deadline()?;
+        let budget = self.active_budget();
         if ancestor_id == descendant_id || is_root_commit_id(ancestor_id) {
             return Ok(true);
         }
@@ -1681,7 +2010,7 @@ impl Index for ServerIndex {
             return Ok(false);
         }
         let mut walk_visits = 0usize;
-        self.record_walk_visit(&mut walk_visits)?;
+        Self::record_walk_visit_with_budget(&budget, &mut walk_visits)?;
         let mut node_map = self
             .commit_nodes_batch_chunked(&[ancestor_id.clone(), descendant_id.clone()])
             .await?;
@@ -1755,7 +2084,7 @@ impl Index for ServerIndex {
                 continue;
             }
             let fetched = self
-                .fetch_commit_nodes_budgeted(&to_fetch, &mut walk_visits)
+                .fetch_commit_nodes_budgeted(&budget, &to_fetch, &mut walk_visits)
                 .await?;
             for p in to_fetch {
                 let p_gen = effective_generation(&p, fetched[&p].generation);
@@ -1780,86 +2109,8 @@ impl Index for ServerIndex {
         set1: &[CommitId],
         set2: &[CommitId],
     ) -> IndexResult<Vec<CommitId>> {
-        if set1.is_empty() || set2.is_empty() {
-            return Ok(Vec::new());
-        }
-        let walk_visits = Arc::new(AtomicUsize::new(0));
-        let record_ca_visit = |index: &ServerIndex, counter: &AtomicUsize| -> IndexResult<()> {
-            Self::check_rpc_deadline()?;
-            let prev = counter.fetch_add(1, AtomicOrdering::Relaxed);
-            index.check_walk_count(prev.saturating_add(1))?;
-            index.record_aggregate_visit()?;
-            Ok(())
-        };
-
-        let mut all_starts = Vec::with_capacity(set1.len() + set2.len());
-        for c in set1.iter().chain(set2.iter()) {
-            if !is_root_commit_id(c) {
-                record_ca_visit(self, &walk_visits)?;
-            }
-            all_starts.push(c.clone());
-        }
-        let fetched_starts = self.commit_nodes_batch_chunked(&all_starts).await?;
-        let start1: Vec<GenCommitNode> = set1
-            .iter()
-            .map(|c| {
-                GenCommitNode(
-                    effective_generation(c, fetched_starts[c].generation),
-                    c.clone(),
-                )
-            })
-            .collect();
-        let start2: Vec<GenCommitNode> = set2
-            .iter()
-            .map(|c| {
-                GenCommitNode(
-                    effective_generation(c, fetched_starts[c].generation),
-                    c.clone(),
-                )
-            })
-            .collect();
-
-        let root_id = root_commit_id();
-        let this = self.clone();
-        let walk_visits_for_closure = Arc::clone(&walk_visits);
-        let common_nodes = jj_lib::dag_walk_async::closest_common_nodes(
-            start1,
-            start2,
-            |n: &GenCommitNode| n.1.clone(),
-            move |n: &GenCommitNode| {
-                let this = this.clone();
-                let cid = n.1.clone();
-                let root_id = root_id.clone();
-                let walk_visits = Arc::clone(&walk_visits_for_closure);
-                async move {
-                    if cid == root_id {
-                        return Ok::<Vec<GenCommitNode>, IndexError>(Vec::new());
-                    }
-                    let mut parents = this.commit_node(&cid).await?.parents;
-                    if parents.is_empty() {
-                        parents.push(root_id.clone());
-                    }
-                    for p in &parents {
-                        Self::check_rpc_deadline()?;
-                        if p != &root_id {
-                            let prev = walk_visits.fetch_add(1, AtomicOrdering::Relaxed);
-                            this.check_walk_count(prev.saturating_add(1))?;
-                            this.record_aggregate_visit()?;
-                        }
-                    }
-                    let fetched = this.commit_nodes_batch_chunked(&parents).await?;
-                    let mut out = Vec::with_capacity(parents.len());
-                    for p in parents {
-                        let eff = effective_generation(&p, fetched[&p].generation);
-                        out.push(GenCommitNode(eff, p));
-                    }
-                    Ok(out)
-                }
-            },
-        )
-        .await?;
-        let common_ids: Vec<CommitId> = common_nodes.into_iter().map(|n| n.1).collect();
-        self.heads(&mut common_ids.iter()).await
+        let budget = self.active_budget();
+        self.common_ancestors_with_budget(&budget, set1, set2).await
     }
 
     fn all_heads_for_gc(&self) -> IndexResult<Box<dyn Iterator<Item = CommitId> + '_>> {
@@ -1870,7 +2121,8 @@ impl Index for ServerIndex {
         &self,
         candidates: &mut (dyn Iterator<Item = &CommitId> + Send),
     ) -> IndexResult<Vec<CommitId>> {
-        self.heads_with_monotonicity(candidates)
+        let budget = self.active_budget();
+        self.heads_with_monotonicity(&budget, candidates)
             .await
             .map(|(heads, _)| heads)
     }
@@ -1887,7 +2139,13 @@ impl Index for ServerIndex {
         expression: &ResolvedExpression,
         store: &Arc<JjStore>,
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
-        revset::evaluate(self.clone(), Arc::clone(store), expression)
+        let budget = self.active_budget();
+        revset::evaluate(
+            self.with_pinned_budget(budget.clone()),
+            budget,
+            Arc::clone(store),
+            expression,
+        )
     }
 }
 
@@ -2075,7 +2333,7 @@ impl Index for ServerMutableIndex {
         expression: &ResolvedExpression,
         store: &Arc<JjStore>,
     ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
-        revset::evaluate(self.snapshot(), Arc::clone(store), expression)
+        self.snapshot().evaluate_revset(expression, store)
     }
 }
 
@@ -2144,6 +2402,7 @@ impl MutableIndex for ServerMutableIndex {
         };
         let node = CommitGraphNode {
             generation,
+            committer_timestamp_millis: commit.committer().timestamp.timestamp.0,
             change_id: commit.change_id().clone(),
             parents: parents.to_vec(),
         };

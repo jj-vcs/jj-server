@@ -53,10 +53,11 @@ use lru::LruCache;
 use crate::auth::{CallerIdentity, CallerKind};
 use crate::jj_lib_adapters::{
     IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, MAX_COMMIT_PREFIX_LOOKUPS,
-    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ScopedCommitGraphCache, ServerBackend,
-    ServerIndex, ServerIndexStore, ServerOpHeadsStore, ServerOpHeadsStoreNoLock, ServerOpStore,
-    ServerSubmoduleStore, ServerWorkspaceStore, active_index_walk_budget, active_op_walk_budget,
-    with_index_walk_budget, with_op_walk_budget,
+    MAX_OP_WALK_VISITED, MAX_REVSET_FORK_MERGE_POINT_INPUTS, MAX_REVSET_HAS_SIZE_COUNT,
+    MAX_REVSET_LATEST_COUNT, OpWalkBudget, OpWalkCapExceeded, ScopedCommitGraphCache,
+    ServerBackend, ServerIndex, ServerIndexStore, ServerOpHeadsStore, ServerOpHeadsStoreNoLock,
+    ServerOpStore, ServerSubmoduleStore, ServerWorkspaceStore, active_index_walk_budget,
+    active_op_walk_budget, with_index_walk_budget, with_op_walk_budget,
 };
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
@@ -75,6 +76,9 @@ pub(crate) const WORKSPACE_INDEX_WALK_LIMITS: IndexWalkLimits = IndexWalkLimits 
     max_walk_commits: 65_536,
     max_total_walk_visits: 262_144,
     max_prefix_lookups: MAX_COMMIT_PREFIX_LOOKUPS,
+    max_latest_count: MAX_REVSET_LATEST_COUNT,
+    max_has_size_count: MAX_REVSET_HAS_SIZE_COUNT,
+    max_fork_merge_point_inputs: MAX_REVSET_FORK_MERGE_POINT_INPUTS,
 };
 
 /// Per-cached-repo caps on decoded operations, views, and commit-graph nodes kept inside
