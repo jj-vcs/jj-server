@@ -41,8 +41,9 @@ use jj_server_common::workspace::WorkspaceState;
 use tokio::sync::mpsc;
 
 use super::{
-    BlobRecord, BlobStore, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreResult,
-    TreeEntry,
+    BlobRecord, BlobStore, CommitId, DeleteGlobalBookmarkInput, GlobalBookmarkHistoryRecord,
+    GlobalBookmarkRecord, MetadataStore, OpId, Receipted, RequestReceipt, SetGlobalBookmarkInput,
+    SetGlobalBookmarkOutcome, StoreResult, TreeEntry, UpdateGlobalBookmarkPolicyInput,
 };
 use crate::metrics::ServerMetrics;
 
@@ -800,6 +801,102 @@ impl MetadataStore for TimedMetadataStore {
         let _timer = self.time("delete_workspace_for_project");
         self.inner
             .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
+            .await
+    }
+
+    async fn get_project_default_bookmark(&self, project_id: &str) -> StoreResult<Option<String>> {
+        let _timer = self.time("get_project_default_bookmark");
+        self.inner.get_project_default_bookmark(project_id).await
+    }
+
+    async fn get_project_default_bookmark_record(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        let _timer = self.time("get_project_default_bookmark_record");
+        self.inner
+            .get_project_default_bookmark_record(project_id)
+            .await
+    }
+
+    async fn set_project_default_bookmark(
+        &self,
+        project_id: &str,
+        default_bookmark: &str,
+        expected: Option<&str>,
+        apply_mainline_policy: bool,
+        updated_by: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        let _timer = self.time("set_project_default_bookmark");
+        self.inner
+            .set_project_default_bookmark(
+                project_id,
+                default_bookmark,
+                expected,
+                apply_mainline_policy,
+                updated_by,
+                updated_at_ms,
+            )
+            .await
+    }
+
+    async fn get_global_bookmark(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<GlobalBookmarkRecord>> {
+        let _timer = self.time("get_global_bookmark");
+        self.inner.get_global_bookmark(project_id, name).await
+    }
+
+    async fn list_global_bookmarks(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+        after_name: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkRecord>> {
+        let _timer = self.time("list_global_bookmarks");
+        self.inner
+            .list_global_bookmarks(project_id, prefix, after_name, limit)
+            .await
+    }
+
+    async fn set_global_bookmark_cas(
+        &self,
+        input: &SetGlobalBookmarkInput,
+    ) -> StoreResult<SetGlobalBookmarkOutcome> {
+        let _timer = self.time("set_global_bookmark_cas");
+        self.inner.set_global_bookmark_cas(input).await
+    }
+
+    async fn update_global_bookmark_policy_cas(
+        &self,
+        input: &UpdateGlobalBookmarkPolicyInput,
+    ) -> StoreResult<GlobalBookmarkRecord> {
+        let _timer = self.time("update_global_bookmark_policy_cas");
+        self.inner.update_global_bookmark_policy_cas(input).await
+    }
+
+    async fn delete_global_bookmark_cas(
+        &self,
+        input: &DeleteGlobalBookmarkInput,
+    ) -> StoreResult<Option<u64>> {
+        let _timer = self.time("delete_global_bookmark_cas");
+        self.inner.delete_global_bookmark_cas(input).await
+    }
+
+    async fn list_global_bookmark_history(
+        &self,
+        project_id: &str,
+        name: &str,
+        before_version: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkHistoryRecord>> {
+        let _timer = self.time("list_global_bookmark_history");
+        self.inner
+            .list_global_bookmark_history(project_id, name, before_version, limit)
             .await
     }
 }

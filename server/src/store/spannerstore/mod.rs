@@ -36,6 +36,7 @@
 //! Emulator via `SpannerConnectConfig`, honoring active gRPC deadlines across transactions,
 //! read-only queries, and writes.
 
+mod bookmarks;
 mod codec;
 mod objects;
 mod ops;
@@ -72,7 +73,9 @@ use jj_server_common::op_store::{Operation, View};
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{
-    BlobRecord, CommitId, MetadataStore, OpId, Receipted, RequestReceipt, StoreError, StoreResult,
+    BlobRecord, CommitId, DeleteGlobalBookmarkInput, GlobalBookmarkHistoryRecord,
+    GlobalBookmarkRecord, MetadataStore, OpId, Receipted, RequestReceipt, SetGlobalBookmarkInput,
+    SetGlobalBookmarkOutcome, StoreError, StoreResult, UpdateGlobalBookmarkPolicyInput,
 };
 use codec::{build_statement_with_deadline, effective_rw_tx_timeout, map_spanner_err};
 use repo::{clamp_delete_batch_limit, clamp_max_delete_batch_iterations};
@@ -1056,6 +1059,89 @@ impl MetadataStore for SpannerMetadataStore {
             receipt,
         )
         .await
+    }
+
+    async fn get_project_default_bookmark(&self, project_id: &str) -> StoreResult<Option<String>> {
+        self.get_project_default_bookmark_impl(project_id).await
+    }
+
+    async fn get_project_default_bookmark_record(
+        &self,
+        project_id: &str,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        self.get_project_default_bookmark_record_impl(project_id)
+            .await
+    }
+
+    async fn set_project_default_bookmark(
+        &self,
+        project_id: &str,
+        default_bookmark: &str,
+        expected: Option<&str>,
+        apply_mainline_policy: bool,
+        updated_by: &str,
+        updated_at_ms: i64,
+    ) -> StoreResult<(String, Option<GlobalBookmarkRecord>)> {
+        self.set_project_default_bookmark_impl(
+            project_id,
+            default_bookmark,
+            expected,
+            apply_mainline_policy,
+            updated_by,
+            updated_at_ms,
+        )
+        .await
+    }
+
+    async fn get_global_bookmark(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<GlobalBookmarkRecord>> {
+        self.get_global_bookmark_impl(project_id, name).await
+    }
+
+    async fn list_global_bookmarks(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+        after_name: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkRecord>> {
+        self.list_global_bookmarks_impl(project_id, prefix, after_name, limit)
+            .await
+    }
+
+    async fn set_global_bookmark_cas(
+        &self,
+        input: &SetGlobalBookmarkInput,
+    ) -> StoreResult<SetGlobalBookmarkOutcome> {
+        self.set_global_bookmark_cas_impl(input).await
+    }
+
+    async fn update_global_bookmark_policy_cas(
+        &self,
+        input: &UpdateGlobalBookmarkPolicyInput,
+    ) -> StoreResult<GlobalBookmarkRecord> {
+        self.update_global_bookmark_policy_cas_impl(input).await
+    }
+
+    async fn delete_global_bookmark_cas(
+        &self,
+        input: &DeleteGlobalBookmarkInput,
+    ) -> StoreResult<Option<u64>> {
+        self.delete_global_bookmark_cas_impl(input).await
+    }
+
+    async fn list_global_bookmark_history(
+        &self,
+        project_id: &str,
+        name: &str,
+        before_version: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<GlobalBookmarkHistoryRecord>> {
+        self.list_global_bookmark_history_impl(project_id, name, before_version, limit)
+            .await
     }
 }
 

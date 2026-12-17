@@ -36,7 +36,8 @@ pub enum StoreError {
     #[error("project already exists: {0}")]
     ProjectAlreadyExists(String),
 
-    /// A compare-and-swap precondition failed: operation heads, or a workspace record.
+    /// A compare-and-swap precondition failed: operation heads, a workspace record, or a global
+    /// bookmark.
     #[error("compare-and-swap conflict: {0}")]
     CasConflict(String),
 
