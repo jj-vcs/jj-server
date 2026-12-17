@@ -163,7 +163,10 @@ trait CommitGraphFetcher {
     ) -> Result<HashMap<CommitId, CommitGraphNode>, Self::Error>;
 }
 
-struct ServerIndexFetcher<'a>(&'a ServerIndex);
+struct ServerIndexFetcher<'a> {
+    index: &'a ServerIndex,
+    budget: &'a IndexWalkBudget,
+}
 
 #[async_trait]
 impl CommitGraphFetcher for ServerIndexFetcher<'_> {
@@ -174,14 +177,12 @@ impl CommitGraphFetcher for ServerIndexFetcher<'_> {
     }
 
     fn remaining_total_headroom(&self) -> usize {
-        self.0
-            .with_active_budget(IndexWalkBudget::remaining_total_visits)
+        self.budget.remaining_total_visits()
     }
 
     fn imm_expand_headroom(&self, imm_walk_visits: usize, remaining_main_fetches: usize) -> usize {
-        let (max_walk, rem_total) = self
-            .0
-            .with_active_budget(|b| (b.max_walk_commits(), b.remaining_total_visits()));
+        let max_walk = self.budget.max_walk_commits();
+        let rem_total = self.budget.remaining_total_visits();
         let per_walk = max_walk.saturating_sub(imm_walk_visits);
         let agg = rem_total.saturating_sub(remaining_main_fetches);
         per_walk.min(agg).min(MAX_CHANGE_ID_INDEX_COMMITS)
@@ -192,7 +193,9 @@ impl CommitGraphFetcher for ServerIndexFetcher<'_> {
         ids: &[CommitId],
         walk_visits: &mut usize,
     ) -> Result<HashMap<CommitId, CommitGraphNode>, Self::Error> {
-        self.0.fetch_commit_nodes_budgeted(ids, walk_visits).await
+        self.index
+            .fetch_commit_nodes_budgeted(self.budget, ids, walk_visits)
+            .await
     }
 }
 
@@ -1287,10 +1290,19 @@ impl BuiltChangeIdIndex {
         self.degraded_by_budget.is_some()
     }
 
-    fn is_degraded_for_other_budget(&self, index: &ServerIndex) -> bool {
-        self.degraded_by_budget.as_ref().is_some_and(|origin| {
-            !index.with_active_budget(|budget| budget.matches_identity(origin))
-        })
+    fn is_degraded_for_other_budget(&self, budget: &IndexWalkBudget) -> bool {
+        self.degraded_by_budget
+            .as_ref()
+            .is_some_and(|origin| !budget.matches_identity(origin))
+    }
+
+    fn has_same_live_degraded_budget(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.degraded_by_budget, &other.degraded_by_budget) else {
+            return false;
+        };
+        a.upgrade()
+            .zip(b.upgrade())
+            .is_some_and(|(sa, sb)| Arc::ptr_eq(&sa, &sb))
     }
 }
 
@@ -1330,7 +1342,7 @@ pub struct ServerChangeIdIndex {
     #[cfg(test)]
     prefetch_ceiling_override: Option<usize>,
     use_cache: bool,
-    built: OnceCell<Arc<BuiltChangeIdIndex>>,
+    built: Mutex<Option<Arc<BuiltChangeIdIndex>>>,
 }
 
 impl ServerChangeIdIndex {
@@ -1346,12 +1358,21 @@ impl ServerChangeIdIndex {
             #[cfg(test)]
             prefetch_ceiling_override: None,
             use_cache: true,
-            built: OnceCell::new(),
+            built: Mutex::new(None),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn from_head_slice(index: ServerIndex, heads: &[CommitId]) -> Self {
         Self::new(index, &mut heads.iter())
+    }
+
+    pub(super) fn from_head_slice_with_budget(
+        index: ServerIndex,
+        heads: &[CommitId],
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self::new(index.with_pinned_budget(budget), &mut heads.iter())
     }
 
     /// Creates a repo-scoped [`ServerChangeIdIndex`] over `heads` that prioritizes mutable
@@ -1376,14 +1397,18 @@ impl ServerChangeIdIndex {
             #[cfg(test)]
             prefetch_ceiling_override: None,
             use_cache: true,
-            built: OnceCell::new(),
+            built: Mutex::new(None),
         }
     }
 
     /// Returns whether this change-ID index was truncated at its commit cap, or `None` if it has
     /// not yet been built.
     pub fn was_truncated(&self) -> Option<bool> {
-        self.built.get().map(|built| built.truncated)
+        self.built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|built| built.truncated)
     }
 
     #[cfg(test)]
@@ -1423,29 +1448,61 @@ impl ServerChangeIdIndex {
         self
     }
 
-    fn prefetch_ceiling(&self) -> usize {
+    fn prefetch_ceiling(&self, budget: &IndexWalkBudget) -> usize {
         #[cfg(test)]
         if let Some(ceiling) = self.prefetch_ceiling_override {
             return ceiling;
         }
-        let active_max_walk_commits = self
-            .index
-            .with_active_budget(IndexWalkBudget::max_walk_commits);
+        let active_max_walk_commits = budget.max_walk_commits();
         active_max_walk_commits
             .max(MAX_CHANGE_ID_INDEX_COMMITS)
             .max(self.max_commits)
     }
 
-    async fn ensure_built(&self) -> IndexResult<Arc<BuiltChangeIdIndex>> {
+    fn cached_built(
+        &self,
+        budget: &IndexWalkBudget,
+        prefetch_ceiling: usize,
+    ) -> Option<Arc<BuiltChangeIdIndex>> {
+        let guard = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|built| {
+                !built.is_degraded_for_other_budget(budget)
+                    && !(built.truncated && built.prefetch_ceiling < prefetch_ceiling)
+            })
+            .map(Arc::clone)
+    }
+
+    fn store_built(&self, candidate: &Arc<BuiltChangeIdIndex>) {
+        let mut guard = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        let keep_existing = guard.as_ref().is_some_and(|existing| {
+            if existing.is_imm_budget_degraded() {
+                candidate.is_imm_budget_degraded()
+                    && existing.has_same_live_degraded_budget(candidate)
+                    && existing.prefetch_ceiling >= candidate.prefetch_ceiling
+            } else {
+                candidate.is_imm_budget_degraded()
+                    || !existing.truncated
+                    || (candidate.truncated
+                        && existing.prefetch_ceiling >= candidate.prefetch_ceiling)
+            }
+        });
+        if !keep_existing {
+            *guard = Some(Arc::clone(candidate));
+        }
+    }
+
+    async fn ensure_built(&self, budget: &IndexWalkBudget) -> IndexResult<Arc<BuiltChangeIdIndex>> {
         ServerIndex::check_rpc_deadline()?;
-        let built = if let Some(built) = self.built.get() {
-            Arc::clone(built)
+        let prefetch_ceiling = self.prefetch_ceiling(budget);
+        let built = if let Some(built) = self.cached_built(budget, prefetch_ceiling) {
+            built
         } else {
-            let prefetch_ceiling = self.prefetch_ceiling();
-            let init_fut = self.built.get_or_try_init(|| async {
+            let init_fut = async {
                 if !self.use_cache {
                     return Ok::<Arc<BuiltChangeIdIndex>, IndexError>(Arc::new(
-                        self.build_index(prefetch_ceiling).await?,
+                        self.build_index(budget, prefetch_ceiling).await?,
                     ));
                 }
                 let cache_key = (
@@ -1462,7 +1519,7 @@ impl ServerChangeIdIndex {
                     let shared = self.shared_build(&cache_key);
                     let built = shared
                         .get_or_try_init(|| async {
-                            let built = Arc::new(self.build_index(prefetch_ceiling).await?);
+                            let built = Arc::new(self.build_index(budget, prefetch_ceiling).await?);
                             if built.is_imm_budget_degraded() {
                                 // Never leave a budget-degraded build in the shared cache where a
                                 // subsequent fresh-budget caller would reuse it. Remove only if
@@ -1484,7 +1541,7 @@ impl ServerChangeIdIndex {
                         })
                         .await
                         .map(Arc::clone)?;
-                    if built.is_degraded_for_other_budget(&self.index) {
+                    if built.is_degraded_for_other_budget(budget) {
                         continue;
                     }
                     if !(built.truncated && built.prefetch_ceiling < prefetch_ceiling) {
@@ -1497,7 +1554,7 @@ impl ServerChangeIdIndex {
                 // budget and cache the result if it is not budget-degraded (without replacing a
                 // strictly better completed entry).
                 ServerIndex::check_rpc_deadline()?;
-                let rebuilt = Arc::new(self.build_index(prefetch_ceiling).await?);
+                let rebuilt = Arc::new(self.build_index(budget, prefetch_ceiling).await?);
                 if !rebuilt.is_imm_budget_degraded() {
                     let mut cache = self
                         .index
@@ -1507,7 +1564,9 @@ impl ServerChangeIdIndex {
                     let keep_existing = cache.get(&cache_key).is_some_and(|existing| {
                         existing.get().is_some_and(|b| {
                             !b.is_imm_budget_degraded()
-                                && (!b.truncated || b.prefetch_ceiling >= rebuilt.prefetch_ceiling)
+                                && (!b.truncated
+                                    || (rebuilt.truncated
+                                        && b.prefetch_ceiling >= rebuilt.prefetch_ceiling))
                         })
                     });
                     if !keep_existing {
@@ -1518,7 +1577,7 @@ impl ServerChangeIdIndex {
                     }
                 }
                 Ok(rebuilt)
-            });
+            };
             // Synchronous `jj_lib` callers may invoke `ChangeIdIndex` methods via
             // `pollster::block_on` while already inside `tokio::runtime::Handle::block_on`.
             // Running unconstrained prevents Tokio's 128-poll cooperative budget from deferring
@@ -1557,11 +1616,11 @@ impl ServerChangeIdIndex {
                 }
             })
             .await?;
-            Arc::clone(built)
+            self.store_built(&built);
+            built
         };
         if built.truncated {
-            self.index
-                .with_active_budget(IndexWalkBudget::record_change_id_truncated);
+            budget.record_change_id_truncated();
         }
         Ok(built)
     }
@@ -1581,8 +1640,15 @@ impl ServerChangeIdIndex {
         shared
     }
 
-    async fn build_index(&self, prefetch_ceiling: usize) -> IndexResult<BuiltChangeIdIndex> {
-        let fetcher = ServerIndexFetcher(&self.index);
+    async fn build_index(
+        &self,
+        budget: &IndexWalkBudget,
+        prefetch_ceiling: usize,
+    ) -> IndexResult<BuiltChangeIdIndex> {
+        let fetcher = ServerIndexFetcher {
+            index: &self.index,
+            budget,
+        };
         let mut by_change_unsorted: HashMap<ChangeId, Vec<(u64, CommitId)>> = HashMap::new();
 
         let outcome = walk_change_id_graph(
@@ -1611,8 +1677,8 @@ impl ServerChangeIdIndex {
             by_change_id.insert(change_id, entries.into_iter().map(|(_, cid)| cid).collect());
         }
 
-        let degraded_by_budget = (outcome.truncated && outcome.imm_budget_degraded)
-            .then(|| self.index.with_active_budget(IndexWalkBudget::identity));
+        let degraded_by_budget =
+            (outcome.truncated && outcome.imm_budget_degraded).then(|| budget.identity());
 
         Ok(BuiltChangeIdIndex {
             by_change_id,
@@ -1624,20 +1690,20 @@ impl ServerChangeIdIndex {
     }
 
     /// Evaluates `divergent()` for `commit_id` (whose change ID is `change_id`) safely under
-    /// truncation.
+    /// truncation using `budget`.
     ///
     /// Returns `Ok(true)` immediately if `change_id` has multiple visible commits in the indexed
-    /// window. When truncated, records truncation on the active [`IndexWalkBudget`], returns
-    /// `Ok(false)` for indexed commits with a single copy in the indexed window (a second
-    /// divergent copy beyond the cutoff is not detected), and fails closed with
-    /// [`IndexWalkBudgetExceeded`] (`IndexWalkBudgetKind::ChangeIdWindow`) for unindexed commits
-    /// beyond the cutoff.
+    /// window. When truncated, records truncation on `budget`, returns `Ok(false)` for indexed
+    /// commits with a single copy in the indexed window (a second divergent copy beyond the cutoff
+    /// is not detected), and fails closed with [`IndexWalkBudgetExceeded`]
+    /// (`IndexWalkBudgetKind::ChangeIdWindow`) for unindexed commits beyond the cutoff.
     pub(super) async fn is_commit_divergent(
         &self,
+        budget: &IndexWalkBudget,
         commit_id: &CommitId,
         change_id: &ChangeId,
     ) -> IndexResult<bool> {
-        let built = self.ensure_built().await?;
+        let built = self.ensure_built(budget).await?;
         if built
             .by_change_id
             .get(change_id)
@@ -1668,10 +1734,10 @@ impl ChangeIdIndex for ServerChangeIdIndex {
         prefix: &HexPrefix,
     ) -> IndexResult<PrefixResolution<ResolvedChangeTargets>> {
         ServerIndex::check_rpc_deadline()?;
-        let built = self.ensure_built().await?;
+        let budget = self.index.active_budget();
+        let built = self.ensure_built(&budget).await?;
         if built.truncated {
-            self.index
-                .with_active_budget(IndexWalkBudget::record_change_id_prefix_truncation);
+            budget.record_change_id_prefix_truncation();
         }
         let min_bytes_prefix = ChangeId::from_bytes(prefix.lower_bound_bytes());
         let mut matches = built
@@ -1696,7 +1762,8 @@ impl ChangeIdIndex for ServerChangeIdIndex {
 
     async fn shortest_unique_prefix_len(&self, change_id: &ChangeId) -> IndexResult<usize> {
         ServerIndex::check_rpc_deadline()?;
-        let built = self.ensure_built().await?;
+        let budget = self.index.active_budget();
+        let built = self.ensure_built(&budget).await?;
         let prev_id = built
             .by_change_id
             .range((Bound::Unbounded, Bound::Excluded(change_id)))

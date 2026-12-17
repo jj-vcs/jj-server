@@ -5163,6 +5163,9 @@ fn test_walk_budget_clamp_and_charge_saturation() {
         max_walk_commits: 50,
         max_total_walk_visits: 20,
         max_prefix_lookups: 5,
+        max_latest_count: 50,
+        max_has_size_count: 40,
+        max_fork_merge_point_inputs: 30,
     });
     assert!(outer.charge_total_visits(12).is_ok());
     assert!(outer.charge_prefix_lookups(3).is_ok());
@@ -5173,6 +5176,9 @@ fn test_walk_budget_clamp_and_charge_saturation() {
         max_walk_commits: 100,
         max_total_walk_visits: 100,
         max_prefix_lookups: 100,
+        max_latest_count: 100,
+        max_has_size_count: 100,
+        max_fork_merge_point_inputs: 100,
     });
     assert_eq!(
         clamped,
@@ -5180,6 +5186,9 @@ fn test_walk_budget_clamp_and_charge_saturation() {
             max_walk_commits: 50,
             max_total_walk_visits: 8,
             max_prefix_lookups: 2,
+            max_latest_count: 50,
+            max_has_size_count: 40,
+            max_fork_merge_point_inputs: 30,
         }
     );
 
@@ -5188,6 +5197,9 @@ fn test_walk_budget_clamp_and_charge_saturation() {
         max_walk_commits: 10,
         max_total_walk_visits: 4,
         max_prefix_lookups: 1,
+        max_latest_count: 10,
+        max_has_size_count: 9,
+        max_fork_merge_point_inputs: 8,
     });
     assert_eq!(
         ceiling_tighter,
@@ -5195,6 +5207,9 @@ fn test_walk_budget_clamp_and_charge_saturation() {
             max_walk_commits: 10,
             max_total_walk_visits: 4,
             max_prefix_lookups: 1,
+            max_latest_count: 10,
+            max_has_size_count: 9,
+            max_fork_merge_point_inputs: 8,
         }
     );
 

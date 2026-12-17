@@ -900,6 +900,7 @@ async fn collect_exclusive_commits(
     // interior ancestors sit below an unchanged head.
     let newly_added_unwanted: Vec<&CommitId> = unwanted_heads.difference(wanted_heads).collect();
     let unchanged_unwanted: Vec<&CommitId> = unwanted_heads.intersection(wanted_heads).collect();
+    let walk_budget = index.active_budget();
     let mut visited = HashSet::new();
     let mut exclusive = HashMap::new();
     while let Some(cid) = stack.pop() {
@@ -912,8 +913,8 @@ async fn collect_exclusive_commits(
             continue;
         }
         if visited.len() > MAX_COMMIT_WALK_VISITED
-            || index.check_active_walk_count(visited.len()).is_err()
-            || index.record_active_aggregate_visit().is_err()
+            || walk_budget.check_walk_count(visited.len()).is_err()
+            || walk_budget.record_aggregate_visit().is_err()
         {
             return Ok(None);
         }

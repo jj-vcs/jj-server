@@ -17,13 +17,13 @@
 //! # Ordering, Pruning, and Budget Invariants
 //! Streams revsets lazily in descending `(generation, commit_id)` reverse-topological order
 //! whenever generations are strictly monotonic, pruning `DagRange` at `min(gen(roots))` and
-//! `Range` via dual-frontier stop sets so `.take(k)` and near-HEAD walks stay O(k). On
-//! legacy `generation == 0`, `u64::MAX`, or any non-monotonic parent edge detected before
-//! emitting ordered items, disables generation pruning and falls back to bounded Kahn
-//! reverse-topological sorting; mid-walk inversions discovered after ordered emission fail
-//! closed with [`StoreError::Corruption`]. Every graph visit charges the active
-//! `IndexWalkBudget` and checks the RPC deadline. Predicate filters and read-only bounded
-//! tree/blob diffing live in `filter`.
+//! `Range` via dual-frontier stop sets so `.take(k)` and near-HEAD walks stay O(k). On legacy
+//! `generation == 0`, `u64::MAX`, or any non-monotonic edge before ordered emission, disables
+//! pruning and falls back to bounded Kahn sorting; post-yield inversions fail closed with
+//! [`StoreError::Corruption`]. Threads an explicit [`IndexWalkBudget`] across all walks,
+//! enforces upfront ceilings on `latest`, `exactly`, `fork_point`, and `merge_point`, uses
+//! cached `CommitGraphNode.committer_timestamp_millis` in `latest()`, and accelerates
+//! `ContainingHandle` for `Commits` and monotonic `Ancestors`. Predicate filters live in `filter`.
 
 mod filter;
 
@@ -45,7 +45,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::backend::{BackendError, ChangeId, CommitId, MillisSinceEpoch};
 use jj_lib::fileset::FilesetExpression;
 use jj_lib::graph::{GraphEdge, GraphNode};
-use jj_lib::index::{Index as _, IndexError};
+use jj_lib::index::IndexError;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::revset::{
     GENERATION_RANGE_FULL, PARENTS_RANGE_FULL, ResolvedExpression, ResolvedPredicateExpression,
@@ -56,10 +56,11 @@ use jj_lib::str_util::StringExpression;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{
-    CommitGraphNode, GenCommitNode, IndexWalkBudgetExceeded, ServerIndex, is_root_commit_id,
-    is_valid_generation, root_commit_id,
+    CommitGraphNode, GenCommitNode, IndexWalkBudget, IndexWalkBudgetExceeded, ServerIndex,
+    is_root_commit_id, is_valid_generation, root_commit_id,
 };
 use crate::store::StoreError;
+pub(super) use filter::PrefetchedCommit;
 #[cfg(not(test))]
 use filter::RevsetDiffLimits;
 use filter::{
@@ -135,6 +136,7 @@ type EventStream = LocalBoxStream<'static, Result<StreamEvent, RevsetEvaluationE
 #[derive(Clone)]
 struct RevsetContext {
     index: ServerIndex,
+    budget: IndexWalkBudget,
     store: Arc<JjStore>,
     diff_budget: RevsetDiffBudget,
 }
@@ -308,12 +310,14 @@ fn check_expr_depth(root: &ResolvedExpression) -> Result<(), RevsetEvaluationErr
 
 pub(super) fn evaluate(
     index: ServerIndex,
+    budget: IndexWalkBudget,
     store: Arc<JjStore>,
     expression: &ResolvedExpression,
 ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
     check_expr_depth(expression)?;
     Ok(Box::new(ServerRevset {
         index,
+        budget,
         store,
         diff_limits: RevsetDiffLimits::default(),
         expression: expression.clone(),
@@ -328,8 +332,10 @@ pub(super) fn evaluate_with_diff_limits(
     diff_limits: RevsetDiffLimits,
 ) -> Result<Box<dyn Revset>, RevsetEvaluationError> {
     check_expr_depth(&expression)?;
+    let budget = index.active_budget();
     Ok(Box::new(ServerRevset {
-        index,
+        index: index.with_pinned_budget(budget.clone()),
+        budget,
         store,
         diff_limits,
         expression,
@@ -343,8 +349,10 @@ pub(super) async fn collect_stream_events_for_test(
     expression: ResolvedExpression,
 ) -> Result<Vec<(CommitId, bool)>, RevsetEvaluationError> {
     check_expr_depth(&expression)?;
+    let budget = index.active_budget();
     let ctx = RevsetContext {
-        index,
+        index: index.with_pinned_budget(budget.clone()),
+        budget,
         store,
         diff_budget: RevsetDiffBudget::new(RevsetDiffLimits::default()),
     };
@@ -360,6 +368,7 @@ pub(super) async fn collect_stream_events_for_test(
 
 pub(super) struct ServerRevset {
     index: ServerIndex,
+    budget: IndexWalkBudget,
     store: Arc<JjStore>,
     diff_limits: RevsetDiffLimits,
     expression: ResolvedExpression,
@@ -369,6 +378,7 @@ impl ServerRevset {
     fn fresh_ctx(&self) -> RevsetContext {
         RevsetContext {
             index: self.index.clone(),
+            budget: self.budget.clone(),
             store: self.store.clone(),
             diff_budget: RevsetDiffBudget::new(self.diff_limits),
         }
@@ -423,7 +433,7 @@ impl Revset for ServerRevset {
         Self: 'a,
     {
         let input = eval_expr_stream(self.fresh_ctx(), self.expression.clone());
-        stream_revset_graph(self.index.clone(), input)
+        stream_revset_graph(self.index.clone(), self.budget.clone(), input)
     }
 
     async fn is_empty(&self) -> Result<bool, RevsetEvaluationError> {
@@ -460,6 +470,7 @@ impl Revset for ServerRevset {
 #[derive(Clone)]
 struct ContainingHandle {
     index: ServerIndex,
+    budget: IndexWalkBudget,
     unordered: Rc<Cell<bool>>,
     state: Rc<AsyncMutex<ContainingState>>,
 }
@@ -535,28 +546,95 @@ impl ContainingError {
     }
 }
 
+struct PrecheckedAncestors {
+    ctx: RevsetContext,
+    uniq_heads: Vec<CommitId>,
+    init_nodes: HashMap<CommitId, CommitGraphNode>,
+    monotonic: bool,
+    generation: Range<u64>,
+    parents_range: Range<u32>,
+    walk_visits: usize,
+    charged: HashSet<CommitId>,
+}
+
+enum ContainingMode {
+    Empty,
+    CommitsPending {
+        ctx: Box<RevsetContext>,
+        ids: Vec<CommitId>,
+    },
+    CommitsReady(HashSet<CommitId>),
+    AncestorsPending {
+        ctx: Box<RevsetContext>,
+        head_ids: Vec<CommitId>,
+        generation: Range<u64>,
+        parents_range: Range<u32>,
+    },
+    AncestorsReady {
+        prechecked: Option<Box<PrecheckedAncestors>>,
+        /// When `Some((max_head_gen, gen_start))`, any commit with valid generation satisfying
+        /// `target_gen.saturating_add(gen_start) > max_head_gen` cannot belong to this ancestor
+        /// set and is rejected in O(1) before creating or stepping the ancestor `EventStream`.
+        upper_bound: Option<(u64, u64)>,
+        stream: Option<EventStream>,
+        seen: HashSet<CommitId>,
+        min_ordered: Option<GenCommitNode>,
+        exhausted: bool,
+    },
+    Stream {
+        stream: Option<EventStream>,
+        seen: HashSet<CommitId>,
+        min_ordered: Option<GenCommitNode>,
+        exhausted: bool,
+    },
+}
+
 struct ContainingState {
-    stream: Option<EventStream>,
-    seen: HashSet<CommitId>,
-    min_ordered: Option<GenCommitNode>,
-    exhausted: bool,
+    mode: ContainingMode,
     failed: Option<ContainingError>,
 }
 
 impl ContainingHandle {
     fn new(ctx: RevsetContext, expr: ResolvedExpression) -> Self {
         let index = ctx.index.clone();
-        let stream = eval_expr_stream(ctx, expr);
-        Self {
-            index,
-            unordered: Rc::new(Cell::new(false)),
-            state: Rc::new(AsyncMutex::new(ContainingState {
-                stream: Some(stream),
+        let budget = ctx.budget.clone();
+        let mode = match expr {
+            ResolvedExpression::Commits(ids) if ids.is_empty() => ContainingMode::Empty,
+            ResolvedExpression::Commits(ids) => ContainingMode::CommitsPending {
+                ctx: Box::new(ctx),
+                ids,
+            },
+            ResolvedExpression::Ancestors {
+                heads,
+                generation,
+                parents_range,
+            } if matches!(heads.as_ref(), ResolvedExpression::Commits(_)) => {
+                let ResolvedExpression::Commits(head_ids) = *heads else {
+                    unreachable!("matched ResolvedExpression::Commits above");
+                };
+                if head_ids.is_empty() || generation.is_empty() {
+                    ContainingMode::Empty
+                } else {
+                    ContainingMode::AncestorsPending {
+                        ctx: Box::new(ctx),
+                        head_ids,
+                        generation,
+                        parents_range,
+                    }
+                }
+            }
+            other => ContainingMode::Stream {
+                stream: Some(eval_expr_stream(ctx, other)),
                 seen: HashSet::new(),
                 min_ordered: None,
                 exhausted: false,
-                failed: None,
-            })),
+            },
+        };
+        Self {
+            index,
+            budget,
+            unordered: Rc::new(Cell::new(false)),
+            state: Rc::new(AsyncMutex::new(ContainingState { mode, failed: None })),
         }
     }
 
@@ -565,18 +643,182 @@ impl ContainingHandle {
     }
 
     async fn contains(&self, commit_id: &CommitId) -> Result<bool, RevsetEvaluationError> {
-        let mut st = self.state.lock().await;
+        let mut guard = self.state.lock().await;
+        let st = &mut *guard;
         if let Some(failed) = &st.failed {
             return Err(failed.to_revset_err());
         }
-        if st.seen.contains(commit_id) {
+
+        if let ContainingMode::CommitsPending { ctx, ids } = &st.mode {
+            let mut unique = Vec::with_capacity(ids.len());
+            let mut dedup = HashSet::with_capacity(ids.len());
+            for cid in ids {
+                if dedup.insert(cid.clone()) {
+                    unique.push(cid.clone());
+                }
+            }
+            let mut walk_visits = 0usize;
+            let mut charged = HashSet::with_capacity(unique.len());
+            let fetch_res = fetch_commit_nodes_budgeted(
+                &ctx.index,
+                &ctx.budget,
+                &unique,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await;
+            match fetch_res {
+                Ok(nodes) => {
+                    if !unique
+                        .iter()
+                        .all(|cid| is_valid_generation(cid, nodes[cid].generation))
+                    {
+                        self.unordered.set(true);
+                    }
+                    st.mode = ContainingMode::CommitsReady(dedup);
+                }
+                Err(err) => {
+                    st.failed = Some(ContainingError::from_revset_err(&err));
+                    st.mode = ContainingMode::Empty;
+                    return Err(err);
+                }
+            }
+        }
+
+        match &st.mode {
+            ContainingMode::Empty => {
+                ServerIndex::record_aggregate_visit_with_budget(&self.budget)
+                    .map_err(index_err_to_revset_err)?;
+                return Ok(false);
+            }
+            ContainingMode::CommitsReady(set) => {
+                ServerIndex::record_aggregate_visit_with_budget(&self.budget)
+                    .map_err(index_err_to_revset_err)?;
+                return Ok(set.contains(commit_id));
+            }
+            _ => {}
+        }
+
+        if let ContainingMode::AncestorsPending { ctx, head_ids, .. } = &st.mode {
+            let mut uniq_heads = Vec::with_capacity(head_ids.len());
+            let mut seen_h = HashSet::with_capacity(head_ids.len());
+            for h in head_ids {
+                if seen_h.insert(h.clone()) {
+                    uniq_heads.push(h.clone());
+                }
+            }
+            let mut walk_visits = 0usize;
+            let mut charged = HashSet::with_capacity(uniq_heads.len());
+            let init_res = async {
+                let init_nodes = fetch_commit_nodes_budgeted(
+                    &ctx.index,
+                    &ctx.budget,
+                    &uniq_heads,
+                    &mut walk_visits,
+                    &mut charged,
+                )
+                .await?;
+                let mut monotonic = uniq_heads
+                    .iter()
+                    .all(|cid| is_valid_generation(cid, init_nodes[cid].generation));
+                if monotonic {
+                    monotonic = check_initial_first_hop_monotonic(
+                        &ctx.index,
+                        &ctx.budget,
+                        &[],
+                        &uniq_heads,
+                        &init_nodes,
+                        &mut walk_visits,
+                        &mut charged,
+                    )
+                    .await?;
+                }
+                Ok::<_, RevsetEvaluationError>((init_nodes, monotonic))
+            }
+            .await;
+            let (init_nodes, monotonic) = match init_res {
+                Ok(ok) => ok,
+                Err(err) => {
+                    st.failed = Some(ContainingError::from_revset_err(&err));
+                    st.mode = ContainingMode::Empty;
+                    return Err(err);
+                }
+            };
+            let ContainingMode::AncestorsPending {
+                ctx,
+                generation,
+                parents_range,
+                ..
+            } = std::mem::replace(&mut st.mode, ContainingMode::Empty)
+            else {
+                unreachable!();
+            };
+            if !monotonic {
+                self.unordered.set(true);
+            }
+            let upper_bound = monotonic.then(|| {
+                let max_head_gen = uniq_heads
+                    .iter()
+                    .map(|h| init_nodes[h].generation)
+                    .max()
+                    .unwrap_or(0);
+                (max_head_gen, generation.start)
+            });
+            st.mode = ContainingMode::AncestorsReady {
+                prechecked: Some(Box::new(PrecheckedAncestors {
+                    ctx: *ctx,
+                    uniq_heads,
+                    init_nodes,
+                    monotonic,
+                    generation,
+                    parents_range,
+                    walk_visits,
+                    charged,
+                })),
+                upper_bound,
+                stream: None,
+                seen: HashSet::new(),
+                min_ordered: None,
+                exhausted: false,
+            };
+        }
+
+        let ContainingState { mode, failed } = st;
+        let (prechecked, upper_bound, stream_slot, seen, min_ordered, exhausted) = match mode {
+            ContainingMode::AncestorsReady {
+                prechecked,
+                upper_bound,
+                stream,
+                seen,
+                min_ordered,
+                exhausted,
+            } => (
+                Some(prechecked),
+                *upper_bound,
+                stream,
+                seen,
+                min_ordered,
+                exhausted,
+            ),
+            ContainingMode::Stream {
+                stream,
+                seen,
+                min_ordered,
+                exhausted,
+            } => (None, None, stream, seen, min_ordered, exhausted),
+            ContainingMode::Empty
+            | ContainingMode::CommitsPending { .. }
+            | ContainingMode::CommitsReady(_)
+            | ContainingMode::AncestorsPending { .. } => unreachable!(),
+        };
+
+        if seen.contains(commit_id) {
             return Ok(true);
         }
-        if st.exhausted {
+        if *exhausted {
             return Ok(false);
         }
-        self.index
-            .record_aggregate_visit()
+        ServerIndex::record_aggregate_visit_with_budget(&self.budget)
             .map_err(index_err_to_revset_err)?;
         let Some(target_node) = self
             .index
@@ -589,30 +831,40 @@ impl ContainingHandle {
         let target_valid = is_valid_generation(commit_id, target_node.generation);
         let target_key = GenCommitNode(target_node.generation, commit_id.clone());
 
-        if !self.unordered.get()
-            && target_valid
-            && st.min_ordered.as_ref().is_some_and(|m| m <= &target_key)
-        {
-            return Ok(false);
+        if !self.unordered.get() && target_valid {
+            if let Some((max_head_gen, gen_start)) = upper_bound
+                && target_node.generation.saturating_add(gen_start) > max_head_gen
+            {
+                return Ok(false);
+            }
+            if min_ordered.as_ref().is_some_and(|m| m <= &target_key) {
+                return Ok(false);
+            }
         }
 
-        while let Some(item) = match st.stream.as_mut() {
+        if stream_slot.is_none()
+            && let Some(pre) = prechecked.and_then(Option::take)
+        {
+            *stream_slot = Some(eval_ancestors_stream_prechecked(*pre));
+        }
+
+        while let Some(item) = match stream_slot.as_mut() {
             Some(s) => s.next().await,
             None => None,
         } {
             let ev = match item {
                 Ok(ev) => ev,
                 Err(err) => {
-                    st.failed = Some(ContainingError::from_revset_err(&err));
-                    st.stream = None;
+                    *failed = Some(ContainingError::from_revset_err(&err));
+                    *stream_slot = None;
                     return Err(err);
                 }
             };
             match ev {
                 StreamEvent::Ordered(node) => {
                     let is_match = &node.1 == commit_id;
-                    st.seen.insert(node.1.clone());
-                    st.min_ordered = Some(node.clone());
+                    seen.insert(node.1.clone());
+                    *min_ordered = Some(node.clone());
                     if is_match {
                         return Ok(true);
                     }
@@ -623,15 +875,15 @@ impl ContainingHandle {
                 StreamEvent::Unordered(id) => {
                     self.unordered.set(true);
                     let is_match = &id == commit_id;
-                    st.seen.insert(id);
+                    seen.insert(id);
                     if is_match {
                         return Ok(true);
                     }
                 }
             }
         }
-        st.exhausted = true;
-        st.stream = None;
+        *exhausted = true;
+        *stream_slot = None;
         Ok(false)
     }
 }
@@ -786,15 +1038,55 @@ async fn collect_events(
     Ok(out)
 }
 
+fn check_commits_expr_input_ceiling(
+    expr: &ResolvedExpression,
+    max_inputs: usize,
+    make_err: impl FnOnce(usize) -> IndexWalkBudgetExceeded,
+) -> Result<(), RevsetEvaluationError> {
+    if let ResolvedExpression::Commits(ids) = expr {
+        let mut seen = HashSet::with_capacity(ids.len().min(max_inputs.saturating_add(1)));
+        for cid in ids {
+            if seen.insert(cid) && seen.len() > max_inputs {
+                return Err(index_err_to_revset_err(IndexError::Other(Box::new(
+                    make_err(max_inputs),
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn collect_events_capped(
+    ctx: &RevsetContext,
+    expr: ResolvedExpression,
+    max_items: usize,
+    make_err: impl FnOnce(usize) -> IndexWalkBudgetExceeded,
+) -> Result<Vec<StreamEvent>, RevsetEvaluationError> {
+    let mut s = eval_expr_stream(ctx.clone(), expr);
+    let mut out = Vec::new();
+    while let Some(ev) = s.next().await {
+        ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
+        let ev = ev?;
+        if out.len() >= max_items {
+            return Err(index_err_to_revset_err(IndexError::Other(Box::new(
+                make_err(max_items),
+            ))));
+        }
+        out.push(ev);
+    }
+    Ok(out)
+}
+
 fn events_from_vec(events: Vec<StreamEvent>) -> EventStream {
     stream::iter(events.into_iter().map(Ok)).boxed_local()
 }
 
 /// Fetches commit graph nodes for `ids`, checking the RPC deadline and charging all uncharged
-/// commit IDs to `IndexWalkBudget` BEFORE querying storage via
+/// commit IDs to `budget` BEFORE querying storage via
 /// [`ServerIndex::commit_nodes_batch_chunked`].
 async fn fetch_commit_nodes_budgeted(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     ids: &[CommitId],
     walk_visits: &mut usize,
     charged: &mut HashSet<CommitId>,
@@ -815,13 +1107,14 @@ async fn fetch_commit_nodes_budgeted(
         }
     }
     if uncharged_count > 0 {
-        index
-            .check_walk_count(walk_visits.saturating_add(uncharged_count))
-            .map_err(index_err_to_revset_err)?;
+        ServerIndex::check_walk_count_with_budget(
+            budget,
+            walk_visits.saturating_add(uncharged_count),
+        )
+        .map_err(index_err_to_revset_err)?;
         for cid in &unique {
             if charged.insert(cid.clone()) {
-                index
-                    .record_walk_visit(walk_visits)
+                ServerIndex::record_walk_visit_with_budget(budget, walk_visits)
                     .map_err(index_err_to_revset_err)?;
             }
         }
@@ -840,6 +1133,7 @@ async fn fetch_commit_nodes_budgeted(
 ///   emitting `StreamEvent::Unordered`.
 async fn order_commit_ids(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     commit_ids: Vec<CommitId>,
 ) -> Result<Vec<StreamEvent>, RevsetEvaluationError> {
     if commit_ids.is_empty() {
@@ -854,7 +1148,8 @@ async fn order_commit_ids(
     }
     let mut walk_visits = 0usize;
     let mut charged = HashSet::with_capacity(unique.len());
-    let nodes = fetch_commit_nodes_budgeted(index, &unique, &mut walk_visits, &mut charged).await?;
+    let nodes =
+        fetch_commit_nodes_budgeted(index, budget, &unique, &mut walk_visits, &mut charged).await?;
     let mut monotonic = unique
         .iter()
         .all(|cid| is_valid_generation(cid, nodes[cid].generation));
@@ -883,6 +1178,7 @@ async fn order_commit_ids(
         if monotonic && !missing_parents.is_empty() {
             let parent_nodes = fetch_commit_nodes_budgeted(
                 index,
+                budget,
                 &missing_parents,
                 &mut walk_visits,
                 &mut charged,
@@ -916,9 +1212,14 @@ async fn order_commit_ids(
         return Ok(ordered.into_iter().map(StreamEvent::Ordered).collect());
     }
 
-    let sorted =
-        topo_sort_arbitrary_commits_with_state(index, &unique, &mut walk_visits, &mut charged)
-            .await?;
+    let sorted = topo_sort_arbitrary_commits_with_state(
+        index,
+        budget,
+        &unique,
+        &mut walk_visits,
+        &mut charged,
+    )
+    .await?;
     Ok(sorted.into_iter().map(StreamEvent::Unordered).collect())
 }
 
@@ -986,15 +1287,18 @@ fn kahn_reverse_topo_sort(
 /// ancestor closure within `IndexWalkBudget` and filtering Kahn's sort back to `targets`.
 async fn topo_sort_arbitrary_commits(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     targets: &[CommitId],
 ) -> Result<Vec<CommitId>, RevsetEvaluationError> {
     let mut walk_visits = 0usize;
     let mut charged = HashSet::new();
-    topo_sort_arbitrary_commits_with_state(index, targets, &mut walk_visits, &mut charged).await
+    topo_sort_arbitrary_commits_with_state(index, budget, targets, &mut walk_visits, &mut charged)
+        .await
 }
 
 async fn topo_sort_arbitrary_commits_with_state(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     targets: &[CommitId],
     walk_visits: &mut usize,
     charged: &mut HashSet<CommitId>,
@@ -1003,7 +1307,7 @@ async fn topo_sort_arbitrary_commits_with_state(
         return Ok(targets.to_vec());
     }
     let target_set: HashSet<CommitId> = targets.iter().cloned().collect();
-    let closure = collect_ancestor_closure(index, targets, walk_visits, charged).await?;
+    let closure = collect_ancestor_closure(index, budget, targets, walk_visits, charged).await?;
     let sorted = kahn_reverse_topo_sort(&closure)?;
     Ok(sorted
         .into_iter()
@@ -1013,6 +1317,7 @@ async fn topo_sort_arbitrary_commits_with_state(
 
 async fn collect_ancestor_closure(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     starts: &[CommitId],
     walk_visits: &mut usize,
     charged: &mut HashSet<CommitId>,
@@ -1026,7 +1331,8 @@ async fn collect_ancestor_closure(
         }
     }
     while !wave.is_empty() {
-        let fetched = fetch_commit_nodes_budgeted(index, &wave, walk_visits, charged).await?;
+        let fetched =
+            fetch_commit_nodes_budgeted(index, budget, &wave, walk_visits, charged).await?;
         let mut next_wave = Vec::new();
         for cid in wave {
             let node = fetched[&cid].clone();
@@ -1044,7 +1350,7 @@ async fn collect_ancestor_closure(
 
 fn eval_commits_stream(ctx: RevsetContext, commit_ids: Vec<CommitId>) -> EventStream {
     stream::once(async move {
-        let events = order_commit_ids(&ctx.index, commit_ids).await?;
+        let events = order_commit_ids(&ctx.index, &ctx.budget, commit_ids).await?;
         Ok::<_, RevsetEvaluationError>(events_from_vec(events))
     })
     .try_flatten()
@@ -1064,6 +1370,7 @@ fn non_monotonic_post_yield_error(curr: &GenCommitNode) -> RevsetEvaluationError
 
 async fn check_initial_first_hop_monotonic(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     root_ids: &[CommitId],
     head_ids: &[CommitId],
     init_nodes: &HashMap<CommitId, CommitGraphNode>,
@@ -1092,7 +1399,8 @@ async fn check_initial_first_hop_monotonic(
     if first_hop.is_empty() {
         return Ok(true);
     }
-    let hop_nodes = fetch_commit_nodes_budgeted(index, &first_hop, walk_visits, charged).await?;
+    let hop_nodes =
+        fetch_commit_nodes_budgeted(index, budget, &first_hop, walk_visits, charged).await?;
     for cid in root_ids.iter().chain(head_ids.iter()) {
         let c_gen = init_nodes[cid].generation;
         for p in &init_nodes[cid].parents {
@@ -1110,6 +1418,7 @@ async fn check_initial_first_hop_monotonic(
 
 async fn compute_heads_unpruned(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     candidates: &[CommitId],
     walk_visits: &mut usize,
     charged: &mut HashSet<CommitId>,
@@ -1128,7 +1437,7 @@ async fn compute_heads_unpruned(
     if unique.len() <= 1 {
         return Ok(unique);
     }
-    let closure = collect_ancestor_closure(index, &unique, walk_visits, charged).await?;
+    let closure = collect_ancestor_closure(index, budget, &unique, walk_visits, charged).await?;
     let mut proper_ancestors: HashSet<&CommitId> = HashSet::new();
     for node in closure.values() {
         for p in &node.parents {
@@ -1157,77 +1466,223 @@ fn eval_ancestors_or_range_stream(
     if generation.is_empty() {
         return stream::empty().boxed_local();
     }
-
-    enum WalkState {
-        Init {
-            ctx: RevsetContext,
-            roots_expr: Option<ResolvedExpression>,
-            heads_expr: ResolvedExpression,
-            generation: Range<u64>,
-            parents_range: Range<u32>,
-        },
-        MonotonicFull {
-            ctx: RevsetContext,
-            orig_roots: Vec<CommitId>,
-            orig_heads: Vec<CommitId>,
-            parents_range: Range<u32>,
-            wanted_heap: BinaryHeap<GenCommitNode>,
-            wanted_seen: HashMap<CommitId, u64>,
-            unwanted_heap: BinaryHeap<GenCommitNode>,
-            unwanted_seen: HashMap<CommitId, u64>,
-            yielded_ordered: bool,
-            walk_visits: usize,
-            charged: HashSet<CommitId>,
-        },
-        MonotonicGenRange {
-            ctx: RevsetContext,
-            orig_roots: Vec<CommitId>,
-            orig_heads: Vec<CommitId>,
-            generation: Range<u64>,
-            parents_range: Range<u32>,
-            wanted_heap: BinaryHeap<GenCommitNode>,
-            pending_ranges: HashMap<CommitId, Vec<GenRangeItem>>,
-            wanted_seen: HashMap<CommitId, u64>,
-            unwanted_heap: BinaryHeap<GenCommitNode>,
-            unwanted_seen: HashMap<CommitId, u64>,
-            yielded_ordered: bool,
-            walk_visits: usize,
-            charged: HashSet<CommitId>,
-            propagated_ranges: usize,
-        },
-        Fallback {
-            remaining: VecDeque<CommitId>,
-        },
-    }
-
-    let init = WalkState::Init {
+    run_ancestors_walk_stream(AncestorsWalkState::Init {
         ctx,
         roots_expr,
         heads_expr,
         generation,
         parents_range,
-    };
+    })
+}
 
-    stream::try_unfold(init, |state| async move {
-        let mut state = state;
+/// Starts an `Ancestors` stream from heads that `ContainingHandle` already fetched, charged, and
+/// verified for 1-hop monotonicity so spinning up the stream never double-charges `IndexWalkBudget`.
+fn eval_ancestors_stream_prechecked(pre: PrecheckedAncestors) -> EventStream {
+    if pre.uniq_heads.is_empty() || pre.generation.is_empty() {
+        return stream::empty().boxed_local();
+    }
+    run_ancestors_walk_stream(AncestorsWalkState::Prechecked(pre))
+}
+
+enum AncestorsStepOutcome {
+    Item(StreamEvent),
+    Done,
+    SpeculativeBudgetReached,
+}
+
+enum AncestorsWalkState {
+    Init {
+        ctx: RevsetContext,
+        roots_expr: Option<ResolvedExpression>,
+        heads_expr: ResolvedExpression,
+        generation: Range<u64>,
+        parents_range: Range<u32>,
+    },
+    Prechecked(PrecheckedAncestors),
+    MonotonicFull {
+        ctx: RevsetContext,
+        orig_roots: Vec<CommitId>,
+        orig_heads: Vec<CommitId>,
+        parents_range: Range<u32>,
+        wanted_heap: BinaryHeap<GenCommitNode>,
+        wanted_seen: HashMap<CommitId, u64>,
+        unwanted_heap: BinaryHeap<GenCommitNode>,
+        unwanted_seen: HashMap<CommitId, u64>,
+        yielded_ordered: bool,
+        walk_visits: usize,
+        charged: HashSet<CommitId>,
+    },
+    MonotonicGenRange {
+        ctx: RevsetContext,
+        orig_roots: Vec<CommitId>,
+        orig_heads: Vec<CommitId>,
+        generation: Range<u64>,
+        parents_range: Range<u32>,
+        wanted_heap: BinaryHeap<GenCommitNode>,
+        pending_ranges: HashMap<CommitId, Vec<GenRangeItem>>,
+        wanted_seen: HashMap<CommitId, u64>,
+        unwanted_heap: BinaryHeap<GenCommitNode>,
+        unwanted_seen: HashMap<CommitId, u64>,
+        yielded_ordered: bool,
+        walk_visits: usize,
+        charged: HashSet<CommitId>,
+        propagated_ranges: usize,
+    },
+    Fallback {
+        remaining: VecDeque<CommitId>,
+    },
+    Done,
+}
+
+impl AncestorsWalkState {
+    fn new_init(
+        ctx: RevsetContext,
+        roots_expr: Option<ResolvedExpression>,
+        heads_expr: ResolvedExpression,
+        generation: Range<u64>,
+        parents_range: Range<u32>,
+    ) -> Self {
+        if generation.is_empty() {
+            Self::Done
+        } else {
+            Self::Init {
+                ctx,
+                roots_expr,
+                heads_expr,
+                generation,
+                parents_range,
+            }
+        }
+    }
+
+    /// Advances the walk by one emitted commit.
+    ///
+    /// When `speculative_visit_floor` is `Some(floor)`, this is a speculative lookahead step from
+    /// `eval_filter_within_stream` (only valid after at least one commit has already been emitted):
+    /// it returns [`AncestorsStepOutcome::SpeculativeBudgetReached`] without mutating walk state
+    /// if advancing would expand `unwanted_heap`, drop `remaining_total_visits()` below `floor`,
+    /// or exceed `max_walk_commits()`.
+    async fn next_step(
+        &mut self,
+        speculative_visit_floor: Option<usize>,
+    ) -> Result<AncestorsStepOutcome, RevsetEvaluationError> {
         loop {
-            match state {
-                WalkState::Fallback { mut remaining } => match remaining.pop_front() {
+            match self {
+                AncestorsWalkState::Done => return Ok(AncestorsStepOutcome::Done),
+                AncestorsWalkState::Fallback { remaining } => match remaining.pop_front() {
                     Some(cid) => {
-                        return Ok(Some((
-                            StreamEvent::Unordered(cid),
-                            WalkState::Fallback { remaining },
-                        )));
+                        return Ok(AncestorsStepOutcome::Item(StreamEvent::Unordered(cid)));
                     }
-                    None => return Ok(None),
+                    None => {
+                        *self = AncestorsWalkState::Done;
+                        return Ok(AncestorsStepOutcome::Done);
+                    }
                 },
-                WalkState::Init {
-                    ctx,
-                    roots_expr,
-                    heads_expr,
-                    generation,
-                    parents_range,
-                } => {
+                AncestorsWalkState::Prechecked(_) => {
+                    if speculative_visit_floor.is_some() {
+                        return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                    }
+                    let AncestorsWalkState::Prechecked(pre) =
+                        std::mem::replace(self, AncestorsWalkState::Done)
+                    else {
+                        unreachable!();
+                    };
+                    let PrecheckedAncestors {
+                        ctx,
+                        uniq_heads,
+                        init_nodes,
+                        monotonic,
+                        generation,
+                        parents_range,
+                        mut walk_visits,
+                        mut charged,
+                    } = pre;
+                    let mut propagated_ranges = 0usize;
+                    if !monotonic {
+                        let fallback = materialize_range_fallback(
+                            &ctx.index,
+                            &ctx.budget,
+                            &[],
+                            &uniq_heads,
+                            &generation,
+                            &parents_range,
+                            &mut walk_visits,
+                            &mut charged,
+                            &mut propagated_ranges,
+                        )
+                        .await?;
+                        *self = AncestorsWalkState::Fallback {
+                            remaining: VecDeque::from(fallback),
+                        };
+                        continue;
+                    }
+                    if generation == GENERATION_RANGE_FULL {
+                        let mut wanted_heap = BinaryHeap::new();
+                        let mut wanted_seen = HashMap::with_capacity(uniq_heads.len());
+                        for h in &uniq_heads {
+                            let h_gen = init_nodes[h].generation;
+                            if wanted_seen.insert(h.clone(), h_gen).is_none() {
+                                wanted_heap.push(GenCommitNode(h_gen, h.clone()));
+                            }
+                        }
+                        *self = AncestorsWalkState::MonotonicFull {
+                            ctx,
+                            orig_roots: Vec::new(),
+                            orig_heads: uniq_heads,
+                            parents_range,
+                            wanted_heap,
+                            wanted_seen,
+                            unwanted_heap: BinaryHeap::new(),
+                            unwanted_seen: HashMap::new(),
+                            yielded_ordered: false,
+                            walk_visits,
+                            charged,
+                        };
+                    } else {
+                        let init_range = GenRangeItem::from_filter_range(&generation);
+                        charge_gen_range_propagations(&mut propagated_ranges, uniq_heads.len())?;
+                        let mut wanted_heap = BinaryHeap::new();
+                        let mut pending_ranges: HashMap<CommitId, Vec<GenRangeItem>> =
+                            HashMap::with_capacity(uniq_heads.len());
+                        let mut wanted_seen = HashMap::with_capacity(uniq_heads.len());
+                        for h in &uniq_heads {
+                            let h_gen = init_nodes[h].generation;
+                            wanted_seen.insert(h.clone(), h_gen);
+                            wanted_heap.push(GenCommitNode(h_gen, h.clone()));
+                            pending_ranges.insert(h.clone(), vec![init_range]);
+                        }
+                        *self = AncestorsWalkState::MonotonicGenRange {
+                            ctx,
+                            orig_roots: Vec::new(),
+                            orig_heads: uniq_heads,
+                            generation,
+                            parents_range,
+                            wanted_heap,
+                            pending_ranges,
+                            wanted_seen,
+                            unwanted_heap: BinaryHeap::new(),
+                            unwanted_seen: HashMap::new(),
+                            yielded_ordered: false,
+                            walk_visits,
+                            charged,
+                            propagated_ranges,
+                        };
+                    }
+                }
+                AncestorsWalkState::Init { .. } => {
+                    if speculative_visit_floor.is_some() {
+                        return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                    }
+                    let AncestorsWalkState::Init {
+                        ctx,
+                        roots_expr,
+                        heads_expr,
+                        generation,
+                        parents_range,
+                    } = std::mem::replace(self, AncestorsWalkState::Done)
+                    else {
+                        unreachable!();
+                    };
                     let (root_ids, roots_unordered) = match roots_expr {
                         Some(re) => {
                             let events = collect_events(&ctx, re).await?;
@@ -1263,7 +1718,7 @@ fn eval_ancestors_or_range_stream(
                         }
                     }
                     if uniq_heads.is_empty() {
-                        return Ok(None);
+                        return Ok(AncestorsStepOutcome::Done);
                     }
 
                     let mut walk_visits = 0usize;
@@ -1272,6 +1727,7 @@ fn eval_ancestors_or_range_stream(
                     if roots_unordered || heads_unordered {
                         let fallback = materialize_range_fallback(
                             &ctx.index,
+                            &ctx.budget,
                             &root_ids,
                             &uniq_heads,
                             &generation,
@@ -1281,7 +1737,7 @@ fn eval_ancestors_or_range_stream(
                             &mut propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
@@ -1292,6 +1748,7 @@ fn eval_ancestors_or_range_stream(
                     all_init.extend(uniq_heads.iter().cloned());
                     let init_nodes = fetch_commit_nodes_budgeted(
                         &ctx.index,
+                        &ctx.budget,
                         &all_init,
                         &mut walk_visits,
                         &mut charged,
@@ -1307,6 +1764,7 @@ fn eval_ancestors_or_range_stream(
                     if monotonic {
                         monotonic = check_initial_first_hop_monotonic(
                             &ctx.index,
+                            &ctx.budget,
                             &root_ids,
                             &uniq_heads,
                             &init_nodes,
@@ -1319,6 +1777,7 @@ fn eval_ancestors_or_range_stream(
                     if !monotonic {
                         let fallback = materialize_range_fallback(
                             &ctx.index,
+                            &ctx.budget,
                             &root_ids,
                             &uniq_heads,
                             &generation,
@@ -1328,7 +1787,7 @@ fn eval_ancestors_or_range_stream(
                             &mut propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
@@ -1352,7 +1811,7 @@ fn eval_ancestors_or_range_stream(
                                 wanted_heap.push(GenCommitNode(h_gen, h.clone()));
                             }
                         }
-                        state = WalkState::MonotonicFull {
+                        *self = AncestorsWalkState::MonotonicFull {
                             ctx,
                             orig_roots: root_ids,
                             orig_heads: uniq_heads,
@@ -1378,7 +1837,7 @@ fn eval_ancestors_or_range_stream(
                             wanted_heap.push(GenCommitNode(h_gen, h.clone()));
                             pending_ranges.insert(h.clone(), vec![init_range]);
                         }
-                        state = WalkState::MonotonicGenRange {
+                        *self = AncestorsWalkState::MonotonicGenRange {
                             ctx,
                             orig_roots: root_ids,
                             orig_heads: uniq_heads,
@@ -1396,25 +1855,126 @@ fn eval_ancestors_or_range_stream(
                         };
                     }
                 }
-                WalkState::MonotonicFull {
+                AncestorsWalkState::MonotonicFull {
                     ctx,
                     orig_roots,
                     orig_heads,
                     parents_range,
-                    mut wanted_heap,
-                    mut wanted_seen,
-                    mut unwanted_heap,
-                    mut unwanted_seen,
-                    mut yielded_ordered,
-                    mut walk_visits,
-                    mut charged,
+                    wanted_heap,
+                    wanted_seen,
+                    unwanted_heap,
+                    unwanted_seen,
+                    yielded_ordered,
+                    walk_visits,
+                    charged,
                 } => {
+                    if let Some(floor) = speculative_visit_floor {
+                        if !*yielded_ordered {
+                            return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                        }
+                        let Some(curr_ref) = wanted_heap.peek() else {
+                            *self = AncestorsWalkState::Done;
+                            return Ok(AncestorsStepOutcome::Done);
+                        };
+                        // Stop speculatively before any node lookup or walk when headroom is at
+                        // `floor`, when `unwanted_heap` would need flushing (e.g. a `Range` /
+                        // `mutable()` generation gap), or when `curr` is already unwanted.
+                        if ctx.budget.remaining_total_visits() <= floor
+                            || unwanted_heap.peek().is_some_and(|top| top >= curr_ref)
+                            || unwanted_seen.contains_key(&curr_ref.1)
+                        {
+                            return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                        }
+                        ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
+                        let curr_peek = curr_ref.clone();
+                        let node = ctx
+                            .index
+                            .commit_node(&curr_peek.1)
+                            .await
+                            .map_err(index_err_to_revset_err)?;
+                        for p in &node.parents {
+                            if let Some(&p_gen) =
+                                wanted_seen.get(p).or_else(|| unwanted_seen.get(p))
+                                && (!is_valid_generation(p, p_gen) || p_gen >= curr_peek.0)
+                            {
+                                // Defer the post-yield corruption error until the next mandatory
+                                // pull so speculative lookahead never fails ahead of pending hits.
+                                return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                            }
+                        }
+                        let slice = filter_parents_by_range(&node.parents, parents_range);
+                        let mut to_fetch = Vec::new();
+                        let mut seen_to_fetch = HashSet::new();
+                        let mut uncharged_parents = 0usize;
+                        for p in slice {
+                            if !wanted_seen.contains_key(p)
+                                && !unwanted_seen.contains_key(p)
+                                && seen_to_fetch.insert(p)
+                            {
+                                if !charged.contains(p) {
+                                    uncharged_parents = uncharged_parents.saturating_add(1);
+                                }
+                                to_fetch.push(p.clone());
+                            }
+                        }
+                        let curr_self_cost = usize::from(!charged.contains(&curr_peek.1));
+                        let step_visits = curr_self_cost.saturating_add(uncharged_parents);
+                        if ctx
+                            .budget
+                            .remaining_total_visits()
+                            .checked_sub(floor)
+                            .is_none_or(|avail| avail < step_visits)
+                            || walk_visits.saturating_add(step_visits)
+                                > ctx.budget.max_walk_commits()
+                        {
+                            return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                        }
+
+                        // Step fits within `floor` and `max_walk_commits`: commit the pop and fetch.
+                        let curr = wanted_heap.pop().expect("peeked wanted_heap entry");
+                        if charged.insert(curr.1.clone()) {
+                            ServerIndex::record_walk_visit_with_budget(&ctx.budget, walk_visits)
+                                .map_err(index_err_to_revset_err)?;
+                        }
+                        for p in slice {
+                            if !wanted_seen.contains_key(p)
+                                && let Some(&p_gen) = unwanted_seen.get(p)
+                            {
+                                wanted_seen.insert(p.clone(), p_gen);
+                            }
+                        }
+                        if !to_fetch.is_empty() {
+                            let fetched = fetch_commit_nodes_budgeted(
+                                &ctx.index,
+                                &ctx.budget,
+                                &to_fetch,
+                                walk_visits,
+                                charged,
+                            )
+                            .await?;
+                            for p in &to_fetch {
+                                let p_gen = fetched[p].generation;
+                                if !is_valid_generation(p, p_gen) || p_gen >= curr.0 {
+                                    *self = AncestorsWalkState::Done;
+                                    return Err(non_monotonic_post_yield_error(&curr));
+                                }
+                            }
+                            for p in to_fetch {
+                                let p_gen = fetched[&p].generation;
+                                if wanted_seen.insert(p.clone(), p_gen).is_none() {
+                                    wanted_heap.push(GenCommitNode(p_gen, p));
+                                }
+                            }
+                        }
+                        return Ok(AncestorsStepOutcome::Item(StreamEvent::Ordered(curr)));
+                    }
+
                     let Some(curr) = wanted_heap.pop() else {
-                        return Ok(None);
+                        *self = AncestorsWalkState::Done;
+                        return Ok(AncestorsStepOutcome::Done);
                     };
                     if charged.insert(curr.1.clone()) {
-                        ctx.index
-                            .record_walk_visit(&mut walk_visits)
+                        ServerIndex::record_walk_visit_with_budget(&ctx.budget, walk_visits)
                             .map_err(index_err_to_revset_err)?;
                     } else {
                         ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -1422,48 +1982,38 @@ fn eval_ancestors_or_range_stream(
 
                     let flush_res = flush_unwanted_until(
                         &ctx.index,
-                        &mut unwanted_heap,
-                        &mut unwanted_seen,
+                        &ctx.budget,
+                        unwanted_heap,
+                        unwanted_seen,
                         &curr,
-                        &mut walk_visits,
-                        &mut charged,
+                        walk_visits,
+                        charged,
                     )
                     .await?;
                     let Some(is_unwanted) = flush_res else {
-                        if yielded_ordered {
+                        if *yielded_ordered {
+                            *self = AncestorsWalkState::Done;
                             return Err(non_monotonic_post_yield_error(&curr));
                         }
                         let mut propagated_ranges = 0usize;
                         let fallback = materialize_range_fallback(
                             &ctx.index,
-                            &orig_roots,
-                            &orig_heads,
+                            &ctx.budget,
+                            orig_roots,
+                            orig_heads,
                             &GENERATION_RANGE_FULL,
-                            &parents_range,
-                            &mut walk_visits,
-                            &mut charged,
+                            parents_range,
+                            walk_visits,
+                            charged,
                             &mut propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
                     };
                     if is_unwanted || unwanted_seen.contains_key(&curr.1) {
-                        state = WalkState::MonotonicFull {
-                            ctx,
-                            orig_roots,
-                            orig_heads,
-                            parents_range,
-                            wanted_heap,
-                            wanted_seen,
-                            unwanted_heap,
-                            unwanted_seen,
-                            yielded_ordered,
-                            walk_visits,
-                            charged,
-                        };
                         continue;
                     }
 
@@ -1472,7 +2022,7 @@ fn eval_ancestors_or_range_stream(
                         .commit_node(&curr.1)
                         .await
                         .map_err(index_err_to_revset_err)?;
-                    let slice = filter_parents_by_range(&node.parents, &parents_range);
+                    let slice = filter_parents_by_range(&node.parents, parents_range);
                     let mut to_fetch = Vec::new();
                     let mut non_monotonic = false;
                     // Validate all already-known DAG parents (`wanted_seen` / `unwanted_seen`) for
@@ -1501,9 +2051,10 @@ fn eval_ancestors_or_range_stream(
                     if !non_monotonic && !to_fetch.is_empty() {
                         let fetched = fetch_commit_nodes_budgeted(
                             &ctx.index,
+                            &ctx.budget,
                             &to_fetch,
-                            &mut walk_visits,
-                            &mut charged,
+                            walk_visits,
+                            charged,
                         )
                         .await?;
                         for p in &to_fetch {
@@ -1523,67 +2074,57 @@ fn eval_ancestors_or_range_stream(
                         }
                     }
                     if non_monotonic {
-                        if yielded_ordered {
+                        if *yielded_ordered {
+                            *self = AncestorsWalkState::Done;
                             return Err(non_monotonic_post_yield_error(&curr));
                         }
                         let mut propagated_ranges = 0usize;
                         let fallback = materialize_range_fallback(
                             &ctx.index,
-                            &orig_roots,
-                            &orig_heads,
+                            &ctx.budget,
+                            orig_roots,
+                            orig_heads,
                             &GENERATION_RANGE_FULL,
-                            &parents_range,
-                            &mut walk_visits,
-                            &mut charged,
+                            parents_range,
+                            walk_visits,
+                            charged,
                             &mut propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
                     }
 
-                    yielded_ordered = true;
-                    return Ok(Some((
-                        StreamEvent::Ordered(curr),
-                        WalkState::MonotonicFull {
-                            ctx,
-                            orig_roots,
-                            orig_heads,
-                            parents_range,
-                            wanted_heap,
-                            wanted_seen,
-                            unwanted_heap,
-                            unwanted_seen,
-                            yielded_ordered,
-                            walk_visits,
-                            charged,
-                        },
-                    )));
+                    *yielded_ordered = true;
+                    return Ok(AncestorsStepOutcome::Item(StreamEvent::Ordered(curr)));
                 }
-                WalkState::MonotonicGenRange {
+                AncestorsWalkState::MonotonicGenRange {
                     ctx,
                     orig_roots,
                     orig_heads,
                     generation,
                     parents_range,
-                    mut wanted_heap,
-                    mut pending_ranges,
-                    mut wanted_seen,
-                    mut unwanted_heap,
-                    mut unwanted_seen,
-                    mut yielded_ordered,
-                    mut walk_visits,
-                    mut charged,
-                    mut propagated_ranges,
+                    wanted_heap,
+                    pending_ranges,
+                    wanted_seen,
+                    unwanted_heap,
+                    unwanted_seen,
+                    yielded_ordered,
+                    walk_visits,
+                    charged,
+                    propagated_ranges,
                 } => {
+                    if speculative_visit_floor.is_some() {
+                        return Ok(AncestorsStepOutcome::SpeculativeBudgetReached);
+                    }
                     let Some(curr) = wanted_heap.pop() else {
-                        return Ok(None);
+                        *self = AncestorsWalkState::Done;
+                        return Ok(AncestorsStepOutcome::Done);
                     };
                     if charged.insert(curr.1.clone()) {
-                        ctx.index
-                            .record_walk_visit(&mut walk_visits)
+                        ServerIndex::record_walk_visit_with_budget(&ctx.budget, walk_visits)
                             .map_err(index_err_to_revset_err)?;
                     } else {
                         ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -1593,50 +2134,37 @@ fn eval_ancestors_or_range_stream(
 
                     let flush_res = flush_unwanted_until(
                         &ctx.index,
-                        &mut unwanted_heap,
-                        &mut unwanted_seen,
+                        &ctx.budget,
+                        unwanted_heap,
+                        unwanted_seen,
                         &curr,
-                        &mut walk_visits,
-                        &mut charged,
+                        walk_visits,
+                        charged,
                     )
                     .await?;
                     let Some(is_unwanted) = flush_res else {
-                        if yielded_ordered {
+                        if *yielded_ordered {
+                            *self = AncestorsWalkState::Done;
                             return Err(non_monotonic_post_yield_error(&curr));
                         }
                         let fallback = materialize_range_fallback(
                             &ctx.index,
-                            &orig_roots,
-                            &orig_heads,
-                            &generation,
-                            &parents_range,
-                            &mut walk_visits,
-                            &mut charged,
-                            &mut propagated_ranges,
+                            &ctx.budget,
+                            orig_roots,
+                            orig_heads,
+                            generation,
+                            parents_range,
+                            walk_visits,
+                            charged,
+                            propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
                     };
                     if is_unwanted || unwanted_seen.contains_key(&curr.1) {
-                        state = WalkState::MonotonicGenRange {
-                            ctx,
-                            orig_roots,
-                            orig_heads,
-                            generation,
-                            parents_range,
-                            wanted_heap,
-                            pending_ranges,
-                            wanted_seen,
-                            unwanted_heap,
-                            unwanted_seen,
-                            yielded_ordered,
-                            walk_visits,
-                            charged,
-                            propagated_ranges,
-                        };
                         continue;
                     }
 
@@ -1659,7 +2187,7 @@ fn eval_ancestors_or_range_stream(
                     }
 
                     if !non_monotonic && !next_ranges.is_empty() {
-                        let slice = filter_parents_by_range(&node.parents, &parents_range);
+                        let slice = filter_parents_by_range(&node.parents, parents_range);
                         let mut to_fetch = Vec::new();
                         for p in slice {
                             if !wanted_seen.contains_key(p) {
@@ -1673,9 +2201,10 @@ fn eval_ancestors_or_range_stream(
                         if !to_fetch.is_empty() {
                             let fetched = fetch_commit_nodes_budgeted(
                                 &ctx.index,
+                                &ctx.budget,
                                 &to_fetch,
-                                &mut walk_visits,
-                                &mut charged,
+                                walk_visits,
+                                charged,
                             )
                             .await?;
                             for p in &to_fetch {
@@ -1704,7 +2233,7 @@ fn eval_ancestors_or_range_stream(
                                     continue;
                                 }
                                 charge_gen_range_propagations(
-                                    &mut propagated_ranges,
+                                    propagated_ranges,
                                     next_ranges.len(),
                                 )?;
                                 let p_gen = wanted_seen[p];
@@ -1736,9 +2265,10 @@ fn eval_ancestors_or_range_stream(
                         if !to_fetch.is_empty() {
                             let fetched = fetch_commit_nodes_budgeted(
                                 &ctx.index,
+                                &ctx.budget,
                                 &to_fetch,
-                                &mut walk_visits,
-                                &mut charged,
+                                walk_visits,
+                                charged,
                             )
                             .await?;
                             for p in to_fetch {
@@ -1753,66 +2283,45 @@ fn eval_ancestors_or_range_stream(
                     }
 
                     if non_monotonic {
-                        if yielded_ordered {
+                        if *yielded_ordered {
+                            *self = AncestorsWalkState::Done;
                             return Err(non_monotonic_post_yield_error(&curr));
                         }
                         let fallback = materialize_range_fallback(
                             &ctx.index,
-                            &orig_roots,
-                            &orig_heads,
-                            &generation,
-                            &parents_range,
-                            &mut walk_visits,
-                            &mut charged,
-                            &mut propagated_ranges,
+                            &ctx.budget,
+                            orig_roots,
+                            orig_heads,
+                            generation,
+                            parents_range,
+                            walk_visits,
+                            charged,
+                            propagated_ranges,
                         )
                         .await?;
-                        state = WalkState::Fallback {
+                        *self = AncestorsWalkState::Fallback {
                             remaining: VecDeque::from(fallback),
                         };
                         continue;
                     }
 
                     if some_in_range {
-                        yielded_ordered = true;
-                        return Ok(Some((
-                            StreamEvent::Ordered(curr),
-                            WalkState::MonotonicGenRange {
-                                ctx,
-                                orig_roots,
-                                orig_heads,
-                                generation,
-                                parents_range,
-                                wanted_heap,
-                                pending_ranges,
-                                wanted_seen,
-                                unwanted_heap,
-                                unwanted_seen,
-                                yielded_ordered,
-                                walk_visits,
-                                charged,
-                                propagated_ranges,
-                            },
-                        )));
+                        *yielded_ordered = true;
+                        return Ok(AncestorsStepOutcome::Item(StreamEvent::Ordered(curr)));
                     }
-
-                    state = WalkState::MonotonicGenRange {
-                        ctx,
-                        orig_roots,
-                        orig_heads,
-                        generation,
-                        parents_range,
-                        wanted_heap,
-                        pending_ranges,
-                        wanted_seen,
-                        unwanted_heap,
-                        unwanted_seen,
-                        yielded_ordered,
-                        walk_visits,
-                        charged,
-                        propagated_ranges,
-                    };
                 }
+            }
+        }
+    }
+}
+
+fn run_ancestors_walk_stream(init: AncestorsWalkState) -> EventStream {
+    stream::try_unfold(init, |mut state| async move {
+        match state.next_step(None).await? {
+            AncestorsStepOutcome::Item(ev) => Ok(Some((ev, state))),
+            AncestorsStepOutcome::Done => Ok(None),
+            AncestorsStepOutcome::SpeculativeBudgetReached => {
+                unreachable!("non-speculative step never returns SpeculativeBudgetReached")
             }
         }
     })
@@ -1824,6 +2333,7 @@ fn eval_ancestors_or_range_stream(
 /// `Ok(Some(false))` if not, or `Ok(None)` if a non-monotonic parent edge was observed.
 async fn flush_unwanted_until(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     unwanted_heap: &mut BinaryHeap<GenCommitNode>,
     unwanted_seen: &mut HashMap<CommitId, u64>,
     target: &GenCommitNode,
@@ -1835,8 +2345,7 @@ async fn flush_unwanted_until(
             break;
         };
         if charged.insert(u.1.clone()) {
-            index
-                .record_walk_visit(walk_visits)
+            ServerIndex::record_walk_visit_with_budget(budget, walk_visits)
                 .map_err(index_err_to_revset_err)?;
         } else {
             ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -1858,7 +2367,7 @@ async fn flush_unwanted_until(
         }
         if !to_fetch.is_empty() {
             let fetched =
-                fetch_commit_nodes_budgeted(index, &to_fetch, walk_visits, charged).await?;
+                fetch_commit_nodes_budgeted(index, budget, &to_fetch, walk_visits, charged).await?;
             for p in to_fetch {
                 let p_gen = fetched[&p].generation;
                 if !is_valid_generation(&p, p_gen) || p_gen >= u.0 {
@@ -1882,6 +2391,7 @@ async fn flush_unwanted_until(
 #[allow(clippy::too_many_arguments)]
 async fn materialize_range_fallback(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     root_ids: &[CommitId],
     head_ids: &[CommitId],
     generation: &Range<u64>,
@@ -1897,7 +2407,7 @@ async fn materialize_range_fallback(
     let unwanted_nodes = if root_ids.is_empty() {
         HashMap::new()
     } else {
-        collect_ancestor_closure(index, root_ids, walk_visits, charged).await?
+        collect_ancestor_closure(index, budget, root_ids, walk_visits, charged).await?
     };
 
     // BFS from `head_ids` along `parents_range`, stopping at `unwanted_nodes` and depth >= `generation.end`.
@@ -1914,7 +2424,8 @@ async fn materialize_range_fallback(
     }
     let mut depth = 0u64;
     while !wave.is_empty() {
-        let fetched = fetch_commit_nodes_budgeted(index, &wave, walk_visits, charged).await?;
+        let fetched =
+            fetch_commit_nodes_budgeted(index, budget, &wave, walk_visits, charged).await?;
         let mut next_wave = Vec::new();
         let can_expand = depth.saturating_add(1) < generation.end;
         for cid in wave {
@@ -1947,7 +2458,7 @@ async fn materialize_range_fallback(
         kahn_reverse_topo_sort(&reachable)?
     } else {
         let keys: Vec<CommitId> = reachable.keys().cloned().collect();
-        let closure = collect_ancestor_closure(index, &keys, walk_visits, charged).await?;
+        let closure = collect_ancestor_closure(index, budget, &keys, walk_visits, charged).await?;
         kahn_reverse_topo_sort(&closure)?
             .into_iter()
             .filter(|cid| reachable.contains_key(cid))
@@ -2035,6 +2546,7 @@ fn eval_dag_range_stream(
             .collect();
         let events = eval_dag_range_ids(
             &ctx.index,
+            &ctx.budget,
             &root_ids,
             &head_ids,
             &generation_from_roots,
@@ -2049,6 +2561,7 @@ fn eval_dag_range_stream(
 
 async fn eval_dag_range_ids(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     root_ids: &[CommitId],
     head_ids: &[CommitId],
     generation_from_roots: &Range<u64>,
@@ -2070,7 +2583,8 @@ async fn eval_dag_range_ids(
         all_init.extend(root_ids.iter().cloned());
         all_init.extend(head_ids.iter().cloned());
         let init_nodes =
-            fetch_commit_nodes_budgeted(index, &all_init, &mut walk_visits, &mut charged).await?;
+            fetch_commit_nodes_budgeted(index, budget, &all_init, &mut walk_visits, &mut charged)
+                .await?;
 
         let mut monotonic = all_init
             .iter()
@@ -2081,6 +2595,7 @@ async fn eval_dag_range_ids(
         if monotonic {
             monotonic = check_initial_first_hop_monotonic(
                 index,
+                budget,
                 root_ids,
                 head_ids,
                 &init_nodes,
@@ -2098,6 +2613,7 @@ async fn eval_dag_range_ids(
                 .unwrap_or(0);
             match walk_ancestors_down_to_gen(
                 index,
+                budget,
                 head_ids,
                 &init_nodes,
                 min_root_gen,
@@ -2109,22 +2625,29 @@ async fn eval_dag_range_ids(
             {
                 Some((nodes, desc)) => (nodes, desc, true),
                 None => {
-                    let closure =
-                        collect_ancestor_closure(index, head_ids, &mut walk_visits, &mut charged)
-                            .await?;
+                    let closure = collect_ancestor_closure(
+                        index,
+                        budget,
+                        head_ids,
+                        &mut walk_visits,
+                        &mut charged,
+                    )
+                    .await?;
                     let desc = kahn_reverse_topo_sort(&closure)?;
                     (closure, desc, false)
                 }
             }
         } else {
             let closure =
-                collect_ancestor_closure(index, head_ids, &mut walk_visits, &mut charged).await?;
+                collect_ancestor_closure(index, budget, head_ids, &mut walk_visits, &mut charged)
+                    .await?;
             let desc = kahn_reverse_topo_sort(&closure)?;
             (closure, desc, false)
         }
     } else {
         let closure =
-            collect_ancestor_closure(index, head_ids, &mut walk_visits, &mut charged).await?;
+            collect_ancestor_closure(index, budget, head_ids, &mut walk_visits, &mut charged)
+                .await?;
         let desc = kahn_reverse_topo_sort(&closure)?;
         (closure, desc, false)
     };
@@ -2249,8 +2772,10 @@ async fn eval_dag_range_ids(
 /// Walks ancestors of `head_ids` in descending `(generation, commit_id)` order, pruning any
 /// commit strictly below `min_gen` (or `<= min_gen` when `strict_gt` is true).
 /// Returns `Ok(None)` if a non-monotonic parent edge is detected.
+#[allow(clippy::too_many_arguments)]
 async fn walk_ancestors_down_to_gen(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     head_ids: &[CommitId],
     init_nodes: &HashMap<CommitId, CommitGraphNode>,
     min_gen: u64,
@@ -2275,8 +2800,7 @@ async fn walk_ancestors_down_to_gen(
     let mut desc = Vec::new();
     while let Some(GenCommitNode(curr_gen, curr_id)) = heap.pop() {
         if charged.insert(curr_id.clone()) {
-            index
-                .record_walk_visit(walk_visits)
+            ServerIndex::record_walk_visit_with_budget(budget, walk_visits)
                 .map_err(index_err_to_revset_err)?;
         } else {
             ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -2300,7 +2824,8 @@ async fn walk_ancestors_down_to_gen(
         if to_fetch.is_empty() {
             continue;
         }
-        let fetched = fetch_commit_nodes_budgeted(index, &to_fetch, walk_visits, charged).await?;
+        let fetched =
+            fetch_commit_nodes_budgeted(index, budget, &to_fetch, walk_visits, charged).await?;
         for p in to_fetch {
             let p_node = fetched[&p].clone();
             if !is_valid_generation(&p, p_node.generation) || p_node.generation >= curr_gen {
@@ -2340,9 +2865,14 @@ fn eval_reachable_stream(
             .collect();
         let mut walk_visits = 0usize;
         let mut charged = HashSet::new();
-        let nodes =
-            fetch_commit_nodes_budgeted(&ctx.index, &domain_ids, &mut walk_visits, &mut charged)
-                .await?;
+        let nodes = fetch_commit_nodes_budgeted(
+            &ctx.index,
+            &ctx.budget,
+            &domain_ids,
+            &mut walk_visits,
+            &mut charged,
+        )
+        .await?;
 
         let mut parent_uf: Vec<usize> = (0..domain_ids.len()).collect();
         fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
@@ -2419,15 +2949,21 @@ fn eval_heads_stream(ctx: RevsetContext, candidates_expr: ResolvedExpression) ->
         let mut charged = HashSet::new();
         let mut monotonic = !any_unordered;
         if monotonic && cand_ids.len() > 1 {
-            let init_nodes =
-                fetch_commit_nodes_budgeted(&ctx.index, &cand_ids, &mut walk_visits, &mut charged)
-                    .await?;
+            let init_nodes = fetch_commit_nodes_budgeted(
+                &ctx.index,
+                &ctx.budget,
+                &cand_ids,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await?;
             monotonic = cand_ids
                 .iter()
                 .all(|cid| is_valid_generation(cid, init_nodes[cid].generation));
             if monotonic {
                 monotonic = check_initial_first_hop_monotonic(
                     &ctx.index,
+                    &ctx.budget,
                     &[],
                     &cand_ids,
                     &init_nodes,
@@ -2438,20 +2974,25 @@ fn eval_heads_stream(ctx: RevsetContext, candidates_expr: ResolvedExpression) ->
             }
         }
         if !monotonic {
-            let heads =
-                compute_heads_unpruned(&ctx.index, &cand_ids, &mut walk_visits, &mut charged)
-                    .await?;
+            let heads = compute_heads_unpruned(
+                &ctx.index,
+                &ctx.budget,
+                &cand_ids,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await?;
             return Ok(events_from_vec(
                 heads.into_iter().map(StreamEvent::Unordered).collect(),
             ));
         }
         let (heads, used_monotonic) = ctx
             .index
-            .heads_with_monotonicity(&mut cand_ids.iter())
+            .heads_with_monotonicity(&ctx.budget, &mut cand_ids.iter())
             .await
             .map_err(index_err_to_revset_err)?;
         let events = if used_monotonic {
-            order_commit_ids(&ctx.index, heads).await?
+            order_commit_ids(&ctx.index, &ctx.budget, heads).await?
         } else {
             heads.into_iter().map(StreamEvent::Unordered).collect()
         };
@@ -2500,15 +3041,21 @@ fn eval_heads_range_stream(
             let mut all_init = Vec::with_capacity(root_ids.len() + head_ids.len());
             all_init.extend(root_ids.iter().cloned());
             all_init.extend(head_ids.iter().cloned());
-            let init_nodes =
-                fetch_commit_nodes_budgeted(&ctx.index, &all_init, &mut walk_visits, &mut charged)
-                    .await?;
+            let init_nodes = fetch_commit_nodes_budgeted(
+                &ctx.index,
+                &ctx.budget,
+                &all_init,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await?;
             let mut init_monotonic = all_init
                 .iter()
                 .all(|cid| is_valid_generation(cid, init_nodes[cid].generation));
             if init_monotonic {
                 init_monotonic = check_initial_first_hop_monotonic(
                     &ctx.index,
+                    &ctx.budget,
                     &root_ids,
                     &head_ids,
                     &init_nodes,
@@ -2547,6 +3094,7 @@ fn eval_heads_range_stream(
             let mut propagated_ranges = 0usize;
             let range_commits = materialize_range_fallback(
                 &ctx.index,
+                &ctx.budget,
                 &root_ids,
                 &head_ids,
                 &GENERATION_RANGE_FULL,
@@ -2558,6 +3106,7 @@ fn eval_heads_range_stream(
             .await?;
             let range_nodes = fetch_commit_nodes_budgeted(
                 &ctx.index,
+                &ctx.budget,
                 &range_commits,
                 &mut walk_visits,
                 &mut charged,
@@ -2572,6 +3121,7 @@ fn eval_heads_range_stream(
                 if excluded.contains(&cid) {
                     exclude_parents_for_heads_range_fallback(
                         &ctx.index,
+                        &ctx.budget,
                         &range_nodes[&cid].parents,
                         &range_nodes,
                         &root_set,
@@ -2586,13 +3136,16 @@ fn eval_heads_range_stream(
                 let matched = if let Some(&cached) = predicate_cache.get(&cid) {
                     cached
                 } else {
-                    let res = eval_compiled_predicate(&ctx, pred, &cid).await?;
+                    let mut commit_slot = None;
+                    let res =
+                        eval_compiled_predicate(&ctx, pred, &cid, None, &mut commit_slot).await?;
                     predicate_cache.insert(cid.clone(), res);
                     res
                 };
                 if matched {
                     exclude_parents_for_heads_range_fallback(
                         &ctx.index,
+                        &ctx.budget,
                         &range_nodes[&cid].parents,
                         &range_nodes,
                         &root_set,
@@ -2612,16 +3165,27 @@ fn eval_heads_range_stream(
             let surviving_heads = if root_ids.is_empty() {
                 head_ids
             } else {
-                let unwanted =
-                    collect_ancestor_closure(&ctx.index, &root_ids, &mut walk_visits, &mut charged)
-                        .await?;
+                let unwanted = collect_ancestor_closure(
+                    &ctx.index,
+                    &ctx.budget,
+                    &root_ids,
+                    &mut walk_visits,
+                    &mut charged,
+                )
+                .await?;
                 head_ids
                     .into_iter()
                     .filter(|id| !unwanted.contains_key(id))
                     .collect()
             };
-            compute_heads_unpruned(&ctx.index, &surviving_heads, &mut walk_visits, &mut charged)
-                .await?
+            compute_heads_unpruned(
+                &ctx.index,
+                &ctx.budget,
+                &surviving_heads,
+                &mut walk_visits,
+                &mut charged,
+            )
+            .await?
         };
         Ok(events_from_vec(
             heads.into_iter().map(StreamEvent::Unordered).collect(),
@@ -2634,6 +3198,7 @@ fn eval_heads_range_stream(
 #[allow(clippy::too_many_arguments)]
 async fn exclude_parents_for_heads_range_fallback(
     index: &ServerIndex,
+    budget: &IndexWalkBudget,
     parents: &[CommitId],
     range_nodes: &HashMap<CommitId, CommitGraphNode>,
     root_set: &HashSet<CommitId>,
@@ -2654,7 +3219,8 @@ async fn exclude_parents_for_heads_range_fallback(
         }
     }
     while !wave.is_empty() {
-        let fetched = fetch_commit_nodes_budgeted(index, &wave, walk_visits, charged).await?;
+        let fetched =
+            fetch_commit_nodes_budgeted(index, budget, &wave, walk_visits, charged).await?;
         let mut next_wave = Vec::new();
         for cid in wave {
             for gp in &fetched[&cid].parents {
@@ -2704,8 +3270,7 @@ async fn heads_range_monotonic(
     let mut found_heads = Vec::new();
     while let Some(curr) = wanted_heap.pop() {
         if charged.insert(curr.1.clone()) {
-            ctx.index
-                .record_walk_visit(walk_visits)
+            ServerIndex::record_walk_visit_with_budget(&ctx.budget, walk_visits)
                 .map_err(index_err_to_revset_err)?;
         } else {
             ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -2713,6 +3278,7 @@ async fn heads_range_monotonic(
 
         let Some(is_unwanted) = flush_unwanted_until(
             &ctx.index,
+            &ctx.budget,
             &mut unwanted_heap,
             &mut unwanted_seen,
             &curr,
@@ -2732,7 +3298,9 @@ async fn heads_range_monotonic(
                 if let Some(&cached) = predicate_cache.get(&curr.1) {
                     cached
                 } else {
-                    let res = eval_compiled_predicate(ctx, pred, &curr.1).await?;
+                    let mut commit_slot = None;
+                    let res =
+                        eval_compiled_predicate(ctx, pred, &curr.1, None, &mut commit_slot).await?;
                     predicate_cache.insert(curr.1.clone(), res);
                     res
                 }
@@ -2759,9 +3327,14 @@ async fn heads_range_monotonic(
                 }
             }
             if !to_fetch.is_empty() {
-                let fetched =
-                    fetch_commit_nodes_budgeted(&ctx.index, &to_fetch, walk_visits, charged)
-                        .await?;
+                let fetched = fetch_commit_nodes_budgeted(
+                    &ctx.index,
+                    &ctx.budget,
+                    &to_fetch,
+                    walk_visits,
+                    charged,
+                )
+                .await?;
                 for p in to_fetch {
                     let p_gen = fetched[&p].generation;
                     if !is_valid_generation(&p, p_gen) || p_gen >= curr.0 {
@@ -2789,9 +3362,14 @@ async fn heads_range_monotonic(
                 }
             }
             if !to_fetch.is_empty() {
-                let fetched =
-                    fetch_commit_nodes_budgeted(&ctx.index, &to_fetch, walk_visits, charged)
-                        .await?;
+                let fetched = fetch_commit_nodes_budgeted(
+                    &ctx.index,
+                    &ctx.budget,
+                    &to_fetch,
+                    walk_visits,
+                    charged,
+                )
+                .await?;
                 for p in to_fetch {
                     let p_gen = fetched[&p].generation;
                     if !is_valid_generation(&p, p_gen) || p_gen >= curr.0 {
@@ -2819,6 +3397,7 @@ fn eval_roots_stream(ctx: RevsetContext, candidates_expr: ResolvedExpression) ->
         let cand_ids: Vec<CommitId> = cand_events.iter().map(|e| e.commit_id().clone()).collect();
         let filled_events = eval_dag_range_ids(
             &ctx.index,
+            &ctx.budget,
             &cand_ids,
             &cand_ids,
             &GENERATION_RANGE_FULL,
@@ -2834,9 +3413,14 @@ fn eval_roots_stream(ctx: RevsetContext, candidates_expr: ResolvedExpression) ->
             .collect();
         let mut walk_visits = 0usize;
         let mut charged = HashSet::new();
-        let nodes =
-            fetch_commit_nodes_budgeted(&ctx.index, &cand_ids, &mut walk_visits, &mut charged)
-                .await?;
+        let nodes = fetch_commit_nodes_budgeted(
+            &ctx.index,
+            &ctx.budget,
+            &cand_ids,
+            &mut walk_visits,
+            &mut charged,
+        )
+        .await?;
         let roots: Vec<StreamEvent> = cand_events
             .into_iter()
             .filter(|ev| {
@@ -2894,7 +3478,19 @@ fn eval_forks_stream(ctx: RevsetContext, heads_expr: ResolvedExpression) -> Even
 
 fn eval_fork_point_stream(ctx: RevsetContext, inner: ResolvedExpression) -> EventStream {
     stream::once(async move {
-        let inner_events = collect_events(&ctx, inner).await?;
+        let max_inputs = ctx.budget.limits().max_fork_merge_point_inputs;
+        check_commits_expr_input_ceiling(
+            &inner,
+            max_inputs,
+            IndexWalkBudgetExceeded::fork_point_inputs,
+        )?;
+        let inner_events = collect_events_capped(
+            &ctx,
+            inner,
+            max_inputs,
+            IndexWalkBudgetExceeded::fork_point_inputs,
+        )
+        .await?;
         let inner_unordered = inner_events
             .iter()
             .any(|ev| matches!(ev, StreamEvent::Unordered(_)));
@@ -2909,7 +3505,7 @@ fn eval_fork_point_stream(ctx: RevsetContext, inner: ResolvedExpression) -> Even
         for cid in rest {
             acc = ctx
                 .index
-                .common_ancestors(&acc, std::slice::from_ref(cid))
+                .common_ancestors_with_budget(&ctx.budget, &acc, std::slice::from_ref(cid))
                 .await
                 .map_err(index_err_to_revset_err)?;
             if acc.is_empty() {
@@ -2917,10 +3513,10 @@ fn eval_fork_point_stream(ctx: RevsetContext, inner: ResolvedExpression) -> Even
             }
         }
         let events = if inner_unordered {
-            let sorted = topo_sort_arbitrary_commits(&ctx.index, &acc).await?;
+            let sorted = topo_sort_arbitrary_commits(&ctx.index, &ctx.budget, &acc).await?;
             sorted.into_iter().map(StreamEvent::Unordered).collect()
         } else {
-            order_commit_ids(&ctx.index, acc).await?
+            order_commit_ids(&ctx.index, &ctx.budget, acc).await?
         };
         Ok(events_from_vec(events))
     })
@@ -2934,7 +3530,19 @@ fn eval_merge_point_stream(
     visible_heads_expr: ResolvedExpression,
 ) -> EventStream {
     stream::once(async move {
-        let root_events = collect_events(&ctx, roots_expr).await?;
+        let max_inputs = ctx.budget.limits().max_fork_merge_point_inputs;
+        check_commits_expr_input_ceiling(
+            &roots_expr,
+            max_inputs,
+            IndexWalkBudgetExceeded::merge_point_inputs,
+        )?;
+        let root_events = collect_events_capped(
+            &ctx,
+            roots_expr,
+            max_inputs,
+            IndexWalkBudgetExceeded::merge_point_inputs,
+        )
+        .await?;
         let roots_unordered = root_events
             .iter()
             .any(|ev| matches!(ev, StreamEvent::Unordered(_)));
@@ -2959,6 +3567,7 @@ fn eval_merge_point_stream(
         let mut allow_monotonic = !roots_unordered && !heads_unordered;
         let mut candidates = eval_dag_range_ids(
             &ctx.index,
+            &ctx.budget,
             std::slice::from_ref(first_root),
             &visible_heads,
             &GENERATION_RANGE_FULL,
@@ -2975,10 +3584,14 @@ fn eval_merge_point_stream(
             if candidates.is_empty() {
                 return Ok(events_from_vec(Vec::new()));
             }
+            if is_root_commit_id(root) {
+                continue;
+            }
             let cand_ids: Vec<CommitId> =
                 candidates.iter().map(|e| e.commit_id().clone()).collect();
             let desc_events = eval_dag_range_ids(
                 &ctx.index,
+                &ctx.budget,
                 std::slice::from_ref(root),
                 &cand_ids,
                 &GENERATION_RANGE_FULL,
@@ -3010,9 +3623,14 @@ fn eval_merge_point_stream(
         let cand_set: HashSet<CommitId> = cand_ids.iter().cloned().collect();
         let mut walk_visits = 0usize;
         let mut charged = HashSet::new();
-        let nodes =
-            fetch_commit_nodes_budgeted(&ctx.index, &cand_ids, &mut walk_visits, &mut charged)
-                .await?;
+        let nodes = fetch_commit_nodes_budgeted(
+            &ctx.index,
+            &ctx.budget,
+            &cand_ids,
+            &mut walk_visits,
+            &mut charged,
+        )
+        .await?;
         candidates.retain(|ev| {
             !nodes[ev.commit_id()]
                 .parents
@@ -3043,6 +3661,15 @@ fn eval_has_size_stream(
     candidates_expr: ResolvedExpression,
     count: usize,
 ) -> EventStream {
+    let max_has_size = ctx.budget.limits().max_has_size_count;
+    if count > max_has_size {
+        return stream::once(async move {
+            Err(index_err_to_revset_err(IndexError::Other(Box::new(
+                IndexWalkBudgetExceeded::has_size_count(max_has_size),
+            ))))
+        })
+        .boxed_local();
+    }
     stream::once(async move {
         let mut s = eval_expr_stream(ctx, candidates_expr);
         let limit = count.saturating_add(1);
@@ -3075,6 +3702,15 @@ fn eval_latest_stream(
     candidates_expr: ResolvedExpression,
     count: usize,
 ) -> EventStream {
+    let max_latest = ctx.budget.limits().max_latest_count;
+    if count > max_latest {
+        return stream::once(async move {
+            Err(index_err_to_revset_err(IndexError::Other(Box::new(
+                IndexWalkBudgetExceeded::latest_count(max_latest),
+            ))))
+        })
+        .boxed_local();
+    }
     if count == 0 {
         return stream::empty().boxed_local();
     }
@@ -3109,13 +3745,13 @@ fn eval_latest_stream(
         while let Some(ev) = s.next().await {
             ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
             let ev = ev?;
-            let commit = ctx
-                .store
-                .get_commit_async(ev.commit_id())
+            let node = ctx
+                .index
+                .commit_node(ev.commit_id())
                 .await
-                .map_err(RevsetEvaluationError::Backend)?;
+                .map_err(index_err_to_revset_err)?;
             let item = Reverse(LatestItem {
-                timestamp: commit.committer().timestamp.timestamp,
+                timestamp: MillisSinceEpoch(node.committer_timestamp_millis),
                 order_idx: idx,
                 event: ev,
             });
@@ -3248,7 +3884,8 @@ fn eval_set_combinator_stream(
                 }
             }
             let combined = combine_commit_id_sets(ord.op, v1, v2);
-            let sorted = topo_sort_arbitrary_commits(&ord.ctx.index, &combined).await?;
+            let sorted =
+                topo_sort_arbitrary_commits(&ord.ctx.index, &ord.ctx.budget, &combined).await?;
             Ok(VecDeque::from(sorted))
         })
     }
@@ -3493,10 +4130,12 @@ fn combine_commit_id_sets(
 /// `jj-default-index`'s `RevsetGraphWalk`.
 fn stream_revset_graph(
     index: ServerIndex,
+    budget: IndexWalkBudget,
     input: EventStream,
 ) -> LocalBoxStream<'static, Result<GraphNode<CommitId>, RevsetEvaluationError>> {
     struct GraphState {
         index: ServerIndex,
+        budget: IndexWalkBudget,
         input: Option<EventStream>,
         /// Remaining commits consumed ahead from `input` (front = next to emit).
         look_ahead_queue: VecDeque<CommitId>,
@@ -3620,6 +4259,7 @@ fn stream_revset_graph(
             }
             let parent_nodes = fetch_commit_nodes_budgeted(
                 &self.index,
+                &self.budget,
                 &node.parents,
                 &mut self.walk_visits,
                 &mut self.charged,
@@ -3709,8 +4349,7 @@ fn stream_revset_graph(
                 }
                 active.insert(curr_id.clone());
                 if self.charged.insert(curr_id.clone()) {
-                    self.index
-                        .record_walk_visit(&mut self.walk_visits)
+                    ServerIndex::record_walk_visit_with_budget(&self.budget, &mut self.walk_visits)
                         .map_err(index_err_to_revset_err)?;
                 } else {
                     ServerIndex::check_rpc_deadline().map_err(index_err_to_revset_err)?;
@@ -3728,6 +4367,7 @@ fn stream_revset_graph(
                 }
                 let parent_nodes = fetch_commit_nodes_budgeted(
                     &self.index,
+                    &self.budget,
                     &node.parents,
                     &mut self.walk_visits,
                     &mut self.charged,
@@ -3858,6 +4498,7 @@ fn stream_revset_graph(
             }
             let target_nodes = fetch_commit_nodes_budgeted(
                 &self.index,
+                &self.budget,
                 &targets,
                 &mut self.walk_visits,
                 &mut self.charged,
@@ -3950,8 +4591,7 @@ fn stream_revset_graph(
                     }
                     continue;
                 }
-                self.index
-                    .record_walk_visit(&mut self.walk_visits)
+                ServerIndex::record_walk_visit_with_budget(&self.budget, &mut self.walk_visits)
                     .map_err(index_err_to_revset_err)?;
                 let node = self
                     .index
@@ -3998,6 +4638,7 @@ fn stream_revset_graph(
 
     let state = GraphState {
         index,
+        budget,
         input: Some(input),
         look_ahead_queue: VecDeque::new(),
         look_ahead_set: HashSet::new(),
@@ -4040,6 +4681,28 @@ mod tests {
                         .downcast_ref::<StoreError>()
                         .expect("expected preserved StoreError");
                     assert_eq!(std::mem::discriminant(store_err), expected_discriminant);
+                }
+                other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+            }
+        }
+
+        for budget_err in [
+            IndexWalkBudgetExceeded::commit_visits(4_096),
+            IndexWalkBudgetExceeded::prefix_lookups(256),
+            IndexWalkBudgetExceeded::change_id_window(4_096),
+            IndexWalkBudgetExceeded::latest_count(1_000),
+            IndexWalkBudgetExceeded::has_size_count(1_000),
+            IndexWalkBudgetExceeded::fork_point_inputs(1_000),
+            IndexWalkBudgetExceeded::merge_point_inputs(1_000),
+        ] {
+            let wrapped = RevsetEvaluationError::Other(Box::new(budget_err.clone()));
+            let replayed = ContainingError::from_revset_err(&wrapped).to_revset_err();
+            match replayed {
+                RevsetEvaluationError::Other(source) => {
+                    let preserved = source
+                        .downcast_ref::<IndexWalkBudgetExceeded>()
+                        .expect("expected preserved IndexWalkBudgetExceeded");
+                    assert_eq!(preserved, &budget_err);
                 }
                 other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
             }

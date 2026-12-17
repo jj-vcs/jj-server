@@ -1777,6 +1777,7 @@ mod tests {
             max_walk_commits: 4,
             max_total_walk_visits: 100,
             max_prefix_lookups: 10,
+            ..IndexWalkLimits::default()
         });
         let budgeted_idx = ServerIndex::with_project_id_budget_and_cache_capacity(
             store.clone(),
