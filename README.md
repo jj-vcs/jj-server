@@ -51,7 +51,7 @@ JJ Server is under active development. The wire protocol and the database schema
 
 ## Try It
 
-You need either Docker or Podman, or a Rust toolchain. You do not need to know Rust for either path. Both start a server that keeps metadata in SQLite and file contents on local disk.
+You need either Docker or Podman, or a Rust toolchain. You do not need to know Rust for either path. Both start a server that keeps metadata in SQLite and file contents on local disk, and [On Kubernetes](#on-kubernetes) runs the same server on a cluster.
 
 Start by getting the source:
 
@@ -71,7 +71,7 @@ docker run --rm -it jj-server-try
 
 The first command compiles the project inside a container, which takes several minutes and longer on a laptop. The second starts jj-server inside the container and opens a shell with the jj client, ready for [Your First Remote Repository](#your-first-remote-repository). To run the end-to-end check, use `docker run --rm jj-server-try smoke`.
 
-Everything in this container is discarded when you exit the shell. `docker image rm jj-server-try` removes the image afterwards, and `docker builder prune` clears unused build cache for every image on the machine. To run the server as its own container, with Compose, or on Kubernetes, see the [Developer and Deployment Guide](docs/development-and-deployment.md#launching-topologies-with-cargo-xtask-and-compose).
+Everything in this container is discarded when you exit the shell. `docker image rm jj-server-try` removes the image afterwards, and `docker builder prune` clears unused build cache for every image on the machine. To run the server as its own container or with Compose, see the [Developer and Deployment Guide](docs/development-and-deployment.md#launching-topologies-with-cargo-xtask-and-compose).
 
 ### With Rust
 
@@ -84,6 +84,18 @@ export PATH="$PWD/target/release:$PATH" SERVER=http://127.0.0.1:8080
 ```
 
 The first command builds and starts the server, in a container when Docker or Podman is present and as a local process otherwise. The second builds a `jj` that includes the `jj server` commands, and the third makes this terminal use it in place of any jj you already have installed. `cargo xtask smoke` runs the end-to-end check and `cargo xtask down` stops the server.
+
+### On Kubernetes
+
+With [kind](https://kind.sigs.k8s.io/) and [Helm](https://helm.sh/):
+
+```bash
+docker build --target server -t localhost/jj-server:local .
+kind create cluster && kind load docker-image localhost/jj-server:local
+helm install jj-server deploy/helm/jj-server --wait
+```
+
+This runs one jj-server with SQLite on a persistent volume and a generated bearer token. To open a client shell for [Your First Remote Repository](#your-first-remote-repository), or to use Podman, see [Running jj-server on Kubernetes](docs/kubernetes.md).
 
 ### Your First Remote Repository
 
@@ -230,6 +242,7 @@ Guides for running the server:
 
 * **[Running on PostgreSQL and S3-Compatible Storage](docs/postgres.md):** Start a local PostgreSQL and MinIO stack in containers, then point the server at your own database and bucket.
 * **[Running on Google Cloud](docs/google-cloud.md):** Deploy to Cloud Run, Compute Engine, or GKE with Cloud Spanner and Cloud Storage.
+* **[Running on Kubernetes](docs/kubernetes.md):** Install the Helm chart on kind or another cluster, with SQLite on a persistent volume and a bearer token, and connect clients from pods or a port-forward.
 * **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
 * **[Developer and Deployment Guide](docs/development-and-deployment.md):** Workspace crate layout, building and running tests, local Docker/Podman and Kubernetes topologies, and cloud deployment workflows.
 * **[Observability](docs/observability.md):** The `/metrics`, `/statz`, and `/perfz` endpoints, every Prometheus metric with its labels, and what the server does not measure yet.
