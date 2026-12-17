@@ -49,6 +49,12 @@ install -d -m 0700 /run/jj-server /run/jj-server/docker
 export DOCKER_CONFIG=/run/jj-server/docker
 docker-credential-gcr configure-docker --registries='${registry_host}'
 
+# After a reboot, Docker starts the last boot's container again before this script runs. /run is
+# empty by then, so Docker creates the missing token file as a directory, and the server cannot
+# read it. Remove both before writing the token.
+docker rm -f jj-server >/dev/null 2>&1 || true
+rm -rf /run/jj-server/token
+
 read_token() {
   docker run --rm '${cli_image}' \
     gcloud secrets versions access latest --secret='${token_secret}' --project='${project}' \
@@ -62,7 +68,6 @@ chown 65532:65532 /run/jj-server/token.new
 mv -f /run/jj-server/token.new /run/jj-server/token
 
 retry docker pull '${image}'
-docker rm -f jj-server >/dev/null 2>&1 || true
 docker run -d --name jj-server --restart=always -p 8080:8080 \
   -v /run/jj-server/token:/run/secrets/jj-server-token:ro \
   -e HOST=0.0.0.0 -e PORT=8080 \
