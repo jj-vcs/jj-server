@@ -441,14 +441,14 @@ impl<M> AuthorizedStore<'_, M> {
         self.store.get_commit(&target, commit_id).await
     }
 
-    pub(crate) async fn get_commit_in_project(
+    pub(crate) async fn get_commits_with_generations_batch_in_project(
         &self,
         project_id: &str,
-        commit_id: &[u8],
-    ) -> StoreResult<Option<Commit>> {
+        commit_ids: &[Vec<u8>],
+    ) -> StoreResult<std::collections::HashMap<Vec<u8>, (Commit, u64)>> {
         self.check_project_access_store(project_id)?;
         self.store
-            .get_commit_in_project(project_id, commit_id)
+            .get_commits_with_generations_batch_in_project(project_id, commit_ids)
             .await
     }
 

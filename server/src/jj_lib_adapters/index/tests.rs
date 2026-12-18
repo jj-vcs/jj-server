@@ -160,23 +160,29 @@ type BatchGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
-struct CountingMetadataStore {
+pub(crate) struct CountingMetadataStore {
     inner: MemoryMetadataStore,
     commit_reads: AtomicUsize,
+    single_commit_reads: AtomicUsize,
+    batch_commit_reads: AtomicUsize,
     max_batch_size: AtomicUsize,
     fail_batch_with_deadline: AtomicBool,
     generation_overrides: Mutex<HashMap<Vec<u8>, u64>>,
+    commit_fetch_counts: Mutex<HashMap<Vec<u8>, usize>>,
     batch_gate: Mutex<Option<BatchGate>>,
 }
 
 impl CountingMetadataStore {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: MemoryMetadataStore::new(),
             commit_reads: AtomicUsize::new(0),
+            single_commit_reads: AtomicUsize::new(0),
+            batch_commit_reads: AtomicUsize::new(0),
             max_batch_size: AtomicUsize::new(0),
             fail_batch_with_deadline: AtomicBool::new(false),
             generation_overrides: Mutex::new(HashMap::new()),
+            commit_fetch_counts: Mutex::new(HashMap::new()),
             batch_gate: Mutex::new(None),
         }
     }
@@ -192,16 +198,36 @@ impl CountingMetadataStore {
         *self.batch_gate.lock().unwrap() = Some(gate);
     }
 
-    fn reset_commit_reads(&self) {
+    pub(crate) fn reset_commit_reads(&self) {
         self.commit_reads.store(0, Ordering::SeqCst);
+        self.single_commit_reads.store(0, Ordering::SeqCst);
+        self.batch_commit_reads.store(0, Ordering::SeqCst);
         self.max_batch_size.store(0, Ordering::SeqCst);
+        self.commit_fetch_counts.lock().unwrap().clear();
     }
 
-    fn commit_reads(&self) -> usize {
+    fn commit_fetch_count(&self, commit_id: &[u8]) -> usize {
+        self.commit_fetch_counts
+            .lock()
+            .unwrap()
+            .get(commit_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn commit_reads(&self) -> usize {
         self.commit_reads.load(Ordering::SeqCst)
     }
 
-    fn max_batch_size(&self) -> usize {
+    pub(crate) fn single_commit_reads(&self) -> usize {
+        self.single_commit_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn batch_commit_reads(&self) -> usize {
+        self.batch_commit_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_batch_size(&self) -> usize {
         self.max_batch_size.load(Ordering::SeqCst)
     }
 
@@ -258,6 +284,13 @@ impl MetadataStore for CountingMetadataStore {
         commit_id: &[u8],
     ) -> StoreResult<Option<ProtoCommit>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
+        self.single_commit_reads.fetch_add(1, Ordering::SeqCst);
+        *self
+            .commit_fetch_counts
+            .lock()
+            .unwrap()
+            .entry(commit_id.to_vec())
+            .or_insert(0) += 1;
         self.inner.get_commit(project_id, commit_id).await
     }
     async fn get_commit_generation(
@@ -266,6 +299,13 @@ impl MetadataStore for CountingMetadataStore {
         commit_id: &[u8],
     ) -> StoreResult<Option<u64>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
+        self.single_commit_reads.fetch_add(1, Ordering::SeqCst);
+        *self
+            .commit_fetch_counts
+            .lock()
+            .unwrap()
+            .entry(commit_id.to_vec())
+            .or_insert(0) += 1;
         let generation = self
             .inner
             .get_commit_generation(project_id, commit_id)
@@ -284,6 +324,13 @@ impl MetadataStore for CountingMetadataStore {
         commit_id: &[u8],
     ) -> StoreResult<Option<(ProtoCommit, u64)>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
+        self.single_commit_reads.fetch_add(1, Ordering::SeqCst);
+        *self
+            .commit_fetch_counts
+            .lock()
+            .unwrap()
+            .entry(commit_id.to_vec())
+            .or_insert(0) += 1;
         let row = self
             .inner
             .get_commit_with_generation(project_id, commit_id)
@@ -302,8 +349,15 @@ impl MetadataStore for CountingMetadataStore {
         commit_ids: &[Vec<u8>],
     ) -> StoreResult<HashMap<Vec<u8>, (ProtoCommit, u64)>> {
         self.commit_reads.fetch_add(1, Ordering::SeqCst);
+        self.batch_commit_reads.fetch_add(1, Ordering::SeqCst);
         self.max_batch_size
             .fetch_max(commit_ids.len(), Ordering::SeqCst);
+        {
+            let mut counts = self.commit_fetch_counts.lock().unwrap();
+            for cid in commit_ids {
+                *counts.entry(cid.clone()).or_insert(0) += 1;
+            }
+        }
         if self.fail_batch_with_deadline.load(Ordering::SeqCst) {
             return Err(StoreError::DeadlineExceeded(
                 "injected deadline exceeded in batch read".to_string(),
@@ -2643,7 +2697,9 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
 
     // 64 stale branches, each of depth 10 (gen 1..=10).
     let mut all_heads = vec![main_commits.last().unwrap().0.clone()];
+    let mut stale_heads = Vec::with_capacity(64);
     let mut stale_head_changes = Vec::with_capacity(64);
+    let mut stale_depth9_changes = Vec::with_capacity(64);
     for branch in 0..64u32 {
         let mut prev = root_b.clone();
         for step in 1..=10u32 {
@@ -2659,8 +2715,13 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
                 )
                 .await
                 .unwrap();
+            if step == 9 {
+                stale_depth9_changes.push(ChangeId::from_bytes(&chid));
+            }
             if step == 10 {
-                all_heads.push(CommitId::from_bytes(&cid));
+                let head_id = CommitId::from_bytes(&cid);
+                all_heads.push(head_id.clone());
+                stale_heads.push(head_id);
                 stale_head_changes.push(ChangeId::from_bytes(&chid));
             }
             prev = cid;
@@ -2674,8 +2735,10 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
     );
     let band_cid_idx = ServerChangeIdIndex::with_max_commits(idx.clone(), &all_heads, 80);
 
-    // The 80 newest commits on `main` (gen 500 down to gen 421) must all be indexed.
-    for &(idx_pos, expected_gen) in &[(499usize, 500u32), (459, 460), (420, 421)] {
+    // Phase A reserves 25% (20 commits: `main@500` + 19 heads) for head-first draft priority,
+    // while Phase B protects the remaining 75% (60 commits: `main` gen 499 down to gen 440)
+    // via generation-band batching so stale gen-10 branches cannot displace `main` in lockstep.
+    for &(idx_pos, expected_gen) in &[(499usize, 500u32), (459, 460), (439, 440)] {
         let (expected_cid, ch) = &main_commits[idx_pos];
         match band_cid_idx
             .resolve_prefix(&HexPrefix::from_id(ch))
@@ -2687,7 +2750,7 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
                     targets
                         .visible_with_offsets()
                         .any(|(_, id)| id == expected_cid),
-                    "main commit at gen {expected_gen} must resolve in top-80 window"
+                    "main commit at gen {expected_gen} must resolve in stratified 80-commit window"
                 );
             }
             other => {
@@ -2695,15 +2758,71 @@ async fn test_change_id_index_generation_band_deadline_and_multi_chunk_budget() 
             }
         }
     }
-    // Stale gen-10 branches must NOT have displaced `main`'s top 80 commits.
-    for stale_ch in [&stale_head_changes[0], &stale_head_changes[63]] {
+    // None of the 64 stale branches' gen-9 ancestors may displace `main`'s Phase B band,
+    // and stale heads beyond the 25% Phase A reserve remain unindexed.
+    for stale_anc in [&stale_depth9_changes[0], &stale_depth9_changes[63]] {
         assert_eq!(
+            band_cid_idx
+                .resolve_prefix(&HexPrefix::from_id(stale_anc))
+                .await
+                .unwrap(),
+            PrefixResolution::NoMatch,
+            "stale gen-9 branch ancestors must not displace main's Phase B generation band"
+        );
+    }
+    let mut indexed_stale_heads = 0usize;
+    for stale_ch in &stale_head_changes {
+        if matches!(
             band_cid_idx
                 .resolve_prefix(&HexPrefix::from_id(stale_ch))
                 .await
                 .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ) {
+            indexed_stale_heads += 1;
+        }
+    }
+    assert_eq!(
+        indexed_stale_heads, 19,
+        "Phase A reserve (20) must index main tip + 19 stale heads, leaving 60 slots for main"
+    );
+
+    // When `immutable_heads` marks the 64 stale heads as immutable, Phase A skips them and
+    // Phase B indexes all 80 newest commits on `main` (gen 500 down to gen 421).
+    let imm_band_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+        idx.clone(),
+        &all_heads,
+        &stale_heads,
+        80,
+    );
+    for &(idx_pos, expected_gen) in &[(499usize, 500u32), (459, 460), (420, 421)] {
+        let (expected_cid, ch) = &main_commits[idx_pos];
+        match imm_band_idx
+            .resolve_prefix(&HexPrefix::from_id(ch))
+            .await
+            .unwrap()
+        {
+            PrefixResolution::SingleMatch(targets) => {
+                assert!(
+                    targets
+                        .visible_with_offsets()
+                        .any(|(_, id)| id == expected_cid),
+                    "main commit at gen {expected_gen} must resolve when stale heads are immutable"
+                );
+            }
+            other => {
+                panic!("expected SingleMatch for main gen {expected_gen}, got {other:?}")
+            }
+        }
+    }
+    for stale_ch in [&stale_head_changes[0], &stale_head_changes[63]] {
+        assert_eq!(
+            imm_band_idx
+                .resolve_prefix(&HexPrefix::from_id(stale_ch))
+                .await
+                .unwrap(),
             PrefixResolution::NoMatch,
-            "stale gen-10 branch head must not displace main's recent history"
+            "immutable stale gen-10 head must not displace main's top 80 commits"
         );
     }
 
@@ -13479,5 +13598,2474 @@ async fn test_many_at_operation_targets_are_budgeted_and_gated_by_op_read_slots(
         lookups == OP_BUDGET && max_active == OP_SLOTS,
         "{lookups} operation prefix lookups ran (budget {OP_BUDGET}), {max_active} at once \
          ({OP_SLOTS} operation read slots)"
+    );
+}
+
+/// Regression test for draft-head starvation in `ServerChangeIdIndex`:
+/// With `main` at gen 500 and an un-rebased draft branch `D` (4 commits) rooted at `main` gen 5,
+/// a small `max_commits = 32` window must still index and resolve `D` and its draft commits via
+/// Phase A's head-first round-robin reserve (instead of starving `D` behind `main` gen 500..469),
+/// while Phase B fills the remaining 75% with newest `main` history and flags truncation on the
+/// active per-request `IndexWalkBudget`.
+#[tokio::test]
+async fn test_change_id_index_draft_head_starvation_and_stratified_phase_a_b() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("draft-repo", Some("draft-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b;
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "draft-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // Un-rebased 4-commit draft branch D rooted at `main` gen 5 (gens 6..=9).
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(4);
+    for step in 1..=4u32 {
+        let seq = 20_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        meta.put_commit(
+            "draft-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+            u64::from(5 + step),
+        )
+        .await
+        .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx =
+        ServerIndex::with_project_id(store, "draft-repo".to_string(), "draft-proj".to_string());
+    let heads = [
+        main_commits.last().unwrap().0.clone(),
+        draft_commits.last().unwrap().0.clone(),
+    ];
+    let budget = IndexWalkBudget::default();
+    assert!(!budget.change_id_truncated());
+
+    with_index_walk_budget(budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits(idx.clone(), &heads, 32);
+        assert_eq!(
+            cid_idx.was_truncated(),
+            None,
+            "was_truncated must be None before first lazy build"
+        );
+
+        // Every commit on the un-rebased draft branch D (gen 9..=6) must resolve!
+        for (expected_cid, draft_ch) in &draft_commits {
+            match cid_idx
+                .resolve_prefix(&HexPrefix::from_id(draft_ch))
+                .await
+                .unwrap()
+            {
+                PrefixResolution::SingleMatch(targets) => {
+                    assert!(
+                        targets
+                            .visible_with_offsets()
+                            .any(|(_, id)| id == expected_cid),
+                        "draft commit {expected_cid:?} must not be starved behind main@500"
+                    );
+                }
+                other => panic!(
+                    "expected SingleMatch for un-rebased draft commit {expected_cid:?}, got {other:?}"
+                ),
+            }
+        }
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+        assert!(
+            budget.change_id_truncated(),
+            "active per-request IndexWalkBudget must record change-ID truncation"
+        );
+
+        // Phase B must still fill the remaining 28 slots with `main` gen 500..=473.
+        for &(pos, gen_num) in &[(499usize, 500u32), (472, 473)] {
+            let (expected_cid, ch) = &main_commits[pos];
+            match cid_idx
+                .resolve_prefix(&HexPrefix::from_id(ch))
+                .await
+                .unwrap()
+            {
+                PrefixResolution::SingleMatch(targets) => {
+                    assert!(
+                        targets
+                            .visible_with_offsets()
+                            .any(|(_, id)| id == expected_cid),
+                        "main gen {gen_num} must be indexed in Phase B"
+                    );
+                }
+                other => panic!("expected SingleMatch for main gen {gen_num}, got {other:?}"),
+            }
+        }
+        // Ancient `main` commit (gen 1) remains outside the 32-commit window.
+        assert_eq!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&main_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::NoMatch
+        );
+    })
+    .await;
+
+    // A separate request budget must NOT have been mutated.
+    assert!(!idx.walk_budget().change_id_truncated());
+}
+
+/// Verifies `ServerChangeIdIndex::with_immutable_heads`:
+/// 1. Uses an exact dual-frontier stop walk over `::immutable_heads` (NOT a generation floor),
+///    so a 12-commit mutable draft branch rooted at `main` gen 5 (well below `immutable_heads`
+///    `main@500`) has ALL 12 mutable commits indexed in Phase A, stops precisely at `main@5`
+///    (without walking `main@4..1`), and fills the remaining 20 slots of a 32-commit window with
+///    `main@500..=481`.
+/// 2. Falls back cleanly to bounded Phase A reserve on legacy `generation == 0` commits and tight
+///    walk budgets without returning `IndexWalkBudgetExceeded`.
+/// 3. Separates `ChangeIdIndexCache` entries by sorted `Option<Vec<CommitId>>` `immutable_heads`
+///    so distinct `immutable_heads` never collide, while recording `change_id_truncated()` on
+///    each caller's own `IndexWalkBudget` even on cache hits.
+#[tokio::test]
+async fn test_change_id_index_with_immutable_heads_exact_stop_and_cache_separation() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("imm-repo", Some("imm-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "imm-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 12-commit draft branch D rooted at `main` gen 5 (gens 6..=17), strictly larger than the
+    // default 25% reserve (8) of a 32-commit window and far below `main@500`.
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(12);
+    for step in 1..=12u32 {
+        let seq = 30_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "imm-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(5 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "imm-repo".to_string(),
+        "imm-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+    let draft_tip = draft_commits[11].0.clone();
+    let heads = [main_tip.clone(), draft_tip.clone()];
+
+    // 1. Exact stop-set: all 12 mutable draft commits (exceeding 25% reserve of 8!) are indexed,
+    //    `main@5` (immutable base of D) is NOT pulled into Phase A, and Phase B indexes `main@500..=481`.
+    let exact_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+        idx.clone(),
+        &heads,
+        std::slice::from_ref(&main_tip),
+        32,
+    );
+    for (i, (expected_cid, ch)) in draft_commits.iter().enumerate() {
+        match exact_idx
+            .resolve_prefix(&HexPrefix::from_id(ch))
+            .await
+            .unwrap()
+        {
+            PrefixResolution::SingleMatch(targets) => {
+                assert!(
+                    targets
+                        .visible_with_offsets()
+                        .any(|(_, id)| id == expected_cid),
+                    "mutable draft commit #{i} below immutable_heads generation floor must be indexed"
+                );
+            }
+            other => panic!("expected SingleMatch for mutable draft commit #{i}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        exact_idx
+            .resolve_prefix(&HexPrefix::from_id(&main_commits[4].1))
+            .await
+            .unwrap(),
+        PrefixResolution::NoMatch,
+        "immutable base main@5 must stop Phase A rather than displacing main@500..=481"
+    );
+    for &(pos, gen_num) in &[(499usize, 500u32), (480, 481)] {
+        let (expected_cid, ch) = &main_commits[pos];
+        assert!(
+            matches!(
+                exact_idx
+                    .resolve_prefix(&HexPrefix::from_id(ch))
+                    .await
+                    .unwrap(),
+                PrefixResolution::SingleMatch(ref t)
+                    if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+            ),
+            "main gen {gen_num} must be indexed in Phase B's 20 remaining slots"
+        );
+    }
+    assert_eq!(exact_idx.was_truncated(), Some(true));
+
+    // 2. Tight walk budget (`max_walk_commits = 100` << 495-commit gap) must gracefully fall back
+    //    from exact stop-walk to bounded Phase A reserve instead of failing with BudgetExceeded.
+    let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(tight_budget.clone(), async {
+        let tight_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        );
+        assert!(matches!(
+            tight_idx
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[11].1))
+                .await
+                .expect("tight imm_heap headroom must fall back gracefully without budget error"),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert!(tight_budget.change_id_truncated());
+    })
+    .await;
+
+    // 3. Legacy `generation == 0` draft commit must also gracefully fall back without false skips.
+    let legacy_cid_b = make_commit_id_u32(40_001);
+    let legacy_ch_b = make_change_id_u32(40_001);
+    counting_meta
+        .put_commit(
+            "imm-proj",
+            &legacy_cid_b,
+            &synthetic_proto_commit(&legacy_cid_b, &legacy_ch_b, vec![root_b]),
+            0,
+        )
+        .await
+        .unwrap();
+    let legacy_cid = CommitId::from_bytes(&legacy_cid_b);
+    let legacy_ch = ChangeId::from_bytes(&legacy_ch_b);
+    let legacy_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+        idx.clone(),
+        &[main_tip.clone(), legacy_cid],
+        std::slice::from_ref(&main_tip),
+        32,
+    );
+    assert!(matches!(
+        legacy_idx
+            .resolve_prefix(&HexPrefix::from_id(&legacy_ch))
+            .await
+            .unwrap(),
+        PrefixResolution::SingleMatch(_)
+    ));
+
+    // 4. `ChangeIdIndexCache` key separation:
+    //    - `immutable_heads = None` (indexes top 4 of D + top 28 of main -> `draft_commits[0]` is NoMatch)
+    //    - `immutable_heads = Some([main_tip])` (indexes all 12 of D -> `draft_commits[0]` is SingleMatch)
+    //    - `immutable_heads = Some([draft_tip, main_tip])` (skips D in Phase A -> `draft_commits[0]` is NoMatch)
+    //    Each distinct key must be cached independently, identical unsorted keys must hit cache
+    //    with 0 DB reads, and a fresh per-request `IndexWalkBudget` hitting a truncated cache entry
+    //    must still observe `change_id_truncated() == true`.
+    let cache_none =
+        ServerChangeIdIndex::with_max_commits(idx.clone(), &heads, 32).with_cache_enabled(true);
+    assert_eq!(
+        cache_none
+            .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+            .await
+            .unwrap(),
+        PrefixResolution::NoMatch,
+        "without immutable_heads, draft commit 12 hops deep is beyond the 25% reserve (8)"
+    );
+
+    let cache_imm_main = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+        idx.clone(),
+        &heads,
+        std::slice::from_ref(&main_tip),
+        32,
+    )
+    .with_cache_enabled(true);
+    assert!(
+        matches!(
+            cache_imm_main
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ),
+        "immutable_heads=Some([main_tip]) must NOT collide with cached immutable_heads=None entry"
+    );
+
+    let cache_imm_both = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+        idx.clone(),
+        &heads,
+        &[draft_tip.clone(), main_tip.clone()],
+        32,
+    )
+    .with_cache_enabled(true);
+    assert_eq!(
+        cache_imm_both
+            .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+            .await
+            .unwrap(),
+        PrefixResolution::NoMatch,
+        "immutable_heads=Some([draft_tip, main_tip]) must NOT collide with Some([main_tip])"
+    );
+
+    // Identical `immutable_heads` in reversed order must hit `ChangeIdIndexCache` with 0 DB reads
+    // AND still mark the fresh per-request `IndexWalkBudget` as truncated.
+    counting_meta.reset_commit_reads();
+    let req2_budget = IndexWalkBudget::default();
+    assert!(!req2_budget.change_id_truncated());
+    with_index_walk_budget(req2_budget.clone(), async {
+        let cache_hit = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &[draft_tip.clone(), main_tip.clone()],
+            &[main_tip.clone(), draft_tip.clone()],
+            32,
+        )
+        .with_cache_enabled(true);
+        assert_eq!(
+            cache_hit
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::NoMatch
+        );
+        assert_eq!(cache_hit.was_truncated(), Some(true));
+    })
+    .await;
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "identical sorted (heads, immutable_heads) must hit ChangeIdIndexCache with 0 DB reads"
+    );
+    assert!(
+        req2_budget.change_id_truncated(),
+        "truncated ChangeIdIndexCache hit must record truncation on the caller's own IndexWalkBudget"
+    );
+}
+
+/// Verifies race-free per-request truncation observability and fail-closed `divergent()` safety:
+/// 1. True positive: a divergent change inside a truncated >4,096-commit window returns `Ok(true)`.
+/// 2. Indexed non-divergent commit (`mutable() & divergent()`-style narrowed revset): returns
+///    `Ok(false)` cleanly while marking `IndexWalkBudget::change_id_truncated()`.
+/// 3. Unindexed commit beyond the 4,096-commit cutoff: fails closed with
+///    `StoreError::ResourceExhausted` mentioning the 4,096-commit change-ID index window so
+///    `divergent()` (and `~divergent()`) never silently misclassify unindexed commits.
+#[tokio::test]
+async fn test_divergent_predicate_truncation_safety_and_fail_closed() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("div-trunc-repo", Some("div-trunc-proj"), None)
+        .await
+        .unwrap();
+
+    let jj_store = make_jj_store(&store, "div-trunc-repo", "div-trunc-proj");
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // Build a 4,120-commit linear chain so `ServerChangeIdIndex` (cap 4,096) truncates the oldest
+    // 24 commits (`chain[0..24]`).
+    let mut parent = root_b;
+    let mut chain = Vec::with_capacity(4_120);
+    for g in 1..=4_120u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "div-trunc-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        chain.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        parent = cid;
+    }
+
+    // Add two divergent draft heads sharing `div_ch` on top of `chain[4119]`.
+    let div_ch_b = make_change_id_u32(99_999);
+    let div_a_b = make_commit_id_u32(99_991);
+    let div_b_b = make_commit_id_u32(99_992);
+    let tip_b = chain.last().unwrap().0.as_bytes().to_vec();
+    for cid in [&div_a_b, &div_b_b] {
+        meta.put_commit(
+            "div-trunc-proj",
+            cid,
+            &synthetic_proto_commit(cid, &div_ch_b, vec![tip_b.clone()]),
+            4_121,
+        )
+        .await
+        .unwrap();
+    }
+    let div_a = CommitId::from_bytes(&div_a_b);
+    let div_b = CommitId::from_bytes(&div_b_b);
+    let recent_non_div = chain[4_119].0.clone();
+    let ancient_unindexed = chain[0].0.clone();
+
+    let visible_heads = vec![div_a.clone(), div_b.clone()];
+    let idx = ServerIndex::with_project_id(
+        store,
+        "div-trunc-repo".to_string(),
+        "div-trunc-proj".to_string(),
+    );
+
+    let eval_divergent_on = |candidates: Vec<CommitId>, budget: IndexWalkBudget| {
+        let idx = idx.clone();
+        let jj_store = jj_store.clone();
+        let visible_heads = visible_heads.clone();
+        async move {
+            with_index_walk_budget(budget, async move {
+                let expr = ResolvedExpression::FilterWithin {
+                    candidates: Box::new(ResolvedExpression::Commits(candidates)),
+                    predicate: ResolvedPredicateExpression::Divergent { visible_heads },
+                };
+                let revset = idx.evaluate_revset(&expr, &jj_store)?;
+                revset.stream().try_collect::<Vec<CommitId>>().await
+            })
+            .await
+        }
+    };
+
+    // 1. Narrowed revset over recent/indexed commits (`mutable() & divergent()`):
+    //    `div_a` and `div_b` return true, `recent_non_div` returns false cleanly, and the
+    //    per-request budget records truncation.
+    let budget1 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 8_192,
+        max_total_walk_visits: 16_384,
+        ..IndexWalkLimits::default()
+    });
+    let matched = eval_divergent_on(
+        vec![div_a.clone(), div_b.clone(), recent_non_div.clone()],
+        budget1.clone(),
+    )
+    .await
+    .expect("divergent() on indexed commits inside truncated window must succeed");
+    assert_eq!(
+        matched.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([div_a.clone(), div_b.clone()])
+    );
+    assert!(
+        budget1.change_id_truncated(),
+        "divergent() over truncated window must record truncation on active budget"
+    );
+
+    // 2. Evaluating `divergent()` on an indexed non-divergent commit alone succeeds with empty
+    //    result and still sets `change_id_truncated()` on this request's fresh budget.
+    let budget2 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 8_192,
+        max_total_walk_visits: 16_384,
+        ..IndexWalkLimits::default()
+    });
+    let matched_recent = eval_divergent_on(vec![recent_non_div], budget2.clone())
+        .await
+        .expect("indexed non-divergent commit must return Ok(false)");
+    assert!(matched_recent.is_empty());
+    assert!(budget2.change_id_truncated());
+
+    // 3. Evaluating `divergent()` on an unindexed commit beyond the 4,096-commit cutoff MUST
+    //    fail closed with `IndexWalkBudgetExceeded` (`ChangeIdWindow`) (never silently false).
+    let budget3 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 8_192,
+        max_total_walk_visits: 16_384,
+        ..IndexWalkLimits::default()
+    });
+    let err = eval_divergent_on(vec![ancient_unindexed.clone()], budget3.clone())
+        .await
+        .expect_err("unindexed commit beyond 4,096-commit cutoff must fail closed");
+    let budget_err = match &err {
+        RevsetEvaluationError::Other(source) => source
+            .downcast_ref::<IndexWalkBudgetExceeded>()
+            .unwrap_or_else(|| {
+                panic!("expected IndexWalkBudgetExceeded::change_id_window, got {source:?}")
+            }),
+        other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+    };
+    assert_eq!(budget_err.kind, IndexWalkBudgetKind::ChangeIdWindow);
+    assert_eq!(budget_err.limit, MAX_CHANGE_ID_INDEX_COMMITS);
+    let err_msg = budget_err.to_string();
+    assert!(
+        err_msg.contains("4096-commit change-ID index window")
+            && err_msg.contains("narrow the revset"),
+        "unexpected fail-closed message: {err_msg}"
+    );
+    assert!(budget3.change_id_truncated());
+    assert_eq!(
+        budget3.change_id_prefix_truncations(),
+        0,
+        "divergent() must not increment change_id_prefix_truncations"
+    );
+
+    // 4. `~divergent()` (`NotIn(Divergent)`) on an unindexed commit must also fail closed rather
+    //    than flipping a silent false negative into a false positive!
+    let budget4 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 8_192,
+        max_total_walk_visits: 16_384,
+        ..IndexWalkLimits::default()
+    });
+    let neg_err = with_index_walk_budget(budget4.clone(), async {
+        let expr = ResolvedExpression::FilterWithin {
+            candidates: Box::new(ResolvedExpression::Commits(vec![ancient_unindexed])),
+            predicate: ResolvedPredicateExpression::NotIn(Box::new(
+                ResolvedPredicateExpression::Divergent {
+                    visible_heads: visible_heads.clone(),
+                },
+            )),
+        };
+        let revset = idx.evaluate_revset(&expr, &jj_store)?;
+        revset.stream().try_collect::<Vec<CommitId>>().await
+    })
+    .await
+    .expect_err("~divergent() on unindexed commit must fail closed");
+    assert!(matches!(
+        neg_err,
+        RevsetEvaluationError::Other(ref s)
+            if matches!(
+                s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                Some(IndexWalkBudgetExceeded {
+                    limit: MAX_CHANGE_ID_INDEX_COMMITS,
+                    kind: IndexWalkBudgetKind::ChangeIdWindow,
+                })
+            )
+    ));
+    assert!(budget4.change_id_truncated());
+    assert_eq!(budget4.change_id_prefix_truncations(), 0);
+}
+
+/// Verifies that dynamic `ImmStopState::advance` headroom checking stays within budget without
+/// returning `IndexWalkBudgetExceeded`:
+/// 1. A small-budget DAG (`max_walk_commits = 100, max_commits = 32`) with both a
+///    high-generation draft branch (consuming visits in Phase A) and a low-generation draft
+///    branch (forcing deep `::immutable_heads` expansion) stays within budget.
+/// 2. Tight budgets where remaining visits <= `max_commits` (`32/32`) report 0 expansion headroom
+///    and fall back to the 25% Phase A reserve without exceeding the walk budget.
+/// 3. The default `4,096 / 65,536` budget on a >4,096-commit repo grants `ImmStopState`
+///    independent per-walk headroom, hits the `MAX_CHANGE_ID_INDEX_COMMITS` cap cleanly, and
+///    populates `change_id_cache`.
+#[tokio::test]
+async fn test_change_id_index_imm_stop_dynamic_headroom_no_budget_crash() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("dyn-imm-repo", Some("dyn-imm-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "dyn-imm-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // High-generation draft branch rooted at `main@465` (20 commits at gens 466..=485): Phase A
+    // walks this first, spending visits on both `advance` (500..485) and the draft commits.
+    let mut high_parent = main_commits[464].0.as_bytes().to_vec();
+    let mut high_draft = Vec::with_capacity(20);
+    for step in 1..=20u32 {
+        let seq = 50_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        meta.put_commit(
+            "dyn-imm-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![high_parent]),
+            u64::from(465 + step),
+        )
+        .await
+        .unwrap();
+        high_draft.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        high_parent = cid;
+    }
+
+    // Low-generation draft branch rooted at `main@5` (10 commits at gens 6..=15): triggers a
+    // second deep `advance` after `walk_visits` has already grown during Phase A.
+    let mut low_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut low_draft = Vec::with_capacity(10);
+    for step in 1..=10u32 {
+        let seq = 60_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        meta.put_commit(
+            "dyn-imm-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![low_parent]),
+            u64::from(5 + step),
+        )
+        .await
+        .unwrap();
+        low_draft.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        low_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id(
+        store.clone(),
+        "dyn-imm-repo".to_string(),
+        "dyn-imm-proj".to_string(),
+    );
+    let main_tip = main_commits[499].0.clone();
+    let high_tip = high_draft.last().unwrap().0.clone();
+    let low_tip = low_draft.last().unwrap().0.clone();
+    let heads = [main_tip.clone(), high_tip.clone(), low_tip.clone()];
+
+    // 1a. Multi-step small-budget (`max_walk_commits = 100, max_commits = 32`): previously crashed
+    //     with `IndexWalkBudgetExceeded` because static `imm_expand_limit` ignored live
+    //     `walk_visits` spent by `high_draft`.
+    let small_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(small_budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        );
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&high_draft.last().unwrap().1))
+                .await
+                .expect("live headroom check must prevent IndexWalkBudgetExceeded"),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&low_draft.last().unwrap().1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+    })
+    .await;
+
+    // 1b. `rem <= max_commits` tight ratio (`32/32`) with disjoint `immutable_heads` must return
+    //     0 expansion headroom immediately and succeed cleanly via the 25% reserve.
+    let disjoint_tip_b = make_commit_id_u32(70_001);
+    meta.put_commit(
+        "dyn-imm-proj",
+        &disjoint_tip_b,
+        &synthetic_proto_commit(&disjoint_tip_b, &make_change_id_u32(70_001), vec![root_b]),
+        500,
+    )
+    .await
+    .unwrap();
+    let disjoint_tip = CommitId::from_bytes(&disjoint_tip_b);
+
+    for imm_heads in [vec![main_tip.clone()], vec![disjoint_tip.clone()]] {
+        let ratio_budget = IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 32,
+            max_total_walk_visits: 32,
+            ..IndexWalkLimits::default()
+        });
+        with_index_walk_budget(ratio_budget, async {
+            let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+                idx.clone(),
+                &[main_tip.clone(), low_tip.clone()],
+                &imm_heads,
+                32,
+            );
+            assert!(matches!(
+                cid_idx
+                    .resolve_prefix(&HexPrefix::from_id(&low_draft.last().unwrap().1))
+                    .await
+                    .expect("rem <= max_commits must fall back immediately without budget crash"),
+                PrefixResolution::SingleMatch(_)
+            ));
+            assert_eq!(cid_idx.was_truncated(), Some(true));
+        })
+        .await;
+    }
+
+    // 1c. Production default budget (`max_walk_commits = 4,096`, `max_total_walk_visits = 65,536`,
+    //     `max_commits = 4,096`) on a 4,120-commit chain + un-rebased draft branch: `ImmStopState`
+    //     uses its own per-walk `max_walk_commits` budget, hits the 4,096-commit
+    //     `MAX_CHANGE_ID_INDEX_COMMITS` cap cleanly without `IndexWalkBudgetExceeded` or
+    //     `budget_degraded`, and populates `change_id_cache`.
+    let mut big_parent = main_commits[499].0.as_bytes().to_vec();
+    for g in 501..=4_120u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "dyn-imm-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![big_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        big_parent = cid;
+    }
+    let big_main_tip = CommitId::from_bytes(&big_parent);
+    let default_budget = IndexWalkBudget::default();
+    with_index_walk_budget(default_budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_immutable_heads(
+            idx.clone(),
+            &[big_main_tip.clone(), low_tip.clone()],
+            std::slice::from_ref(&big_main_tip),
+        );
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&low_draft.last().unwrap().1))
+                .await
+                .expect("default 4,096/65,536 with_immutable_heads must not exceed walk budget"),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+        assert!(default_budget.change_id_prefix_truncations() >= 1);
+    })
+    .await;
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        1,
+        "hitting MAX_CHANGE_ID_INDEX_COMMITS under IndexWalkBudget::default() must not mark budget_degraded or evict from change_id_cache"
+    );
+}
+
+/// Verifies that `::immutable_heads`-only nodes stay outside `node_map` and never consume
+/// `prefetch_ceiling` slots belonging to heads-reachable commits:
+/// - Disjoint `immutable_heads` (500 commits) with a 20-commit reachable graph under
+///   `prefetch_ceiling = 64` still indexes all 20 reachable commits with `truncated == false`.
+/// - Multiple draft branches under `immutable_heads = [main@500]` with `prefetch_ceiling = 64`
+///   index every mutable draft commit without starving drafts or re-fetching promoted `main`
+///   nodes from storage during Phase B.
+#[tokio::test]
+async fn test_change_id_index_imm_only_nodes_do_not_consume_prefetch_ceiling() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("imm-ceil-repo", Some("imm-ceil-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "imm-ceil-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // Disjoint 20-commit reachable branch off root (Case A: total reachable = 21 incl. root).
+    let mut disjoint_parent = root_b.clone();
+    let mut disjoint_branch = Vec::with_capacity(20);
+    for step in 1..=20u32 {
+        let seq = 80_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "imm-ceil-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![disjoint_parent]),
+                u64::from(step),
+            )
+            .await
+            .unwrap();
+        disjoint_branch.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        disjoint_parent = cid;
+    }
+
+    // Two 15-commit mutable draft branches rooted at `main@5` (Case B).
+    let build_draft = |base_seq: u32| {
+        let counting_meta = counting_meta.clone();
+        let base_parent = main_commits[4].0.as_bytes().to_vec();
+        async move {
+            let mut parent = base_parent;
+            let mut out = Vec::with_capacity(15);
+            for step in 1..=15u32 {
+                let seq = base_seq + step;
+                let cid = make_commit_id_u32(seq);
+                let chid = make_change_id_u32(seq);
+                counting_meta
+                    .put_commit(
+                        "imm-ceil-proj",
+                        &cid,
+                        &synthetic_proto_commit(&cid, &chid, vec![parent]),
+                        u64::from(5 + step),
+                    )
+                    .await
+                    .unwrap();
+                out.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+                parent = cid;
+            }
+            out
+        }
+    };
+    let draft_a = build_draft(81_000).await;
+    let draft_b = build_draft(82_000).await;
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "imm-ceil-repo".to_string(),
+        "imm-ceil-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+
+    // Case A: disjoint `immutable_heads = [main@500]` expands ~480 imm-only commits (exceeding
+    // `prefetch_ceiling = 64`), yet all 20 commits on `disjoint_branch` (plus root) are indexed
+    // with `was_truncated() == Some(false)`.
+    let spacious_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 2_000,
+        max_total_walk_visits: 4_000,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(spacious_budget, async {
+        let disjoint_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            std::slice::from_ref(&disjoint_branch.last().unwrap().0),
+            std::slice::from_ref(&main_tip),
+            64,
+        )
+        .with_prefetch_ceiling(64);
+        for (i, (expected_cid, ch)) in disjoint_branch.iter().enumerate() {
+            assert!(
+                matches!(
+                    disjoint_idx
+                        .resolve_prefix(&HexPrefix::from_id(ch))
+                        .await
+                        .unwrap(),
+                    PrefixResolution::SingleMatch(ref t)
+                        if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+                ),
+                "disjoint immutable_heads dropped reachable commit #{i}"
+            );
+        }
+        assert_eq!(
+            disjoint_idx.was_truncated(),
+            Some(false),
+            "21-commit reachable graph under max_commits=64 must not falsely truncate"
+        );
+    })
+    .await;
+
+    // Case B: two 15-commit draft branches under `immutable_heads = [main@500]` with
+    // `max_commits = 64` and `prefetch_ceiling = 64`: all 30 mutable draft commits and the newest
+    // 34 commits of `main` (`main@500..=467`) are indexed, and promoted `main` nodes are never
+    // re-fetched from storage during Phase B (even with `commit_graph_cache_capacity = 0`).
+    counting_meta.reset_commit_reads();
+    let budget_b = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 2_000,
+        max_total_walk_visits: 4_000,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(budget_b, async {
+        let drafts_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &[
+                main_tip.clone(),
+                draft_a.last().unwrap().0.clone(),
+                draft_b.last().unwrap().0.clone(),
+            ],
+            std::slice::from_ref(&main_tip),
+            64,
+        )
+        .with_prefetch_ceiling(64);
+        for (branch_name, commits) in [("draft_a", &draft_a), ("draft_b", &draft_b)] {
+            for (i, (expected_cid, ch)) in commits.iter().enumerate() {
+                assert!(
+                    matches!(
+                        drafts_idx
+                            .resolve_prefix(&HexPrefix::from_id(ch))
+                            .await
+                            .unwrap(),
+                        PrefixResolution::SingleMatch(ref t)
+                            if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+                    ),
+                    "mutable commit {branch_name}[{i}] was starved by imm_only_nodes"
+                );
+            }
+        }
+        for &(pos, gen_num) in &[(499usize, 500u32), (466, 467)] {
+            let (expected_cid, ch) = &main_commits[pos];
+            assert!(
+                matches!(
+                    drafts_idx
+                        .resolve_prefix(&HexPrefix::from_id(ch))
+                        .await
+                        .unwrap(),
+                    PrefixResolution::SingleMatch(ref t)
+                        if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+                ),
+                "main@{gen_num} must fill remaining 34 slots in Phase B"
+            );
+        }
+        assert_eq!(drafts_idx.was_truncated(), Some(true));
+    })
+    .await;
+    for (pos, (cid, _)) in main_commits.iter().enumerate().skip(466) {
+        let gen_num = pos + 1;
+        assert_eq!(
+            counting_meta.commit_fetch_count(cid.as_bytes()),
+            1,
+            "promoted main@{gen_num} must be fetched once during immutable expansion and reused in Phase B"
+        );
+    }
+}
+
+/// Verifies that a tight-budget `with_immutable_heads` walk that degrades to the 25% reserve does
+/// not populate `ServerIndex::change_id_cache` for a subsequent fresh-budget caller sharing the
+/// same `ServerIndex`.
+#[tokio::test]
+async fn test_change_id_index_budget_degraded_imm_does_not_poison_cache() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("cache-poison-repo", Some("cache-poison-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b;
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "cache-poison-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 12-commit draft branch rooted at `main@5`: deeper than 25% reserve (8) of `max_commits = 32`,
+    // so `draft_commits[0]` only resolves when the exact `with_immutable_heads` stop-walk succeeds.
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(12);
+    for step in 1..=12u32 {
+        let seq = 85_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "cache-poison-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(5 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "cache-poison-repo".to_string(),
+        "cache-poison-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+    let draft_tip = draft_commits[11].0.clone();
+    let heads = [main_tip.clone(), draft_tip];
+
+    // 1. Tight-budget call degrades to 25% reserve -> `draft_commits[0]` is NoMatch, and
+    //    `change_id_cache` MUST remain empty.
+    let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(tight_budget, async {
+        let degraded = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert_eq!(
+            degraded
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::NoMatch,
+            "tight-budget fallback only indexes 25% reserve (8) of the 12-commit draft"
+        );
+    })
+    .await;
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        0,
+        "budget-degraded with_immutable_heads build must NOT be inserted into change_id_cache"
+    );
+
+    // 2. Subsequent fresh-budget call sharing the same `ServerIndex` builds the exact stop-walk,
+    //    resolves `draft_commits[0]` as SingleMatch, and populates `change_id_cache`.
+    let fresh_budget = IndexWalkBudget::default();
+    with_index_walk_budget(fresh_budget, async {
+        let exact = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert!(
+            matches!(
+                exact
+                    .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                    .await
+                    .unwrap(),
+                PrefixResolution::SingleMatch(_)
+            ),
+            "fresh-budget caller must not be poisoned by prior tight-budget fallback"
+        );
+    })
+    .await;
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        1,
+        "non-degraded exact build must populate change_id_cache"
+    );
+
+    // 3. Third call hits cache with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let hit_budget = IndexWalkBudget::default();
+    with_index_walk_budget(hit_budget.clone(), async {
+        let cached = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert!(matches!(
+            cached
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+    })
+    .await;
+    assert_eq!(counting_meta.commit_reads(), 0);
+    assert_eq!(hit_budget.change_id_prefix_truncations(), 1);
+}
+
+/// Verifies that when a tight-budget leader degrades `ImmStopState` mid-build on a shared
+/// `ServerIndex`, concurrent fresh-budget waiters attached to the same `SharedBuild` cell (with
+/// equal `prefetch_ceiling`) reject the degraded result and singleflight on a clean rebuild, while
+/// a concurrent waiter sharing the leader's own tight budget reuses the degraded build without
+/// walking the graph a second time.
+#[tokio::test]
+async fn test_change_id_index_concurrent_fresh_waiter_does_not_inherit_degraded_shared_build() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("race-degrade-repo", Some("race-degrade-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b;
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "race-degrade-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 12-commit draft branch rooted at `main@5`: deeper than the 25% reserve (8) of
+    // `max_commits = 32`, so `draft_commits[0]` only resolves when the exact `immutable_heads`
+    // stop-walk succeeds without budget degradation.
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(12);
+    for step in 1..=12u32 {
+        let seq = 86_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "race-degrade-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(5 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "race-degrade-repo".to_string(),
+        "race-degrade-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+    let draft_tip = draft_commits[11].0.clone();
+    let heads = [main_tip.clone(), draft_tip];
+    let mut sorted_heads = heads.to_vec();
+    sorted_heads.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let cache_key = (sorted_heads, Some(vec![main_tip.clone()]), 0u64);
+    let draft_0_prefix = HexPrefix::from_id(&draft_commits[0].1);
+
+    // All three budgets share identical `IndexWalkLimits` (same `prefetch_ceiling = 4_096`), but
+    // `tight_budget` has already spent 900 of its 1,000 aggregate visits (100 remaining, enough
+    // for one degraded walk of ~76 visits but not two).
+    let shared_limits = IndexWalkLimits {
+        max_walk_commits: MAX_CHANGE_ID_INDEX_COMMITS,
+        max_total_walk_visits: 1_000,
+        ..IndexWalkLimits::default()
+    };
+    let tight_budget = IndexWalkBudget::new(shared_limits);
+    tight_budget.charge_total_visits(900).unwrap();
+    let fresh_budget_1 = IndexWalkBudget::new(shared_limits);
+    let fresh_budget_2 = IndexWalkBudget::new(shared_limits);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+    let (start_waiters_tx, _) = tokio::sync::watch::channel(false);
+
+    let make_cid_idx = || {
+        ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true)
+    };
+
+    let leader_idx = make_cid_idx();
+    let tight_sibling_idx = make_cid_idx();
+    let fresh_1_idx = make_cid_idx();
+    let fresh_2_idx = make_cid_idx();
+
+    let mut tight_sibling_rx = start_waiters_tx.subscribe();
+    let mut fresh_1_rx = start_waiters_tx.subscribe();
+    let mut fresh_2_rx = start_waiters_tx.subscribe();
+
+    let leader_fut = with_index_walk_budget(tight_budget.clone(), async {
+        leader_idx.resolve_prefix(&draft_0_prefix).await
+    });
+    let tight_sibling_fut = async {
+        tight_sibling_rx.wait_for(|&started| started).await.unwrap();
+        with_index_walk_budget(tight_budget.clone(), async {
+            tight_sibling_idx.resolve_prefix(&draft_0_prefix).await
+        })
+        .await
+    };
+    let fresh_1_fut = async {
+        fresh_1_rx.wait_for(|&started| started).await.unwrap();
+        with_index_walk_budget(fresh_budget_1.clone(), async {
+            fresh_1_idx.resolve_prefix(&draft_0_prefix).await
+        })
+        .await
+    };
+    let fresh_2_fut = async {
+        fresh_2_rx.wait_for(|&started| started).await.unwrap();
+        with_index_walk_budget(fresh_budget_2.clone(), async {
+            fresh_2_idx.resolve_prefix(&draft_0_prefix).await
+        })
+        .await
+    };
+    let coordinator_fut = async {
+        entered_rx.await.unwrap();
+        start_waiters_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // 1 ref in `change_id_cache` + 1 in `leader` + 3 in waiters = 5 strong refs.
+                let count = idx
+                    .change_id_cache()
+                    .lock()
+                    .unwrap()
+                    .get(&cache_key)
+                    .map(Arc::strong_count)
+                    .unwrap_or(0);
+                if count >= 5 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all concurrent waiters must attach to the leader's in-flight SharedBuild");
+        release_tx.send(()).unwrap();
+    };
+
+    let (leader_res, tight_sibling_res, fresh_1_res, fresh_2_res, ()) = tokio::join!(
+        leader_fut,
+        tight_sibling_fut,
+        fresh_1_fut,
+        fresh_2_fut,
+        coordinator_fut,
+    );
+
+    assert_eq!(
+        leader_res.unwrap(),
+        PrefixResolution::NoMatch,
+        "tight-budget leader should degrade to 25% reserve"
+    );
+    assert_eq!(
+        tight_sibling_res.unwrap(),
+        PrefixResolution::NoMatch,
+        "same-budget concurrent waiter should reuse the leader's degraded build"
+    );
+    assert!(
+        tight_budget.total_visits() <= 1_000,
+        "same-budget sibling must not trigger a second walk under tight_budget (got {} visits)",
+        tight_budget.total_visits()
+    );
+
+    let expected_cid = &draft_commits[0].0;
+    for (label, res) in [("fresh_1", fresh_1_res), ("fresh_2", fresh_2_res)] {
+        assert!(
+            matches!(
+                res.unwrap(),
+                PrefixResolution::SingleMatch(ref t)
+                    if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+            ),
+            "{label} must reject the leader's degraded build and resolve deep draft_commits[0]"
+        );
+    }
+    assert_eq!(
+        fresh_budget_1
+            .total_visits()
+            .min(fresh_budget_2.total_visits()),
+        0,
+        "concurrent fresh-budget waiters must singleflight onto one clean SharedBuild (visits: {}, {})",
+        fresh_budget_1.total_visits(),
+        fresh_budget_2.total_visits()
+    );
+    assert!(
+        fresh_budget_1
+            .total_visits()
+            .max(fresh_budget_2.total_visits())
+            > 0,
+        "one fresh-budget waiter must perform the clean rebuild"
+    );
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        1,
+        "clean rebuild by fresh-budget waiters must populate change_id_cache"
+    );
+
+    // Follow-up caller hits the cached clean build with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let followup_budget = IndexWalkBudget::new(shared_limits);
+    with_index_walk_budget(followup_budget, async {
+        let cached = make_cid_idx();
+        assert!(matches!(
+            cached.resolve_prefix(&draft_0_prefix).await.unwrap(),
+            PrefixResolution::SingleMatch(ref t)
+                if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+        ));
+    })
+    .await;
+    assert_eq!(counting_meta.commit_reads(), 0);
+}
+
+/// Verifies `IndexWalkBudget::change_id_prefix_truncations` increments ONLY on truncated
+/// `ChangeIdIndex::resolve_prefix` (not `shortest_unique_prefix_len` or `divergent()`) and
+/// propagates through `IndexWalkBudget::charge_from`.
+#[tokio::test]
+async fn test_index_walk_budget_change_id_prefix_truncations_counter_and_charge_from() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("pfx-cnt-repo", Some("pfx-cnt-proj"), None)
+        .await
+        .unwrap();
+
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut commits = Vec::with_capacity(40);
+    for g in 1..=40u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "pfx-cnt-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id(
+        store,
+        "pfx-cnt-repo".to_string(),
+        "pfx-cnt-proj".to_string(),
+    );
+    let tip = commits.last().unwrap().0.clone();
+    let tip_ch = commits.last().unwrap().1.clone();
+
+    let child = IndexWalkBudget::default();
+    with_index_walk_budget(child.clone(), async {
+        let cid_idx =
+            ServerChangeIdIndex::with_max_commits(idx.clone(), std::slice::from_ref(&tip), 16);
+
+        // `shortest_unique_prefix_len` flags `change_id_truncated()` but NOT prefix truncations.
+        let len = cid_idx.shortest_unique_prefix_len(&tip_ch).await.unwrap();
+        assert!(len >= 12);
+        assert!(child.change_id_truncated());
+        assert_eq!(child.change_id_prefix_truncations(), 0);
+
+        // `is_commit_divergent` also must NOT increment `change_id_prefix_truncations()`.
+        assert!(!cid_idx.is_commit_divergent(&tip, &tip_ch).await.unwrap());
+        assert_eq!(child.change_id_prefix_truncations(), 0);
+
+        // `resolve_prefix` on a truncated index increments `change_id_prefix_truncations()`.
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&tip_ch))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(child.change_id_prefix_truncations(), 1);
+    })
+    .await;
+
+    // `charge_from` propagates both `change_id_truncated` and `change_id_prefix_truncations`.
+    let outer = IndexWalkBudget::default();
+    assert!(!outer.change_id_truncated());
+    assert_eq!(outer.change_id_prefix_truncations(), 0);
+    outer.charge_from(&child).unwrap();
+    assert!(outer.change_id_truncated());
+    assert_eq!(outer.change_id_prefix_truncations(), 1);
+}
+
+/// Verifies that 2-parent merge fanout after `ImmStopState` expansion clamps main-walk fetches to
+/// `remaining_total_headroom` under a tight aggregate budget (`max_total_walk_visits = 100,
+/// max_commits = 32`), completing without `IndexWalkBudgetExceeded`, marking `truncated = true`,
+/// and keeping budget-degraded builds out of `ServerIndex::change_id_cache`.
+#[tokio::test]
+async fn test_change_id_index_merge_fanout_after_imm_expansion_clamps_to_live_headroom() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("merge-fanout-repo", Some("merge-fanout-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "merge-fanout-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 30 two-parent merge commits stacked above `main@500` (gens 601..=630, strictly more than
+    // one 64-generation Phase B band above `main@500`). Each merge introduces a unique
+    // lower-generation side parent (gen 445) off root so Phase B pops one merge commit per band
+    // and fetches 2 parents per visited commit before reaching `main@500`, while `side_k` stays
+    // above `shallow_draft` (gen 441) so `ImmStopState::advance` in Case 2 never degrades.
+    let mut merge_parent = main_commits[499].0.as_bytes().to_vec();
+    let mut merges = Vec::with_capacity(30);
+    for step in 1..=30u32 {
+        let side_seq = 90_000 + step;
+        let side_cid = make_commit_id_u32(side_seq);
+        let side_chid = make_change_id_u32(side_seq);
+        counting_meta
+            .put_commit(
+                "merge-fanout-proj",
+                &side_cid,
+                &synthetic_proto_commit(&side_cid, &side_chid, vec![root_b.clone()]),
+                445,
+            )
+            .await
+            .unwrap();
+
+        let merge_seq = 91_000 + step;
+        let merge_cid = make_commit_id_u32(merge_seq);
+        let merge_chid = make_change_id_u32(merge_seq);
+        counting_meta
+            .put_commit(
+                "merge-fanout-proj",
+                &merge_cid,
+                &synthetic_proto_commit(&merge_cid, &merge_chid, vec![merge_parent, side_cid]),
+                u64::from(600 + step),
+            )
+            .await
+            .unwrap();
+        merges.push((
+            CommitId::from_bytes(&merge_cid),
+            ChangeId::from_bytes(&merge_chid),
+        ));
+        merge_parent = merge_cid;
+    }
+
+    // Deep draft commit off `main@420` forces `ImmStopState::advance` to spend its full 66-commit
+    // expansion headroom before Phase B walks the 2-parent merge chain.
+    let deep_draft_cid = make_commit_id_u32(92_001);
+    let deep_draft_chid = make_change_id_u32(92_001);
+    counting_meta
+        .put_commit(
+            "merge-fanout-proj",
+            &deep_draft_cid,
+            &synthetic_proto_commit(
+                &deep_draft_cid,
+                &deep_draft_chid,
+                vec![main_commits[419].0.as_bytes().to_vec()],
+            ),
+            421,
+        )
+        .await
+        .unwrap();
+
+    // Shallower draft commit off `main@440` lets `ImmStopState::advance` finish within headroom
+    // (leaving `budget_degraded == false`), while a legacy gen-0 marker commit switches Phase A to
+    // the 25% reserve so Phase B's merge fanout is the sole trigger of live-headroom clamping.
+    let legacy_parent_cid = make_commit_id_u32(92_002);
+    let legacy_parent_chid = make_change_id_u32(92_002);
+    counting_meta
+        .put_commit(
+            "merge-fanout-proj",
+            &legacy_parent_cid,
+            &synthetic_proto_commit(
+                &legacy_parent_cid,
+                &legacy_parent_chid,
+                vec![main_commits[439].0.as_bytes().to_vec()],
+            ),
+            440,
+        )
+        .await
+        .unwrap();
+    counting_meta.set_generation_override(legacy_parent_cid.clone(), 0);
+
+    let shallow_draft_cid = make_commit_id_u32(92_003);
+    let shallow_draft_chid = make_change_id_u32(92_003);
+    counting_meta
+        .put_commit(
+            "merge-fanout-proj",
+            &shallow_draft_cid,
+            &synthetic_proto_commit(
+                &shallow_draft_cid,
+                &shallow_draft_chid,
+                vec![legacy_parent_cid],
+            ),
+            441,
+        )
+        .await
+        .unwrap();
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "merge-fanout-repo".to_string(),
+        "merge-fanout-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+    let merge_tip = merges.last().unwrap().0.clone();
+    let merge_tip_ch = merges.last().unwrap().1.clone();
+
+    // Case 1: tight budget where `ImmStopState::advance` consumes expansion headroom and Phase B's
+    // 2-parent merge fanout then hits `remaining_total_headroom`.
+    let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(tight_budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &[
+                main_tip.clone(),
+                merge_tip.clone(),
+                CommitId::from_bytes(&deep_draft_cid),
+            ],
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&merge_tip_ch))
+                .await
+                .expect("2-parent merge fanout after imm expansion must clamp to live headroom"),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+    })
+    .await;
+    assert_eq!(tight_budget.total_visits(), 100);
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        0,
+        "live-headroom-clamped build must not enter change_id_cache"
+    );
+
+    // Case 2: `ImmStopState::advance` succeeds within headroom, then a legacy gen-0 commit drops
+    // `stop_exact` without budget degradation; Phase B's 2-parent merge fanout is the sole live
+    // headroom clamp and must still mark the build budget-degraded and truncated.
+    let clamp_only_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 100,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(clamp_only_budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &[
+                main_tip.clone(),
+                merge_tip.clone(),
+                CommitId::from_bytes(&shallow_draft_cid),
+            ],
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&merge_tip_ch))
+                .await
+                .expect("Phase B merge fanout must clamp cleanly without IndexWalkBudgetExceeded"),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+    })
+    .await;
+    assert_eq!(clamp_only_budget.total_visits(), 100);
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        0,
+        "main-walk live-headroom clamp alone must keep budget-degraded build out of change_id_cache"
+    );
+
+    // Control for Case 2: the exact same heads with sufficient walk budget drop `stop_exact` on
+    // the legacy gen-0 commit without budget degradation and populate `change_id_cache`.
+    let spacious_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 500,
+        max_total_walk_visits: 500,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(spacious_budget.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &[
+                main_tip.clone(),
+                merge_tip.clone(),
+                CommitId::from_bytes(&shallow_draft_cid),
+            ],
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&merge_tip_ch))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+    })
+    .await;
+    assert!(
+        spacious_budget.total_visits() > 100,
+        "unclamped merge fanout must require > 100 visits so the 100-visit tight cases genuinely exercise live-headroom clamping (got {})",
+        spacious_budget.total_visits()
+    );
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        1,
+        "non-budget-degraded build with legacy gen-0 fallback should populate change_id_cache"
+    );
+}
+
+/// Regression test for default-budget `ServerChangeIdIndex::with_immutable_heads`:
+/// With `IndexWalkBudget::default()` (`max_walk_commits = 4,096`, `max_total_walk_visits = 65,536`)
+/// and an immutable head absent from `heads` at higher generation than a deep mutable draft branch
+/// (1,100 commits > 25% reserve of 1,024), `ImmStopState` must get usable per-walk headroom, fetch
+/// immutable parents, resolve the deepest draft commit, populate `ChangeIdIndexCache`, and serve
+/// concurrent default-budget waiters from a single shared build without stampeding.
+#[tokio::test]
+async fn test_change_id_index_with_immutable_heads_default_budget_exact_stop_caches_and_singleflights()
+ {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("def-imm-repo", Some("def-imm-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b;
+    let mut main_commits = Vec::with_capacity(4_120);
+    for g in 1..=4_120u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "def-imm-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 1,100-commit mutable draft branch rooted at `main@500` (gens 501..=1,600): deeper than the
+    // 25% Phase A reserve (1,024) of `MAX_CHANGE_ID_INDEX_COMMITS = 4,096`, and far enough below
+    // `main@4,115` that Phase B alone cannot reach `draft[0]` if `ImmStopState` falls back.
+    let mut draft_parent = main_commits[499].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(1_100);
+    for step in 1..=1_100u32 {
+        let seq = 95_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "def-imm-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(500 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "def-imm-repo".to_string(),
+        "def-imm-proj".to_string(),
+        0,
+    );
+    // `imm_tip` (`main@4,120`) is absent from `heads` (`main@4,115`, `draft_tip`) and sits above
+    // both heads, forcing `ImmStopState::init` to fetch it and `ImmStopState::advance` to walk
+    // immutable parents down to `main@500`.
+    let main_head = main_commits[4_114].0.clone();
+    let imm_tip = main_commits[4_119].0.clone();
+    let draft_tip = draft_commits.last().unwrap().0.clone();
+    let heads = [main_head.clone(), draft_tip];
+    let mut sorted_heads = heads.to_vec();
+    sorted_heads.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let cache_key = (sorted_heads, Some(vec![imm_tip.clone()]), 0u64);
+    let draft_0_prefix = HexPrefix::from_id(&draft_commits[0].1);
+
+    let budget_1 = IndexWalkBudget::default();
+    let budget_2 = IndexWalkBudget::default();
+    let budget_3 = IndexWalkBudget::default();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+    let (start_waiters_tx, _) = tokio::sync::watch::channel(false);
+
+    let make_cid_idx = || {
+        ServerChangeIdIndex::with_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&imm_tip),
+        )
+    };
+    let cid_idx_1 = make_cid_idx();
+    let cid_idx_2 = make_cid_idx();
+    let cid_idx_3 = make_cid_idx();
+    let mut waiter_2_rx = start_waiters_tx.subscribe();
+    let mut waiter_3_rx = start_waiters_tx.subscribe();
+
+    let fut_1 = with_index_walk_budget(budget_1.clone(), async {
+        cid_idx_1.resolve_prefix(&draft_0_prefix).await
+    });
+    let fut_2 = async {
+        waiter_2_rx.wait_for(|&started| started).await.unwrap();
+        with_index_walk_budget(budget_2.clone(), async {
+            cid_idx_2.resolve_prefix(&draft_0_prefix).await
+        })
+        .await
+    };
+    let fut_3 = async {
+        waiter_3_rx.wait_for(|&started| started).await.unwrap();
+        with_index_walk_budget(budget_3.clone(), async {
+            cid_idx_3.resolve_prefix(&draft_0_prefix).await
+        })
+        .await
+    };
+    let coordinator = async {
+        entered_rx.await.unwrap();
+        start_waiters_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // 1 ref in `change_id_cache` + 3 concurrent callers = 4 strong refs.
+                let count = idx
+                    .change_id_cache()
+                    .lock()
+                    .unwrap()
+                    .get(&cache_key)
+                    .map(Arc::strong_count)
+                    .unwrap_or(0);
+                if count >= 4 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("concurrent default-budget callers must attach to one SharedBuild");
+        release_tx.send(()).unwrap();
+    };
+
+    let (res_1, res_2, res_3, ()) = tokio::join!(fut_1, fut_2, fut_3, coordinator);
+
+    let expected_draft_0 = &draft_commits[0].0;
+    for (label, res) in [
+        ("caller_1", res_1),
+        ("caller_2", res_2),
+        ("caller_3", res_3),
+    ] {
+        assert!(
+            matches!(
+                res.unwrap(),
+                PrefixResolution::SingleMatch(ref t)
+                    if t.visible_with_offsets().any(|(_, id)| id == expected_draft_0)
+            ),
+            "{label} must resolve deep draft_commits[0] via exact stop-walk under default budget"
+        );
+    }
+    assert_eq!(cid_idx_1.was_truncated(), Some(true));
+    assert_eq!(
+        cid_idx_1
+            .resolve_prefix(&HexPrefix::from_id(&main_commits[499].1))
+            .await
+            .unwrap(),
+        PrefixResolution::NoMatch,
+        "immutable base main@500 must stop Phase A rather than displacing main@4115"
+    );
+    assert!(
+        matches!(
+            cid_idx_1
+                .resolve_prefix(&HexPrefix::from_id(&main_commits[4_114].1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(ref t)
+                if t.visible_with_offsets().any(|(_, id)| id == &main_head)
+        ),
+        "main@4115 must be indexed in Phase B"
+    );
+    assert!(
+        counting_meta.commit_fetch_count(imm_tip.as_bytes()) == 1
+            && counting_meta.commit_fetch_count(main_commits[4_118].0.as_bytes()) == 1,
+        "exact stop-walk must fetch extra immutable head and its immutable parents once"
+    );
+
+    let visit_counts = [
+        budget_1.total_visits(),
+        budget_2.total_visits(),
+        budget_3.total_visits(),
+    ];
+    assert_eq!(
+        visit_counts.iter().filter(|&&v| v > 0).count(),
+        1,
+        "concurrent default-budget callers must singleflight on one shared build without stampeding (visits: {visit_counts:?})"
+    );
+    assert_eq!(
+        idx.change_id_cache().lock().unwrap().len(),
+        1,
+        "default-budget with_immutable_heads build must populate change_id_cache"
+    );
+
+    // Follow-up caller with a fresh default budget hits cache with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let followup_budget = IndexWalkBudget::default();
+    with_index_walk_budget(followup_budget.clone(), async {
+        let cached = make_cid_idx();
+        assert!(matches!(
+            cached.resolve_prefix(&draft_0_prefix).await.unwrap(),
+            PrefixResolution::SingleMatch(ref t)
+                if t.visible_with_offsets().any(|(_, id)| id == expected_draft_0)
+        ));
+    })
+    .await;
+    assert_eq!(counting_meta.commit_reads(), 0);
+    assert_eq!(followup_budget.change_id_prefix_truncations(), 1);
+}
+
+/// Regression test verifying that a non-truncated build where `ImmStopState` degrades under a
+/// tight walk budget still populates `ChangeIdIndexCache` (because all reachable commits were
+/// indexed, so the resulting map is complete and identical to a full-budget build).
+#[tokio::test]
+async fn test_change_id_index_non_truncated_budget_degraded_imm_populates_cache() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("nontrunc-deg-repo", Some("nontrunc-deg-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b;
+    let mut main_commits = Vec::with_capacity(40);
+    for g in 1..=40u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "nontrunc-deg-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 5-commit draft branch rooted at `main@5` (total reachable = 46 commits including root).
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(5);
+    for step in 1..=5u32 {
+        let seq = 97_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "nontrunc-deg-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(5 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let main_tip = main_commits[39].0.clone();
+    let draft_tip = draft_commits[4].0.clone();
+    let heads = [main_tip.clone(), draft_tip];
+
+    // Case 1: production `with_immutable_heads` (`max_commits = 4,096`) under a tight budget
+    // (`max_walk_commits = 60, max_total_walk_visits = 60`) degrades `ImmStopState::advance`
+    // immediately (`agg == 0`), yet walks all 46 reachable commits (`truncated == false`) and
+    // must populate `ChangeIdIndexCache`.
+    let idx_1 = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "nontrunc-deg-repo".to_string(),
+        "nontrunc-deg-proj".to_string(),
+        0,
+    );
+    let tight_budget_1 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 60,
+        max_total_walk_visits: 60,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(tight_budget_1, async {
+        let cid_idx = ServerChangeIdIndex::with_immutable_heads(
+            idx_1.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+        );
+        for (expected_cid, ch) in [&draft_commits[0], &main_commits[0], &main_commits[39]] {
+            assert!(matches!(
+                cid_idx
+                    .resolve_prefix(&HexPrefix::from_id(ch))
+                    .await
+                    .unwrap(),
+                PrefixResolution::SingleMatch(ref t)
+                    if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+            ));
+        }
+        assert_eq!(cid_idx.was_truncated(), Some(false));
+    })
+    .await;
+    assert_eq!(
+        idx_1.change_id_cache().lock().unwrap().len(),
+        1,
+        "non-truncated build must populate change_id_cache even when ImmStopState degraded"
+    );
+
+    counting_meta.reset_commit_reads();
+    with_index_walk_budget(IndexWalkBudget::default(), async {
+        let cached = ServerChangeIdIndex::with_immutable_heads(
+            idx_1.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+        );
+        assert!(matches!(
+            cached
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+    })
+    .await;
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "fresh-budget caller must hit cached complete build with 0 DB reads"
+    );
+
+    // Case 2: `ImmStopState::advance` expands part of `main` (6 commits) before hitting aggregate
+    // headroom under `max_commits = 64, max_total_walk_visits = 70`, yet all 46 reachable commits
+    // are indexed (`truncated == false`) and the complete build must populate `ChangeIdIndexCache`.
+    let idx_2 = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "nontrunc-deg-repo".to_string(),
+        "nontrunc-deg-proj".to_string(),
+        0,
+    );
+    let tight_budget_2 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 70,
+        max_total_walk_visits: 70,
+        ..IndexWalkLimits::default()
+    });
+    with_index_walk_budget(tight_budget_2, async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx_2.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            64,
+        )
+        .with_cache_enabled(true);
+        assert!(matches!(
+            cid_idx
+                .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+        assert_eq!(cid_idx.was_truncated(), Some(false));
+    })
+    .await;
+    assert_eq!(
+        idx_2.change_id_cache().lock().unwrap().len(),
+        1,
+        "non-truncated build after mid-walk ImmStopState degradation must populate change_id_cache"
+    );
+}
+
+/// Regression test verifying that empty (`&[]`) and root-only (`&[ROOT_COMMIT_ID]`)
+/// `immutable_heads` leave `stop_exact == false` so Phase A stays bounded by the 25% reserve and
+/// Phase B indexes `main` in descending generation order instead of starving `main` via flat FIFO
+/// BFS across 64 stale branches.
+#[tokio::test]
+async fn test_change_id_index_empty_or_root_only_immutable_heads_runs_phase_b() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("empty-imm-repo", Some("empty-imm-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        meta.put_commit(
+            "empty-imm-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    let mut all_heads = vec![main_commits.last().unwrap().0.clone()];
+    let mut stale_head_changes = Vec::with_capacity(64);
+    let mut stale_depth9_changes = Vec::with_capacity(64);
+    for branch in 0..64u32 {
+        let mut prev = root_b.clone();
+        for step in 1..=10u32 {
+            let seq = 10_000 + branch * 100 + step;
+            let cid = make_commit_id_u32(seq);
+            let chid = make_change_id_u32(seq);
+            meta.put_commit(
+                "empty-imm-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![prev]),
+                u64::from(step),
+            )
+            .await
+            .unwrap();
+            if step == 9 {
+                stale_depth9_changes.push(ChangeId::from_bytes(&chid));
+            }
+            if step == 10 {
+                all_heads.push(CommitId::from_bytes(&cid));
+                stale_head_changes.push(ChangeId::from_bytes(&chid));
+            }
+            prev = cid;
+        }
+    }
+
+    let idx = ServerIndex::with_project_id(
+        store,
+        "empty-imm-repo".to_string(),
+        "empty-imm-proj".to_string(),
+    );
+
+    for (label, imm_heads) in [("empty", Vec::new()), ("root-only", vec![root_commit_id()])] {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &all_heads,
+            &imm_heads,
+            80,
+        );
+        for &(idx_pos, expected_gen) in &[(499usize, 500u32), (459, 460), (439, 440)] {
+            let (expected_cid, ch) = &main_commits[idx_pos];
+            assert!(
+                matches!(
+                    cid_idx
+                        .resolve_prefix(&HexPrefix::from_id(ch))
+                        .await
+                        .unwrap(),
+                    PrefixResolution::SingleMatch(ref t)
+                        if t.visible_with_offsets().any(|(_, id)| id == expected_cid)
+                ),
+                "{label} immutable_heads must run Phase B and index main@{expected_gen}"
+            );
+        }
+        for stale_anc in [&stale_depth9_changes[0], &stale_depth9_changes[63]] {
+            assert_eq!(
+                cid_idx
+                    .resolve_prefix(&HexPrefix::from_id(stale_anc))
+                    .await
+                    .unwrap(),
+                PrefixResolution::NoMatch,
+                "{label} immutable_heads must not starve main via flat FIFO BFS into stale gen-9 ancestors"
+            );
+        }
+        let mut indexed_stale_heads = 0usize;
+        for stale_ch in &stale_head_changes {
+            if matches!(
+                cid_idx
+                    .resolve_prefix(&HexPrefix::from_id(stale_ch))
+                    .await
+                    .unwrap(),
+                PrefixResolution::SingleMatch(_)
+            ) {
+                indexed_stale_heads += 1;
+            }
+        }
+        assert_eq!(
+            indexed_stale_heads, 19,
+            "{label} immutable_heads must keep Phase A bounded to 25% reserve (main@500 + 19 stale heads)"
+        );
+        assert_eq!(cid_idx.was_truncated(), Some(true));
+    }
+}
+
+/// Regression test verifying that under a tight per-walk budget (`max_walk_commits < max_commits`)
+/// with spare aggregate headroom (`max_total_walk_visits = 10_000`), `with_immutable_heads` fails
+/// closed with `IndexWalkBudgetExceeded::commit_visits(max_walk_commits)` even after
+/// `ImmStopState` expands immutable ancestors (`imm.expanded > 0`), rather than clamping the main
+/// walk to `max_walk_commits` and silently returning `truncated = true`:
+/// 1. A 185-commit repo (`main@1..=100`, `draft@11..=95` off `main@10`) fails closed with
+///    `IndexWalkBudgetExceeded::commit_visits(50)` once the main walk exceeds 50 commits.
+/// 2. An 80-parent octopus merge draft commit fails closed with
+///    `IndexWalkBudgetExceeded::commit_visits(50)` before reading any of its 80 parents from
+///    storage.
+#[tokio::test]
+async fn test_change_id_index_with_immutable_heads_tight_per_walk_budget_fails_closed() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    store
+        .register_repo_in_project("tight-per-walk-repo", Some("tight-per-walk-proj"), None)
+        .await
+        .unwrap();
+
+    let root_b = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_parent = root_b.clone();
+    let mut main_commits = Vec::with_capacity(100);
+    for g in 1..=100u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "tight-per-walk-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+
+    // 85-commit linear draft branch off `main@10` (gens 11..=95): total reachable = 185 commits.
+    let mut draft_parent = main_commits[9].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(85);
+    for step in 1..=85u32 {
+        let seq = 20_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "tight-per-walk-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(10 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    // 80-parent octopus merge draft commit at gen 95 so `ImmStopState::advance` expands
+    // `main@99..=95` (`imm.expanded > 0`) before Phase A attempts to fetch the 64-parent batch.
+    let mut octopus_parents = Vec::with_capacity(80);
+    for step in 1..=80u32 {
+        let seq = 30_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "tight-per-walk-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![root_b.clone()]),
+                1,
+            )
+            .await
+            .unwrap();
+        octopus_parents.push(cid);
+    }
+    let octopus_cid_b = make_commit_id_u32(31_000);
+    let octopus_chid_b = make_change_id_u32(31_000);
+    counting_meta
+        .put_commit(
+            "tight-per-walk-proj",
+            &octopus_cid_b,
+            &synthetic_proto_commit(&octopus_cid_b, &octopus_chid_b, octopus_parents.clone()),
+            95,
+        )
+        .await
+        .unwrap();
+    let octopus_cid = CommitId::from_bytes(&octopus_cid_b);
+    let octopus_chid = ChangeId::from_bytes(&octopus_chid_b);
+
+    let main_tip = main_commits[99].0.clone();
+    let draft_tip = draft_commits.last().unwrap().0.clone();
+
+    // Case 1: linear draft branch (185 reachable commits) under `50 / 10_000` with default
+    // `max_commits = 4_096`.
+    let idx_1 = ServerIndex::with_project_id_and_cache_capacity(
+        store.clone(),
+        "tight-per-walk-repo".to_string(),
+        "tight-per-walk-proj".to_string(),
+        0,
+    );
+    let tight_budget_1 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 50,
+        max_total_walk_visits: 10_000,
+        ..IndexWalkLimits::default()
+    });
+    counting_meta.reset_commit_reads();
+    let err_1 = with_index_walk_budget(tight_budget_1.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_immutable_heads(
+            idx_1.clone(),
+            &[main_tip.clone(), draft_tip.clone()],
+            std::slice::from_ref(&main_tip),
+        );
+        let res = cid_idx
+            .resolve_prefix(&HexPrefix::from_id(&draft_commits[0].1))
+            .await;
+        assert_eq!(cid_idx.was_truncated(), None);
+        res
+    })
+    .await
+    .expect_err("tight max_walk_commits with spare aggregate budget must fail closed");
+    match err_1 {
+        IndexError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded, &IndexWalkBudgetExceeded::commit_visits(50));
+        }
+        other => panic!("expected IndexError::Other, got {other:?}"),
+    }
+    assert!(
+        counting_meta.commit_fetch_count(main_commits[98].0.as_bytes()) >= 1,
+        "ImmStopState must have expanded main@99 (imm.expanded > 0) before the main walk hit max_walk_commits"
+    );
+    assert!(tight_budget_1.total_visits() < 10_000);
+    assert!(!tight_budget_1.change_id_truncated());
+    let mut sorted_heads_1 = vec![main_tip.clone(), draft_tip];
+    sorted_heads_1.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let cache_key_1 = (sorted_heads_1, Some(vec![main_tip.clone()]), 0u64);
+    assert!(
+        idx_1
+            .change_id_cache()
+            .lock()
+            .unwrap()
+            .get(&cache_key_1)
+            .and_then(|cell| cell.get())
+            .is_none(),
+        "failed build must leave the shared OnceCell uninitialized"
+    );
+
+    // Case 2: 80-parent octopus merge draft commit under `50 / 10_000` fails closed with 0 parent
+    // storage reads even after `ImmStopState` expands `main@99..=95`.
+    let idx_2 = ServerIndex::with_project_id_and_cache_capacity(
+        store,
+        "tight-per-walk-repo".to_string(),
+        "tight-per-walk-proj".to_string(),
+        0,
+    );
+    let tight_budget_2 = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 50,
+        max_total_walk_visits: 10_000,
+        ..IndexWalkLimits::default()
+    });
+    counting_meta.reset_commit_reads();
+    let err_2 = with_index_walk_budget(tight_budget_2.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_immutable_heads(
+            idx_2.clone(),
+            &[main_tip.clone(), octopus_cid.clone()],
+            std::slice::from_ref(&main_tip),
+        );
+        let res = cid_idx
+            .resolve_prefix(&HexPrefix::from_id(&octopus_chid))
+            .await;
+        assert_eq!(cid_idx.was_truncated(), None);
+        res
+    })
+    .await
+    .expect_err("80-parent octopus merge under max_walk_commits=50 must fail closed");
+    match err_2 {
+        IndexError::Other(source) => {
+            let exceeded = source
+                .downcast_ref::<IndexWalkBudgetExceeded>()
+                .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got {source:?}"));
+            assert_eq!(exceeded, &IndexWalkBudgetExceeded::commit_visits(50));
+        }
+        other => panic!("expected IndexError::Other, got {other:?}"),
+    }
+    assert!(
+        counting_meta.commit_fetch_count(main_commits[98].0.as_bytes()) >= 1,
+        "ImmStopState must have expanded main@99 (imm.expanded > 0) before the parent batch failed closed"
+    );
+    for (i, parent_cid) in octopus_parents.iter().enumerate() {
+        assert_eq!(
+            counting_meta.commit_fetch_count(parent_cid),
+            0,
+            "octopus parent #{i} must not be fetched from storage when batch exceeds max_walk_commits"
+        );
+    }
+    assert!(tight_budget_2.total_visits() < 10_000);
+    assert!(!tight_budget_2.change_id_truncated());
+    let mut sorted_heads_2 = vec![main_tip.clone(), octopus_cid];
+    sorted_heads_2.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let cache_key_2 = (sorted_heads_2, Some(vec![main_tip]), 0u64);
+    assert!(
+        idx_2
+            .change_id_cache()
+            .lock()
+            .unwrap()
+            .get(&cache_key_2)
+            .and_then(|cell| cell.get())
+            .is_none(),
+        "failed octopus build must leave the shared OnceCell uninitialized"
     );
 }

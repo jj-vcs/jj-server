@@ -21,8 +21,11 @@
 //! simplified conflict-term caps via [`RevsetDiffBudget`], failing closed with
 //! [`StoreError::ResourceExhausted`] before exceeding any limit and bounding every store read by
 //! the active RPC deadline. `FilterWithin` preserves upstream `StreamEvent::Ordered` /
-//! `StreamEvent::Unordered` guarantees. `divergent()` uses [`ServerChangeIdIndex`], so when
-//! truncated it only detects divergence within the newest [`MAX_CHANGE_ID_INDEX_COMMITS`] commits.
+//! `StreamEvent::Unordered` guarantees. `divergent()` uses [`ServerChangeIdIndex`]: returns
+//! `Ok(true)` for divergent indexed changes, flags truncation on the active `IndexWalkBudget`,
+//! returns `Ok(false)` for indexed commits with a single copy in the indexed window (a second
+//! divergent copy beyond the cutoff is not detected), and fails closed with
+//! [`super::super::IndexWalkBudgetExceeded`] for unindexed commits beyond the truncation window.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -40,11 +43,10 @@ use jj_lib::backend::{
 use jj_lib::commit::{Commit as JjCommit, merge_commit_trees_no_resolve};
 use jj_lib::diff::{ContentDiff, DiffHunkKind};
 use jj_lib::files::{self, MergeOptions};
-use jj_lib::index::ChangeIdIndex as _;
 use jj_lib::matchers::{Matcher, Visit};
 use jj_lib::merge::{Merge, SameChange};
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf, RepoPathComponent};
 use jj_lib::revset::{
     DiffMatchSide, ResolvedExpression, ResolvedPredicateExpression, RevsetEvaluationError,
@@ -315,9 +317,12 @@ pub(super) enum LeafPredicate {
     Extension(Arc<dyn RevsetFilterExtension>),
     /// Checks divergence via a repo-scoped [`ServerChangeIdIndex`] over `visible_heads`.
     ///
-    /// Because [`ServerChangeIdIndex`] bounds its walk to the newest
-    /// [`MAX_CHANGE_ID_INDEX_COMMITS`] (4,096) reachable commits, when truncated this predicate
-    /// only sees divergence within that 4,096-commit window.
+    /// Returns `Ok(true)` immediately for divergent indexed changes. When the
+    /// [`MAX_CHANGE_ID_INDEX_COMMITS`] (4,096) window is truncated, flags the active
+    /// `IndexWalkBudget`, returns `Ok(false)` for indexed commits with a single copy in the
+    /// indexed window (a second divergent copy beyond the cutoff is not detected), and fails
+    /// closed with [`super::super::IndexWalkBudgetExceeded`]
+    /// (`IndexWalkBudgetKind::ChangeIdWindow`) for unindexed commits beyond the cutoff.
     Divergent(Box<ServerChangeIdIndex>),
     Set(Box<ContainingHandle>),
 }
@@ -523,21 +528,15 @@ async fn eval_leaf_predicate(
             Ok(ext.matches_commit(&commit))
         }
         LeafPredicate::Divergent(change_id_index) => {
-            // Bounded to `MAX_CHANGE_ID_INDEX_COMMITS` (4,096) newest reachable commits;
-            // commits outside that window are unindexed and treated as non-divergent.
             let node = ctx
                 .index
                 .commit_node(commit_id)
                 .await
                 .map_err(index_err_to_revset_err)?;
-            match change_id_index
-                .resolve_prefix(&HexPrefix::from_id(&node.change_id))
+            change_id_index
+                .is_commit_divergent(commit_id, &node.change_id)
                 .await
-                .map_err(index_err_to_revset_err)?
-            {
-                PrefixResolution::SingleMatch(targets) => Ok(targets.is_divergent()),
-                PrefixResolution::NoMatch | PrefixResolution::AmbiguousMatch => Ok(false),
-            }
+                .map_err(index_err_to_revset_err)
         }
         LeafPredicate::Set(handle) => handle.contains(commit_id).await,
     }
