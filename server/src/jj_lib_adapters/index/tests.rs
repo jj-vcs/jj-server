@@ -155,7 +155,7 @@ fn make_fake_commit(
     )
 }
 
-type BatchGate = (
+pub(super) type BatchGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
@@ -167,6 +167,9 @@ pub(crate) struct CountingMetadataStore {
     batch_commit_reads: AtomicUsize,
     max_batch_size: AtomicUsize,
     fail_batch_with_deadline: AtomicBool,
+    fail_next_batches: AtomicUsize,
+    panic_next_batch: AtomicBool,
+    batch_delay: Mutex<Option<Duration>>,
     generation_overrides: Mutex<HashMap<Vec<u8>, u64>>,
     commit_fetch_counts: Mutex<HashMap<Vec<u8>, usize>>,
     batch_gate: Mutex<Option<BatchGate>>,
@@ -181,6 +184,9 @@ impl CountingMetadataStore {
             batch_commit_reads: AtomicUsize::new(0),
             max_batch_size: AtomicUsize::new(0),
             fail_batch_with_deadline: AtomicBool::new(false),
+            fail_next_batches: AtomicUsize::new(0),
+            panic_next_batch: AtomicBool::new(false),
+            batch_delay: Mutex::new(None),
             generation_overrides: Mutex::new(HashMap::new()),
             commit_fetch_counts: Mutex::new(HashMap::new()),
             batch_gate: Mutex::new(None),
@@ -194,7 +200,7 @@ impl CountingMetadataStore {
             .insert(commit_id, generation);
     }
 
-    fn set_batch_gate(&self, gate: BatchGate) {
+    pub(super) fn set_batch_gate(&self, gate: BatchGate) {
         *self.batch_gate.lock().unwrap() = Some(gate);
     }
 
@@ -231,8 +237,20 @@ impl CountingMetadataStore {
         self.max_batch_size.load(Ordering::SeqCst)
     }
 
-    fn set_fail_batch_with_deadline(&self, fail: bool) {
+    pub(super) fn set_fail_batch_with_deadline(&self, fail: bool) {
         self.fail_batch_with_deadline.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_fail_next_batches(&self, count: usize) {
+        self.fail_next_batches.store(count, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_panic_next_batch(&self, should_panic: bool) {
+        self.panic_next_batch.store(should_panic, Ordering::SeqCst);
+    }
+
+    pub(super) fn set_batch_delay(&self, delay: Option<Duration>) {
+        *self.batch_delay.lock().unwrap() = delay;
     }
 }
 
@@ -367,6 +385,29 @@ impl MetadataStore for CountingMetadataStore {
         if let Some((entered_tx, release_rx)) = gate {
             let _ = entered_tx.send(());
             let _ = release_rx.await;
+        }
+        let delay = *self.batch_delay.lock().unwrap();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        if self.panic_next_batch.swap(false, Ordering::SeqCst) {
+            panic!("injected metadata store batch panic");
+        }
+        let mut remaining_fails = self.fail_next_batches.load(Ordering::SeqCst);
+        while remaining_fails > 0 {
+            match self.fail_next_batches.compare_exchange(
+                remaining_fails,
+                remaining_fails - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Err(StoreError::Unavailable(
+                        "injected transient batch error".to_string(),
+                    ));
+                }
+                Err(actual) => remaining_fails = actual,
+            }
         }
         let mut rows = self
             .inner

@@ -50,10 +50,11 @@ pub(crate) mod tests;
 pub use backend::ServerBackend;
 pub(crate) use index::resolve_change_prefix_batched;
 pub use index::{
-    EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind, IndexWalkLimits,
-    MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS, MAX_COMMIT_PREFIX_LOOKUPS,
-    MAX_RECONCILE_TOTAL_COMMIT_VISITS, ServerChangeIdIndex, ServerIndex, ServerIndexStore,
-    ServerMutableIndex, active_index_walk_budget, with_index_walk_budget,
+    CallerCacheKey, EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind,
+    IndexWalkLimits, MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS,
+    MAX_COMMIT_PREFIX_LOOKUPS, MAX_RECONCILE_TOTAL_COMMIT_VISITS, ScopedCommitGraphCache,
+    ServerChangeIdIndex, ServerIndex, ServerIndexStore, ServerMutableIndex, SharedCommitGraphCache,
+    SharedCommitGraphCacheStats, active_index_walk_budget, with_index_walk_budget,
 };
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
 pub use op_store::{
@@ -61,65 +62,63 @@ pub use op_store::{
     with_op_walk_budget,
 };
 
-use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 
 use jj_lib::ref_name::WorkspaceName;
 use jj_lib::submodule_store::SubmoduleStore;
 use jj_lib::workspace_store::{WorkspaceStore, WorkspaceStoreError};
 
-struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
-    capacity: usize,
+/// Constructs an [`lru::LruCache`] bounded to `capacity` without eagerly pre-allocating
+/// `capacity` hash table buckets at construction time.
+pub(crate) fn new_lazy_lru<K: Eq + Hash, V>(capacity: NonZeroUsize) -> lru::LruCache<K, V> {
+    let mut cache = lru::LruCache::unbounded();
+    cache.resize(capacity);
+    cache
 }
 
-impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
+struct BoundedCache<K, V> {
+    capacity: Option<NonZeroUsize>,
+    inner: Option<lru::LruCache<K, V>>,
+}
+
+impl<K: Eq + Hash, V> BoundedCache<K, V> {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
+            capacity: NonZeroUsize::new(capacity),
+            inner: None,
         }
     }
 
-    fn get(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.inner.as_mut().and_then(|cache| cache.get(key))
     }
 
     fn remove(&mut self, key: &K) -> Option<V> {
-        let removed = self.map.remove(key)?;
-        self.order.retain(|k| k != key);
-        Some(removed)
+        self.inner.as_mut().and_then(|cache| cache.pop(key))
     }
 
     #[cfg(test)]
     fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity.map_or(0, NonZeroUsize::get)
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.map.len()
+        self.inner.as_ref().map_or(0, lru::LruCache::len)
+    }
+
+    #[cfg(test)]
+    fn is_allocated(&self) -> bool {
+        self.inner.is_some()
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if self.capacity == 0 {
+        let Some(capacity) = self.capacity else {
             return;
-        }
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
-            self.map.entry(key.clone())
-        {
-            occupied.insert(value);
-            return;
-        }
-        if self.map.len() >= self.capacity
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.map.remove(&oldest);
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        };
+        let cache = self.inner.get_or_insert_with(|| new_lazy_lru(capacity));
+        cache.put(key, value);
     }
 }
 

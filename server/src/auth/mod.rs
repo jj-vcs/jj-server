@@ -63,10 +63,10 @@ mod tests;
 mod tokenreview;
 
 pub use acl::ProjectAccessPolicy;
-pub(crate) use authorized_store::parse_repo_project_mismatch_actual;
 pub use authorized_store::{
     AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
+pub(crate) use authorized_store::{CommitGraphCacheAuthProof, parse_repo_project_mismatch_actual};
 pub use bearer::{
     BearerAuthInterceptor, MAX_BEARER_TOKEN_BYTES, enforce_bind_auth_policy, is_loopback_host,
     load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
