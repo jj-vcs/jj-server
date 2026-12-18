@@ -657,6 +657,17 @@ struct Args {
         default_value_t = 0
     )]
     shared_commit_graph_cache_entries: usize,
+
+    /// Opt-in guard rejecting unbounded user revset scans (`all()`, `~x`, unconstrained filter
+    /// predicates) with `RESOURCE_EXHAUSTED` before evaluation (while still allowing explicit
+    /// `limit`-capped streaming `Query(Log)` and bounded ranges such as `mutable()` or
+    /// `ancestors(main, 100)`)
+    #[arg(
+        long = "revset-reject-unbounded-scans",
+        env = "REVSET_REJECT_UNBOUNDED_SCANS",
+        default_value_t = false
+    )]
+    revset_reject_unbounded_scans: bool,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -2205,6 +2216,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         repo_cache_entries: args.workspaces_repo_cache_entries,
         shared_commit_graph_cache_entries: args.shared_commit_graph_cache_entries,
         shared_commit_graph_cache,
+        reject_unbounded_scans: args.revset_reject_unbounded_scans,
     };
     let workspaces_service =
         JjServerWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
@@ -4177,5 +4189,32 @@ mod tests {
                 "expected --shared-commit-graph-cache-entries={bad} to fail"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_revset_reject_unbounded_scans_defaults_to_false() {
+        use clap::{CommandFactory as _, FromArgMatches as _};
+
+        let cmd = Args::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "revset_reject_unbounded_scans")
+            .expect("revset_reject_unbounded_scans argument must exist");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("REVSET_REJECT_UNBOUNDED_SCANS"))
+        );
+
+        let default_matches = cmd
+            .mut_arg("revset_reject_unbounded_scans", |a| a.env(None::<&str>))
+            .try_get_matches_from(["jj-server"])
+            .expect("default args should parse");
+        let default_args =
+            Args::from_arg_matches(&default_matches).expect("default matches should convert");
+        assert!(!default_args.revset_reject_unbounded_scans);
+
+        let enabled_args =
+            Args::try_parse_from(["jj-server", "--revset-reject-unbounded-scans"]).unwrap();
+        assert!(enabled_args.revset_reject_unbounded_scans);
     }
 }

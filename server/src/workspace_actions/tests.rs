@@ -10807,6 +10807,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                     jj_server_common::MAX_GRPC_MESSAGE_BYTES,
                     &prepared_b,
                     None,
+                    false,
                 )
                 .await
             })
@@ -10940,6 +10941,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                     jj_server_common::MAX_GRPC_MESSAGE_BYTES,
                     &prepared_b,
                     expected_id.as_ref(),
+                    false,
                 )
                 .await
             })
@@ -11061,6 +11063,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                     jj_server_common::MAX_GRPC_MESSAGE_BYTES,
                     &prepared_b,
                     expected_id.as_ref(),
+                    false,
                 )
                 .await
             })
@@ -16113,4 +16116,2133 @@ async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_den
         "RepoCache hit should succeed for authorized sa_both after denied callers"
     );
     assert!(metrics.snapshot().commit_graph_cache_misses > 0);
+}
+
+/// Verifies operator ceilings (`latest()`, `exactly()`, `fork_point()`, `merge_point()`) map to
+/// gRPC `RESOURCE_EXHAUSTED` with actionable messages (never redacted as storage overload or
+/// `INTERNAL`), and verifies the opt-in `--revset-reject-unbounded-scans` policy rejects bare
+/// `all()`, `~@`, `~main`, `latest(all(), 5)`, `all() & author("a")`, `present(all())`, static
+/// bypasses (`::heads(visible_heads())`, `ancestors(visible_heads(), 999999999)`, `root()+::`,
+/// `merge_point(root())`, `(none()..root())..`, `~(root() | ~root())`,
+/// `all() ~ (root() | ~root())`), 35-level nested `connected(...)`, and unlimited/filtered `log`
+/// while allowing `::@`, `::main`, `mutable()`, `trunk()..@`, `trunk()::`,
+/// `coalesce(none(), main)`, `main--..main & ~empty()`, `Query(Log, -n 10, "all()")`, and
+/// `RunActions` (`new`, `rebase`, `squash`).
+#[tokio::test]
+async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
+    use std::time::{Duration, Instant};
+
+    use jj_lib::ref_name::WorkspaceNameBuf;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::revset::RevsetExpression;
+    use jj_server_common::v1::SquashAction;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use super::revset_eval::{
+        RevsetScanPolicy, evaluate_commits, validate_resolved_revset_bounded,
+        validate_user_revset_bounded,
+    };
+    use crate::jj_lib_adapters::{IndexWalkBudget, IndexWalkLimits, with_index_walk_budget};
+
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let strict_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            reject_unbounded_scans: true,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let default_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig::default(),
+    );
+
+    let proj = unique("scan-proj");
+    let repo = unique("scan-repo");
+    store.register_project(&proj, None).await.unwrap();
+    store
+        .register_repo_in_project(&repo, Some(&proj), None)
+        .await
+        .unwrap();
+
+    let ws_id = strict_svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: repo.clone(),
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    // Build a 3-commit chain under bookmark `main` plus a mutable working-copy child.
+    let mut seq = 1i64;
+    for i in 1..=3 {
+        strict_svc
+            .run_actions(Request::new(RunActionsRequest {
+                workspace_id: ws_id.clone(),
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: format!("commit {i}"),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file(&format!("f{i}.txt"), &format!("v{i}\n"), seq)],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await
+            .unwrap();
+        seq += 1;
+    }
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::BookmarkSet(BookmarkSetAction {
+                name: "main".into(),
+                revision: "@-".into(),
+                allow_backwards: false,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+
+    async fn query_with(
+        svc: &JjServerWorkspacesService,
+        ws_id: &str,
+        cmd: &str,
+        args: Vec<&str>,
+    ) -> Result<tonic::Response<jj_server_common::v1::QueryResponse>, tonic::Status> {
+        svc.query(Request::new(QueryRequest {
+            workspace_id: ws_id.to_string(),
+            min_seq: 0,
+            command: cmd.to_string(),
+            args: args.into_iter().map(str::to_string).collect(),
+            max_bytes: 0,
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+    }
+
+    // 1) Operator ceilings fail closed with ResourceExhausted and actionable, unredacted messages.
+    let latest_err = query_with(&default_svc, &ws_id, "revset", vec!["latest(@, 1001)"])
+        .await
+        .expect_err("latest(@, 1001) must hit operator ceiling");
+    assert_eq!(latest_err.code(), Code::ResourceExhausted);
+    assert!(
+        latest_err.message().contains("latest()") && latest_err.message().contains("1000"),
+        "expected unredacted latest() ceiling message, got: {}",
+        latest_err.message()
+    );
+
+    let exactly_err = query_with(&default_svc, &ws_id, "revset", vec!["exactly(@, 1001)"])
+        .await
+        .expect_err("exactly(@, 1001) must hit operator ceiling");
+    assert_eq!(exactly_err.code(), Code::ResourceExhausted);
+    assert!(
+        exactly_err.message().contains("exactly()") && exactly_err.message().contains("1000"),
+        "expected unredacted exactly() ceiling message, got: {}",
+        exactly_err.message()
+    );
+
+    // `fork_point()` and `merge_point()` input ceilings map to `Code::ResourceExhausted` with
+    // unredacted operator messages through `evaluate_commits` / `revset_evaluation_status`.
+    let ceiling_ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj.clone(),
+        repo_id: repo.clone(),
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let (fork_err, merge_err) = run_jj_blocking(move || async move {
+        let loaded = ceiling_ctx.load_at_single_head().await?;
+        let ws_name = WorkspaceNameBuf::from("main");
+        let tight_limits = IndexWalkLimits {
+            max_fork_merge_point_inputs: 2,
+            ..IndexWalkLimits::default()
+        };
+        let fork_err = with_index_walk_budget(
+            IndexWalkBudget::new(tight_limits),
+            evaluate_commits(loaded.as_ref(), &ws_name, "fork_point(::@)"),
+        )
+        .await
+        .expect_err("fork_point(::@) over 5 commits must hit max_fork_merge_point_inputs=2");
+        let merge_err = with_index_walk_budget(
+            IndexWalkBudget::new(tight_limits),
+            evaluate_commits(loaded.as_ref(), &ws_name, "merge_point(::@)"),
+        )
+        .await
+        .expect_err("merge_point(::@) over 5 commits must hit max_fork_merge_point_inputs=2");
+        Ok((fork_err, merge_err))
+    })
+    .await
+    .unwrap();
+    assert_eq!(fork_err.code(), Code::ResourceExhausted);
+    assert!(
+        fork_err.message().contains("fork_point()") && fork_err.message().contains('2'),
+        "expected unredacted fork_point() ceiling message, got: {}",
+        fork_err.message()
+    );
+    assert_eq!(merge_err.code(), Code::ResourceExhausted);
+    assert!(
+        merge_err.message().contains("merge_point()") && merge_err.message().contains('2'),
+        "expected unredacted merge_point() ceiling message, got: {}",
+        merge_err.message()
+    );
+
+    // 2) Default service (`reject_unbounded_scans: false`) still permits `all()` and `~@`.
+    assert!(
+        query_with(&default_svc, &ws_id, "revset", vec!["all()"])
+            .await
+            .is_ok()
+    );
+    assert!(
+        query_with(&default_svc, &ws_id, "revset", vec!["~@"])
+            .await
+            .is_ok()
+    );
+
+    // Seed a local bookmark `root_bm` pointing directly at `ROOT_COMMIT_ID` (simulating a
+    // thick client pushing a root-pointing bookmark in an operation), plus a pre-1970 commit
+    // (`committer_timestamp_millis = -1000`) bookmarked as `neg_ts` (child of `main`), and capture
+    // `root_op_hex`, `current_op_hex`, and `main`'s commit/change ID prefixes for end-to-end
+    // post-resolution validation tests.
+    let root_bm_ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj.clone(),
+        repo_id: repo.clone(),
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let (root_op_hex, current_op_hex, main_commit_prefix, main_change_prefix) =
+        run_jj_blocking(move || async move {
+            use jj_lib::object_id::ObjectId as _;
+
+            let loaded = root_bm_ctx.load_at_single_head().await?;
+            let root_op_hex = loaded.op_store().root_operation_id().hex();
+            let main_id = loaded
+                .view()
+                .get_local_bookmark(jj_lib::ref_name::RefName::new("main"))
+                .as_normal()
+                .expect("main bookmark must exist")
+                .clone();
+            let main_commit = loaded
+                .store()
+                .get_commit(&main_id)
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let main_commit_prefix = main_id.hex()[..8].to_string();
+            let main_change_prefix = main_commit.change_id().reverse_hex()[..8].to_string();
+            let empty_tree = jj_lib::merged_tree::MergedTree::resolved(
+                loaded.store().clone(),
+                loaded.store().empty_tree_id().clone(),
+            );
+            let mut tx = loaded.start_transaction();
+            let root_id =
+                jj_lib::backend::CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+            tx.repo_mut().set_local_bookmark_target(
+                jj_lib::ref_name::RefName::new("root_bm"),
+                jj_lib::op_store::RefTarget::normal(root_id),
+            );
+            let pre_epoch_sig = jj_lib::backend::Signature {
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                timestamp: jj_lib::backend::Timestamp {
+                    timestamp: jj_lib::backend::MillisSinceEpoch(-1_000),
+                    tz_offset: 0,
+                },
+            };
+            let neg_ts_commit = tx
+                .repo_mut()
+                .new_commit(vec![main_id], empty_tree)
+                .set_description("pre-1970 commit")
+                .set_author(pre_epoch_sig.clone())
+                .set_committer(pre_epoch_sig)
+                .write()
+                .await
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            tx.repo_mut().set_local_bookmark_target(
+                jj_lib::ref_name::RefName::new("neg_ts"),
+                jj_lib::op_store::RefTarget::normal(neg_ts_commit.id().clone()),
+            );
+            let updated = tx
+                .commit("seed root_bm and neg_ts")
+                .await
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let current_op_hex = updated.op_id().hex();
+            Ok((
+                root_op_hex,
+                current_op_hex,
+                main_commit_prefix,
+                main_change_prefix,
+            ))
+        })
+        .await
+        .unwrap();
+
+    // 3) Strict service (`reject_unbounded_scans: true`) rejects unbounded scans and all static
+    //    and post-resolution bypasses with actionable hint.
+    let nested_connected_35 = format!("{}all(){}", "connected(".repeat(35), ")".repeat(35));
+    let at_root_op_desc = format!("at_operation({root_op_hex}, visible_heads())::");
+    let at_root_op_range = format!("at_operation({root_op_hex}, visible_heads())..visible_heads()");
+    let at_root_op_range_filtered =
+        format!(r#"at_operation({root_op_hex}, visible_heads())..visible_heads() & author("a")"#);
+    let at_root_op_latest =
+        format!("latest(root() | at_operation({root_op_hex}, visible_heads()), 1)::");
+    let at_root_op_all_visible = format!("at_operation({root_op_hex}, all()) & visible()");
+    let at_root_op_all_minus_anc_wc = format!("at_operation({root_op_hex}, all()) ~ ::@");
+    let at_root_op_all_and_not_anc_wc = format!("at_operation({root_op_hex}, all()) & ~::@");
+    let visible_and_not_at_cur_anc_wc = format!("visible() & ~at_operation({current_op_hex}, ::@)");
+    let at_root_op_only = format!("at_operation({root_op_hex}, visible_heads())");
+    let at_current_op_range =
+        format!("at_operation({current_op_hex}, visible_heads())..visible_heads()");
+    let at_current_op_main_range = format!("at_operation({current_op_hex}, main)..");
+    let main_commit_range = format!(r#"commit_id("{main_commit_prefix}").."#);
+    let main_change_range = format!(r#"change_id("{main_change_prefix}").."#);
+    for (cmd, args) in [
+        ("revset", vec!["all()"]),
+        ("revset", vec!["~@"]),
+        ("revset", vec!["~main"]),
+        ("revset", vec!["present(all())"]),
+        ("revset", vec!["latest(all(), 5)"]),
+        ("revset", vec![r#"all() & author("a")"#]),
+        ("revset", vec!["::heads(visible_heads())"]),
+        ("revset", vec!["..heads(visible_heads())"]),
+        ("revset", vec!["ancestors(visible_heads(), 4097)"]),
+        ("revset", vec!["ancestors(visible_heads(), 999999999)"]),
+        (
+            "revset",
+            vec!["ancestors(ancestors(visible_heads(), 4096), 2)"],
+        ),
+        (
+            "revset",
+            vec!["parents(parents(visible_heads(), 4095), 4095)"],
+        ),
+        ("revset", vec!["root() & visible()"]),
+        ("revset", vec!["coalesce(root(), all()) & visible()"]),
+        ("revset", vec![at_root_op_all_visible.as_str()]),
+        ("revset", vec!["root() ~ visible()"]),
+        ("revset", vec!["root() & (main | ~@)"]),
+        ("revset", vec!["root()+"]),
+        ("revset", vec!["root()+::"]),
+        ("revset", vec!["descendants(root(), 999999999)"]),
+        ("revset", vec!["heads(root())::"]),
+        ("revset", vec!["latest(root(), 1)::"]),
+        ("revset", vec!["latest(root() | @, 2)::"]),
+        ("revset", vec!["(root() | @)::"]),
+        ("revset", vec!["(::@)::"]),
+        ("revset", vec!["immutable()::"]),
+        ("revset", vec!["(root() | @)::visible_heads()"]),
+        ("revset", vec!["roots(::@)::"]),
+        ("revset", vec!["roots(::@).."]),
+        ("revset", vec!["roots(root() | @).."]),
+        ("revset", vec!["fork_point(root() | @).."]),
+        ("revset", vec!["bisect(root() | @).."]),
+        ("revset", vec!["heads(roots(::@))::"]),
+        ("revset", vec!["latest(roots(::@), 1)::"]),
+        ("revset", vec!["(@..)..visible_heads()"]),
+        ("revset", vec!["heads(root() | (@..))::"]),
+        ("revset", vec!["parents(@, 999999999).."]),
+        ("revset", vec!["heads(root() | parents(@, 999999999))::"]),
+        ("revset", vec!["ancestors(ancestors(@, 4096), 4096)::"]),
+        ("revset", vec!["parents(parents(@, 4095), 4095)::"]),
+        ("revset", vec!["ancestors(@, 4096)::"]),
+        ("revset", vec!["ancestors(@, 10)::"]),
+        ("revset", vec!["merge_point(ancestors(@, 4096))"]),
+        ("revset", vec!["roots(ancestors(@, 10)).."]),
+        ("revset", vec![r#"tags("nonexistent").."#]),
+        ("revset", vec![r#"bookmarks("nonexistent").."#]),
+        ("revset", vec![r#"tags("nonexistent")..visible_heads()"#]),
+        ("revset", vec![r#"tags("nonexistent").. & author("a")"#]),
+        ("revset", vec![r#"latest(tags("nonexistent").., 5)"#]),
+        ("revset", vec![r#"(tags("nonexistent")..@)::"#]),
+        ("revset", vec![r#"heads(root() | tags("nonexistent"))::"#]),
+        (
+            "revset",
+            vec![r#"latest(root() | tags("nonexistent"), 1)::"#],
+        ),
+        (
+            "revset",
+            vec![r#"trunk() | latest(root() | tags("nonexistent"), 1)::"#],
+        ),
+        ("revset", vec!["root_bm.."]),
+        ("revset", vec![r#"root_bm.. & author("a")"#]),
+        ("revset", vec!["latest(root_bm.., 5)"]),
+        ("revset", vec!["heads(root_bm)::"]),
+        ("revset", vec!["roots(root_bm)::"]),
+        ("revset", vec!["bisect(root_bm)::"]),
+        ("revset", vec!["fork_point(root_bm)::"]),
+        ("revset", vec!["exactly(root_bm, 1)::"]),
+        ("revset", vec!["coalesce(none(), root_bm)::"]),
+        ("revset", vec!["ancestors(root_bm, 1)::"]),
+        ("revset", vec!["(root_bm & root_bm)::"]),
+        ("revset", vec!["merge_point(heads(root_bm))"]),
+        ("revset", vec!["latest(root_bm, 1)::"]),
+        ("revset", vec!["trunk() | latest(root_bm, 1)::"]),
+        ("revset", vec!["trunk() | latest(root() | root_bm, 1)::"]),
+        ("revset", vec!["0000000000000000000000000000000000000000::"]),
+        ("revset", vec!["0000000000000000000000000000000000000000.."]),
+        ("revset", vec![r#"commit_id("00000000")::"#]),
+        ("revset", vec![r#"commit_id("0000").."#]),
+        ("revset", vec![r#"commit_id("").."#]),
+        ("revset", vec!["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz::"]),
+        ("revset", vec![r#"change_id("zzzzzzzz")::"#]),
+        ("revset", vec![r#"change_id("zzzz").."#]),
+        ("revset", vec![r#"change_id("").."#]),
+        ("revset", vec![r#"commit_id("ffffffff").."#]),
+        ("revset", vec![r#"change_id("mmmmmmmm").."#]),
+        ("revset", vec!["(root()::@)::"]),
+        ("revset", vec!["(root()::present(@))::"]),
+        ("revset", vec!["reachable(@, ::@)::"]),
+        ("revset", vec!["reachable(present(@), ::@)::"]),
+        ("revset", vec!["(..@)::"]),
+        ("revset", vec!["(root()..@)::"]),
+        ("revset", vec!["(..@)::visible_heads()"]),
+        ("revset", vec!["merge_point(..@)"]),
+        ("revset", vec![r#"(..@):: & author("a")"#]),
+        ("revset", vec!["latest((..@)::, 5)"]),
+        ("revset", vec!["(@ ~ all()).."]),
+        ("revset", vec!["(@ ~ @).."]),
+        ("revset", vec!["(@..@).."]),
+        ("revset", vec!["(@ & ~@).."]),
+        ("revset", vec!["present(nonexistent).."]),
+        ("revset", vec![r#"present(nonexistent).. & author("a")"#]),
+        ("revset", vec!["present(root()).."]),
+        ("revset", vec!["present(root())::"]),
+        ("revset", vec!["present(root_bm).."]),
+        ("revset", vec!["present(root_bm)::"]),
+        ("revset", vec![at_root_op_desc.as_str()]),
+        ("revset", vec![at_root_op_range.as_str()]),
+        ("revset", vec![at_root_op_range_filtered.as_str()]),
+        ("revset", vec![at_root_op_latest.as_str()]),
+        ("revset", vec!["latest(root() | neg_ts, 1)::"]),
+        ("revset", vec!["latest(root() | neg_ts, 1).."]),
+        (
+            "revset",
+            vec![r#"latest(root() | neg_ts, 1).. & author("a")"#],
+        ),
+        ("revset", vec!["latest(root() | heads(main | neg_ts), 1)::"]),
+        ("revset", vec!["exactly(@, 0).."]),
+        ("revset", vec!["heads(root() | (@ ~ all()))::"]),
+        ("revset", vec!["heads(root() | @+)::"]),
+        ("revset", vec!["latest(root() | @+, 1)::"]),
+        ("revset", vec!["merge_point(root())"]),
+        ("revset", vec!["merge_point(root() | main)"]),
+        ("revset", vec!["(none()..root()).."]),
+        ("revset", vec!["(none()::main).."]),
+        ("revset", vec!["reachable(none(), main).."]),
+        ("revset", vec![r#"root() ~ (author("a") ~ main)"#]),
+        ("revset", vec![r#"root() & at_operation(@, author("a"))"#]),
+        ("revset", vec!["root() & at_operation(@, all())"]),
+        ("revset", vec!["root() & at_operation(@, ~main)"]),
+        ("revset", vec!["~at_operation(@, ::main)"]),
+        ("revset", vec!["~coalesce(::main, ::@)"]),
+        ("revset", vec!["root()::mutable()"]),
+        ("revset", vec!["root()::(trunk()::)"]),
+        ("revset", vec!["::mutable()"]),
+        ("revset", vec!["..mutable()"]),
+        ("revset", vec!["ancestors(mutable(), 999999999)"]),
+        ("revset", vec!["~(root() | ~root())"]),
+        ("revset", vec!["all() ~ (root() | ~root())"]),
+        // Post-`jj_lib::revset::optimize` `fold_heads_range` bypass shapes:
+        ("revset", vec!["heads(root() & root()..)"]),
+        ("revset", vec![r#"heads(@ & root().. & author("nobody"))"#]),
+        ("revset", vec!["heads(main ~ ::root())"]),
+        ("revset", vec!["::(main & root()..)"]),
+        ("revset", vec!["::(main ~ ::root())"]),
+        ("revset", vec![r#"heads(@ & tags("nonexistent")..)"#]),
+        ("revset", vec!["heads(@ & present(nonexistent)..)"]),
+        ("revset", vec!["heads(@ & root_bm..)"]),
+        ("revset", vec!["heads(@ & none()..)"]),
+        (
+            "revset",
+            vec![r#"heads(@ & root().. & tags("nonexistent")..)"#],
+        ),
+        ("revset", vec!["heads(trunk() & root()..)"]),
+        (
+            "revset",
+            vec![r#"heads(root() & latest(tags("nonexistent") | root(), 1)..)"#],
+        ),
+        (
+            "revset",
+            vec![r#"trunk() | heads(root() & latest(tags("nonexistent") | root(), 1)..)"#],
+        ),
+        ("revset", vec![nested_connected_35.as_str()]),
+        ("log", vec!["-r", "all()"]),
+        ("log", vec!["-n", "10", "-r", "latest(all(), 5)"]),
+        ("log", vec!["-n", "10", "-r", r#"all() & author("a")"#]),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"tags("nonexistent").. & author("a")"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"latest(tags("nonexistent").., 5)"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"(tags("nonexistent")..@)::"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"heads(root() | tags("nonexistent"))::"#],
+        ),
+        ("log", vec!["-n", "10", "-r", r#"root_bm.. & author("a")"#]),
+        ("log", vec!["-n", "10", "-r", "latest(root_bm.., 5)"]),
+        ("log", vec!["-n", "10", "-r", "heads(root_bm)::"]),
+        ("log", vec!["-n", "10", "-r", "merge_point(heads(root_bm))"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "ancestors(ancestors(@, 4096), 4096)::"],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "parents(parents(@, 4095), 4095)::"],
+        ),
+        ("log", vec!["-n", "10", "-r", "ancestors(@, 4096)::"]),
+        ("log", vec!["-n", "10", "-r", "ancestors(@, 10)::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "merge_point(ancestors(@, 4096))"],
+        ),
+        ("log", vec!["-n", "10", "-r", "all()", "f1.txt"]),
+        ("log", vec!["-n", "10", "-r", "root() & visible()"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "coalesce(root(), all()) & visible()"],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", at_root_op_all_visible.as_str()],
+        ),
+        ("log", vec!["-n", "10", "-r", "root() ~ visible()"]),
+        ("log", vec!["-n", "10", "-r", "root() & (main | ~@)"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                "parents(parents(visible_heads(), 4095), 4095)",
+            ],
+        ),
+        ("log", vec!["-n", "10", "-r", "root()+::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "descendants(root(), 999999999)"],
+        ),
+        ("log", vec!["-n", "10", "-r", "(root() | @)::"]),
+        ("log", vec!["-n", "10", "-r", "(::@)::"]),
+        ("log", vec!["-n", "10", "-r", "immutable()::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "(root() | @)::visible_heads()"],
+        ),
+        ("log", vec!["-n", "10", "-r", "roots(::@)::"]),
+        ("log", vec!["-n", "10", "-r", "heads(roots(::@))::"]),
+        ("log", vec!["-n", "10", "-r", "latest(roots(::@), 1)::"]),
+        ("log", vec!["-n", "10", "-r", "heads(root() | (@..))::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "heads(root() | parents(@, 999999999))::"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                "0000000000000000000000000000000000000000::",
+            ],
+        ),
+        ("log", vec!["-n", "10", "-r", r#"commit_id("00000000")::"#]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz::"],
+        ),
+        ("log", vec!["-n", "10", "-r", r#"change_id("zzzzzzzz")::"#]),
+        ("log", vec!["-n", "10", "-r", "(root()::present(@))::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "reachable(present(@), ::@)::"],
+        ),
+        ("log", vec!["-n", "10", "-r", "(..@)::"]),
+        ("log", vec!["-n", "10", "-r", "(root()..@)::"]),
+        ("log", vec!["-n", "10", "-r", "(..@)::visible_heads()"]),
+        ("log", vec!["-n", "10", "-r", "merge_point(..@)"]),
+        ("log", vec!["-n", "10", "-r", r#"(..@):: & author("a")"#]),
+        ("log", vec!["-n", "10", "-r", "latest((..@)::, 5)"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "heads(root() | (@ ~ all()))::"],
+        ),
+        ("log", vec!["-n", "10", "-r", "heads(root() | @+)::"]),
+        ("log", vec!["-n", "10", "-r", "latest(root() | @+, 1)::"]),
+        ("log", vec!["-n", "10", "-r", "merge_point(root())"]),
+        ("log", vec!["-n", "10", "-r", "merge_point(root() | main)"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"root() ~ (author("a") ~ main)"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"root() & at_operation(@, author("a"))"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "root() & at_operation(@, all())"],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "root() & at_operation(@, ~main)"],
+        ),
+        ("log", vec!["-n", "10", "-r", "root()::mutable()"]),
+        ("log", vec!["-n", "10", "-r", "root()::(trunk()::)"]),
+        ("log", vec!["-n", "10", "-r", "~(root() | ~root())"]),
+        ("log", vec!["-n", "10", "-r", "all() ~ (root() | ~root())"]),
+        ("log", vec!["-n", "10", "-r", nested_connected_35.as_str()]),
+        ("log", vec!["-n", "10", "-r", at_root_op_desc.as_str()]),
+        (
+            "log",
+            vec!["-n", "10", "-r", at_root_op_range_filtered.as_str()],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "latest(root() | neg_ts, 1)::"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"latest(root() | neg_ts, 1).. & author("a")"#,
+            ],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"present(nonexistent).. & author("a")"#],
+        ),
+        ("log", vec!["-n", "10", "-r", "present(root())::"]),
+        ("log", vec!["-n", "10", "-r", "heads(root() & root()..)"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"heads(@ & root().. & author("nobody"))"#,
+            ],
+        ),
+        ("log", vec!["-n", "10", "-r", "heads(main ~ ::root())"]),
+        ("log", vec!["-n", "10", "-r", "::(main & root()..)"]),
+        ("log", vec!["-n", "10", "-r", "::(main ~ ::root())"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"heads(@ & tags("nonexistent")..)"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "heads(@ & present(nonexistent)..)"],
+        ),
+        ("log", vec!["-n", "10", "-r", "heads(@ & root_bm..)"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"heads(@ & root().. & tags("nonexistent")..)"#,
+            ],
+        ),
+        ("log", vec!["-n", "10", "-r", "heads(trunk() & root()..)"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"trunk() | heads(root() & latest(tags("nonexistent") | root(), 1)..)"#,
+            ],
+        ),
+        // Non-foldable stream-subtraction bypass classes (F1): rejected under both strict `revset`
+        // and streaming `Query(Log, -n 1)`.
+        ("revset", vec!["~(..@)"]),
+        ("revset", vec!["all() ~ ..@"]),
+        ("revset", vec!["visible() & ~(..@)"]),
+        ("revset", vec!["~first_ancestors(@)"]),
+        ("revset", vec!["all() ~ first_ancestors(@)"]),
+        ("revset", vec!["~ancestors(@, 999999999)"]),
+        ("revset", vec![r#"~(::@ & description(""))"#]),
+        ("revset", vec![r#"all() ~ (::@ & description(""))"#]),
+        ("revset", vec![r#"~(::@ & ~files("nonexistent"))"#]),
+        ("revset", vec!["~(root()::@)"]),
+        (
+            "revset",
+            vec![r#"~(root() & (description("nope") | (root()::@)))"#],
+        ),
+        ("revset", vec!["~(root() & ::@)"]),
+        ("revset", vec!["~(root() ~ ::@)"]),
+        ("revset", vec![at_root_op_all_minus_anc_wc.as_str()]),
+        ("revset", vec![at_root_op_all_and_not_anc_wc.as_str()]),
+        ("revset", vec!["coalesce(root(), all()) ~ ::@"]),
+        ("revset", vec!["coalesce(root(), all()) & ~::@"]),
+        ("revset", vec![visible_and_not_at_cur_anc_wc.as_str()]),
+        ("revset", vec!["visible() ~ (mutable() | @)"]),
+        ("revset", vec!["~(main::)"]),
+        ("revset", vec!["~ancestors(visible_heads(), 4096)"]),
+        ("log", vec!["-n", "1", "-r", "~(..@)"]),
+        ("log", vec!["-n", "1", "-r", "all() ~ ..@"]),
+        ("log", vec!["-n", "1", "-r", "visible() & ~(..@)"]),
+        ("log", vec!["-n", "1", "-r", "~first_ancestors(@)"]),
+        ("log", vec!["-n", "1", "-r", "all() ~ first_ancestors(@)"]),
+        ("log", vec!["-n", "1", "-r", "~ancestors(@, 999999999)"]),
+        ("log", vec!["-n", "1", "-r", r#"~(::@ & description(""))"#]),
+        (
+            "log",
+            vec!["-n", "1", "-r", r#"all() ~ (::@ & description(""))"#],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", r#"~(::@ & ~files("nonexistent"))"#],
+        ),
+        ("log", vec!["-n", "1", "-r", "~(root()::@)"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"~(root() & (description("nope") | (root()::@)))"#,
+            ],
+        ),
+        ("log", vec!["-n", "1", "-r", "~(root() & ::@)"]),
+        ("log", vec!["-n", "1", "-r", "~(root() ~ ::@)"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", at_root_op_all_minus_anc_wc.as_str()],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", at_root_op_all_and_not_anc_wc.as_str()],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", "coalesce(root(), all()) ~ ::@"],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", "coalesce(root(), all()) & ~::@"],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", visible_and_not_at_cur_anc_wc.as_str()],
+        ),
+        ("log", vec!["-n", "1", "-r", "visible() ~ (mutable() | @)"]),
+        ("log", vec!["-n", "1", "-r", "~(main::)"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "~ancestors(visible_heads(), 4096)"],
+        ),
+        // `merge_point(...)` lowers over `visible_heads_or_referenced()`, so unbounded ancestor
+        // walks over `merge_point(...)` are tainted like `Descendants` (`::merge_point(...)` fails
+        // under strict mode; filtered/eager variants fail under both strict and streaming `log -n 1`).
+        ("revset", vec!["::merge_point(main | @)"]),
+        (
+            "revset",
+            vec![r#"::merge_point(main | @) & author("nobody")"#],
+        ),
+        (
+            "revset",
+            vec![r#"::merge_point(main | @) & diff_contains("x")"#],
+        ),
+        (
+            "revset",
+            vec![r#"heads(::merge_point(main | @) & author("nobody"))"#],
+        ),
+        ("revset", vec!["latest(::merge_point(main | @), 1)"]),
+        (
+            "revset",
+            vec![r#"ancestors(merge_point(main | @), 999999999) & author("nobody")"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"::merge_point(main | @) & author("nobody")"#,
+            ],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"::merge_point(main | @) & diff_contains("x")"#,
+            ],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"heads(::merge_point(main | @) & author("nobody"))"#,
+            ],
+        ),
+        (
+            "log",
+            vec!["-n", "1", "-r", "latest(::merge_point(main | @), 1)"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"ancestors(merge_point(main | @), 999999999) & author("nobody")"#,
+            ],
+        ),
+        // `DagRange` / `connected(...)` root-anchor and outer-walk regressions:
+        ("revset", vec!["root()::visible_heads()"]),
+        ("log", vec!["-n", "1", "-r", "root()::visible_heads()"]),
+        ("revset", vec!["root()::merge_point(main | @)"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "root()::merge_point(main | @)"],
+        ),
+        (
+            "revset",
+            vec!["connected(ancestors(visible_heads(), 4096))"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                "connected(ancestors(visible_heads(), 4096))",
+            ],
+        ),
+        ("revset", vec!["::connected(mutable())"]),
+        (
+            "revset",
+            vec![r#"::connected(mutable()) & author("nobody")"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"::connected(mutable()) & author("nobody")"#,
+            ],
+        ),
+        ("revset", vec!["connected(mutable()).."]),
+        ("log", vec!["-n", "1", "-r", "connected(mutable()).."]),
+        // F1: `roots(...)` root-anchored `visible_heads()` walks and non-shallow subtraction:
+        ("revset", vec!["roots(root() | visible_heads())"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "roots(root() | visible_heads())"],
+        ),
+        ("revset", vec!["roots(root() | mutable())"]),
+        ("log", vec!["-n", "1", "-r", "roots(root() | mutable())"]),
+        ("revset", vec!["roots(root() | main::)"]),
+        ("log", vec!["-n", "1", "-r", "roots(root() | main::)"]),
+        ("revset", vec!["roots(root() | merge_point(main | @))"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "roots(root() | merge_point(main | @))"],
+        ),
+        ("revset", vec!["roots(ancestors(visible_heads(), 4096))"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "roots(ancestors(visible_heads(), 4096))"],
+        ),
+        ("revset", vec!["~roots(root() | @)"]),
+        ("log", vec!["-n", "1", "-r", "~roots(root() | @)"]),
+        ("revset", vec!["all() ~ roots(root() | @)"]),
+        ("log", vec!["-n", "1", "-r", "all() ~ roots(root() | @)"]),
+        ("revset", vec!["visible() & ~roots(root() | @)"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "visible() & ~roots(root() | @)"],
+        ),
+        // F2: `fork_point(...)` root-anchored `visible_heads()` walks (including Stage 2/3):
+        ("revset", vec!["fork_point(root() | visible_heads())"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "fork_point(root() | visible_heads())"],
+        ),
+        ("revset", vec!["fork_point(root() | mutable())"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "fork_point(root() | mutable())"],
+        ),
+        ("revset", vec!["fork_point(root() | main::)"]),
+        ("log", vec!["-n", "1", "-r", "fork_point(root() | main::)"]),
+        ("revset", vec!["fork_point(root() | merge_point(main | @))"]),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                "fork_point(root() | merge_point(main | @))",
+            ],
+        ),
+        (
+            "revset",
+            vec!["fork_point(ancestors(visible_heads(), 4096))"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                "fork_point(ancestors(visible_heads(), 4096))",
+            ],
+        ),
+        // F3: non-shallow eager `roots` in streaming `Range`, `NotIn`, and `Difference`:
+        ("revset", vec!["connected(mutable())..visible_heads()"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "connected(mutable())..visible_heads()"],
+        ),
+        ("revset", vec!["(main::)..visible_heads()"]),
+        ("log", vec!["-n", "1", "-r", "(main::)..visible_heads()"]),
+        ("revset", vec!["merge_point(main | @)..visible_heads()"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "merge_point(main | @)..visible_heads()"],
+        ),
+        (
+            "revset",
+            vec!["parents(visible_heads(), 4095)..visible_heads()"],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                "parents(visible_heads(), 4095)..visible_heads()",
+            ],
+        ),
+        ("revset", vec![r#"(::@ & description("")).."#]),
+        ("log", vec!["-n", "1", "-r", r#"(::@ & description("")).."#]),
+        ("revset", vec![r#"(::@ & diff_contains("never")).."#]),
+        (
+            "log",
+            vec!["-n", "1", "-r", r#"(::@ & diff_contains("never")).."#],
+        ),
+        ("revset", vec!["(root()::@).."]),
+        ("log", vec!["-n", "1", "-r", "(root()::@).."]),
+        ("log", vec!["-n", "1", "-r", "parents(@, 999999999).."]),
+        ("log", vec!["-n", "1", "-r", "roots(::@).."]),
+        ("log", vec!["-n", "1", "-r", "fork_point(root() | @).."]),
+        ("revset", vec!["visible() ~ ::(root()::@)"]),
+        ("log", vec!["-n", "1", "-r", "visible() ~ ::(root()::@)"]),
+        ("revset", vec![r#"all() ~ ::(::@ & description(""))"#]),
+        (
+            "log",
+            vec!["-n", "1", "-r", r#"all() ~ ::(::@ & description(""))"#],
+        ),
+        ("revset", vec!["(root()::@)..visible_heads()"]),
+        ("log", vec!["-n", "1", "-r", "(root()::@)..visible_heads()"]),
+        // F4: `heads(...)` is never a shallow stream-subtrahend:
+        ("revset", vec!["~heads(main | @)"]),
+        ("log", vec!["-n", "1", "-r", "~heads(main | @)"]),
+        ("revset", vec!["all() ~ heads(main | @)"]),
+        ("log", vec!["-n", "1", "-r", "all() ~ heads(main | @)"]),
+        ("revset", vec!["visible() & ~heads(main | @)"]),
+        ("log", vec!["-n", "1", "-r", "visible() & ~heads(main | @)"]),
+        // `heads(...)` root-anchored `visible_heads()` walks (including Stage 2/3 `min_gen`):
+        ("revset", vec!["heads(root() | visible_heads())"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "heads(root() | visible_heads())"],
+        ),
+        ("revset", vec!["heads(root() | mutable())"]),
+        ("log", vec!["-n", "1", "-r", "heads(root() | mutable())"]),
+        ("revset", vec!["heads(root() | main::)"]),
+        ("log", vec!["-n", "1", "-r", "heads(root() | main::)"]),
+        ("revset", vec!["heads(root() | merge_point(main | @))"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "heads(root() | merge_point(main | @))"],
+        ),
+        ("revset", vec!["heads(ancestors(visible_heads(), 4096))"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "heads(ancestors(visible_heads(), 4096))"],
+        ),
+        ("revset", vec!["heads(root() | visible_heads())::"]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "heads(root() | visible_heads())::"],
+        ),
+        ("revset", vec!["heads(root() | visible_heads()).."]),
+        (
+            "log",
+            vec!["-n", "1", "-r", "heads(root() | visible_heads()).."],
+        ),
+        // Empty-generation and zero-count root-anchor and stream-subtraction bypasses:
+        ("revset", vec!["descendants(root(), 0)"]),
+        ("log", vec!["-n", "1", "-r", "descendants(root(), 0)"]),
+        (
+            "revset",
+            vec![r#"~exactly(::@ & diff_contains("never"), 0)"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"~exactly(::@ & diff_contains("never"), 0)"#,
+            ],
+        ),
+        (
+            "revset",
+            vec![r#"exactly(::@ & diff_contains("never"), 0).."#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "1",
+                "-r",
+                r#"exactly(::@ & diff_contains("never"), 0).."#,
+            ],
+        ),
+        ("revset", vec!["~ancestors(..@, 0)"]),
+        ("log", vec!["-n", "1", "-r", "~ancestors(..@, 0)"]),
+        ("revset", vec!["ancestors(..@, 0).."]),
+        ("log", vec!["-n", "1", "-r", "ancestors(..@, 0).."]),
+        ("revset", vec!["~descendants(root()::@, 0)"]),
+        ("log", vec!["-n", "1", "-r", "~descendants(root()::@, 0)"]),
+        ("revset", vec!["~descendants(@, 0)"]),
+        ("log", vec!["-n", "1", "-r", "~descendants(@, 0)"]),
+        ("revset", vec!["descendants(@, 0).."]),
+        ("log", vec!["-n", "1", "-r", "descendants(@, 0).."]),
+        ("revset", vec!["~latest(root()::@, 0)"]),
+        ("log", vec!["-n", "1", "-r", "~latest(root()::@, 0)"]),
+        ("revset", vec!["latest(root()::@, 0).."]),
+        ("log", vec!["-n", "1", "-r", "latest(root()::@, 0).."]),
+        ("revset", vec!["~exactly(none(), 0)"]),
+    ] {
+        let err = query_with(&strict_svc, &ws_id, cmd, args.clone())
+            .await
+            .expect_err(&format!("expected strict policy to reject {cmd} {args:?}"));
+        assert_eq!(err.code(), Code::ResourceExhausted, "{cmd} {args:?}: {err}");
+        assert!(
+            err.message().contains("unbounded revset scan") && err.message().contains("mutable()"),
+            "expected actionable policy hint for {cmd} {args:?}, got: {}",
+            err.message()
+        );
+    }
+
+    // Shallow 1-commit repo regression: `@` is at generation 1, so `@-` IS `root()` and
+    // `@-::` must be rejected by post-resolution generation validation.
+    let shallow_repo = unique("scan-shallow-repo");
+    store
+        .register_repo_in_project(&shallow_repo, Some(&proj), None)
+        .await
+        .unwrap();
+    let shallow_ws_id = strict_svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: shallow_repo,
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    let shallow_err = query_with(&strict_svc, &shallow_ws_id, "revset", vec!["@-::"])
+        .await
+        .expect_err("@-:: on a 1-commit repo reaches root() and must be rejected");
+    assert_eq!(shallow_err.code(), Code::ResourceExhausted);
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: shallow_ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::BookmarkSet(BookmarkSetAction {
+                name: "main".into(),
+                revision: "@".into(),
+                allow_backwards: false,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    for (cmd, args) in [
+        ("revset", vec!["heads(@ ~ ::(main-))"]),
+        ("log", vec!["-n", "10", "-r", "heads(@ ~ ::(main-))"]),
+        ("revset", vec!["heads(@ ~ ::(@-))"]),
+        ("revset", vec!["@-::visible_heads()"]),
+        ("log", vec!["-n", "10", "-r", "@-::visible_heads()"]),
+        ("revset", vec!["descendants(@-, 0)"]),
+        ("log", vec!["-n", "1", "-r", "descendants(@-, 0)"]),
+    ] {
+        let err = query_with(&strict_svc, &shallow_ws_id, cmd, args.clone())
+            .await
+            .expect_err(&format!(
+                "1-commit repo must reject optimizer-folded {cmd} {args:?}"
+            ));
+        assert_eq!(err.code(), Code::ResourceExhausted, "{cmd} {args:?}: {err}");
+    }
+
+    // Memoization regression: 35-level nested `connected(...)` builds a DAG of shared `Arc`
+    // subtrees (2^35 paths without memoization) and must be rejected in O(|V|) (< 10ms).
+    let mut deep_connected = RevsetExpression::all();
+    for _ in 0..35 {
+        deep_connected = deep_connected.connected();
+    }
+    let start = Instant::now();
+    let deep_err = validate_user_revset_bounded(
+        &deep_connected,
+        RevsetScanPolicy {
+            reject_unbounded_scans: true,
+            allow_streaming_unbounded: true,
+        },
+    )
+    .expect_err("35-level nested connected(all()) must be rejected");
+    let elapsed = start.elapsed();
+    assert_eq!(deep_err.code(), Code::ResourceExhausted);
+    assert!(
+        elapsed < Duration::from_millis(10),
+        "memoized 35-level connected(...) validation should finish in < 10ms, took {elapsed:?}"
+    );
+
+    // Direct `Commits(ids)` root/empty classification regression: explicit root commit ID acts as
+    // a root anchor (not a non-root stop), and an empty commit list has neither flag set.
+    let root_commit_id =
+        jj_lib::backend::CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+    let root_commits_desc = RevsetExpression::commits(vec![root_commit_id.clone()]).descendants();
+    assert_eq!(
+        validate_user_revset_bounded(
+            &root_commits_desc,
+            RevsetScanPolicy {
+                reject_unbounded_scans: true,
+                allow_streaming_unbounded: true,
+            },
+        )
+        .expect_err("Commits([root]):: must be rejected as root-anchored")
+        .code(),
+        Code::ResourceExhausted
+    );
+    let empty_commits_range =
+        RevsetExpression::commits(vec![]).range(&RevsetExpression::visible_heads());
+    assert_eq!(
+        validate_user_revset_bounded(
+            &empty_commits_range,
+            RevsetScanPolicy {
+                reject_unbounded_scans: true,
+                allow_streaming_unbounded: false,
+            },
+        )
+        .expect_err("Commits([])..visible_heads() must be rejected")
+        .code(),
+        Code::ResourceExhausted
+    );
+
+    // Post-resolution validation on `ResolvedRevsetExpression`: `Descendants`, `DagRange` to
+    // `VisibleHeads`, `MergePoint`, and `Range` to `VisibleHeads` rooted at `ROOT_COMMIT_ID` or
+    // `None` are rejected, while `Range` bounded above by a concrete commit (such as `..@`) stays
+    // allowed.
+    let non_root_commit_id = jj_lib::backend::CommitId::from_bytes(&[0x11; 20]);
+    let strict_policy = RevsetScanPolicy {
+        reject_unbounded_scans: true,
+        allow_streaming_unbounded: false,
+    };
+    let resolved_root = jj_lib::revset::ResolvedRevsetExpression::commits(vec![root_commit_id]);
+    let resolved_non_root =
+        jj_lib::revset::ResolvedRevsetExpression::commits(vec![non_root_commit_id]);
+    for resolved_reject in [
+        resolved_root.descendants(),
+        resolved_root
+            .union(&resolved_non_root)
+            .dag_range_to(&jj_lib::revset::ResolvedRevsetExpression::visible_heads()),
+        resolved_root.merge_point(),
+        jj_lib::revset::ResolvedRevsetExpression::none()
+            .range(&jj_lib::revset::ResolvedRevsetExpression::visible_heads()),
+    ] {
+        assert_eq!(
+            validate_resolved_revset_bounded(
+                &resolved_reject,
+                strict_policy,
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect_err("resolved unbounded/root-anchored expression must be rejected")
+            .code(),
+            Code::ResourceExhausted
+        );
+    }
+    let resolved_range_from_root = resolved_root.range(&resolved_non_root);
+    validate_resolved_revset_bounded(
+        &resolved_range_from_root,
+        strict_policy,
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("resolved Range rooted at ROOT_COMMIT_ID (such as ..@) must stay allowed");
+
+    // 4) Strict service allows bounded expressions and explicitly limit-capped streaming `log`.
+    for (cmd, args) in [
+        ("revset", vec!["::@"]),
+        ("revset", vec!["..@"]),
+        ("revset", vec![r#"tags("nonexistent")..@"#]),
+        ("revset", vec!["::main"]),
+        ("revset", vec!["present(@)"]),
+        ("revset", vec!["::@ & empty() ~ main"]),
+        ("revset", vec!["mutable()"]),
+        ("revset", vec!["immutable()"]),
+        ("revset", vec!["builtin_log()"]),
+        ("revset", vec!["trunk()"]),
+        ("revset", vec!["trunk()..@"]),
+        ("revset", vec!["trunk()::"]),
+        ("revset", vec!["(@-)+"]),
+        ("revset", vec!["main-::"]),
+        ("revset", vec!["fork_point(trunk() | @)"]),
+        ("revset", vec!["fork_point(trunk() | @)..@"]),
+        ("revset", vec!["fork_point(main | @)"]),
+        ("revset", vec!["fork_point(visible_heads())"]),
+        ("revset", vec!["fork_point(mutable())"]),
+        ("revset", vec!["fork_point(root() | @)"]),
+        ("revset", vec!["roots(mutable())"]),
+        ("revset", vec!["roots(main..)"]),
+        ("revset", vec!["roots(main::)"]),
+        ("revset", vec!["roots(::@)"]),
+        ("revset", vec!["roots(root() | @)"]),
+        ("revset", vec!["::@ & ~roots(root() | @)"]),
+        ("revset", vec!["heads(::@)"]),
+        ("revset", vec!["heads(main | @)"]),
+        ("revset", vec!["heads(root() | @)"]),
+        ("revset", vec!["heads(immutable())"]),
+        ("revset", vec!["heads(visible_heads())"]),
+        ("revset", vec!["heads(mutable())"]),
+        ("revset", vec!["::@ & ~heads(main | @)"]),
+        ("revset", vec!["::(mutable() & ::@)"]),
+        ("revset", vec!["heads(::@)::"]),
+        ("revset", vec!["heads(::@).."]),
+        ("revset", vec!["descendants(@, 0)"]),
+        ("revset", vec!["heads(::@ & ~main & ~empty())"]),
+        ("revset", vec!["::(::@ & ~main)"]),
+        ("revset", vec!["heads(main.. & ~@ & ~empty())"]),
+        ("revset", vec!["heads(main.. & @)"]),
+        ("revset", vec!["heads(root()..@)"]),
+        ("revset", vec!["::(root()..@)"]),
+        ("revset", vec!["coalesce(none(), main)"]),
+        ("revset", vec!["::coalesce(none(), main)"]),
+        ("revset", vec!["merge_point(trunk() | @)"]),
+        ("revset", vec!["merge_point(main | @)"]),
+        ("revset", vec!["ancestors(merge_point(main | @), 10)"]),
+        ("revset", vec!["trunk()..merge_point(main | @)"]),
+        ("revset", vec!["connected(mutable())"]),
+        ("revset", vec![r#"connected(main.. & author("Test"))"#]),
+        ("revset", vec!["connected(merge_point(main | @))"]),
+        ("revset", vec!["connected(main::)"]),
+        ("revset", vec!["merge_point(main | @)::visible_heads()"]),
+        ("revset", vec!["mutable()::visible_heads()"]),
+        ("revset", vec!["ancestors(visible_heads(), 2)"]),
+        ("revset", vec!["::@ & ~main"]),
+        ("revset", vec!["::@ & .."]),
+        ("revset", vec!["::@ & ~first_ancestors(@)"]),
+        ("revset", vec!["::@ & all()"]),
+        ("revset", vec!["~::main"]),
+        ("revset", vec!["main--..main & ~empty()"]),
+        ("revset", vec!["ancestors(main, 2) & ~empty()"]),
+        ("revset", vec!["latest(root() | main, 1).."]),
+        ("revset", vec!["latest(root() | main, 1)::"]),
+        ("revset", vec![main_commit_range.as_str()]),
+        ("revset", vec![main_change_range.as_str()]),
+        ("revset", vec!["present(main).."]),
+        ("revset", vec!["present(main)::"]),
+        ("revset", vec![at_root_op_only.as_str()]),
+        ("revset", vec![at_current_op_range.as_str()]),
+        ("revset", vec![at_current_op_main_range.as_str()]),
+        ("log", vec!["-n", "10", "-r", "all()"]),
+        ("log", vec!["-n", "10", "-r", "visible()"]),
+        ("log", vec!["-n", "10", "-r", ".."]),
+        ("log", vec!["-n", "10", "-r", "root().."]),
+        ("log", vec!["-n", "1", "-r", "none().."]),
+        ("log", vec!["-n", "1", "-r", r#"tags("nonexistent").."#]),
+        ("log", vec!["-n", "1", "-r", "root_bm.."]),
+        ("log", vec!["-n", "10", "-r", "~@"]),
+        ("log", vec!["-n", "10", "-r", "~main"]),
+        ("log", vec!["-n", "10", "-r", "all() ~ @"]),
+        ("log", vec!["-n", "10", "-r", "visible() & ~@"]),
+        ("log", vec!["-n", "10", "-r", "~@ & ~main"]),
+        ("log", vec!["-n", "10", "-r", "all() & visible()"]),
+        ("log", vec!["-n", "10", "-r", "visible() & ~::main"]),
+        ("log", vec!["-n", "10", "-r", "visible() ~ ::main"]),
+        ("log", vec!["-n", "1", "-r", "visible() ~ ::trunk()"]),
+        ("log", vec!["-n", "1", "-r", "visible() ~ immutable()"]),
+        ("log", vec!["-n", "10", "-r", "~::main"]),
+        ("log", vec!["-n", "10", "-r", "heads(::@)::"]),
+        ("log", vec!["-n", "10", "-r", "heads(::@).."]),
+        ("log", vec!["-n", "10", "-r", "::@ & .."]),
+        ("log", vec!["-n", "10", "-r", "::@ & ~first_ancestors(@)"]),
+        ("log", vec!["-n", "10", "-r", "present(all())"]),
+        ("log", vec!["-n", "1", "-r", "::merge_point(main | @)"]),
+        ("log", vec!["-n", "10", "-r", "connected(mutable())"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", r#"connected(main.. & author("Test"))"#],
+        ),
+        (
+            "log",
+            vec!["-n", "10", "-r", "connected(merge_point(main | @))"],
+        ),
+        ("log", vec!["-n", "10", "-r", "connected(main::)"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "merge_point(main | @)::visible_heads()"],
+        ),
+        ("log", vec!["-n", "10", "-r", "mutable()::visible_heads()"]),
+        ("log", vec!["-n", "1", "-r", "~exactly(none(), 0)"]),
+        ("log", vec!["-n", "10"]),
+    ] {
+        let resp = query_with(&strict_svc, &ws_id, cmd, args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("expected strict policy to allow {cmd} {args:?}, got {e}"))
+            .into_inner();
+        assert_eq!(resp.exit_code, 0, "{cmd} {args:?}");
+    }
+
+    // 4b) Shortest-path merge-commit generation, `fork_point` root reachability, and exact 6-bit
+    //     subtree-scoped `trunk()` regressions on both local-only and `origin/main` repos.
+    // Merge `m` has parents `[main (c3, gen 3), main-- (c1, gen 1 -> root)]`: `m.generation` is 4
+    // and neither parent is `root()`, but `m--` reaches `root()` in 2 steps.
+    let merge_m_id = strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec!["main".into(), "main--".into()],
+                message: "merge c3 and c1".into(),
+                no_edit: true,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .created_commit_id;
+    let orphan_id = strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec!["root()".into()],
+                message: "orphan root child".into(),
+                no_edit: true,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .created_commit_id;
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![
+                act(action::Action::BookmarkSet(BookmarkSetAction {
+                    name: "m".into(),
+                    revision: merge_m_id,
+                    allow_backwards: false,
+                })),
+                act(action::Action::BookmarkSet(BookmarkSetAction {
+                    name: "orphan".into(),
+                    revision: orphan_id,
+                    allow_backwards: false,
+                })),
+            ],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+
+    for (cmd, args) in [
+        ("revset", vec!["m--::"]),
+        ("revset", vec![r#"m--:: & author("nobody")"#]),
+        ("revset", vec!["merge_point(m--)"]),
+        ("log", vec!["-n", "10", "-r", "m--::"]),
+        ("revset", vec!["fork_point(main | orphan)::"]),
+        ("revset", vec!["merge_point(fork_point(main | orphan))"]),
+        ("log", vec!["-n", "10", "-r", "fork_point(main | orphan)::"]),
+        (
+            "log",
+            vec!["-n", "10", "-r", "merge_point(fork_point(main | orphan))"],
+        ),
+        (
+            "revset",
+            vec![r#"latest(remote_bookmarks(exact:"trunk", exact:"upstream") | root(), 1)::"#],
+        ),
+        (
+            "revset",
+            vec![r#"trunk() | latest(tags("nonexistent") | root(), 1).. & author("a")"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"trunk() | latest(tags("nonexistent") | root(), 1).. & author("a")"#,
+            ],
+        ),
+    ] {
+        let err = query_with(&strict_svc, &ws_id, cmd, args.clone())
+            .await
+            .expect_err(&format!(
+                "expected strict policy on local-only repo to reject {cmd} {args:?}"
+            ));
+        assert_eq!(err.code(), Code::ResourceExhausted, "{cmd} {args:?}: {err}");
+    }
+    for (cmd, args) in [
+        ("revset", vec!["m-::"]),
+        ("revset", vec!["(@-)+"]),
+        ("revset", vec!["main-::"]),
+        ("revset", vec!["fork_point(trunk() | @)"]),
+        ("revset", vec!["fork_point(trunk() | @)..@"]),
+        ("revset", vec!["trunk()"]),
+        ("revset", vec!["trunk()::"]),
+        ("revset", vec!["mutable()"]),
+        ("revset", vec!["connected(mutable())"]),
+        ("revset", vec!["connected(merge_point(trunk() | @))"]),
+        ("revset", vec!["immutable()"]),
+        ("revset", vec!["builtin_log()"]),
+    ] {
+        let resp = query_with(&strict_svc, &ws_id, cmd, args.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("expected strict policy on local-only repo to allow {cmd} {args:?}, got {e}")
+            })
+            .into_inner();
+        assert_eq!(resp.exit_code, 0, "{cmd} {args:?}");
+    }
+
+    // Repo with an `origin/main` remote bookmark: partial remote-bookmark `latest(... | root(), 1)`
+    // and sibling `latest(tags("nonexistent") | root(), 1)..` next to `trunk()` must still be
+    // rejected while built-in `trunk()`, `trunk()::`, `mutable()`, `immutable()`, `builtin_log()`
+    // stay allowed.
+    let origin_repo = unique("scan-origin-repo");
+    store
+        .register_repo_in_project(&origin_repo, Some(&proj), None)
+        .await
+        .unwrap();
+    let origin_ws_id = strict_svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: origin_repo.clone(),
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    let origin_main_commit_hex = strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: origin_ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "origin main commit".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("origin.txt", "origin\n", 1)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .created_commit_id;
+    let origin_ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj.clone(),
+        repo_id: origin_repo,
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let (origin_root_op_hex, origin_current_op_hex) = run_jj_blocking(move || async move {
+        use jj_lib::object_id::ObjectId as _;
+
+        let loaded = origin_ctx.load_at_single_head().await?;
+        let root_op_hex = loaded.op_store().root_operation_id().hex();
+        let mut tx = loaded.start_transaction();
+        let origin_main_id =
+            jj_lib::backend::CommitId::from_bytes(&hex::decode(&origin_main_commit_hex).unwrap());
+        tx.repo_mut().set_remote_bookmark(
+            jj_lib::ref_name::RemoteRefSymbol {
+                name: jj_lib::ref_name::RefName::new("main"),
+                remote: jj_lib::ref_name::RemoteName::new("origin"),
+            },
+            jj_lib::op_store::RemoteRef {
+                target: jj_lib::op_store::RefTarget::normal(origin_main_id),
+                state: jj_lib::op_store::RemoteRefState::Tracked,
+            },
+        );
+        let updated = tx
+            .commit("seed origin/main")
+            .await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        Ok((root_op_hex, updated.op_id().hex()))
+    })
+    .await
+    .unwrap();
+
+    let origin_at_root_trunk_desc = format!("at_operation({origin_root_op_hex}, trunk())::");
+    let origin_at_root_trunk_range_filtered =
+        format!(r#"at_operation({origin_root_op_hex}, trunk()).. & author("a")"#);
+    let origin_at_root_trunk_merge_point =
+        format!("merge_point(at_operation({origin_root_op_hex}, trunk()))");
+    let origin_at_root_immutable_heads_desc =
+        format!("at_operation({origin_root_op_hex}, immutable_heads())::");
+    let origin_at_root_trunk_heads_bypass =
+        format!("heads(@ & at_operation({origin_root_op_hex}, trunk())..)");
+    let origin_at_root_trunk_only = format!("at_operation({origin_root_op_hex}, trunk())");
+    let origin_at_current_trunk_desc = format!("at_operation({origin_current_op_hex}, trunk())::");
+    for (cmd, args) in [
+        (
+            "revset",
+            vec![r#"latest(remote_bookmarks(exact:"trunk", exact:"upstream") | root(), 1)::"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"latest(remote_bookmarks(exact:"trunk", exact:"upstream") | root(), 1)::"#,
+            ],
+        ),
+        (
+            "revset",
+            vec![
+                r#"latest(remote_bookmarks(exact:"trunk", exact:"upstream") | root(), 1).. & author("a")"#,
+            ],
+        ),
+        (
+            "revset",
+            vec![r#"trunk() | latest(tags("nonexistent") | root(), 1).. & author("a")"#],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                r#"trunk() | latest(tags("nonexistent") | root(), 1).. & author("a")"#,
+            ],
+        ),
+        ("revset", vec![origin_at_root_trunk_desc.as_str()]),
+        (
+            "log",
+            vec!["-n", "10", "-r", origin_at_root_trunk_desc.as_str()],
+        ),
+        ("revset", vec![origin_at_root_trunk_range_filtered.as_str()]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                origin_at_root_trunk_range_filtered.as_str(),
+            ],
+        ),
+        ("revset", vec![origin_at_root_trunk_merge_point.as_str()]),
+        (
+            "log",
+            vec!["-n", "10", "-r", origin_at_root_trunk_merge_point.as_str()],
+        ),
+        ("revset", vec![origin_at_root_immutable_heads_desc.as_str()]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                origin_at_root_immutable_heads_desc.as_str(),
+            ],
+        ),
+        ("revset", vec!["heads(trunk() & root()..)"]),
+        ("revset", vec![origin_at_root_trunk_heads_bypass.as_str()]),
+        (
+            "log",
+            vec!["-n", "10", "-r", origin_at_root_trunk_heads_bypass.as_str()],
+        ),
+    ] {
+        let err = query_with(&strict_svc, &origin_ws_id, cmd, args.clone())
+            .await
+            .expect_err(&format!(
+                "expected strict policy on origin/main repo to reject {cmd} {args:?}"
+            ));
+        assert_eq!(err.code(), Code::ResourceExhausted, "{cmd} {args:?}: {err}");
+    }
+    for (cmd, args) in [
+        ("revset", vec!["trunk()"]),
+        ("revset", vec!["trunk()..@"]),
+        ("revset", vec!["trunk()::"]),
+        ("revset", vec!["merge_point(trunk() | @)"]),
+        ("revset", vec!["ancestors(merge_point(trunk() | @), 10)"]),
+        ("revset", vec!["trunk()..merge_point(trunk() | @)"]),
+        ("revset", vec!["mutable()"]),
+        ("revset", vec!["connected(mutable())"]),
+        ("revset", vec!["connected(merge_point(trunk() | @))"]),
+        ("revset", vec!["immutable()"]),
+        ("revset", vec!["builtin_log()"]),
+        ("revset", vec![origin_at_root_trunk_only.as_str()]),
+        ("revset", vec![origin_at_current_trunk_desc.as_str()]),
+        ("log", vec!["-n", "1", "-r", "visible() ~ ::trunk()"]),
+        ("log", vec!["-n", "1", "-r", "visible() ~ immutable()"]),
+    ] {
+        let resp = query_with(&strict_svc, &origin_ws_id, cmd, args.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "expected strict policy on origin/main repo to allow {cmd} {args:?}, got {e}"
+                )
+            })
+            .into_inner();
+        assert_eq!(resp.exit_code, 0, "{cmd} {args:?}");
+    }
+
+    // Repo whose `origin/main` points to a pre-1970 commit (`committer_timestamp_millis < 0`):
+    // `trunk()` evaluates to `root()`, so `trunk()::` and `trunk().. & author("a")` must fail
+    // closed instead of applying the local-only `trunk()` fallback exemption.
+    let pre_epoch_origin_repo = unique("scan-pre-epoch-origin-repo");
+    store
+        .register_repo_in_project(&pre_epoch_origin_repo, Some(&proj), None)
+        .await
+        .unwrap();
+    let pre_epoch_origin_ws_id = strict_svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: pre_epoch_origin_repo.clone(),
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    let pre_epoch_origin_ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj.clone(),
+        repo_id: pre_epoch_origin_repo,
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let (pre_epoch_root_op_hex, pre_epoch_current_op_hex) = run_jj_blocking(move || async move {
+        use jj_lib::object_id::ObjectId as _;
+
+        let loaded = pre_epoch_origin_ctx.load_at_single_head().await?;
+        let root_op_hex = loaded.op_store().root_operation_id().hex();
+        let empty_tree = jj_lib::merged_tree::MergedTree::resolved(
+            loaded.store().clone(),
+            loaded.store().empty_tree_id().clone(),
+        );
+        let root_id =
+            jj_lib::backend::CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+        let pre_epoch_sig = jj_lib::backend::Signature {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            timestamp: jj_lib::backend::Timestamp {
+                timestamp: jj_lib::backend::MillisSinceEpoch(-1_000),
+                tz_offset: 0,
+            },
+        };
+        let mut tx = loaded.start_transaction();
+        let pre_epoch_main = tx
+            .repo_mut()
+            .new_commit(vec![root_id], empty_tree)
+            .set_description("pre-1970 origin/main")
+            .set_author(pre_epoch_sig.clone())
+            .set_committer(pre_epoch_sig)
+            .write()
+            .await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        tx.repo_mut().set_remote_bookmark(
+            jj_lib::ref_name::RemoteRefSymbol {
+                name: jj_lib::ref_name::RefName::new("main"),
+                remote: jj_lib::ref_name::RemoteName::new("origin"),
+            },
+            jj_lib::op_store::RemoteRef {
+                target: jj_lib::op_store::RefTarget::normal(pre_epoch_main.id().clone()),
+                state: jj_lib::op_store::RemoteRefState::Tracked,
+            },
+        );
+        let updated = tx
+            .commit("seed pre-1970 origin/main")
+            .await
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        Ok((root_op_hex, updated.op_id().hex()))
+    })
+    .await
+    .unwrap();
+    let pre_epoch_at_root_trunk_desc = format!("at_operation({pre_epoch_root_op_hex}, trunk())::");
+    let pre_epoch_at_root_trunk_range_filtered =
+        format!(r#"at_operation({pre_epoch_root_op_hex}, trunk()).. & author("a")"#);
+    let pre_epoch_at_root_trunk_merge_point =
+        format!("merge_point(at_operation({pre_epoch_root_op_hex}, trunk()))");
+    let pre_epoch_at_root_immutable_heads_desc =
+        format!("at_operation({pre_epoch_root_op_hex}, immutable_heads())::");
+    let pre_epoch_at_current_trunk_desc =
+        format!("at_operation({pre_epoch_current_op_hex}, trunk())::");
+    let pre_epoch_at_root_trunk_only = format!("at_operation({pre_epoch_root_op_hex}, trunk())");
+    for (cmd, args) in [
+        ("revset", vec!["trunk()::"]),
+        ("revset", vec![r#"trunk().. & author("a")"#]),
+        ("log", vec!["-n", "10", "-r", "trunk()::"]),
+        ("log", vec!["-n", "10", "-r", r#"trunk().. & author("a")"#]),
+        ("revset", vec![pre_epoch_at_root_trunk_desc.as_str()]),
+        (
+            "log",
+            vec!["-n", "10", "-r", pre_epoch_at_root_trunk_desc.as_str()],
+        ),
+        (
+            "revset",
+            vec![pre_epoch_at_root_trunk_range_filtered.as_str()],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                pre_epoch_at_root_trunk_range_filtered.as_str(),
+            ],
+        ),
+        ("revset", vec![pre_epoch_at_root_trunk_merge_point.as_str()]),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                pre_epoch_at_root_trunk_merge_point.as_str(),
+            ],
+        ),
+        (
+            "revset",
+            vec![pre_epoch_at_root_immutable_heads_desc.as_str()],
+        ),
+        (
+            "log",
+            vec![
+                "-n",
+                "10",
+                "-r",
+                pre_epoch_at_root_immutable_heads_desc.as_str(),
+            ],
+        ),
+        ("revset", vec![pre_epoch_at_current_trunk_desc.as_str()]),
+        ("revset", vec!["heads(@ & trunk()..)"]),
+        ("log", vec!["-n", "10", "-r", "heads(@ & trunk()..)"]),
+    ] {
+        let err = query_with(&strict_svc, &pre_epoch_origin_ws_id, cmd, args.clone())
+            .await
+            .expect_err(&format!(
+                "expected strict policy on pre-1970 origin/main repo to reject {cmd} {args:?}"
+            ));
+        assert_eq!(err.code(), Code::ResourceExhausted, "{cmd} {args:?}: {err}");
+    }
+    for (cmd, args) in [
+        ("revset", vec![pre_epoch_at_root_trunk_only.as_str()]),
+        ("revset", vec!["trunk()..@"]),
+    ] {
+        let resp = query_with(&strict_svc, &pre_epoch_origin_ws_id, cmd, args.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "expected strict policy on pre-1970 origin/main repo to allow {cmd} {args:?}, got {e}"
+                )
+            })
+            .into_inner();
+        assert_eq!(resp.exit_code, 0, "{cmd} {args:?}");
+    }
+
+    // 5) Internal jj_lib calls inside RunActions (`new`, `rebase`, `squash`) keep working cleanly.
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec!["main".into()],
+                message: "branch a".into(),
+                no_edit: false,
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::New(NewAction {
+                parent_revisions: vec!["@".into()],
+                message: "branch b".into(),
+                no_edit: false,
+            }))],
+            inline_changes: vec![file("branch_a.txt", "a\n", seq)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    seq += 1;
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Rebase(RebaseAction {
+                sources: vec!["@-".into()],
+                revisions: vec![],
+                destinations: vec!["main-".into()],
+                insert_after: vec![],
+                insert_before: vec![],
+                skip_emptied: false,
+            }))],
+            inline_changes: vec![file("branch_b.txt", "b\n", seq)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    strict_svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Squash(SquashAction {
+                sources: vec!["@".into()],
+                destination: "@-".into(),
+                message: "squashed branch".into(),
+                keep_emptied: false,
+                paths: vec![],
+            }))],
+            inline_changes: vec![],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+}
+
+/// Regression test verifying `collect_validation_commit_ids` does not eagerly fetch or charge
+/// `IndexWalkBudget` for unrelated `Commits(ids)` ref sets (such as `bookmarks()` in an unused
+/// `coalesce` arm or alongside `trunk()`) when validating queries under
+/// `--revset-reject-unbounded-scans`.
+#[tokio::test]
+async fn test_revset_validation_skips_unrelated_ref_sets_for_trunk() {
+    use jj_lib::ref_name::WorkspaceNameBuf;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use super::revset_eval::{RevsetScanPolicy, evaluate_commits_with_policy};
+    use crate::jj_lib_adapters::{IndexWalkBudget, IndexWalkLimits, with_index_walk_budget};
+
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            reject_unbounded_scans: true,
+            ..WorkspacesConfig::default()
+        },
+    );
+
+    let proj = unique("trunk-budget-proj");
+    let repo = unique("trunk-budget-repo");
+    store.register_project(&proj, None).await.unwrap();
+    store
+        .register_repo_in_project(&repo, Some(&proj), None)
+        .await
+        .unwrap();
+
+    let ws_id = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: repo.clone(),
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    // Seed 6 distinct commits and point local bookmarks `b1`..`b6` at them so eagerly fetching
+    // `bookmarks()` during `commit_validation_info` would immediately exceed `max_walk_commits = 2`.
+    let mut bookmarked_ids = Vec::new();
+    for i in 1..=6i64 {
+        let created = svc
+            .run_actions(Request::new(RunActionsRequest {
+                workspace_id: ws_id.clone(),
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: format!("bookmarked commit {i}"),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file(&format!("b{i}.txt"), &format!("v{i}\n"), i)],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .created_commit_id;
+        bookmarked_ids.push(created);
+    }
+
+    let ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj,
+        repo_id: repo,
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    run_jj_blocking(move || async move {
+        let loaded = ctx.load_at_single_head().await?;
+        let mut tx = loaded.start_transaction();
+        for (idx, hex_id) in bookmarked_ids.iter().enumerate() {
+            let cid = jj_lib::backend::CommitId::from_bytes(&hex::decode(hex_id).unwrap());
+            tx.repo_mut().set_local_bookmark_target(
+                jj_lib::ref_name::RefName::new(&format!("b{}", idx + 1)),
+                jj_lib::op_store::RefTarget::normal(cid),
+            );
+        }
+        let updated = tx
+            .commit("seed 6 local bookmarks")
+            .await
+            .map_err(|e| tonic::Status::internal(format!("{e:?}")))?;
+
+        let ws_name = WorkspaceNameBuf::from("main");
+        let strict = RevsetScanPolicy {
+            reject_unbounded_scans: true,
+            allow_streaming_unbounded: false,
+        };
+        let permissive = RevsetScanPolicy::default();
+
+        // Unused `coalesce` arm `bookmarks()` (6 commits) must not be fetched or charged against
+        // a cap smaller than the 6 bookmarked commits.
+        let tight_limits = IndexWalkLimits {
+            max_walk_commits: 2,
+            max_total_walk_visits: 4,
+            ..IndexWalkLimits::default()
+        };
+        let coalesce_commits = with_index_walk_budget(
+            IndexWalkBudget::new(tight_limits),
+            evaluate_commits_with_policy(
+                updated.as_ref(),
+                &ws_name,
+                "coalesce(@, bookmarks()) | trunk()",
+                strict,
+            ),
+        )
+        .await?;
+        assert!(
+            !coalesce_commits.is_empty(),
+            "coalesce(@, bookmarks()) | trunk() should succeed under max_walk_commits=2"
+        );
+
+        // Neither `coalesce(@, bookmarks()) | trunk()` nor `bookmarks() | trunk()` should incur
+        // any extra `IndexWalkBudget` visits under strict policy vs permissive policy.
+        for expr in [
+            "coalesce(@, bookmarks()) | trunk()",
+            "bookmarks() | trunk()",
+        ] {
+            let strict_budget = IndexWalkBudget::new(IndexWalkLimits::default());
+            let strict_commits = with_index_walk_budget(
+                strict_budget.clone(),
+                evaluate_commits_with_policy(updated.as_ref(), &ws_name, expr, strict),
+            )
+            .await?;
+            let permissive_budget = IndexWalkBudget::new(IndexWalkLimits::default());
+            let permissive_commits = with_index_walk_budget(
+                permissive_budget.clone(),
+                evaluate_commits_with_policy(updated.as_ref(), &ws_name, expr, permissive),
+            )
+            .await?;
+            assert_eq!(strict_commits.len(), permissive_commits.len(), "{expr}");
+            assert_eq!(
+                strict_budget.total_visits(),
+                permissive_budget.total_visits(),
+                "strict policy must not eagerly fetch or double-charge unrelated refs for {expr}"
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Regression test verifying `evaluate_expression_bounded` fails closed when
+/// `repo.base_repo().readonly_index().downcast_ref::<ServerIndex>()` returns `None` (for example
+/// on a `DefaultIndexStore` repository) and `metadata_needs.any()` is true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revset_validation_fails_closed_for_non_server_index() {
+    use jj_lib::default_index::DefaultIndexStore;
+    use jj_lib::ref_name::WorkspaceNameBuf;
+    use jj_lib::repo::{Repo as _, RepoLoader};
+
+    use super::engine::{RepoContext, run_jj_blocking};
+    use super::revset_eval::{RevsetScanPolicy, evaluate_commits_with_policy};
+    use crate::jj_lib_adapters::{ServerSubmoduleStore, ServerWorkspaceStore};
+
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            reject_unbounded_scans: true,
+            ..WorkspacesConfig::default()
+        },
+    );
+
+    let proj = unique("non-si-proj");
+    let repo = unique("non-si-repo");
+    store.register_project(&proj, None).await.unwrap();
+    store
+        .register_repo_in_project(&repo, Some(&proj), None)
+        .await
+        .unwrap();
+    let ws_id = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj.clone(),
+            repo_id: repo.clone(),
+            name: "main".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    // Create 2 commits so `@` is at generation 3 (`@-::` would succeed on `ServerIndex`, but must
+    // fail closed when `downcast_ref::<ServerIndex>()` returns `None`).
+    for i in 1..=2i64 {
+        svc.run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_id.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: format!("commit {i}"),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file(&format!("f{i}.txt"), &format!("v{i}\n"), i)],
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .unwrap();
+    }
+
+    let ctx = RepoContext {
+        store: store.clone(),
+        project_id: proj,
+        repo_id: repo,
+        identity: None,
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+        shared_commit_graph_cache: None,
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+    };
+    let index_dir = tempfile::tempdir().unwrap();
+    let index_path = index_dir.path().to_path_buf();
+    run_jj_blocking(move || async move {
+        let loaded = ctx.load_at_single_head().await?;
+        let default_loader = RepoLoader::new(
+            loaded.settings().clone(),
+            loaded.store().clone(),
+            Arc::new(ServerWorkspaceStore),
+            loaded.op_store().clone(),
+            loaded.op_heads_store().clone(),
+            Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+            Arc::new(ServerSubmoduleStore),
+        );
+        let default_repo = default_loader
+            .load_at_head(None)
+            .await
+            .map_err(|e| tonic::Status::internal(format!("{e:?}")))?;
+        assert!(
+            default_repo
+                .readonly_index()
+                .downcast_ref::<crate::jj_lib_adapters::ServerIndex>()
+                .is_none(),
+            "sanity check: DefaultIndexStore repo must not downcast to ServerIndex"
+        );
+
+        let ws_name = WorkspaceNameBuf::from("main");
+        let strict = RevsetScanPolicy {
+            reject_unbounded_scans: true,
+            allow_streaming_unbounded: false,
+        };
+        let streaming = RevsetScanPolicy {
+            reject_unbounded_scans: true,
+            allow_streaming_unbounded: true,
+        };
+
+        for expr in ["@-::", "latest(root() | @, 1)::"] {
+            for policy in [strict, streaming] {
+                let err =
+                    evaluate_commits_with_policy(default_repo.as_ref(), &ws_name, expr, policy)
+                        .await
+                        .expect_err(&format!(
+                            "non-ServerIndex repo must fail closed for {expr} under {policy:?}"
+                        ));
+                assert_eq!(err.code(), Code::ResourceExhausted, "{expr}: {err}");
+            }
+        }
+
+        // Expressions that do not require `ServerIndex` commit metadata still succeed.
+        let commits =
+            evaluate_commits_with_policy(default_repo.as_ref(), &ws_name, "::@", strict).await?;
+        assert!(!commits.is_empty());
+        Ok(())
+    })
+    .await
+    .unwrap();
 }

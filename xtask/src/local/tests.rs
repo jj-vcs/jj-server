@@ -354,6 +354,7 @@ fn sanitize_server_env_marks_all_server_vars_removed() {
         "DEFAULT_RPC_TIMEOUT_SECS",
         "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
         "MIGRATE_ONLY",
+        "REVSET_REJECT_UNBOUNDED_SCANS",
     ] {
         assert!(
             removed.contains(OsStr::new(required)),

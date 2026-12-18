@@ -122,6 +122,7 @@ pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "MIGRATE_ONLY",
     "JJ_SERVER_WORKSPACES_INDEX_DIR",
     "JJ_SERVER_WORKSPACES_REPO_CACHE_ENTRIES",
+    "REVSET_REJECT_UNBOUNDED_SCANS",
 ];
 
 fn sanitize_server_env(cmd: &mut Command) {
