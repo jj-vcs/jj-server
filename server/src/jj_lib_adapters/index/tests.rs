@@ -1526,9 +1526,12 @@ async fn test_server_mutable_index_caps_generation_and_chained_transactions() {
         "orphan child\n".to_string(),
     );
     mut_orphan.add_commit(&child).await.unwrap();
-    let (heads, monotonic) = mut_orphan
-        .snapshot()
-        .heads_with_monotonicity(&mut [&orphan_id, &child_id].into_iter())
+    let snap = mut_orphan.snapshot();
+    let (heads, monotonic) = snap
+        .heads_with_monotonicity(
+            &snap.active_budget(),
+            &mut [&orphan_id, &child_id].into_iter(),
+        )
         .await
         .unwrap();
     assert_eq!(heads, vec![child_id]);
@@ -2112,7 +2115,7 @@ async fn test_heads_is_ancestor_and_common_ancestors_handle_legacy_zero_and_inve
     );
     assert!(!idx.is_ancestor(&d3, &b3).await.unwrap());
     assert_eq!(
-        idx.heads_with_monotonicity(&mut [&b3, &d3].into_iter())
+        idx.heads_with_monotonicity(&idx.active_budget(), &mut [&b3, &d3].into_iter())
             .await
             .unwrap(),
         (vec![d3.clone()], false)
@@ -2126,7 +2129,7 @@ async fn test_heads_is_ancestor_and_common_ancestors_handle_legacy_zero_and_inve
 
     // Graph 4: root(0) <- Z4(5) <- L4(0) <- X4(0) <- Y4(0)
     assert_eq!(
-        idx.heads_with_monotonicity(&mut [&z4, &x4, &y4].into_iter())
+        idx.heads_with_monotonicity(&idx.active_budget(), &mut [&z4, &x4, &y4].into_iter())
             .await
             .unwrap(),
         (vec![y4.clone()], false)
@@ -2156,7 +2159,10 @@ async fn test_heads_is_ancestor_and_common_ancestors_handle_legacy_zero_and_inve
     let d_b_id = CommitId::from_bytes(&d_b);
     counting_meta.reset_commit_reads();
     let (uncached_heads, mono) = uncached_idx
-        .heads_with_monotonicity(&mut [&b_b_id, &d_b_id].into_iter())
+        .heads_with_monotonicity(
+            &uncached_idx.active_budget(),
+            &mut [&b_b_id, &d_b_id].into_iter(),
+        )
         .await
         .unwrap();
     assert_eq!(uncached_heads, vec![d_b_id]);
@@ -2634,7 +2640,7 @@ async fn test_pruning_skips_parent_reads_at_min_gen_and_desc_le_target() {
     );
     counting_meta.reset_commit_reads();
     let (heads, monotonic) = idx
-        .heads_with_monotonicity(&mut depth2_heads.iter())
+        .heads_with_monotonicity(&idx.active_budget(), &mut depth2_heads.iter())
         .await
         .unwrap();
     assert!(monotonic);
@@ -3044,7 +3050,10 @@ async fn test_heads_unpruned_early_termination_on_deep_legacy_chain() {
 
     // 1. Fast-forward `heads(&[parent, child])` on a 30-deep legacy chain terminates in 1 wave.
     let (ff_heads, mono) = idx
-        .heads_with_monotonicity(&mut [&chain[28], &chain[29]].into_iter())
+        .heads_with_monotonicity(
+            &idx.active_budget(),
+            &mut [&chain[28], &chain[29]].into_iter(),
+        )
         .await
         .unwrap();
     assert_eq!(ff_heads, vec![chain[29].clone()]);
@@ -3054,7 +3063,10 @@ async fn test_heads_unpruned_early_termination_on_deep_legacy_chain() {
     let mut expected_ab = vec![branch_a.clone(), branch_b.clone()];
     expected_ab.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     let (fork_heads, mono) = idx
-        .heads_with_monotonicity(&mut [&branch_a, &branch_b].into_iter())
+        .heads_with_monotonicity(
+            &idx.active_budget(),
+            &mut [&branch_a, &branch_b].into_iter(),
+        )
         .await
         .unwrap();
     assert_eq!(fork_heads, expected_ab);
@@ -3064,7 +3076,10 @@ async fn test_heads_unpruned_early_termination_on_deep_legacy_chain() {
     let mut expected_a2b = vec![branch_a2.clone(), branch_b.clone()];
     expected_a2b.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     let (asym_heads, mono) = idx
-        .heads_with_monotonicity(&mut [&branch_a2, &branch_b].into_iter())
+        .heads_with_monotonicity(
+            &idx.active_budget(),
+            &mut [&branch_a2, &branch_b].into_iter(),
+        )
         .await
         .unwrap();
     assert_eq!(asym_heads, expected_a2b);
@@ -3072,7 +3087,7 @@ async fn test_heads_unpruned_early_termination_on_deep_legacy_chain() {
 
     // 4. `root_reached` keeps walking a single-node wave to eliminate `near_a`.
     let (near_heads, mono) = idx
-        .heads_with_monotonicity(&mut [&near_a, &near_b].into_iter())
+        .heads_with_monotonicity(&idx.active_budget(), &mut [&near_a, &near_b].into_iter())
         .await
         .unwrap();
     assert_eq!(near_heads, vec![near_b]);
@@ -9201,7 +9216,7 @@ async fn test_containing_handle_budget_legacy_zero_concurrent_and_reachable_unor
         "ch-proj".to_string(),
         IndexWalkBudget::new(IndexWalkLimits {
             max_walk_commits: 20,
-            max_total_walk_visits: 7,
+            max_total_walk_visits: 5,
             ..IndexWalkLimits::default()
         }),
         0,
@@ -9217,9 +9232,9 @@ async fn test_containing_handle_budget_legacy_zero_concurrent_and_reachable_unor
         )
         .unwrap();
     let tight_contains = tight_rs.containing_fn();
-    // Prime `min_ordered` (uses 1 probe visit + 2 Commits visits + 2 Ancestors Init visits = 5).
+    // Prime `min_ordered` (uses 1 probe visit + 2 prechecked Ancestors visits [c3 + 1-hop c2] = 3).
     assert!(tight_contains(&c3).await.unwrap());
-    assert_eq!(tight_idx.walk_budget().total_visits(), 5);
+    assert_eq!(tight_idx.walk_budget().total_visits(), 3);
     // Remaining 2 aggregate visits cover 2 probes, then the next fails BEFORE hitting MetadataStore.
     assert!(!tight_contains(&high_other).await.unwrap());
     assert!(!tight_contains(&missing).await.unwrap());
@@ -14911,21 +14926,18 @@ async fn test_change_id_index_concurrent_fresh_waiter_does_not_inherit_degraded_
         .with_cache_enabled(true)
     };
 
-    let leader_idx = make_cid_idx();
-    let tight_sibling_idx = make_cid_idx();
-    let fresh_1_idx = make_cid_idx();
-    let fresh_2_idx = make_cid_idx();
-
     let mut tight_sibling_rx = start_waiters_tx.subscribe();
     let mut fresh_1_rx = start_waiters_tx.subscribe();
     let mut fresh_2_rx = start_waiters_tx.subscribe();
 
     let leader_fut = with_index_walk_budget(tight_budget.clone(), async {
+        let leader_idx = make_cid_idx();
         leader_idx.resolve_prefix(&draft_0_prefix).await
     });
     let tight_sibling_fut = async {
         tight_sibling_rx.wait_for(|&started| started).await.unwrap();
         with_index_walk_budget(tight_budget.clone(), async {
+            let tight_sibling_idx = make_cid_idx();
             tight_sibling_idx.resolve_prefix(&draft_0_prefix).await
         })
         .await
@@ -14933,6 +14945,7 @@ async fn test_change_id_index_concurrent_fresh_waiter_does_not_inherit_degraded_
     let fresh_1_fut = async {
         fresh_1_rx.wait_for(|&started| started).await.unwrap();
         with_index_walk_budget(fresh_budget_1.clone(), async {
+            let fresh_1_idx = make_cid_idx();
             fresh_1_idx.resolve_prefix(&draft_0_prefix).await
         })
         .await
@@ -14940,6 +14953,7 @@ async fn test_change_id_index_concurrent_fresh_waiter_does_not_inherit_degraded_
     let fresh_2_fut = async {
         fresh_2_rx.wait_for(|&started| started).await.unwrap();
         with_index_walk_budget(fresh_budget_2.clone(), async {
+            let fresh_2_idx = make_cid_idx();
             fresh_2_idx.resolve_prefix(&draft_0_prefix).await
         })
         .await
@@ -15478,18 +15492,18 @@ async fn test_change_id_index_with_immutable_heads_default_budget_exact_stop_cac
             std::slice::from_ref(&imm_tip),
         )
     };
-    let cid_idx_1 = make_cid_idx();
-    let cid_idx_2 = make_cid_idx();
-    let cid_idx_3 = make_cid_idx();
     let mut waiter_2_rx = start_waiters_tx.subscribe();
     let mut waiter_3_rx = start_waiters_tx.subscribe();
 
     let fut_1 = with_index_walk_budget(budget_1.clone(), async {
-        cid_idx_1.resolve_prefix(&draft_0_prefix).await
+        let cid_idx_1 = make_cid_idx();
+        let res = cid_idx_1.resolve_prefix(&draft_0_prefix).await;
+        (cid_idx_1, res)
     });
     let fut_2 = async {
         waiter_2_rx.wait_for(|&started| started).await.unwrap();
         with_index_walk_budget(budget_2.clone(), async {
+            let cid_idx_2 = make_cid_idx();
             cid_idx_2.resolve_prefix(&draft_0_prefix).await
         })
         .await
@@ -15497,6 +15511,7 @@ async fn test_change_id_index_with_immutable_heads_default_budget_exact_stop_cac
     let fut_3 = async {
         waiter_3_rx.wait_for(|&started| started).await.unwrap();
         with_index_walk_budget(budget_3.clone(), async {
+            let cid_idx_3 = make_cid_idx();
             cid_idx_3.resolve_prefix(&draft_0_prefix).await
         })
         .await
@@ -15525,7 +15540,7 @@ async fn test_change_id_index_with_immutable_heads_default_budget_exact_stop_cac
         release_tx.send(()).unwrap();
     };
 
-    let (res_1, res_2, res_3, ()) = tokio::join!(fut_1, fut_2, fut_3, coordinator);
+    let ((cid_idx_1, res_1), res_2, res_3, ()) = tokio::join!(fut_1, fut_2, fut_3, coordinator);
 
     let expected_draft_0 = &draft_commits[0].0;
     for (label, res) in [
@@ -16109,4 +16124,1962 @@ async fn test_change_id_index_with_immutable_heads_tight_per_walk_budget_fails_c
             .is_none(),
         "failed octopus build must leave the shared OnceCell uninitialized"
     );
+}
+
+/// Verifies `eval_latest_stream` reads cached `CommitGraphNode.committer_timestamp_millis` with
+/// ZERO extra `get_commit` reads, matches `DefaultIndexStore` parity across ties, missing
+/// committer/timestamp (`0i64`), and virtual `ROOT_COMMIT_ID`, and ranks uncommitted
+/// `ServerMutableIndex::add_commit` overlay commits using their committer timestamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_latest_uses_cached_committer_timestamp_zero_extra_reads_and_parity() {
+    use jj_server_common::backend::{Signature as ProtoSignature, Timestamp as ProtoTimestamp};
+
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "latest-ts-proj";
+    let repo = "latest-ts-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+    let jj_store = make_jj_store(&store, repo, proj);
+
+    let root_id = root_commit_id();
+    let mut chain_ids: Vec<CommitId> = Vec::with_capacity(105);
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+
+    // Build a 105-commit chain with varied timestamps, intentional ties, missing committer,
+    // and missing timestamp (both canonicalized to 0).
+    for i in 1u32..=105 {
+        let cid_bytes = make_commit_id_u32(i);
+        let ch_bytes = make_change_id_u32(i);
+        let mut proto = synthetic_proto_commit(&cid_bytes, &ch_bytes, vec![parent.clone()]);
+        proto.description = format!("commit {i}\n");
+        proto.committer = match i {
+            // Missing committer -> canonical 0.
+            50 => None,
+            // Present committer with missing timestamp -> canonical 0.
+            51 => Some(ProtoSignature {
+                name: "MissingTs".into(),
+                email: "missing@example.com".into(),
+                timestamp: None,
+            }),
+            // Tie timestamps on commits 20, 40, 60, 80, 100.
+            20 | 40 | 60 | 80 | 100 => Some(ProtoSignature {
+                name: "Tie".into(),
+                email: "tie@example.com".into(),
+                timestamp: Some(ProtoTimestamp {
+                    millis_since_epoch: 500_000,
+                    tz_offset: 0,
+                }),
+            }),
+            // High timestamps scattered through the range.
+            15 => Some(ProtoSignature {
+                name: "High".into(),
+                email: "high@example.com".into(),
+                timestamp: Some(ProtoTimestamp {
+                    millis_since_epoch: 900_000,
+                    tz_offset: 0,
+                }),
+            }),
+            77 => Some(ProtoSignature {
+                name: "Higher".into(),
+                email: "higher@example.com".into(),
+                timestamp: Some(ProtoTimestamp {
+                    millis_since_epoch: 950_000,
+                    tz_offset: 0,
+                }),
+            }),
+            // Negative timestamp so missing/root (0) sorts above it.
+            10 => Some(ProtoSignature {
+                name: "Negative".into(),
+                email: "neg@example.com".into(),
+                timestamp: Some(ProtoTimestamp {
+                    millis_since_epoch: -1_000,
+                    tz_offset: 0,
+                }),
+            }),
+            _ => Some(ProtoSignature {
+                name: "Normal".into(),
+                email: "norm@example.com".into(),
+                timestamp: Some(ProtoTimestamp {
+                    millis_since_epoch: i64::from(i) * 1_000,
+                    tz_offset: 0,
+                }),
+            }),
+        };
+        counting_meta
+            .put_commit(proj, &cid_bytes, &proto, u64::from(i))
+            .await
+            .unwrap();
+        chain_ids.push(CommitId::from_bytes(&cid_bytes));
+        parent = cid_bytes;
+    }
+
+    let main_tip = chain_ids[104].clone();
+    let main_minus_100 = chain_ids[4].clone();
+    let range_expr = ResolvedExpression::Range {
+        roots: Box::new(ResolvedExpression::Commits(vec![main_minus_100.clone()])),
+        heads: Box::new(ResolvedExpression::Commits(vec![main_tip.clone()])),
+        generation: GENERATION_RANGE_FULL,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let latest_10_expr = ResolvedExpression::Latest {
+        candidates: Box::new(range_expr.clone()),
+        count: 10,
+    };
+
+    // 1) Cold `latest(main~100..main, 10)` must perform ZERO single `get_commit` reads.
+    let idx = ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    counting_meta.reset_commit_reads();
+    let got_cold = collect_revset_ids(
+        idx.evaluate_revset(&latest_10_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_cold.len(), 10);
+    assert_eq!(
+        counting_meta.single_commit_reads(),
+        0,
+        "latest() must never issue serial get_commit reads"
+    );
+
+    // 2) Warm `latest(main~100..main, 10)` (graph nodes already cached) must perform ZERO DB reads!
+    counting_meta.reset_commit_reads();
+    let got_warm = collect_revset_ids(
+        idx.evaluate_revset(&latest_10_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_warm, got_cold);
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "warm latest() must do 0 commit DB reads (got {})",
+        counting_meta.commit_reads()
+    );
+    assert_eq!(counting_meta.batch_commit_reads(), 0);
+    assert_eq!(counting_meta.single_commit_reads(), 0);
+
+    // 3) Differential parity against DefaultIndexStore on main~100..main AND on root/missing/negative timestamps.
+    let tmp = tempfile::tempdir().unwrap();
+    let index_path = tmp.path().join("default-index");
+    std::fs::create_dir_all(&index_path).unwrap();
+    let default_loader = RepoLoader::new(
+        test_user_settings(),
+        Arc::clone(&jj_store),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            store.clone(),
+            repo.to_string(),
+            proj.to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(store.clone(), repo.to_string())),
+        Arc::new(DefaultIndexStore::init(&index_path).unwrap()),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let default_repo = default_loader.load_at_head(None).await.unwrap();
+    let mut default_mut = default_repo.readonly_index().start_modification();
+    for cid in &chain_ids {
+        let c = jj_store.get_commit_async(cid).await.unwrap();
+        default_mut.add_commit(&c).await.unwrap();
+    }
+    let default_idx = default_mut.as_index();
+
+    let expected_10 = collect_default_revset_ids(
+        default_idx
+            .evaluate_revset(&latest_10_expr, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got_warm, expected_10,
+        "latest(main~100..main, 10) must match DefaultIndexStore exactly (including ties)"
+    );
+
+    // Missing committer (50), missing timestamp (51), root (0), and negative timestamp (10):
+    // top-3 must select 51, 50, root (all timestamp 0) over commit 10 (-1000) in exact order.
+    let edge_candidates = ResolvedExpression::Commits(vec![
+        chain_ids[49].clone(), // 50: committer None -> 0
+        chain_ids[50].clone(), // 51: timestamp None -> 0
+        chain_ids[9].clone(),  // 10: -1000
+        root_id.clone(),       // root: 0
+    ]);
+    let edge_latest = ResolvedExpression::Latest {
+        candidates: Box::new(edge_candidates),
+        count: 3,
+    };
+    let got_edge = collect_revset_ids(
+        idx.evaluate_revset(&edge_latest, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    let expected_edge = collect_default_revset_ids(
+        default_idx
+            .evaluate_revset(&edge_latest, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_edge, expected_edge);
+    assert!(!got_edge.contains(&chain_ids[9]));
+    assert!(got_edge.contains(&root_id));
+
+    // 4) Uncommitted overlay commit added via ServerMutableIndex::add_commit caches its timestamp.
+    let mut mut_idx = idx.start_modification();
+    let overlay_id = CommitId::from_bytes(&make_commit_id_u32(999));
+    let overlay_ch = ChangeId::from_bytes(&make_change_id_u32(999));
+    let overlay_commit = JjCommit::new(
+        Arc::clone(&jj_store),
+        overlay_id.clone(),
+        Arc::new(jj_lib::backend::Commit {
+            parents: vec![main_tip.clone()],
+            predecessors: vec![],
+            root_tree: Merge::resolved(jj_store.empty_tree_id().clone()),
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: overlay_ch,
+            description: "overlay newest\n".into(),
+            author: make_sig("Overlay", "overlay@example.com", 2_000_000),
+            committer: make_sig("Overlay", "overlay@example.com", 2_000_000),
+            secure_sig: None,
+        }),
+    );
+    mut_idx.add_commit(&overlay_commit).await.unwrap();
+
+    counting_meta.reset_commit_reads();
+    let overlay_latest = ResolvedExpression::Latest {
+        candidates: Box::new(ResolvedExpression::Ancestors {
+            heads: Box::new(ResolvedExpression::Commits(vec![overlay_id.clone()])),
+            generation: 0..5,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        count: 2,
+    };
+    let got_overlay = collect_revset_ids(
+        mut_idx
+            .as_index()
+            .evaluate_revset(&overlay_latest, &jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_overlay.len(), 2);
+    assert_eq!(
+        got_overlay[0], overlay_id,
+        "overlay commit with newest committer_timestamp_millis must rank #1"
+    );
+    assert_eq!(counting_meta.commit_reads(), 0);
+}
+
+/// Verifies explicit upfront operator ceilings on `latest()`, `exactly()` (`HasSize`),
+/// `fork_point()`, and `merge_point()` fail closed with typed `IndexWalkBudgetExceeded`
+/// (with 0 DB reads on upfront checks) while permitting inputs at the exact ceiling.
+#[tokio::test]
+async fn test_revset_operator_ceilings_fail_closed_with_typed_budget_errors() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "ceilings-proj";
+    let repo = "ceilings-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+    let jj_store = make_jj_store(&store, repo, proj);
+
+    let mut ids = Vec::new();
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1u32..=12 {
+        let cid = make_commit_id_u32(i);
+        let ch = make_change_id_u32(i);
+        let proto = synthetic_proto_commit(&cid, &ch, vec![parent.clone()]);
+        counting_meta
+            .put_commit(proj, &cid, &proto, u64::from(i))
+            .await
+            .unwrap();
+        ids.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+
+    let limits = IndexWalkLimits {
+        max_latest_count: 5,
+        max_has_size_count: 5,
+        max_fork_merge_point_inputs: 5,
+        ..IndexWalkLimits::default()
+    };
+    let idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        repo.to_string(),
+        proj.to_string(),
+        IndexWalkBudget::new(limits),
+    );
+    let tip = ids.last().unwrap().clone();
+
+    let assert_budget_kind = |err: RevsetEvaluationError,
+                              expected_kind: IndexWalkBudgetKind,
+                              expected_limit: usize| {
+        match err {
+            RevsetEvaluationError::Other(source) => {
+                let exceeded = source
+                    .downcast_ref::<IndexWalkBudgetExceeded>()
+                    .unwrap_or_else(|| panic!("expected IndexWalkBudgetExceeded, got: {source}"));
+                assert_eq!(exceeded.kind, expected_kind);
+                assert_eq!(exceeded.limit, expected_limit);
+            }
+            other => panic!("expected RevsetEvaluationError::Other, got {other:?}"),
+        }
+    };
+
+    // 1) `latest` count > max_latest_count fails upfront with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Latest {
+                candidates: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+                count: 6,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::LatestCount, 5);
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    // 2) `exactly` (`HasSize`) count > max_has_size_count fails upfront with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HasSize {
+                candidates: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+                count: 6,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::HasSizeCount, 5);
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    // 3) `fork_point` with Commits(6) fails upfront with 0 DB reads; Ancestors(12) fails with ForkPointInputs.
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::ForkPoint(Box::new(ResolvedExpression::Commits(
+                ids[..6].to_vec(),
+            ))),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::ForkPointInputs, 5);
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::ForkPoint(Box::new(ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            })),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::ForkPointInputs, 5);
+
+    // 4) `merge_point` with Commits(6) fails upfront with 0 DB reads; Ancestors(12) fails with MergePointInputs.
+    counting_meta.reset_commit_reads();
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Commits(ids[..6].to_vec())),
+                visible_heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::MergePointInputs, 5);
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    let err = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Ancestors {
+                    heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+                    generation: GENERATION_RANGE_FULL,
+                    parents_range: PARENTS_RANGE_FULL,
+                }),
+                visible_heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert_budget_kind(err, IndexWalkBudgetKind::MergePointInputs, 5);
+
+    // 5) Exact boundary `== 5` succeeds for every operator.
+    let ok_latest = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::Latest {
+                candidates: Box::new(ResolvedExpression::Commits(ids[..5].to_vec())),
+                count: 5,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_latest.len(), 5);
+
+    let ok_size = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::HasSize {
+                candidates: Box::new(ResolvedExpression::Commits(ids[..5].to_vec())),
+                count: 5,
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_size.len(), 5);
+
+    let ok_fp = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::ForkPoint(Box::new(ResolvedExpression::Commits(
+                ids[..5].to_vec(),
+            ))),
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_fp, vec![ids[0].clone()]);
+
+    let ok_mp = collect_revset_ids(
+        idx.evaluate_revset(
+            &ResolvedExpression::MergePoint {
+                roots: Box::new(ResolvedExpression::Commits(ids[..5].to_vec())),
+                visible_heads: Box::new(ResolvedExpression::Commits(vec![tip])),
+            },
+            &jj_store,
+        )
+        .unwrap()
+        .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_mp, vec![ids[4].clone()]);
+}
+
+/// Verifies explicit budget passing across `tokio::spawn` and `LocalSet::spawn_local` boundaries:
+/// `ServerChangeIdIndex`, `ServerRevset` (stream, `containing_fn`, `stream_graph`, `divergent()`),
+/// and `ServerIndex::with_pinned_budget` all retain and charge the parent request's
+/// `IndexWalkBudget` even after crossing a spawn boundary where `ACTIVE_INDEX_WALK_BUDGET` is unset.
+#[tokio::test]
+async fn test_explicit_budget_passing_across_tokio_spawn_and_local_set() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "spawn-budget-proj";
+    let repo = "spawn-budget-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+    let jj_store = make_jj_store(&store, repo, proj);
+
+    let mut ids = Vec::new();
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1u32..=25 {
+        let cid = make_commit_id_u32(i);
+        let ch = make_change_id_u32(i);
+        let proto = synthetic_proto_commit(&cid, &ch, vec![parent.clone()]);
+        meta.put_commit(proj, &cid, &proto, u64::from(i))
+            .await
+            .unwrap();
+        ids.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+
+    // Shared cached index with generous embedded budget.
+    let shared_idx =
+        ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let tip = ids.last().unwrap().clone();
+    let first_ch = ChangeId::from_bytes(&make_change_id_u32(1));
+
+    // 1) Request-scoped `ServerChangeIdIndex` (created from `ServerIndex::with_pinned_budget` or
+    //    `ServerChangeIdIndex::from_head_slice_with_budget`) moved into `tokio::spawn` (where
+    //    `active_index_walk_budget()` is `None`) still charges `req_budget_a` and fails closed.
+    let req_budget_a = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 5,
+        max_total_walk_visits: 5,
+        ..IndexWalkLimits::default()
+    });
+    let cid_idx = shared_idx
+        .with_pinned_budget(req_budget_a.clone())
+        .change_id_index(&mut std::iter::once(&tip))
+        .unwrap();
+    let first_ch_clone = first_ch.clone();
+    let spawn_err = tokio::spawn(async move {
+        assert!(
+            active_index_walk_budget().is_none(),
+            "spawned task must not inherit tokio::task_local!"
+        );
+        cid_idx
+            .resolve_prefix(&HexPrefix::from_id(&first_ch_clone))
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            spawn_err,
+            IndexError::Other(ref s)
+                if matches!(
+                    s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                    Some(IndexWalkBudgetExceeded {
+                        kind: IndexWalkBudgetKind::CommitVisits,
+                        limit: 5
+                    })
+                )
+        ),
+        "expected req_budget_a exhaustion across tokio::spawn, got {spawn_err:?}"
+    );
+    assert!(req_budget_a.total_visits() > 0);
+    assert_eq!(
+        shared_idx.walk_budget().total_visits(),
+        0,
+        "shared index embedded budget must remain untouched"
+    );
+
+    let req_budget_div = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 5,
+        max_total_walk_visits: 5,
+        ..IndexWalkLimits::default()
+    });
+    let div_cid_idx = ServerChangeIdIndex::from_head_slice_with_budget(
+        shared_idx.clone(),
+        std::slice::from_ref(&tip),
+        req_budget_div.clone(),
+    );
+    let tip_for_div = tip.clone();
+    let first_ch_for_div = first_ch.clone();
+    let div_spawn_err = tokio::spawn(async move {
+        assert!(active_index_walk_budget().is_none());
+        div_cid_idx
+            .is_commit_divergent(&tip_for_div, &first_ch_for_div)
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            div_spawn_err,
+            IndexError::Other(ref s)
+                if matches!(
+                    s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                    Some(IndexWalkBudgetExceeded {
+                        kind: IndexWalkBudgetKind::CommitVisits,
+                        limit: 5
+                    })
+                )
+        ),
+        "expected from_head_slice_with_budget exhaustion across tokio::spawn, got {div_spawn_err:?}"
+    );
+    assert!(req_budget_div.total_visits() > 0);
+    assert_eq!(shared_idx.walk_budget().total_visits(), 0);
+
+    // 2) `ServerIndex::with_pinned_budget` preserves `req_budget_b` across `tokio::spawn` for `is_ancestor`.
+    let req_budget_b = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 4,
+        max_total_walk_visits: 4,
+        ..IndexWalkLimits::default()
+    });
+    let pinned = shared_idx.with_pinned_budget(req_budget_b.clone());
+    let first_id = ids[0].clone();
+    let tip_clone = tip.clone();
+    let anc_err = tokio::spawn(async move {
+        assert!(active_index_walk_budget().is_none());
+        pinned.is_ancestor(&first_id, &tip_clone).await
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            anc_err,
+            IndexError::Other(ref s) if s.downcast_ref::<IndexWalkBudgetExceeded>().is_some()
+        ),
+        "expected pinned budget exhaustion across tokio::spawn, got {anc_err:?}"
+    );
+    assert!(req_budget_b.total_visits() > 0);
+    assert_eq!(shared_idx.walk_budget().total_visits(), 0);
+
+    // 3) `ServerRevset` created inside `with_index_walk_budget` and evaluated on a spawned local task
+    //    (where `active_index_walk_budget()` is `None`) still charges `req_budget_c` on stream,
+    //    `containing_fn`, `stream_graph`, and `latest` ceilings!
+    let req_budget_c = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 50,
+        max_total_walk_visits: 50,
+        max_latest_count: 2,
+        ..IndexWalkLimits::default()
+    });
+    let anc_expr = ResolvedExpression::Ancestors {
+        heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+        generation: 0..6,
+        parents_range: PARENTS_RANGE_FULL,
+    };
+    let latest_over_expr = ResolvedExpression::Latest {
+        candidates: Box::new(anc_expr.clone()),
+        count: 3,
+    };
+    let (rs_anc, rs_latest) = with_index_walk_budget(req_budget_c.clone(), async {
+        (
+            shared_idx.evaluate_revset(&anc_expr, &jj_store).unwrap(),
+            shared_idx
+                .evaluate_revset(&latest_over_expr, &jj_store)
+                .unwrap(),
+        )
+    })
+    .await;
+
+    let local = tokio::task::LocalSet::new();
+    let req_budget_c_check = req_budget_c.clone();
+    let tip_for_local = tip.clone();
+    local
+        .run_until(async move {
+            tokio::task::spawn_local(async move {
+                assert!(active_index_walk_budget().is_none());
+                let got = collect_revset_ids(rs_anc.as_ref()).await.unwrap();
+                assert_eq!(got.len(), 6);
+                let after_stream = req_budget_c_check.total_visits();
+                assert!(after_stream >= 6);
+
+                let contains_fn = rs_anc.containing_fn();
+                assert!(contains_fn(&tip_for_local).await.unwrap());
+                assert!(req_budget_c_check.total_visits() > after_stream);
+
+                let graph_nodes: Vec<GraphNode<CommitId>> =
+                    rs_anc.stream_graph().try_collect().await.unwrap();
+                assert_eq!(graph_nodes.len(), 6);
+
+                let ceiling_err = collect_revset_ids(rs_latest.as_ref()).await.unwrap_err();
+                assert!(matches!(
+                    ceiling_err,
+                    RevsetEvaluationError::Other(ref s)
+                        if matches!(
+                            s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                            Some(IndexWalkBudgetExceeded {
+                                kind: IndexWalkBudgetKind::LatestCount,
+                                limit: 2
+                            })
+                        )
+                ));
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+    assert_eq!(
+        shared_idx.walk_budget().total_visits(),
+        0,
+        "shared index embedded budget must never be charged by scoped ServerRevset"
+    );
+}
+
+/// Verifies `ContainingHandle` O(1) fast paths for `ResolvedExpression::Commits(ids)` and
+/// `ResolvedExpression::Ancestors { heads: Commits(head_ids), .. }`, including empty short-circuit,
+/// generation fast-reject with zero ancestor walk DB reads, `ROOT_COMMIT_ID` gen 0, lazy prechecked
+/// stream fallback without double-charging, and 1-hop inverted-parent regression safety.
+#[tokio::test]
+async fn test_containing_handle_fast_paths_commits_and_ancestors() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "contain-fast-proj";
+    let repo = "contain-fast-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+    let jj_store = make_jj_store(&store, repo, proj);
+
+    let mut ids = Vec::new();
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1u32..=50 {
+        let cid = make_commit_id_u32(i);
+        let ch = make_change_id_u32(i);
+        let proto = synthetic_proto_commit(&cid, &ch, vec![parent.clone()]);
+        counting_meta
+            .put_commit(proj, &cid, &proto, u64::from(i))
+            .await
+            .unwrap();
+        ids.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+
+    // 1) `Commits(ids)` O(1) fast path: validates once, serves hits/misses with 0 extra DB reads,
+    //    still charges 1 aggregate visit per call, and caps oversized sets before querying DB.
+    let budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 10,
+        max_total_walk_visits: 100,
+        ..IndexWalkLimits::default()
+    });
+    let idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        repo.to_string(),
+        proj.to_string(),
+        budget.clone(),
+    );
+    let commits_rs = idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![ids[4].clone(), ids[9].clone(), ids[9].clone()]),
+            &jj_store,
+        )
+        .unwrap();
+    let contains = commits_rs.containing_fn();
+    assert!(contains(&ids[4]).await.unwrap());
+    let visits_after_first = budget.total_visits();
+    counting_meta.reset_commit_reads();
+    assert!(contains(&ids[9]).await.unwrap());
+    assert!(!contains(&ids[49]).await.unwrap());
+    assert!(
+        !contains(&CommitId::from_bytes(&make_commit_id_u32(9999)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "Commits(ids) containing_fn must serve subsequent lookups in O(1) with 0 DB reads"
+    );
+    assert_eq!(
+        budget.total_visits(),
+        visits_after_first + 3,
+        "each O(1) contains() call must charge 1 aggregate visit"
+    );
+
+    // Oversized Commits(15) > max_walk_commits(10) fails closed with 0 DB reads.
+    counting_meta.reset_commit_reads();
+    let big_rs = idx
+        .evaluate_revset(&ResolvedExpression::Commits(ids[..15].to_vec()), &jj_store)
+        .unwrap();
+    let big_err = big_rs.containing_fn()(&ids[0]).await.unwrap_err();
+    assert!(matches!(
+        big_err,
+        RevsetEvaluationError::Other(ref s)
+            if matches!(
+                s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                Some(IndexWalkBudgetExceeded {
+                    kind: IndexWalkBudgetKind::CommitVisits,
+                    limit: 10
+                })
+            )
+    ));
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    // Missing commit in Commits([missing]) surfaces corruption consistently with order_commit_ids.
+    let missing_id = CommitId::from_bytes(&make_commit_id_u32(8888));
+    let missing_rs = idx
+        .evaluate_revset(&ResolvedExpression::Commits(vec![missing_id]), &jj_store)
+        .unwrap();
+    let missing_err = missing_rs.containing_fn()(&ids[0]).await.unwrap_err();
+    assert!(
+        matches!(
+            missing_err,
+            RevsetEvaluationError::Other(ref s)
+                if matches!(s.downcast_ref::<StoreError>(), Some(StoreError::Corruption(_)))
+        ),
+        "expected missing commit Corruption, got {missing_err:?}"
+    );
+
+    // 2) `Ancestors { heads: Commits([]), .. }` and empty generation return Ok(false) with 0 DB reads.
+    let fresh_idx = ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    counting_meta.reset_commit_reads();
+    let empty_heads_rs = fresh_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    assert!(!empty_heads_rs.containing_fn()(&ids[0]).await.unwrap());
+    let empty_gen_rs = fresh_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![ids[9].clone()])),
+                generation: 2..2,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    assert!(!empty_gen_rs.containing_fn()(&ids[9]).await.unwrap());
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    // 3) `Ancestors { heads: Commits([c10]), .. }`: fast-rejects c50 (gen 50 > 10) without walking c8..c1!
+    let anc_idx = ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let c10 = ids[9].clone(); // gen 10
+    let c9 = ids[8].clone(); // gen 9 (1-hop parent)
+    let c8 = ids[7].clone(); // gen 8
+    let c5 = ids[4].clone(); // gen 5
+    let c50 = ids[49].clone(); // gen 50
+    // Pre-warm only c10, c9, c8, c50 in L1 so any ancestor walk into c7..c1 shows up immediately.
+    let _ = anc_idx
+        .commit_nodes_batch_chunked(&[c10.clone(), c9.clone(), c8.clone(), c50.clone()])
+        .await
+        .unwrap();
+    counting_meta.reset_commit_reads();
+    let anc_rs = anc_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c10.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let anc_contains = anc_rs.containing_fn();
+    assert!(!anc_contains(&c50).await.unwrap());
+    assert_eq!(
+        counting_meta.commit_reads(),
+        0,
+        "fast-rejecting gen 50 against head gen 10 must never step ancestor stream"
+    );
+
+    // `generation: 3..u64::MAX` on c10 (gen 10) fast-rejects c8 (8 + 3 = 11 > 10) with 0 DB reads!
+    let anc_gen3_rs = anc_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c10.clone()])),
+                generation: 3..u64::MAX,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    assert!(!anc_gen3_rs.containing_fn()(&c8).await.unwrap());
+    assert_eq!(counting_meta.commit_reads(), 0);
+
+    // Now querying c5 (gen 5 <= 10) lazily spins up the prechecked stream and finds c5!
+    assert!(anc_contains(&c5).await.unwrap());
+    assert!(counting_meta.commit_reads() > 0);
+
+    // 4) `Ancestors { heads: Commits([ROOT_COMMIT_ID]), .. }`: fast-rejects c1 (gen 1 > 0), matches root!
+    let root_id = root_commit_id();
+    let root_anc_rs = anc_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![root_id.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let root_contains = root_anc_rs.containing_fn();
+    assert!(!root_contains(&ids[0]).await.unwrap());
+    assert!(root_contains(&root_id).await.unwrap());
+
+    // 5) 1-hop inverted-parent regression: `c_high(gen 20)` is parent of `c_low(gen 10)` ->
+    //    `check_initial_first_hop_monotonic` disables fast-reject so `contains(c_high)` returns true!
+    let inv_proj = "contain-inv-proj";
+    let inv_repo = "contain-inv-repo";
+    store.register_project(inv_proj, None).await.unwrap();
+    store
+        .register_repo_in_project(inv_repo, Some(inv_proj), None)
+        .await
+        .unwrap();
+    let inv_jj_store = make_jj_store(&store, inv_repo, inv_proj);
+    let c_high_b = make_commit_id_u32(701);
+    let c_low_b = make_commit_id_u32(702);
+    counting_meta
+        .put_commit(
+            inv_proj,
+            &c_high_b,
+            &synthetic_proto_commit(
+                &c_high_b,
+                &make_change_id_u32(701),
+                vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            ),
+            20,
+        )
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(
+            inv_proj,
+            &c_low_b,
+            &synthetic_proto_commit(&c_low_b, &make_change_id_u32(702), vec![c_high_b.clone()]),
+            10,
+        )
+        .await
+        .unwrap();
+    let c_high = CommitId::from_bytes(&c_high_b);
+    let c_low = CommitId::from_bytes(&c_low_b);
+    let inv_idx =
+        ServerIndex::with_project_id(store.clone(), inv_repo.to_string(), inv_proj.to_string());
+    let inv_rs = inv_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c_low])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &inv_jj_store,
+        )
+        .unwrap();
+    assert!(
+        inv_rs.containing_fn()(&c_high).await.unwrap(),
+        "1-hop inverted parent must disable fast-reject and still match ancestor"
+    );
+}
+
+/// Verifies adaptive batched commit-proto prefetch (`1 -> 4 -> 16 -> 64`, reset to `1` on match)
+/// and per-commit reuse in `eval_filter_within_stream`, lazy candidate & batch error surfacing,
+/// overlay commit isolation (never leaking to L2 `SharedCommitGraphCache`), and `signed()`
+/// preserving `JjStore` cached `secure_sig` even inside compound predicates.
+#[tokio::test]
+async fn test_filter_within_adaptive_batch_prefetch_reuse_lazy_errors_and_signed() {
+    use jj_server_common::backend::Signature as ProtoSignature;
+
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "filter-batch-proj";
+    let repo = "filter-batch-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+
+    let mut ids = Vec::with_capacity(192);
+    let mut parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for i in 1u32..=192 {
+        let cid = make_commit_id_u32(i);
+        let ch = make_change_id_u32(i);
+        let mut proto = synthetic_proto_commit(&cid, &ch, vec![parent.clone()]);
+        if i == 1 {
+            proto.description = "fix: oldest matching commit\n".into();
+            proto.author = Some(ProtoSignature {
+                name: "alice".into(),
+                email: "alice@example.com".into(),
+                timestamp: None,
+            });
+        } else {
+            proto.description = format!("chore: commit {i}\n");
+            proto.author = Some(ProtoSignature {
+                name: "bob".into(),
+                email: "bob@example.com".into(),
+                timestamp: None,
+            });
+        }
+        counting_meta
+            .put_commit(proj, &cid, &proto, u64::from(i))
+            .await
+            .unwrap();
+        ids.push(CommitId::from_bytes(&cid));
+        parent = cid;
+    }
+
+    let tip = ids[191].clone();
+    let oldest = ids[0].clone();
+    let compound_pred = ResolvedPredicateExpression::Intersection(
+        Box::new(ResolvedPredicateExpression::Filter(
+            RevsetFilterPredicate::AuthorName(StringExpression::pattern(StringPattern::substring(
+                "alice",
+            ))),
+        )),
+        Box::new(ResolvedPredicateExpression::Filter(
+            RevsetFilterPredicate::Description(StringExpression::pattern(
+                StringPattern::substring("fix"),
+            )),
+        )),
+    );
+
+    // 1) 192-commit scan where only oldest matches `author("alice") & description("fix")`:
+    //    warm L1 graph nodes first so we measure ONLY predicate commit-proto reads!
+    let idx = ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let _ = idx.commit_nodes_batch_chunked(&ids).await.unwrap();
+    let jj_store_cold = make_jj_store(&store, repo, proj);
+    counting_meta.reset_commit_reads();
+
+    let scan_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![root_commit_id()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: compound_pred.clone(),
+    };
+    let matches = collect_revset_ids(
+        idx.evaluate_revset(&scan_expr, &jj_store_cold)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(matches, vec![oldest.clone()]);
+    let total_rpcs = counting_meta.single_commit_reads() + counting_meta.batch_commit_reads();
+    assert!(
+        total_rpcs <= 10,
+        "adaptive batching (1->4->16->64) over 192 commits should issue <= 10 DB RPCs, got {total_rpcs} (single={}, batch={})",
+        counting_meta.single_commit_reads(),
+        counting_meta.batch_commit_reads()
+    );
+    assert_eq!(
+        counting_meta.max_batch_size(),
+        64,
+        "adaptive batching must ramp up to 64-commit batches"
+    );
+
+    // 2) `take(1)` when candidate #1 matches must fetch ONLY 1 commit (0 over-fetch, reused across compound pred).
+    let jj_store_take1 = make_jj_store(&store, repo, proj);
+    let take1_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![root_commit_id()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: ResolvedPredicateExpression::Intersection(
+            Box::new(ResolvedPredicateExpression::Filter(
+                RevsetFilterPredicate::AuthorName(StringExpression::pattern(
+                    StringPattern::substring("bob"),
+                )),
+            )),
+            Box::new(ResolvedPredicateExpression::Filter(
+                RevsetFilterPredicate::Description(StringExpression::pattern(
+                    StringPattern::substring("chore"),
+                )),
+            )),
+        ),
+    };
+    counting_meta.reset_commit_reads();
+    let first_only: Vec<CommitId> = idx
+        .evaluate_revset(&take1_expr, &jj_store_take1)
+        .unwrap()
+        .stream()
+        .take(1)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(first_only, vec![tip.clone()]);
+    assert_eq!(
+        counting_meta.commit_reads(),
+        1,
+        "take(1) matching candidate #1 must fetch exactly 1 commit with zero over-fetch (got {})",
+        counting_meta.commit_reads()
+    );
+
+    // 3) Lazy candidate stream error buffering: candidate #1 (gen 192) misses, then batch #2
+    //    (size 4) pulls candidate #2 (gen 191, MATCHES) followed by a candidate stream error
+    //    (tight walk budget on gen 190). `take(1)` must yield candidate #2 without failing!
+    let match_191_pred = ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Description(
+        StringExpression::pattern(StringPattern::substring("commit 191")),
+    ));
+    let tight_budget = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 3, // head(192), 1-hop(191), next(190) -> gen 189 fails!
+        max_total_walk_visits: 10,
+        ..IndexWalkLimits::default()
+    });
+    let tight_idx = ServerIndex::with_budget_and_project(
+        store.clone(),
+        repo.to_string(),
+        proj.to_string(),
+        tight_budget,
+    );
+    let lazy_err_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Ancestors {
+            heads: Box::new(ResolvedExpression::Commits(vec![tip.clone()])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: match_191_pred,
+    };
+    let got_before_err: Vec<CommitId> = tight_idx
+        .evaluate_revset(&lazy_err_expr, &make_jj_store(&store, repo, proj))
+        .unwrap()
+        .stream()
+        .take(1)
+        .try_collect()
+        .await
+        .expect("trailing candidate error in batch must not fail take(1) before match is yielded");
+    assert_eq!(got_before_err, vec![ids[190].clone()]);
+
+    // Draining past the match must surface the buffered candidate stream error.
+    let tight_idx_2 = ServerIndex::with_budget_and_project(
+        store.clone(),
+        repo.to_string(),
+        proj.to_string(),
+        IndexWalkBudget::new(IndexWalkLimits {
+            max_walk_commits: 3,
+            max_total_walk_visits: 10,
+            ..IndexWalkLimits::default()
+        }),
+    );
+    let err_after = collect_revset_ids(
+        tight_idx_2
+            .evaluate_revset(&lazy_err_expr, &make_jj_store(&store, repo, proj))
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_after,
+        RevsetEvaluationError::Other(ref s) if s.downcast_ref::<IndexWalkBudgetExceeded>().is_some()
+    ));
+
+    // 4) Lazy corrupt commit error inside a prefetched batch: candidate #1 misses, candidate #2
+    //    matches, candidate #3 has invalid `root_tree_id` (fails `validate_stored_commit`).
+    //    `take(1)` succeeds; full drain surfaces corruption lazily!
+    let corrupt_proj = "filter-corrupt-proj";
+    let corrupt_repo = "filter-corrupt-repo";
+    store.register_project(corrupt_proj, None).await.unwrap();
+    store
+        .register_repo_in_project(corrupt_repo, Some(corrupt_proj), None)
+        .await
+        .unwrap();
+    let c1_b = make_commit_id_u32(801);
+    let c2_b = make_commit_id_u32(802);
+    let c3_b = make_commit_id_u32(803);
+    let mut p1 = synthetic_proto_commit(
+        &c1_b,
+        &make_change_id_u32(801),
+        vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+    );
+    p1.root_tree_id = vec![]; // Corrupt for validate_stored_commit, valid for graph node!
+    let mut p2 = synthetic_proto_commit(&c2_b, &make_change_id_u32(802), vec![c1_b.clone()]);
+    p2.description = "match-c2\n".into();
+    let mut p3 = synthetic_proto_commit(&c3_b, &make_change_id_u32(803), vec![c2_b.clone()]);
+    p3.description = "miss-c3\n".into();
+    counting_meta
+        .put_commit(corrupt_proj, &c1_b, &p1, 1)
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(corrupt_proj, &c2_b, &p2, 2)
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(corrupt_proj, &c3_b, &p3, 3)
+        .await
+        .unwrap();
+    let c2_id = CommitId::from_bytes(&c2_b);
+    let c3_id = CommitId::from_bytes(&c3_b);
+    let corrupt_idx = ServerIndex::with_project_id(
+        store.clone(),
+        corrupt_repo.to_string(),
+        corrupt_proj.to_string(),
+    );
+    let corrupt_jj = make_jj_store(&store, corrupt_repo, corrupt_proj);
+    let corrupt_expr = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Range {
+            roots: Box::new(ResolvedExpression::Commits(vec![root_commit_id()])),
+            heads: Box::new(ResolvedExpression::Commits(vec![c3_id])),
+            generation: GENERATION_RANGE_FULL,
+            parents_range: PARENTS_RANGE_FULL,
+        }),
+        predicate: ResolvedPredicateExpression::Filter(RevsetFilterPredicate::Description(
+            StringExpression::pattern(StringPattern::substring("match-c2")),
+        )),
+    };
+    let take1_corrupt: Vec<CommitId> = corrupt_idx
+        .evaluate_revset(&corrupt_expr, &corrupt_jj)
+        .unwrap()
+        .stream()
+        .take(1)
+        .try_collect()
+        .await
+        .expect("corrupt commit later in same prefetched batch must not fail take(1)");
+    assert_eq!(take1_corrupt, vec![c2_id]);
+    let drain_corrupt_err = collect_revset_ids(
+        corrupt_idx
+            .evaluate_revset(&corrupt_expr, &corrupt_jj)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            drain_corrupt_err,
+            RevsetEvaluationError::Backend(jj_lib::backend::BackendError::Other(ref s))
+                if matches!(
+                    s.downcast_ref::<StoreError>(),
+                    Some(StoreError::Corruption(msg)) if msg.contains("root_tree_id")
+                )
+        ),
+        "expected typed validate_stored_commit Corruption(root_tree_id) on drain, got {drain_corrupt_err:?}"
+    );
+
+    // 5) Overlay commit in `FilterWithin` works and NEVER leaks into L2 `SharedCommitGraphCache`;
+    //    compound `author("alice") & signed()` preserves `JjStore` cached `secure_sig`!
+    let shared_l2 = Arc::new(SharedCommitGraphCache::new(1024));
+    let authorizer = crate::auth::AuthorizedStoreFactory::new(store.clone());
+    let scoped_l2 = authorizer
+        .authorize_read_identity(None)
+        .authorized_commit_graph_cache(proj, Some(&shared_l2))
+        .unwrap()
+        .unwrap();
+    let l2_idx = ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string())
+        .with_shared_commit_graph_cache(scoped_l2.clone());
+    let signed_jj_store = make_jj_store(&store, repo, proj);
+    let signed_backend_commit = jj_lib::backend::Commit {
+        parents: vec![tip.clone()],
+        predecessors: vec![],
+        root_tree: Merge::resolved(signed_jj_store.empty_tree_id().clone()),
+        conflict_labels: Merge::resolved(String::new()),
+        change_id: ChangeId::from_bytes(&make_change_id_u32(990)),
+        description: "signed alice commit\n".into(),
+        author: make_sig("alice", "alice@example.com", 10_000),
+        committer: make_sig("alice", "alice@example.com", 10_000),
+        secure_sig: None,
+    };
+    let mut sign_fn = |_data: &[u8]| Ok(b"fake-sig".to_vec());
+    let signed_commit = signed_jj_store
+        .write_commit(signed_backend_commit, Some(&mut sign_fn))
+        .await
+        .unwrap();
+    assert!(signed_commit.is_signed());
+
+    // Create a second uncommitted overlay commit (added via mutable index while absent from
+    // MetadataStore so it enters `mut_l2`'s in-memory overlay, then made readable to `JjStore`
+    // for fallback predicate reads) and ensure `FilterWithin` skips it in batch prefetch and
+    // NEVER leaks it into L2!
+    let mut mut_l2 = l2_idx.start_modification();
+    let overlay_cid_bytes = make_commit_id_u32(991);
+    let overlay_ch_bytes = make_change_id_u32(991);
+    let overlay_cid = CommitId::from_bytes(&overlay_cid_bytes);
+    let overlay_commit = JjCommit::new(
+        Arc::clone(&signed_jj_store),
+        overlay_cid.clone(),
+        Arc::new(jj_lib::backend::Commit {
+            parents: vec![signed_commit.id().clone()],
+            predecessors: vec![],
+            root_tree: Merge::resolved(signed_jj_store.empty_tree_id().clone()),
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: ChangeId::from_bytes(&overlay_ch_bytes),
+            description: "overlay miss\n".into(),
+            author: make_sig("bob", "bob@example.com", 11_000),
+            committer: make_sig("bob", "bob@example.com", 11_000),
+            secure_sig: None,
+        }),
+    );
+    mut_l2.add_commit(&overlay_commit).await.unwrap();
+    let mut overlay_proto = synthetic_proto_commit(
+        &overlay_cid_bytes,
+        &overlay_ch_bytes,
+        vec![signed_commit.id().as_bytes().to_vec()],
+    );
+    overlay_proto.description = "overlay miss\n".into();
+    overlay_proto.author = Some(ProtoSignature {
+        name: "bob".into(),
+        email: "bob@example.com".into(),
+        timestamp: None,
+    });
+    counting_meta
+        .put_commit(proj, &overlay_cid_bytes, &overlay_proto, 194)
+        .await
+        .unwrap();
+
+    // Compound `author("alice") & signed()` over `[overlay_cid, tip, signed_commit]`:
+    // batch prefetch runs for `author("alice")` (skipping overlay_cid) while `signed()` STILL
+    // reads `JjStore` cache!
+    let author_and_signed = ResolvedExpression::FilterWithin {
+        candidates: Box::new(ResolvedExpression::Commits(vec![
+            overlay_cid.clone(),
+            tip.clone(),
+            signed_commit.id().clone(),
+        ])),
+        predicate: ResolvedPredicateExpression::Intersection(
+            Box::new(ResolvedPredicateExpression::Filter(
+                RevsetFilterPredicate::AuthorName(StringExpression::pattern(
+                    StringPattern::substring("alice"),
+                )),
+            )),
+            Box::new(ResolvedPredicateExpression::Filter(
+                RevsetFilterPredicate::Signed,
+            )),
+        ),
+    };
+    let signed_hits = collect_revset_ids(
+        mut_l2
+            .as_index()
+            .evaluate_revset(&author_and_signed, &signed_jj_store)
+            .unwrap()
+            .as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        signed_hits,
+        vec![signed_commit.id().clone()],
+        "compound author() & signed() must not bypass JjStore cached secure_sig"
+    );
+    let mut l2_probe = HashMap::new();
+    let misses = scoped_l2
+        .lookup_lru_hits(std::slice::from_ref(&overlay_cid), &mut l2_probe)
+        .unwrap();
+    assert!(
+        l2_probe.is_empty() && misses == vec![overlay_cid],
+        "uncommitted overlay commit must never leak into L2 SharedCommitGraphCache"
+    );
+}
+
+/// Verifies `ContainingHandle::contains` is cancel-safe across `.await` points in both
+/// `CommitsPending` and `AncestorsPending` (initial head fetch and 1-hop monotonicity check):
+/// dropping an in-flight `contains(&cid)` future mid-fetch must leave pending state intact so a
+/// subsequent `contains(&cid).await` still returns `Ok(true)` instead of silently flipping to
+/// `ContainingMode::Empty` (`Ok(false)`).
+#[tokio::test]
+async fn test_containing_fn_cancel_safe_across_pending_fetches() {
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    let proj = "contain-cancel-proj";
+    let repo = "contain-cancel-repo";
+    store.register_project(proj, None).await.unwrap();
+    store
+        .register_repo_in_project(repo, Some(proj), None)
+        .await
+        .unwrap();
+    let jj_store = make_jj_store(&store, repo, proj);
+
+    let c1_b = make_commit_id_u32(901);
+    let c2_b = make_commit_id_u32(902);
+    let c3_b = make_commit_id_u32(903);
+    counting_meta
+        .put_commit(
+            proj,
+            &c1_b,
+            &synthetic_proto_commit(
+                &c1_b,
+                &make_change_id_u32(901),
+                vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(
+            proj,
+            &c2_b,
+            &synthetic_proto_commit(&c2_b, &make_change_id_u32(902), vec![c1_b.clone()]),
+            2,
+        )
+        .await
+        .unwrap();
+    counting_meta
+        .put_commit(
+            proj,
+            &c3_b,
+            &synthetic_proto_commit(&c3_b, &make_change_id_u32(903), vec![c2_b.clone()]),
+            3,
+        )
+        .await
+        .unwrap();
+    let c1 = CommitId::from_bytes(&c1_b);
+    let c2 = CommitId::from_bytes(&c2_b);
+    let c3 = CommitId::from_bytes(&c3_b);
+
+    // 1) `CommitsPending`: drop `contains(&c2)` mid-fetch during `fetch_commit_nodes_budgeted`.
+    let commits_idx =
+        ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let commits_rs = commits_idx
+        .evaluate_revset(
+            &ResolvedExpression::Commits(vec![c1.clone(), c2.clone()]),
+            &jj_store,
+        )
+        .unwrap();
+    let commits_contains = commits_rs.containing_fn();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+    tokio::select! {
+        res = commits_contains(&c2) => {
+            panic!("CommitsPending contains completed before gate released: {res:?}");
+        }
+        _ = entered_rx => {
+            // Drop `commits_contains(&c2)` while awaiting metadata fetch.
+        }
+    }
+    let _ = release_tx.send(());
+    assert!(
+        commits_contains(&c2).await.unwrap(),
+        "subsequent contains(&c2) after dropped CommitsPending fetch must still return Ok(true)"
+    );
+    assert!(commits_contains(&c1).await.unwrap());
+    assert!(!commits_contains(&c3).await.unwrap());
+
+    // 2) `AncestorsPending` (head fetch): drop `contains(&c1)` mid-fetch during
+    //    `fetch_commit_nodes_budgeted`.
+    let anc_head_idx =
+        ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let anc_head_rs = anc_head_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let anc_head_contains = anc_head_rs.containing_fn();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+    tokio::select! {
+        res = anc_head_contains(&c1) => {
+            panic!("AncestorsPending head fetch completed before gate released: {res:?}");
+        }
+        _ = entered_rx => {
+            // Drop `anc_head_contains(&c1)` while awaiting head node fetch.
+        }
+    }
+    let _ = release_tx.send(());
+    assert!(
+        anc_head_contains(&c1).await.unwrap(),
+        "subsequent contains(&c1) after dropped AncestorsPending head fetch must still return Ok(true)"
+    );
+    assert!(anc_head_contains(&c3).await.unwrap());
+
+    // 3) `AncestorsPending` (1-hop monotonicity check): pre-warm head `c3` in L1 so
+    //    `fetch_commit_nodes_budgeted` hits cache and `check_initial_first_hop_monotonic` blocks
+    //    on `batch_gate` fetching parent `c2`, then drop and retry.
+    let anc_hop_idx =
+        ServerIndex::with_project_id(store.clone(), repo.to_string(), proj.to_string());
+    let _ = anc_hop_idx
+        .commit_nodes_batch_chunked(std::slice::from_ref(&c3))
+        .await
+        .unwrap();
+    let anc_hop_rs = anc_hop_idx
+        .evaluate_revset(
+            &ResolvedExpression::Ancestors {
+                heads: Box::new(ResolvedExpression::Commits(vec![c3.clone()])),
+                generation: GENERATION_RANGE_FULL,
+                parents_range: PARENTS_RANGE_FULL,
+            },
+            &jj_store,
+        )
+        .unwrap();
+    let anc_hop_contains = anc_hop_rs.containing_fn();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    counting_meta.set_batch_gate((entered_tx, release_rx));
+    tokio::select! {
+        res = anc_hop_contains(&c2) => {
+            panic!("AncestorsPending 1-hop fetch completed before gate released: {res:?}");
+        }
+        _ = entered_rx => {
+            // Drop `anc_hop_contains(&c2)` while awaiting 1-hop parent monotonicity check.
+        }
+    }
+    let _ = release_tx.send(());
+    assert!(
+        anc_hop_contains(&c2).await.unwrap(),
+        "subsequent contains(&c2) after dropped 1-hop monotonicity check must still return Ok(true)"
+    );
+    assert!(anc_hop_contains(&c1).await.unwrap());
+}
+
+/// Regression test verifying per-request `IndexWalkBudget` isolation when a single `ReadonlyRepo`
+/// (which memoizes `Box<dyn ChangeIdIndex>` in a `OnceCell` across `RepoCache` hits) or a single
+/// `ServerChangeIdIndex` is shared across multiple `with_index_walk_budget` scopes:
+/// 1. Request B charges `budget_b` and does not charge `budget_a` or fail on `budget_a` exhaustion.
+/// 2. Request B does not inherit a degraded build from Request A's tight budget.
+/// 3. Truncation flags (`change_id_truncated` and `change_id_prefix_truncations`) are recorded on
+///    Request B's active budget rather than Request A's budget.
+#[tokio::test]
+async fn test_shared_readonly_repo_and_change_id_index_budget_isolation() {
+    // 1) Shared `Arc<ReadonlyRepo>` across Request A (exhausted tight budget), Request B (fresh
+    //    budget), and Request C (unscoped): `ReadonlyRepo`'s cached `OnceCell<Box<dyn ChangeIdIndex>>`
+    //    must never pin Request A's budget onto subsequent callers.
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let composite = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..CompositeStoreConfig::default()
+        },
+    ));
+    composite
+        .register_repo_in_project("shared-repo", Some("shared-proj"), None)
+        .await
+        .unwrap();
+    let loader = RepoLoader::new(
+        test_user_settings(),
+        make_jj_store(&composite, "shared-repo", "shared-proj"),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "shared-repo".to_string(),
+            "shared-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "shared-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id_and_cache_capacity(
+            composite.clone(),
+            "shared-repo".to_string(),
+            "shared-proj".to_string(),
+            0,
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let repo0 = loader.load_at_head(None).await.unwrap();
+    let mut tx = repo0.start_transaction();
+    let empty_tree = MergedTree::resolved(
+        tx.repo().store().clone(),
+        tx.repo().store().empty_tree_id().clone(),
+    );
+    let mut parent = tx.repo().store().root_commit_id().clone();
+    let mut first_commit_id = None;
+    let mut first_change_id = None;
+    for i in 0..25 {
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![parent], empty_tree.clone())
+            .set_description(format!("shared commit {i}\n"))
+            .write()
+            .await
+            .unwrap();
+        if first_commit_id.is_none() {
+            first_commit_id = Some(commit.id().clone());
+            first_change_id = Some(commit.change_id().clone());
+        }
+        parent = commit.id().clone();
+    }
+    let shared_repo = tx.commit("seed shared readonly repo").await.unwrap();
+    let first_cid = first_commit_id.unwrap();
+    let first_ch = first_change_id.unwrap();
+    let first_prefix = HexPrefix::from_id(&first_ch);
+
+    // Request A initializes `ReadonlyRepo`'s `OnceCell<Box<dyn ChangeIdIndex>>` under a tight
+    // budget and exhausts it.
+    let budget_a = IndexWalkBudget::new(IndexWalkLimits {
+        max_walk_commits: 5,
+        max_total_walk_visits: 5,
+        ..IndexWalkLimits::default()
+    });
+    let err_a = with_index_walk_budget(budget_a.clone(), async {
+        shared_repo.resolve_change_id_prefix(&first_prefix).await
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_a,
+            IndexError::Other(ref s)
+                if matches!(
+                    s.downcast_ref::<IndexWalkBudgetExceeded>(),
+                    Some(IndexWalkBudgetExceeded {
+                        kind: IndexWalkBudgetKind::CommitVisits,
+                        limit: 5
+                    })
+                )
+        ),
+        "expected tight budget_a exhaustion on Request A, got {err_a:?}"
+    );
+    let budget_a_visits_after = budget_a.total_visits();
+    assert!(budget_a_visits_after >= 5);
+    assert_eq!(budget_a.remaining_total_visits(), 0);
+
+    // Request B reuses the exact same `Arc<ReadonlyRepo>` under a fresh budget: must succeed,
+    // charge `budget_b`, and leave exhausted `budget_a` untouched.
+    let budget_b = IndexWalkBudget::default();
+    let (res_b, prefix_len_b) = with_index_walk_budget(budget_b.clone(), async {
+        let res = shared_repo
+            .resolve_change_id_prefix(&first_prefix)
+            .await
+            .expect(
+                "Request B on shared ReadonlyRepo must not fail on Request A's exhausted budget",
+            );
+        let len = shared_repo
+            .shortest_unique_change_id_prefix_len(&first_ch)
+            .await
+            .unwrap();
+        (res, len)
+    })
+    .await;
+    assert!(matches!(
+        res_b,
+        PrefixResolution::SingleMatch(ref targets)
+            if targets.visible_with_offsets().any(|(_, id)| id == &first_cid)
+    ));
+    assert!(prefix_len_b > 0);
+    assert!(
+        budget_b.total_visits() > 0,
+        "Request B must charge its own budget_b"
+    );
+    assert_eq!(
+        budget_a.total_visits(),
+        budget_a_visits_after,
+        "Request B must never charge Request A's budget_a"
+    );
+
+    // Request C outside any `with_index_walk_budget` scope also must not inherit `budget_a`.
+    let res_c = shared_repo
+        .resolve_change_id_prefix(&first_prefix)
+        .await
+        .expect("unscoped caller on shared ReadonlyRepo must not inherit Request A's budget");
+    assert!(matches!(res_c, PrefixResolution::SingleMatch(_)));
+    assert_eq!(budget_a.total_visits(), budget_a_visits_after);
+
+    // 2) Truncated shared `Arc<ReadonlyRepo>` (> MAX_CHANGE_ID_INDEX_COMMITS): Request B hitting
+    //    `ReadonlyRepo`'s memoized `ChangeIdIndex` must record truncation flags on `budget_b`,
+    //    not on `budget_a`.
+    composite
+        .register_repo_in_project("trunc-repo", Some("trunc-proj"), None)
+        .await
+        .unwrap();
+    let mut chain_parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    for g in 1..=(MAX_CHANGE_ID_INDEX_COMMITS as u32 + 10) {
+        let cid = make_commit_id_u32(50_000 + g);
+        let chid = make_change_id_u32(50_000 + g);
+        meta.put_commit(
+            "trunc-proj",
+            &cid,
+            &synthetic_proto_commit(&cid, &chid, vec![chain_parent]),
+            u64::from(g),
+        )
+        .await
+        .unwrap();
+        chain_parent = cid;
+    }
+    let chain_tip = CommitId::from_bytes(&chain_parent);
+    let trunc_loader = RepoLoader::new(
+        test_user_settings(),
+        make_jj_store(&composite, "trunc-repo", "trunc-proj"),
+        Arc::new(ServerWorkspaceStore),
+        Arc::new(ServerOpStore::with_project_id(
+            composite.clone(),
+            "trunc-repo".to_string(),
+            "trunc-proj".to_string(),
+        )),
+        Arc::new(ServerOpHeadsStore::new(
+            composite.clone(),
+            "trunc-repo".to_string(),
+        )),
+        Arc::new(ServerIndexStore::with_project_id(
+            composite.clone(),
+            "trunc-repo".to_string(),
+            "trunc-proj".to_string(),
+        )),
+        Arc::new(ServerSubmoduleStore),
+    );
+    let trunc_repo0 = trunc_loader.load_at_head(None).await.unwrap();
+    let mut trunc_tx = trunc_repo0.start_transaction();
+    let trunc_empty_tree = MergedTree::resolved(
+        trunc_tx.repo().store().clone(),
+        trunc_tx.repo().store().empty_tree_id().clone(),
+    );
+    let trunc_head = trunc_tx
+        .repo_mut()
+        .new_commit(vec![chain_tip], trunc_empty_tree)
+        .set_description("truncated head\n")
+        .write()
+        .await
+        .unwrap();
+    let trunc_repo = trunc_tx.commit("seed truncated repo").await.unwrap();
+    let trunc_head_prefix = HexPrefix::from_id(trunc_head.change_id());
+
+    let trunc_budget_a = IndexWalkBudget::default();
+    with_index_walk_budget(trunc_budget_a.clone(), async {
+        assert!(matches!(
+            trunc_repo
+                .resolve_change_id_prefix(&trunc_head_prefix)
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+    })
+    .await;
+    assert!(trunc_budget_a.change_id_truncated());
+    assert_eq!(trunc_budget_a.change_id_prefix_truncations(), 1);
+    let trunc_a_visits = trunc_budget_a.total_visits();
+    assert!(trunc_a_visits > 0);
+
+    let trunc_budget_b = IndexWalkBudget::default();
+    let trunc_len_b = with_index_walk_budget(trunc_budget_b.clone(), async {
+        assert!(matches!(
+            trunc_repo
+                .resolve_change_id_prefix(&trunc_head_prefix)
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(_)
+        ));
+        trunc_repo
+            .shortest_unique_change_id_prefix_len(trunc_head.change_id())
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(trunc_len_b >= 12);
+    assert!(
+        trunc_budget_b.change_id_truncated(),
+        "Request B must observe change_id_truncated on its own budget"
+    );
+    assert_eq!(
+        trunc_budget_b.change_id_prefix_truncations(),
+        1,
+        "Request B must record prefix truncation on budget_b"
+    );
+    assert_eq!(
+        trunc_budget_a.change_id_prefix_truncations(),
+        1,
+        "Request B must not increment Request A's prefix truncation counter"
+    );
+    assert_eq!(trunc_budget_a.total_visits(), trunc_a_visits);
+
+    // 3) Single shared `ServerChangeIdIndex` (with `immutable_heads`, constructed inside Request A's
+    //    tight budget scope): Request A degrades on a truncated walk; Request B on the exact same
+    //    `ServerChangeIdIndex` must NOT inherit Request A's degraded build, must charge `budget_b`
+    //    (not `budget_a`), and must record truncation flags on `budget_b` (and Request C on cache
+    //    hit must record truncation flags on `budget_c` with 0 visits).
+    let counting_meta = Arc::new(CountingMetadataStore::new());
+    let degraded_store = Arc::new(CompositeStore::with_config(
+        counting_meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            inline_blob_threshold: 0,
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    ));
+    degraded_store
+        .register_repo_in_project("shared-cid-repo", Some("shared-cid-proj"), None)
+        .await
+        .unwrap();
+
+    let mut main_parent = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut main_commits = Vec::with_capacity(500);
+    for g in 1..=500u32 {
+        let cid = make_commit_id_u32(g);
+        let chid = make_change_id_u32(g);
+        counting_meta
+            .put_commit(
+                "shared-cid-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![main_parent]),
+                u64::from(g),
+            )
+            .await
+            .unwrap();
+        main_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        main_parent = cid;
+    }
+    let mut draft_parent = main_commits[4].0.as_bytes().to_vec();
+    let mut draft_commits = Vec::with_capacity(12);
+    for step in 1..=12u32 {
+        let seq = 88_000 + step;
+        let cid = make_commit_id_u32(seq);
+        let chid = make_change_id_u32(seq);
+        counting_meta
+            .put_commit(
+                "shared-cid-proj",
+                &cid,
+                &synthetic_proto_commit(&cid, &chid, vec![draft_parent]),
+                u64::from(5 + step),
+            )
+            .await
+            .unwrap();
+        draft_commits.push((CommitId::from_bytes(&cid), ChangeId::from_bytes(&chid)));
+        draft_parent = cid;
+    }
+
+    let idx = ServerIndex::with_project_id_and_cache_capacity(
+        degraded_store,
+        "shared-cid-repo".to_string(),
+        "shared-cid-proj".to_string(),
+        0,
+    );
+    let main_tip = main_commits[499].0.clone();
+    let draft_tip = draft_commits[11].0.clone();
+    let heads = [main_tip.clone(), draft_tip];
+    let draft_0_cid = &draft_commits[0].0;
+    let draft_0_ch = &draft_commits[0].1;
+    let draft_0_prefix = HexPrefix::from_id(draft_0_ch);
+
+    let shared_limits = IndexWalkLimits {
+        max_walk_commits: MAX_CHANGE_ID_INDEX_COMMITS,
+        max_total_walk_visits: 1_000,
+        ..IndexWalkLimits::default()
+    };
+    let tight_budget_a = IndexWalkBudget::new(shared_limits);
+    tight_budget_a.charge_total_visits(900).unwrap();
+
+    // Construct the shared `ServerChangeIdIndex` inside Request A's scope and run Request A.
+    let shared_cid_idx = with_index_walk_budget(tight_budget_a.clone(), async {
+        let cid_idx = ServerChangeIdIndex::with_max_commits_and_immutable_heads(
+            idx.clone(),
+            &heads,
+            std::slice::from_ref(&main_tip),
+            32,
+        )
+        .with_cache_enabled(true);
+        assert_eq!(
+            cid_idx.resolve_prefix(&draft_0_prefix).await.unwrap(),
+            PrefixResolution::NoMatch,
+            "tight Request A must degrade to the 25% reserve"
+        );
+        cid_idx
+    })
+    .await;
+    assert_eq!(shared_cid_idx.was_truncated(), Some(true));
+    assert!(tight_budget_a.change_id_truncated());
+    assert_eq!(tight_budget_a.change_id_prefix_truncations(), 1);
+    let tight_a_visits_after = tight_budget_a.total_visits();
+    assert!(tight_a_visits_after > 900);
+
+    // Request B shares the exact same `shared_cid_idx`: must rebuild cleanly under `fresh_budget_b`,
+    // resolve deep `draft_commits[0]`, charge only `fresh_budget_b`, and record truncation flags on
+    // `fresh_budget_b`.
+    let fresh_budget_b = IndexWalkBudget::new(shared_limits);
+    let (res_b, len_b) = with_index_walk_budget(fresh_budget_b.clone(), async {
+        let res = shared_cid_idx
+            .resolve_prefix(&draft_0_prefix)
+            .await
+            .unwrap();
+        let len = shared_cid_idx
+            .shortest_unique_prefix_len(draft_0_ch)
+            .await
+            .unwrap();
+        (res, len)
+    })
+    .await;
+    assert!(
+        matches!(
+            res_b,
+            PrefixResolution::SingleMatch(ref targets)
+                if targets.visible_with_offsets().any(|(_, id)| id == draft_0_cid)
+        ),
+        "Request B sharing ServerChangeIdIndex must reject Request A's degraded build and resolve draft_commits[0]"
+    );
+    assert!(len_b >= 12);
+    assert!(fresh_budget_b.total_visits() > 0);
+    assert!(fresh_budget_b.change_id_truncated());
+    assert_eq!(fresh_budget_b.change_id_prefix_truncations(), 1);
+    assert_eq!(
+        tight_budget_a.total_visits(),
+        tight_a_visits_after,
+        "Request B must not charge Request A's tight budget"
+    );
+    assert_eq!(
+        tight_budget_a.change_id_prefix_truncations(),
+        1,
+        "Request B must not write prefix truncations to Request A's budget"
+    );
+
+    // Request C on the same `shared_cid_idx` hits the upgraded clean build with 0 DB reads and
+    // records truncation flags on `fresh_budget_c` only.
+    counting_meta.reset_commit_reads();
+    let fresh_budget_c = IndexWalkBudget::new(shared_limits);
+    with_index_walk_budget(fresh_budget_c.clone(), async {
+        assert!(matches!(
+            shared_cid_idx
+                .resolve_prefix(&draft_0_prefix)
+                .await
+                .unwrap(),
+            PrefixResolution::SingleMatch(ref targets)
+                if targets.visible_with_offsets().any(|(_, id)| id == draft_0_cid)
+        ));
+    })
+    .await;
+    assert_eq!(counting_meta.commit_reads(), 0);
+    assert_eq!(fresh_budget_c.total_visits(), 0);
+    assert!(fresh_budget_c.change_id_truncated());
+    assert_eq!(fresh_budget_c.change_id_prefix_truncations(), 1);
+    assert_eq!(fresh_budget_b.change_id_prefix_truncations(), 1);
+    assert_eq!(tight_budget_a.change_id_prefix_truncations(), 1);
 }

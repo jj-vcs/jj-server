@@ -52,9 +52,11 @@ pub(crate) use index::resolve_change_prefix_batched;
 pub use index::{
     CallerCacheKey, EmptyRevset, IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkBudgetKind,
     IndexWalkLimits, MAX_ANCESTRY_WALK_COMMITS, MAX_CHANGE_ID_INDEX_COMMITS,
-    MAX_COMMIT_PREFIX_LOOKUPS, MAX_RECONCILE_TOTAL_COMMIT_VISITS, ScopedCommitGraphCache,
-    ServerChangeIdIndex, ServerIndex, ServerIndexStore, ServerMutableIndex, SharedCommitGraphCache,
-    SharedCommitGraphCacheStats, active_index_walk_budget, with_index_walk_budget,
+    MAX_COMMIT_PREFIX_LOOKUPS, MAX_RECONCILE_TOTAL_COMMIT_VISITS,
+    MAX_REVSET_FORK_MERGE_POINT_INPUTS, MAX_REVSET_HAS_SIZE_COUNT, MAX_REVSET_LATEST_COUNT,
+    ScopedCommitGraphCache, ServerChangeIdIndex, ServerIndex, ServerIndexStore, ServerMutableIndex,
+    SharedCommitGraphCache, SharedCommitGraphCacheStats, active_index_walk_budget,
+    with_index_walk_budget,
 };
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
 pub use op_store::{

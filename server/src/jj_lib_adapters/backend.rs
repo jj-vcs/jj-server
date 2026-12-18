@@ -81,11 +81,12 @@ const MAX_INFLIGHT_BACKEND_SYMLINK_READS: usize = 128;
 static BACKEND_TREE_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_TREE_READS)));
 
-static BACKEND_COMMIT_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
-    Arc::new(tokio::sync::Semaphore::new(
-        MAX_INFLIGHT_BACKEND_COMMIT_READS,
-    ))
-});
+pub(super) static BACKEND_COMMIT_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            MAX_INFLIGHT_BACKEND_COMMIT_READS,
+        ))
+    });
 
 static BACKEND_FILE_READ_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BACKEND_FILE_READS)));
@@ -533,7 +534,7 @@ async fn fetch_commit(
         })
 }
 
-fn validate_stored_commit(
+pub(super) fn validate_stored_commit(
     id: &CommitId,
     proto_commit: &mut jj_server_common::backend::Commit,
 ) -> Result<(), StoreError> {
