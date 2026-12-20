@@ -41,7 +41,8 @@ use tokio::sync::Mutex;
 use tonic::transport::{Channel, Endpoint};
 
 use super::lifecycle::{
-    PidMatch, acquire_daemon_spawn_lock, check_pid_matches_daemon, spawn_and_wait_daemon,
+    PidMatch, acquire_daemon_spawn_lock, check_pid_matches_daemon, locate_daemon_binary,
+    spawn_and_wait_daemon,
 };
 use super::{
     DAEMON_SECRET_HEADER, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE_VERSION_STR, DaemonRuntimeInfo,
@@ -49,7 +50,17 @@ use super::{
     ensure_private_state_dir, read_daemon_runtime_info, verify_private_state_dir,
 };
 
+const DAEMON_BINARY_NOT_FOUND: &str = "jj-server-daemon binary not found next to the jj executable";
 const DAEMON_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(30);
+/// Bounds the connect and health check of an existing daemon. A healthy daemon on a local socket
+/// answers in milliseconds even under load, so a daemon that takes longer is treated as hung and
+/// the command goes direct instead of waiting.
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// HTTP/2 keepalive on daemon channels while RPCs are in flight: a stopped daemon fails the
+/// in-flight RPC within about six seconds, so reads can retry directly. The timeout is long
+/// enough that a busy daemon does not fail proxied writes, which are not retried.
+const DAEMON_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const DAEMON_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DAEMON_ROUTE_LIVENESS_TTL: Duration = Duration::from_secs(2);
 
 static SPAWN_LOCK: Mutex<()> = Mutex::const_new(());
@@ -224,9 +235,9 @@ where
             && let Ok(ep) = Endpoint::from_shared(tcp_url.clone())
             && let Ok(ch) = ep
                 .tcp_nodelay(true)
-                .connect_timeout(Duration::from_secs(5))
-                .http2_keep_alive_interval(Duration::from_secs(300))
-                .keep_alive_timeout(Duration::from_secs(20))
+                .connect_timeout(DAEMON_PROBE_TIMEOUT)
+                .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
+                .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT)
                 .connect()
                 .await
         {
@@ -328,7 +339,7 @@ async fn probe_daemon_health_inner(
         val.set_sensitive(true);
         req.metadata_mut().insert(DAEMON_SECRET_HEADER, val);
     }
-    match tokio::time::timeout(Duration::from_secs(2), client.check(req)).await {
+    match tokio::time::timeout(DAEMON_PROBE_TIMEOUT, client.check(req)).await {
         Ok(Ok(resp)) if resp.get_ref().status() == ServingStatus::Serving => {
             HealthProbeResult::Serving
         }
@@ -440,28 +451,69 @@ pub(super) async fn connect_or_spawn_in(
         return cached;
     }
 
-    let attempt: Result<(DaemonRuntimeInfo, Channel), Box<dyn std::error::Error + Send + Sync>> =
-        async {
-            ensure_private_state_dir(state_dir)?;
-            if let Some(ready) = connect_existing_daemon(state_dir).await? {
-                return Ok(ready);
-            }
-            let _cross_proc_guard = acquire_daemon_spawn_lock(state_dir).await?;
-            if let Some(ready) = connect_existing_daemon(state_dir).await? {
-                return Ok(ready);
-            }
-            spawn_and_wait_daemon(
-                state_dir,
-                cache_dir,
-                Some(default_upstream),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
+    // `Ok(None)`: no daemon is running and none is installed, which is the normal state for
+    // users without jj-server-daemon, so it falls back to direct without creating any files.
+    let attempt: Result<
+        Option<(DaemonRuntimeInfo, Channel)>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > = async {
+        if let Some(ready) = connect_existing_daemon(state_dir).await? {
+            return Ok(Some(ready));
         }
-        .await;
+        // A live daemon that did not answer holds the instance lock, so a new one could not
+        // start either: go direct now instead of waiting for a spawn that must fail.
+        if let Some(info) = read_daemon_runtime_info(state_dir) {
+            let pid = info.pid;
+            let live = tokio::task::spawn_blocking(move || check_pid_matches_daemon(pid))
+                .await
+                .is_ok_and(|m| m == PidMatch::ConfirmedDaemon);
+            if live {
+                return Err(format!(
+                    "jj-server-daemon (pid {pid}) is running but did not answer within {DAEMON_PROBE_TIMEOUT:?}"
+                )
+                .into());
+            }
+        }
+        if locate_daemon_binary().is_none() {
+            return Ok(None);
+        }
+        ensure_private_state_dir(state_dir)?;
+        let _cross_proc_guard = acquire_daemon_spawn_lock(state_dir).await?;
+        if let Some(ready) = connect_existing_daemon(state_dir).await? {
+            return Ok(Some(ready));
+        }
+        spawn_and_wait_daemon(
+            state_dir,
+            cache_dir,
+            Some(default_upstream),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    let attempt = match attempt {
+        Ok(Some(ready)) => Ok(ready),
+        Ok(None) => Err(DAEMON_BINARY_NOT_FOUND.into()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = &attempt {
+        // Quiet on the default path; warn only users who asked for the daemon.
+        if super::daemon_preference() == Some(true) {
+            tracing::warn!(
+                "jj-server-daemon unavailable in {}, falling back to direct connection: {err}",
+                state_dir.display()
+            );
+        } else {
+            tracing::debug!(
+                "jj-server-daemon unavailable in {}, connecting directly: {err}",
+                state_dir.display()
+            );
+        }
+    }
 
     match attempt {
         Ok((info, ch)) => {
@@ -478,10 +530,6 @@ pub(super) async fn connect_or_spawn_in(
             Ok((info, ch))
         }
         Err(err) => {
-            tracing::warn!(
-                "jj-server-daemon unavailable in {}, falling back to direct connection: {err}",
-                state_dir.display()
-            );
             if on_shared_runtime {
                 DAEMON_ROUTE_CACHE.lock().unwrap().insert(
                     state_dir.to_path_buf(),
@@ -493,6 +541,17 @@ pub(super) async fn connect_or_spawn_in(
             Err(err)
         }
     }
+}
+
+/// Routes this process's later RPCs directly for [`DAEMON_UNAVAILABLE_BACKOFF`], after an RPC
+/// through the default daemon failed at the transport level.
+pub fn mark_daemon_unavailable() {
+    DAEMON_ROUTE_CACHE.lock().unwrap().insert(
+        default_daemon_state_dir(),
+        CachedDaemonState::Unavailable {
+            retry_after: Instant::now() + DAEMON_UNAVAILABLE_BACKOFF,
+        },
+    );
 }
 
 pub async fn connect_or_spawn_daemon(
@@ -516,9 +575,9 @@ async fn connect_unix_channel(
     let peer_pid_verified = Arc::new(AtomicBool::new(false));
     let peer_pid_verified_for_conn = Arc::clone(&peer_pid_verified);
     let endpoint = Endpoint::try_from("http://[::]:50051")?
-        .connect_timeout(Duration::from_secs(5))
-        .http2_keep_alive_interval(Duration::from_secs(300))
-        .keep_alive_timeout(Duration::from_secs(20));
+        .connect_timeout(DAEMON_PROBE_TIMEOUT)
+        .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT);
 
     let channel = endpoint
         .connect_with_connector(service_fn(move |_: tonic::transport::Uri| {

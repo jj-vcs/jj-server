@@ -36,6 +36,77 @@ use super::transport::{
 use super::*;
 
 #[test]
+fn daemon_preference_env_wins_over_config_and_unset_means_none() {
+    assert_eq!(daemon_preference_from(None, None), None);
+    assert_eq!(daemon_preference_from(None, Some("not toml [")), None);
+    assert_eq!(daemon_preference_from(Some("maybe"), None), None);
+    assert_eq!(
+        daemon_preference_from(None, Some("enabled = false\n")),
+        Some(false)
+    );
+    assert_eq!(
+        daemon_preference_from(None, Some("enabled = true\n")),
+        Some(true)
+    );
+    assert_eq!(daemon_preference_from(Some("0"), None), Some(false));
+    assert_eq!(
+        daemon_preference_from(Some("off"), Some("enabled = true\n")),
+        Some(false)
+    );
+    assert_eq!(
+        daemon_preference_from(Some("1"), Some("enabled = false\n")),
+        Some(true)
+    );
+}
+
+#[test]
+fn unit_tests_never_route_through_a_daemon() {
+    assert!(!is_daemon_enabled());
+}
+
+#[test]
+fn spawned_daemon_runs_in_root_dir() {
+    let cmd = build_daemon_command(
+        Path::new("/bin/true"),
+        Path::new("/state"),
+        Path::new("/cache"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+}
+
+#[test]
+fn spawned_daemon_gets_absolute_paths() {
+    let cmd = build_daemon_command(
+        Path::new("bin/jj-server-daemon"),
+        Path::new("state"),
+        Path::new("cache"),
+        None,
+        Some(Path::new("sock/daemon.sock")),
+        None,
+        None,
+        None,
+        Stdio::null(),
+        Stdio::null(),
+    );
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        Path::new(cmd.get_program()),
+        cwd.join("bin/jj-server-daemon")
+    );
+    let args: Vec<_> = cmd.get_args().map(Path::new).collect();
+    for expected in ["state", "cache", "sock/daemon.sock"] {
+        assert!(args.contains(&cwd.join(expected).as_path()), "{args:?}");
+    }
+}
+
+#[test]
 fn state_dir_fallback_uses_home_cache_and_never_temp_dir() {
     let home = Path::new("/home/alice");
     let cache = default_daemon_cache_dir_from(None, None, Some(home));

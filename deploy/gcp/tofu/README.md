@@ -38,7 +38,7 @@ Run every command on this page from the repository root.
 
 ## Build the jj Client
 
-The client is jj with the `jj server` commands added, plus jj-server-daemon, an optional local cache. No prebuilt binaries are published, so build them; the first build takes several minutes.
+The client is jj with the `jj server` commands added, plus jj-server-daemon, a local cache that jj starts on its own when it sits next to jj. No prebuilt binaries are published, so build them; the first build takes several minutes.
 
 ```bash
 cargo build --release -p cli -p jj-server-daemon

@@ -763,12 +763,19 @@ impl OpStore for JjServerOpStore {
         let id = id.clone();
         let batcher = self.batcher.clone();
 
-        run_on_tokio(async move {
-            let mut client = crate::util::connect_op_store_client(server_url).await?;
-            let proto_view =
-                read_view_from_server(&mut client, repo_id, &id, None, batcher.as_deref()).await?;
-            Ok(view_from_proto(proto_view)?)
-        })
+        run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let repo_id = repo_id.clone();
+            let id = id.clone();
+            let batcher = batcher.clone();
+            async move {
+                let mut client = crate::util::connect_op_store_client(server_url).await?;
+                let proto_view =
+                    read_view_from_server(&mut client, repo_id, &id, None, batcher.as_deref())
+                        .await?;
+                Ok(view_from_proto(proto_view)?)
+            }
+        }))
         .await
         .map_err(map_op_store_err)
     }
@@ -814,39 +821,46 @@ impl OpStore for JjServerOpStore {
         let requested_id = id.clone();
         let batcher = self.batcher.clone();
 
-        run_on_tokio(async move {
-            let mut client = crate::util::connect_op_store_client(server_url).await?;
-            let response = match client
-                .read_operation(ReadOperationRequest {
-                    repo_id,
-                    operation_id: op_id_bytes,
-                })
-                .await
-            {
-                Ok(r) => r,
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    let mut source = Some(status.into());
-                    if let Some(batcher) = &batcher {
-                        let id = requested_id.as_bytes();
-                        batcher.explain_not_found(ObjectKind::Operation, id, &mut source);
-                    }
-                    return Err(Box::new(OpStoreError::ObjectNotFound {
-                        object_type: "operation".into(),
-                        hash: op_id_hex,
-                        source,
+        run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let repo_id = repo_id.clone();
+            let op_id_bytes = op_id_bytes.clone();
+            let op_id_hex = op_id_hex.clone();
+            let requested_id = requested_id.clone();
+            let batcher = batcher.clone();
+            async move {
+                let mut client = crate::util::connect_op_store_client(server_url).await?;
+                let response = match client
+                    .read_operation(ReadOperationRequest {
+                        repo_id,
+                        operation_id: op_id_bytes,
                     })
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                Err(status) => {
-                    return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-            let proto_op = response
-                .into_inner()
-                .operation
-                .ok_or_else(|| "server response should have contained an operation".to_string())?;
-            Ok(verified_operation_from_proto(&requested_id, proto_op)?)
-        })
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        let mut source = Some(status.into());
+                        if let Some(batcher) = &batcher {
+                            let id = requested_id.as_bytes();
+                            batcher.explain_not_found(ObjectKind::Operation, id, &mut source);
+                        }
+                        return Err(Box::new(OpStoreError::ObjectNotFound {
+                            object_type: "operation".into(),
+                            hash: op_id_hex,
+                            source,
+                        })
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    Err(status) => {
+                        return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                };
+                let proto_op = response.into_inner().operation.ok_or_else(|| {
+                    "server response should have contained an operation".to_string()
+                })?;
+                Ok(verified_operation_from_proto(&requested_id, proto_op)?)
+            }
+        }))
         .await
         .map_err(map_op_store_err)
     }
@@ -899,47 +913,52 @@ impl OpStore for JjServerOpStore {
             return Ok(PrefixResolution::NoMatch);
         }
 
-        run_on_tokio(async move {
-            let mut client = crate::util::connect_op_store_client(server_url).await?;
-            let response = client
-                .resolve_operation_prefix(ResolveOperationPrefixRequest {
-                    repo_id,
-                    hex_prefix: hex_prefix.clone(),
-                })
-                .await?
-                .into_inner();
+        run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let repo_id = repo_id.clone();
+            let hex_prefix = hex_prefix.clone();
+            async move {
+                let mut client = crate::util::connect_op_store_client(server_url).await?;
+                let response = client
+                    .resolve_operation_prefix(ResolveOperationPrefixRequest {
+                        repo_id,
+                        hex_prefix: hex_prefix.clone(),
+                    })
+                    .await?
+                    .into_inner();
 
-            let status = PrefixResolutionStatus::try_from(response.status)
-                .unwrap_or(PrefixResolutionStatus::Unspecified);
-            match status {
-                PrefixResolutionStatus::PrefixResolutionNoMatch => Ok(PrefixResolution::NoMatch),
-                PrefixResolutionStatus::PrefixResolutionSingleMatch => {
-                    if response.matched_operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
-                        return Err(format!(
-                            "server returned invalid matched_operation_id length {}",
-                            response.matched_operation_id.len()
-                        )
-                        .into());
+                let status = PrefixResolutionStatus::try_from(response.status)
+                    .unwrap_or(PrefixResolutionStatus::Unspecified);
+                match status {
+                    PrefixResolutionStatus::PrefixResolutionNoMatch => Ok(PrefixResolution::NoMatch),
+                    PrefixResolutionStatus::PrefixResolutionSingleMatch => {
+                        if response.matched_operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
+                            return Err(format!(
+                                "server returned invalid matched_operation_id length {}",
+                                response.matched_operation_id.len()
+                            )
+                            .into());
+                        }
+                        if !hex::encode(&response.matched_operation_id).starts_with(&hex_prefix) {
+                            return Err(format!(
+                                "ResolveOperationPrefix matched_operation_id {} did not match requested prefix {hex_prefix}",
+                                hex::encode(&response.matched_operation_id)
+                            )
+                            .into());
+                        }
+                        Ok(PrefixResolution::SingleMatch(OperationId::from_bytes(
+                            &response.matched_operation_id,
+                        )))
                     }
-                    if !hex::encode(&response.matched_operation_id).starts_with(&hex_prefix) {
-                        return Err(format!(
-                            "ResolveOperationPrefix matched_operation_id {} did not match requested prefix {hex_prefix}",
-                            hex::encode(&response.matched_operation_id)
-                        )
-                        .into());
+                    PrefixResolutionStatus::PrefixResolutionAmbiguousMatch => {
+                        Ok(PrefixResolution::AmbiguousMatch)
                     }
-                    Ok(PrefixResolution::SingleMatch(OperationId::from_bytes(
-                        &response.matched_operation_id,
-                    )))
-                }
-                PrefixResolutionStatus::PrefixResolutionAmbiguousMatch => {
-                    Ok(PrefixResolution::AmbiguousMatch)
-                }
-                PrefixResolutionStatus::Unspecified => {
-                    Err("server returned unspecified PrefixResolutionStatus".into())
+                    PrefixResolutionStatus::Unspecified => {
+                        Err("server returned unspecified PrefixResolutionStatus".into())
+                    }
                 }
             }
-        })
+        }))
         .await
         .map_err(jj_lib::op_store::OpStoreError::Other)
     }

@@ -2,7 +2,7 @@
 
 JJ Server keeps a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository in a shared commit storage service. Commits, directory trees, file contents, and the operation log live in a database and an object store behind [jj-server](server/), where standard jj keeps them in `.git/` and `.jj/` directories on one disk. Any workstation, VM, or short-lived sandbox can open the same repository without cloning it first, and several people or coding agents can write to it at the same time without lock files.
 
-Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj rebase`, `jj squash`, `jj op log`, and `jj undo` behave in a server-backed workspace the way they do in a local checkout, because the [JJ Server CLI](cli/) is upstream jj with [remote storage backends](lib/) plugged in. Existing Git repositories can be imported and exported, and an optional per-user [caching daemon](daemon/) keeps repeated reads local. The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts for these workspaces.
+Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj rebase`, `jj squash`, `jj op log`, and `jj undo` behave in a server-backed workspace the way they do in a local checkout, because the [JJ Server CLI](cli/) is upstream jj with [remote storage backends](lib/) plugged in. Existing Git repositories can be imported and exported, and a per-user [caching daemon](daemon/), on by default, keeps repeated reads local. The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts for these workspaces.
 
 <!--
 Diagram styling and update instructions:
@@ -20,7 +20,7 @@ flowchart LR
     subgraph Machine["Each workstation, VM, or agent sandbox"]
         Cli("jj client"):::client
         Vfs("jj-vfs<br/>virtual checkout"):::companion
-        Daemon("jj-server-daemon<br/>optional local cache"):::client
+        Daemon("jj-server-daemon<br/>local cache, on by default"):::client
     end
 
     subgraph Service["JJ Server"]
@@ -43,7 +43,7 @@ flowchart LR
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
-Solid arrows are direct calls to the server. Dotted arrows are the optional path through the local cache. Cylinders are storage, and the dashed outline marks jj-vfs as a companion project.
+Solid arrows are direct calls to the server. Dotted arrows are the path through the local cache, which jj takes by default and skips when the cache is off or not installed. Cylinders are storage, and the dashed outline marks jj-vfs as a companion project.
 
 ## Project Status
 
@@ -121,7 +121,7 @@ The second `jj log` prints something like this, with your own change IDs:
 
 The `add greeting` commit is there because it lives on the server and not in either directory, and `default@` shows where the first workspace is.
 
-From here you can turn on the local cache with `jj server daemon enable`, export to a Git repository with `jj server export-git --bare --git-dir /tmp/exported.git` after `jj bookmark set main -r @-`, or bring an existing Git repository in with `jj server import-git --server "$SERVER" --create --git-dir <path>`.
+The local cache, jj-server-daemon, is on by default: jj uses a running daemon, or starts the one next to the jj executable (or at `JJ_SERVER_DAEMON_BIN`), and connects directly to the server otherwise. `jj server daemon status` shows which. Turn it off with `jj server daemon disable` or `JJ_SERVER_USE_DAEMON=0`. From here you can export to a Git repository with `jj server export-git --bare --git-dir /tmp/exported.git` after `jj bookmark set main -r @-`, or bring an existing Git repository in with `jj server import-git --server "$SERVER" --create --git-dir <path>`.
 
 ## Storage Options
 

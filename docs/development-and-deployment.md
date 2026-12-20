@@ -2,7 +2,7 @@
 
 ## Summary
 
-JJ Server builds as a Cargo workspace producing four binaries: jj-server (the remote gRPC storage service), a custom [jj](https://github.com/jj-vcs/jj) CLI with `jj server` subcommands, jj-server-daemon (an optional per-user two-tier caching proxy), and a cross-platform `cargo xtask` workflow driver. Contributors build and test on the host with `cargo`, run containerized stacks via [compose.yaml](../compose.yaml) or [deploy/k8s/](../deploy/k8s/), or deploy single-region and multi-region stacks to Google Cloud, then verify checkouts with `cargo xtask smoke`.
+JJ Server builds as a Cargo workspace producing four binaries: jj-server (the remote gRPC storage service), a custom [jj](https://github.com/jj-vcs/jj) CLI with `jj server` subcommands, jj-server-daemon (a per-user two-tier caching proxy, on by default), and a cross-platform `cargo xtask` workflow driver. Contributors build and test on the host with `cargo`, run containerized stacks via [compose.yaml](../compose.yaml) or [deploy/k8s/](../deploy/k8s/), or deploy single-region and multi-region stacks to Google Cloud, then verify checkouts with `cargo xtask smoke`.
 
 For the conceptual architecture and domain schemas, read [System Design](design.md) and [Data Model](data-model.md) first.
 
@@ -236,9 +236,9 @@ cargo run -p cli -- -R /tmp/ws1 bookmark set main -r @
 cargo run -p cli -- -R /tmp/ws1 server export-git --bare --git-dir /tmp/exported.git
 cargo run -p cli -- server import-git --server http://127.0.0.1:8080 --create --git-dir /tmp/exported.git
 
-# Optional: enable the global per-user jj-server-daemon (pass --disable-disk-cache or set
-# JJ_SERVER_DISABLE_DISK_CACHE=1 on jj-server-daemon for RAM-only mode on restricted tenants):
-cargo run -p cli -- server daemon enable
+# The per-user jj-server-daemon is on by default when its binary sits next to jj
+# (pass --disable-disk-cache or set JJ_SERVER_DISABLE_DISK_CACHE=1 on jj-server-daemon for
+# RAM-only mode on restricted tenants); turn it off with `server daemon disable`:
 cargo run -p cli -- server daemon status
 
 # Run a 16-agent concurrent benchmark (spawns its own isolated temporary jj-server-daemon;

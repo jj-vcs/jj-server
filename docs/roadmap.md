@@ -56,11 +56,11 @@ Future storage work covers pre-allocation quotas, soft-delete holds before clean
 
 ### Unified jj CLI and mountless direct mode
 
-The custom jj binary links unmodified upstream jj libraries through upstream storage and working-copy factories and adds the `jj server` subcommand family (`jj server init`, `jj server clone`, `jj server workspace`, `jj server daemon`, `jj server import-git`, `jj server export-git`) while keeping ordinary local Git repositories working unchanged. Direct daemonless HTTP/2 gRPC mode is the default, allowing containers and hardened sandboxes without FUSE privileges or background daemons to hydrate and snapshot working copies against jj-server.
+The custom jj binary links unmodified upstream jj libraries through upstream storage and working-copy factories and adds the `jj server` subcommand family (`jj server init`, `jj server clone`, `jj server workspace`, `jj server daemon`, `jj server import-git`, `jj server export-git`) while keeping ordinary local Git repositories working unchanged. Direct daemonless HTTP/2 gRPC mode, the fallback when jj-server-daemon is turned off or not installed, allows containers and hardened sandboxes without FUSE privileges or background daemons to hydrate and snapshot working copies against jj-server.
 
 ### Local caching daemon
 
-The optional per-user jj-server-daemon caches immutable commits, trees, symlinks, files, views, and operations over a Unix domain socket on Linux and macOS, or authenticated loopback TCP on Windows. It pairs a byte-bounded L1 in-memory LRU with an optional L2 content-addressed disk cache under owner-only permissions, runs background LRU eviction under a disk quota, supports RAM-only mode, coalesces concurrent cold unary reads, and isolates cache entries by upstream server, scope, and verified caller identity.
+The per-user jj-server-daemon, on by default, caches immutable commits, trees, symlinks, files, views, and operations over a Unix domain socket on Linux and macOS, or authenticated loopback TCP on Windows. It pairs a byte-bounded L1 in-memory LRU with an optional L2 content-addressed disk cache under owner-only permissions, runs background LRU eviction under a disk quota, supports RAM-only mode, coalesces concurrent cold unary reads, and isolates cache entries by upstream server, scope, and verified caller identity.
 
 ### Asynchronous daemon writes and push invalidations
 

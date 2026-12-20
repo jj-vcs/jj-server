@@ -93,6 +93,9 @@ COPY --from=builder /app/target/release/jj /usr/local/bin/jj
 COPY --from=builder /app/target/release/jj-server-daemon /usr/local/bin/jj-server-daemon
 COPY --from=builder /app/target/release/xtask /usr/local/bin/xtask
 ENV HOME=/home/jj
+# Containers are short-lived, so jj connects directly; set JJ_SERVER_USE_DAEMON=1 to use the
+# bundled jj-server-daemon.
+ENV JJ_SERVER_USE_DAEMON=0
 USER 65534:65534
 ENTRYPOINT ["jj"]
 

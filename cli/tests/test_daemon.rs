@@ -20,8 +20,32 @@ use jj_server_lib::daemon_client::read_daemon_stats;
 use jj_server_lib::util::JjServerConfig;
 
 fn jj_daemon_cmd(cwd: &Path, xdg: &Path, daemon_dir: &Path, cache_dir: &Path) -> Command {
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("jj");
+    jj_daemon_cmd_at(
+        assert_cmd::cargo::cargo_bin!("jj"),
+        cwd,
+        xdg,
+        daemon_dir,
+        cache_dir,
+    )
+}
+
+fn jj_daemon_cmd_at(
+    jj: &Path,
+    cwd: &Path,
+    xdg: &Path,
+    daemon_dir: &Path,
+    cache_dir: &Path,
+) -> Command {
+    let mut cmd = Command::new(jj);
+    for var in testutils::SANITIZED_DAEMON_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.current_dir(cwd)
+        .env_remove("JJ_SERVER_DAEMON_SOCKET_DIR")
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
+        .env_remove("JJ_SERVER_USE_DAEMON")
+        .env_remove("JJ_LOG")
         .env("XDG_CONFIG_HOME", xdg)
         .env("JJ_SERVER_DAEMON_DIR", daemon_dir)
         .env("JJ_SERVER_CACHE_DIR", cache_dir)
@@ -72,12 +96,8 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
 
     let server = testutils::spawn_sqlite_server(&dir.path().join("daemon_test.db")).await;
 
-    jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["server", "daemon", "enable"])
-        .assert()
-        .success();
-
-    // Initializing ws1 auto-spawns `jj-server-daemon` on demand.
+    // With no `jj server daemon enable`, initializing ws1 auto-spawns `jj-server-daemon` on
+    // demand because routing is on by default.
     let ws1 = dir.path().join("ws1");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
@@ -564,6 +584,261 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
         .args(["server", "daemon", "stop"])
         .assert()
         .success();
+}
+
+#[test]
+fn test_daemon_routing_defaults_on_and_respects_opt_outs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let daemon_dir = dir.path().join("daemon_state");
+    let cache_dir = dir.path().join("daemon_cache");
+    fs::create_dir_all(&xdg).unwrap();
+    let routing_with = |env: Option<&str>, daemon_bin: Option<&Path>| {
+        let mut cmd = jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir);
+        if let Some(value) = env {
+            cmd.env("JJ_SERVER_USE_DAEMON", value);
+        }
+        if let Some(bin) = daemon_bin {
+            cmd.env("JJ_SERVER_DAEMON_BIN", bin);
+        }
+        let out = cmd.args(["server", "daemon", "status"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Client routing: "))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no routing line in: {stdout}"))
+    };
+    let routing = |env: Option<&str>| routing_with(env, None);
+    let missing_bin = dir.path().join("missing").join("jj-server-daemon");
+    assert!(
+        routing_with(None, Some(&missing_bin)).starts_with("enabled, but jj-server-daemon is not"),
+        "status must say routing is direct when the daemon binary is missing"
+    );
+
+    assert_eq!(
+        routing(None),
+        "enabled (jj starts jj-server-daemon on the next command)",
+        "default must be on"
+    );
+    assert!(routing(Some("0")).starts_with("direct"));
+
+    jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
+        .args(["server", "daemon", "disable"])
+        .assert()
+        .success();
+    assert!(routing(None).starts_with("direct"));
+    assert!(routing(Some("1")).starts_with("enabled"));
+    assert!(
+        !daemon_dir.exists(),
+        "status must not create the daemon state dir"
+    );
+}
+
+#[tokio::test]
+async fn test_default_routing_falls_back_to_direct_quietly_without_daemon_binary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let daemon_dir = dir.path().join("daemon_state");
+    let cache_dir = dir.path().join("daemon_cache");
+    fs::create_dir_all(&xdg).unwrap();
+    let server = testutils::spawn_sqlite_server(&dir.path().join("no_daemon_bin.db")).await;
+    let missing_bin = dir.path().join("missing").join("jj-server-daemon");
+    let ws = dir.path().join("ws");
+
+    // No preference set, so routing is on, but the daemon binary is missing.
+    let run_with = |cwd: &Path, args: &[&str], use_daemon: Option<&str>| {
+        let mut cmd = jj_daemon_cmd(cwd, &xdg, &daemon_dir, &cache_dir);
+        if let Some(value) = use_daemon {
+            cmd.env("JJ_SERVER_USE_DAEMON", value);
+        }
+        let out = cmd
+            .env("JJ_SERVER_DAEMON_BIN", &missing_bin)
+            .env("JJ_LOG", "warn")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "jj {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let run = |cwd: &Path, args: &[&str]| {
+        let stderr = run_with(cwd, args, None);
+        assert!(
+            !stderr.contains("jj-server-daemon"),
+            "a missing daemon binary must not log above debug: {stderr}"
+        );
+    };
+    run(
+        dir.path(),
+        &[
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ],
+    );
+    fs::write(ws.join("hello.txt"), "hello\n").unwrap();
+    run(&ws, &["commit", "-m", "direct without daemon binary"]);
+    run(&ws, &["log", "-r", "@-"]);
+    assert!(
+        !daemon_dir.exists(),
+        "a missing daemon binary must not create daemon state files"
+    );
+    // A user who asked for the daemon is told why it is not used.
+    let stderr = run_with(&ws, &["log", "-r", "@-"], Some("1"));
+    assert!(
+        stderr.contains("jj-server-daemon binary not found"),
+        "an explicit opt-in must warn when the daemon cannot start: {stderr}"
+    );
+}
+
+/// A daemon that stops answering (here SIGSTOP) must not slow later commands much: the client
+/// gives an existing daemon a short deadline, sees its process is alive, and goes direct
+/// without trying to start a second one.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_stopped_daemon_falls_back_to_direct_quickly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let daemon_dir = dir.path().join("daemon_state");
+    let cache_dir = dir.path().join("daemon_cache");
+    fs::create_dir_all(&xdg).unwrap();
+    let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
+    let server = testutils::spawn_sqlite_server(&dir.path().join("stopped.db")).await;
+    let ws = dir.path().join("ws");
+    jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let info: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(daemon_dir.join("daemon.json")).unwrap()).unwrap();
+    let pid = info["pid"].as_u64().unwrap().to_string();
+
+    let signal = |sig: &str| {
+        std::process::Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .unwrap()
+    };
+    assert!(signal("-STOP").success());
+    let start = std::time::Instant::now();
+    let out = jj_daemon_cmd(&ws, &xdg, &daemon_dir, &cache_dir)
+        .args(["log", "-r", "@"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    eprintln!("jj log with a stopped daemon: {elapsed:?}");
+    let status = jj_daemon_cmd(&ws, &xdg, &daemon_dir, &cache_dir)
+        .args(["server", "daemon", "status"])
+        .output()
+        .unwrap();
+    signal("-CONT");
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        status.contains(&format!(
+            "Client routing: enabled, but jj-server-daemon (pid {pid}) is not answering, so direct"
+        )),
+        "status must report the stopped daemon: {status}"
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "a stopped daemon cost {elapsed:?}"
+    );
+}
+
+/// Auto-start runs only `JJ_SERVER_DAEMON_BIN` or the binary next to jj, never one on `PATH`.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_daemon_binary_on_path_is_not_auto_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let daemon_dir = dir.path().join("daemon_state");
+    let cache_dir = dir.path().join("daemon_cache");
+    fs::create_dir_all(&xdg).unwrap();
+    let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
+    let server = testutils::spawn_sqlite_server(&dir.path().join("path_bin.db")).await;
+    let fake_bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let marker = dir.path().join("fake-daemon-ran");
+    let fake = fake_bin_dir.join("jj-server-daemon");
+    fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(fake_bin_dir.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    // A copy of jj with no jj-server-daemon next to it (the build dir may hold one). On the same
+    // volume as the build, so the copy is a cheap clone where the filesystem supports it.
+    let jj = assert_cmd::cargo::cargo_bin!("jj");
+    let lone = tempfile::tempdir_in(jj.parent().unwrap()).unwrap();
+    let lone_jj = lone.path().join("jj");
+    fs::copy(jj, &lone_jj).unwrap();
+
+    let ws = dir.path().join("ws");
+    jj_daemon_cmd_at(&lone_jj, dir.path(), &xdg, &daemon_dir, &cache_dir)
+        .env_remove("JJ_SERVER_DAEMON_BIN")
+        .env("PATH", path)
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert!(
+        !marker.exists(),
+        "a jj-server-daemon on PATH must not be run"
+    );
+}
+
+/// RAM-only mode starts the daemon even when the L2 cache directory cannot be created.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_ram_only_daemon_starts_without_writable_cache_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xdg = dir.path().join("xdg");
+    let daemon_dir = dir.path().join("daemon_state");
+    let read_only = dir.path().join("read_only");
+    let cache_dir = read_only.join("daemon_cache");
+    fs::create_dir_all(&xdg).unwrap();
+    fs::create_dir_all(&read_only).unwrap();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+    let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
+    let server = testutils::spawn_sqlite_server(&dir.path().join("ram_only.db")).await;
+
+    let ws = dir.path().join("ws");
+    jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
+        .env("JJ_SERVER_DISABLE_DISK_CACHE", "1")
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert!(
+        daemon_dir.join("daemon.json").is_file(),
+        "a RAM-only daemon should start without a writable cache dir"
+    );
+    assert!(!cache_dir.exists());
 }
 
 #[test]
