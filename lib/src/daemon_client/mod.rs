@@ -53,7 +53,8 @@ pub use lifecycle::{
 pub use transport::{
     ExistingDaemonConnection, connect_existing_daemon,
     connect_existing_daemon_any_version_verified, connect_existing_daemon_verified,
-    connect_or_spawn_daemon, probe_daemon_channel_health, probe_daemon_channel_health_any_version,
+    connect_or_spawn_daemon, mark_daemon_unavailable, probe_daemon_channel_health,
+    probe_daemon_channel_health_any_version,
 };
 
 pub use jj_server_common::{
@@ -62,7 +63,7 @@ pub use jj_server_common::{
 
 pub const UPSTREAM_HEADER: &str = "x-jj-server-upstream";
 pub const DAEMON_SECRET_HEADER: &str = "x-jj-server-daemon-secret";
-static DAEMON_PREF_CACHE: LazyLock<StdMutex<Option<(PathBuf, bool)>>> =
+static DAEMON_PREF_CACHE: LazyLock<StdMutex<Option<(PathBuf, Option<bool>)>>> =
     LazyLock::new(|| StdMutex::new(None));
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -232,7 +233,7 @@ pub fn set_user_daemon_enabled(
         );
     }
     write_user_daemon_preference(&cfg_path, enabled)?;
-    *DAEMON_PREF_CACHE.lock().unwrap() = Some((cfg_path.clone(), enabled));
+    *DAEMON_PREF_CACHE.lock().unwrap() = Some((cfg_path.clone(), Some(enabled)));
     Ok(cfg_path)
 }
 
@@ -324,31 +325,53 @@ fn verify_user_config_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether jj-server repositories route RPCs through jj-server-daemon: the explicit preference
+/// from [`daemon_preference`], else on. This crate's own unit tests always connect directly, so a
+/// developer's installed daemon, env or config cannot change them.
 pub fn is_daemon_enabled() -> bool {
-    if let Ok(raw) = std::env::var("JJ_SERVER_USE_DAEMON") {
-        let normalized = raw.trim().to_ascii_lowercase();
-        if matches!(normalized.as_str(), "1" | "true" | "yes" | "on") {
-            return true;
-        }
-        if matches!(normalized.as_str(), "0" | "false" | "no" | "off") {
-            return false;
-        }
+    !cfg!(test) && daemon_preference().unwrap_or(true)
+}
+
+/// The explicit routing preference: `JJ_SERVER_USE_DAEMON` (`0`/`1`, `off`/`on`, ...) wins over the
+/// `enabled` key in the user daemon config. `None` when neither sets it.
+pub fn daemon_preference() -> Option<bool> {
+    let env = std::env::var("JJ_SERVER_USE_DAEMON").ok();
+    if let Some(enabled) = env.as_deref().and_then(parse_daemon_env) {
+        return Some(enabled);
     }
     let cfg_path = user_daemon_config_path();
     if cfg_path.as_os_str().is_empty() {
-        return false;
+        return None;
     }
-    if let Some((cached_path, cached_enabled)) = &*DAEMON_PREF_CACHE.lock().unwrap()
+    if let Some((cached_path, cached)) = &*DAEMON_PREF_CACHE.lock().unwrap()
         && cached_path == &cfg_path
     {
-        return *cached_enabled;
+        return *cached;
     }
-    let enabled = fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<UserDaemonPreference>(&raw).ok())
-        .is_some_and(|pref| pref.enabled);
-    *DAEMON_PREF_CACHE.lock().unwrap() = Some((cfg_path, enabled));
-    enabled
+    let config = fs::read_to_string(&cfg_path).ok();
+    let preference = daemon_preference_from(None, config.as_deref());
+    *DAEMON_PREF_CACHE.lock().unwrap() = Some((cfg_path, preference));
+    preference
+}
+
+fn parse_daemon_env(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves the explicit preference from `JJ_SERVER_USE_DAEMON` and the user daemon config text.
+/// An unset or unrecognized env value defers to the config; a missing or unparsable config sets
+/// nothing.
+fn daemon_preference_from(env: Option<&str>, config: Option<&str>) -> Option<bool> {
+    if let Some(enabled) = env.and_then(parse_daemon_env) {
+        return Some(enabled);
+    }
+    config
+        .and_then(|raw| toml::from_str::<UserDaemonPreference>(raw).ok())
+        .map(|pref| pref.enabled)
 }
 
 pub fn ensure_private_state_dir(dir: &Path) -> std::io::Result<()> {

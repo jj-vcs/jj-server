@@ -31,7 +31,7 @@ use jj_server_lib::daemon_client::{
     DaemonRuntimeInfo, ExistingDaemonConnection, PidMatch, acquire_daemon_spawn_lock,
     check_pid_matches_daemon, connect_existing_daemon,
     connect_existing_daemon_any_version_verified, default_daemon_cache_dir,
-    default_daemon_state_dir, ensure_private_state_dir, is_daemon_enabled,
+    default_daemon_state_dir, ensure_private_state_dir, is_daemon_enabled, locate_daemon_binary,
     probe_daemon_channel_health_any_version, read_daemon_runtime_info, read_daemon_stats,
     set_user_daemon_enabled, spawn_and_wait_daemon, terminate_daemon_pid_with_verification,
     try_lock_existing_daemon_instance_lock, user_daemon_config_path, verify_private_state_dir,
@@ -601,14 +601,28 @@ async fn handle_status() -> Result<(), CommandError> {
     })
     .await;
 
-    println!(
-        "Client routing: {}",
-        if enabled {
-            "enabled (via jj-server-daemon)"
-        } else {
-            "direct (enable with `jj server daemon enable` or JJ_SERVER_USE_DAEMON=1)"
+    // A daemon whose process is alive but did not answer the probe: commands go direct.
+    let silent_pid = matches!(probe, Ok(None))
+        .then(|| read_daemon_runtime_info(&state_dir))
+        .flatten()
+        .map(|info| info.pid)
+        .filter(|&pid| check_pid_matches_daemon(pid) == PidMatch::ConfirmedDaemon);
+    let routing = match &probe {
+        _ if !enabled => {
+            "direct (enable with `jj server daemon enable` or JJ_SERVER_USE_DAEMON=1)".to_owned()
         }
-    );
+        Ok(Some((info, Some(_)))) => format!(
+            "enabled, but jj-server-daemon (pid {}) uses another wire version, so direct (run `jj server daemon stop`)",
+            info.pid
+        ),
+        Ok(Some(_)) => "enabled (via jj-server-daemon)".to_owned(),
+        _ if let Some(pid) = silent_pid => {
+            format!("enabled, but jj-server-daemon (pid {pid}) is not answering, so direct")
+        }
+        _ if locate_daemon_binary().is_none() => "enabled, but jj-server-daemon is not next to the jj executable, so direct (set JJ_SERVER_DAEMON_BIN)".to_owned(),
+        _ => "enabled (jj starts jj-server-daemon on the next command)".to_owned(),
+    };
+    println!("Client routing: {routing}");
     println!("Preference file: {}", user_daemon_config_path().display());
 
     match probe {
@@ -650,6 +664,10 @@ async fn handle_status() -> Result<(), CommandError> {
                     );
                 }
             }
+        }
+        Ok(None) if let Some(pid) = silent_pid => {
+            println!("Daemon state:    RUNNING (pid {pid}) but not answering");
+            println!("L2 cache dir:    {}", cache_dir.display());
         }
         Ok(None) => {
             println!("Daemon state:    STOPPED");

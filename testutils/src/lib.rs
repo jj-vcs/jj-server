@@ -144,16 +144,19 @@ pub const SANITIZED_DAEMON_ENV_VARS: &[&str] = &[
 /// Commands from [`DaemonSandbox::jj_cmd`] isolate daemon discovery (`JJ_SERVER_DAEMON_DIR`),
 /// L2 cache (`JJ_SERVER_CACHE_DIR`), and daemon enablement config (`JJ_SERVER_DAEMON_CONFIG`) inside a
 /// fresh temporary directory, and dropping the sandbox stops every daemon whose state or socket
-/// directory lives inside it.
+/// directory lives inside it. Daemon routing starts off (`enabled = false` in the sandbox
+/// config), so tests run direct unless they call `jj server daemon enable` or set
+/// `JJ_SERVER_USE_DAEMON=1`.
 pub struct DaemonSandbox {
     dir: tempfile::TempDir,
 }
 
 impl DaemonSandbox {
     pub fn new() -> Self {
-        DaemonSandbox {
-            dir: tempfile::tempdir().expect("daemon socket directory should have been created"),
-        }
+        let dir = tempfile::tempdir().expect("daemon socket directory should have been created");
+        std::fs::write(dir.path().join("daemon.toml"), "enabled = false\n")
+            .expect("sandbox daemon config should have been written");
+        DaemonSandbox { dir }
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -169,6 +172,7 @@ impl DaemonSandbox {
         for var in SANITIZED_DAEMON_ENV_VARS {
             cmd.env_remove(var);
         }
+        cmd.env_remove("JJ_SERVER_USE_DAEMON");
         cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
         cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE");
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());

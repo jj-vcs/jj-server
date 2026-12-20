@@ -40,7 +40,8 @@ use std::fs;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use jj_server_common::backend::backend_service_client::BackendServiceClient;
@@ -55,6 +56,7 @@ use tracing::Instrument as _;
 
 use crate::daemon_client::{
     DAEMON_SECRET_HEADER, UPSTREAM_HEADER, connect_or_spawn_daemon, is_daemon_enabled,
+    mark_daemon_unavailable,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -474,15 +476,82 @@ pub fn evict_cached_channel(server_url: &str) {
     CHANNEL_POOL.lock().unwrap().remove(key);
 }
 
+tokio::task_local! {
+    /// Set by [`read_with_direct_retry`]: whether this attempt must skip the daemon, and a flag
+    /// that records whether a client of this attempt was routed through it.
+    static READ_ROUTE: (bool, Arc<AtomicBool>);
+}
+
+/// Runs an idempotent read. If it went through jj-server-daemon and the local connection failed
+/// (the daemon died, stopped answering keepalives, or reset the stream), marks the daemon
+/// unavailable for this process and runs `attempt` once more directly against jj-server.
+/// Mutations must not use this: after a transport error their outcome is unknown, so they keep
+/// returning the error.
+pub async fn read_with_direct_retry<T, F, Fut>(
+    mut attempt: F,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Box<dyn std::error::Error + Send + Sync>>>,
+{
+    let via_daemon = Arc::new(AtomicBool::new(false));
+    let first = READ_ROUTE
+        .scope((false, Arc::clone(&via_daemon)), attempt())
+        .await;
+    match first {
+        Err(err) if via_daemon.load(Ordering::Relaxed) && is_transport_failure(err.as_ref()) => {
+            tracing::debug!("read through jj-server-daemon failed ({err}); retrying directly");
+            mark_daemon_unavailable();
+            READ_ROUTE
+                .scope((true, Arc::new(AtomicBool::new(false))), attempt())
+                .await
+        }
+        other => other,
+    }
+}
+
+/// Whether `err` is a failure of the local hop: a connection or protocol error, or a `Status`
+/// that tonic built from one (those carry a `source`). Statuses the daemon relays from jj-server
+/// arrive in trailers with no `source` and are the server's answer, so they are not retried and
+/// do not mark the daemon down.
+pub(crate) fn is_transport_failure(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(status) = e.downcast_ref::<Status>() {
+            return std::error::Error::source(status).is_some()
+                && matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Unknown
+                        | tonic::Code::Cancelled
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::Internal
+                );
+        }
+        if e.is::<tonic::transport::Error>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 async fn connect_routed_channel(
     server_url: impl Into<String>,
 ) -> Result<(Channel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
     let url_str = server_url.into();
-    if is_daemon_enabled()
+    let (force_direct, via_daemon) = READ_ROUTE
+        .try_with(|(force, flag)| (*force, Some(Arc::clone(flag))))
+        .unwrap_or((false, None));
+    if !force_direct
+        && is_daemon_enabled()
         && let Ok((info, daemon_ch)) = connect_or_spawn_daemon(&url_str).await
         && let Ok(interceptor) =
             ClientInterceptor::via_daemon_with_secret(&url_str, info.secret.as_deref())
     {
+        if let Some(flag) = via_daemon {
+            flag.store(true, Ordering::Relaxed);
+        }
         return Ok((daemon_ch, interceptor));
     }
 

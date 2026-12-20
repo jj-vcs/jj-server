@@ -38,34 +38,19 @@ use super::transport::connect_existing_daemon;
 use super::{DaemonRuntimeInfo, ensure_private_state_dir};
 const DAEMON_SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Finds jj-server-daemon: `JJ_SERVER_DAEMON_BIN` when set, else the binary next to the current
+/// executable. `PATH` is not searched, so auto-spawn never runs a binary from another install
+/// or from a relative `PATH` entry.
 pub fn locate_daemon_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("JJ_SERVER_DAEMON_BIN")
         && !explicit.trim().is_empty()
     {
         let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-        return None;
+        return p.is_file().then_some(p);
     }
     let bin_name = format!("jj-server-daemon{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(&bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(&bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let sibling = std::env::current_exe().ok()?.parent()?.join(bin_name);
+    sibling.is_file().then_some(sibling)
 }
 
 pub(super) fn open_daemon_log(state_dir: &Path) -> std::io::Result<fs::File> {
@@ -123,11 +108,16 @@ pub(super) fn build_daemon_command(
     stdout: Stdio,
     stderr: Stdio,
 ) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--state-dir")
-        .arg(state_dir)
+    // The daemon outlives the command that starts it; keeping that command's cwd would pin it
+    // (for example a jj-vfs mount, which then cannot be unmounted until the daemon idles out).
+    // It runs in `/`, so relative paths are made absolute against this command's cwd first.
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut cmd = Command::new(abs(bin));
+    cmd.current_dir("/")
+        .arg("--state-dir")
+        .arg(abs(state_dir))
         .arg("--cache-dir")
-        .arg(cache_dir)
+        .arg(abs(cache_dir))
         .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
         .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
         .stdin(Stdio::null())
@@ -144,7 +134,7 @@ pub(super) fn build_daemon_command(
         cmd.arg("--upstream").arg(up);
     }
     if let Some(sock) = socket_override {
-        cmd.arg("--socket").arg(sock);
+        cmd.arg("--socket").arg(abs(sock));
     }
     if let Some(addr) = listen_override {
         cmd.arg("--listen").arg(addr);
@@ -169,7 +159,14 @@ pub(super) fn spawn_daemon_child(
     max_disk_cache_mb: Option<u64>,
 ) -> Result<Child, Box<dyn std::error::Error + Send + Sync>> {
     ensure_private_state_dir(state_dir)?;
-    ensure_private_state_dir(cache_dir)?;
+    // RAM-only daemons never touch `cache_dir`, so a read-only cache home must not block them.
+    let ram_only = std::env::var("JJ_SERVER_DISABLE_DISK_CACHE")
+        .ok()
+        .and_then(|raw| super::parse_daemon_env(&raw))
+        .unwrap_or(false);
+    if !ram_only {
+        ensure_private_state_dir(cache_dir)?;
+    }
     let socket_override = socket_override.filter(|p| is_non_empty_os_str(p.as_os_str()));
     #[cfg(unix)]
     {
@@ -179,7 +176,7 @@ pub(super) fn spawn_daemon_child(
         jj_server_common::resolve_unix_socket_path_or_ancestors(&target_socket)?;
     }
     let bin = locate_daemon_binary()
-        .ok_or("jj-server-daemon binary not found alongside jj or in PATH")?;
+        .ok_or("jj-server-daemon binary not found next to the jj executable")?;
 
     let stdout_log = open_daemon_log(state_dir)?;
     let stderr_log = stdout_log.try_clone()?;

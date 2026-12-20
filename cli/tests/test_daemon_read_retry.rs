@@ -1,0 +1,152 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Reads through jj-server-daemon recover directly when the daemon dies or stops mid-process.
+//! The routing settings are process environment, so this file holds a single test.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
+use jj_server_lib::util::JjServerConfig;
+
+fn daemon_pid(state_dir: &Path) -> String {
+    let raw = fs::read_to_string(state_dir.join("daemon.json")).expect("daemon should be running");
+    let info: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    info["pid"].as_u64().unwrap().to_string()
+}
+
+fn signal(sig: &str, pid: &str) {
+    let _ = std::process::Command::new("kill").args([sig, pid]).status();
+}
+
+struct KillOnDrop(Vec<String>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            signal("-CONT", pid);
+            signal("-KILL", pid);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reads_retry_directly_when_daemon_dies_or_stops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = testutils::spawn_sqlite_server(&dir.path().join("retry.db")).await;
+    let ws = dir.path().join("ws");
+    testutils::DaemonSandbox::new()
+        .jj_cmd()
+        .current_dir(dir.path())
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let cfg = JjServerConfig::load_from_store(&ws).unwrap();
+    let store = JjServerOpHeadsStore::new(cfg.repo_id.clone(), cfg.server_url.clone());
+
+    // SAFETY: this binary holds only this test, and no client RPC runs while the environment
+    // changes.
+    unsafe {
+        std::env::set_var("JJ_SERVER_USE_DAEMON", "1");
+        std::env::set_var("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path());
+        std::env::set_var("JJ_SERVER_DAEMON_IDLE_SECS", "30");
+        std::env::set_var("JJ_SERVER_CACHE_DIR", dir.path().join("cache"));
+        std::env::set_var("JJ_SERVER_DAEMON_CONFIG", dir.path().join("daemon.toml"));
+        for var in ["JJ_SERVER_DAEMON_SOCKET", "JJ_SERVER_DAEMON_LISTEN"] {
+            std::env::remove_var(var);
+        }
+    }
+    let mut daemons = KillOnDrop(Vec::new());
+
+    // ReconcileOpHeads is the first RPC of every command; GetOpHeads is its fallback.
+    for (sig, state, reconcile) in [
+        ("-KILL", "killed", false),
+        ("-KILL", "killed_reconcile", true),
+        ("-STOP", "stopped", false),
+        ("-STOP", "stopped_reconcile", true),
+    ] {
+        let state_dir = dir.path().join(state);
+        // SAFETY: as above.
+        unsafe { std::env::set_var("JJ_SERVER_DAEMON_DIR", &state_dir) };
+        let read = || async {
+            if reconcile {
+                store.get_op_heads_with_reconciliation().await
+            } else {
+                store.get_op_heads_without_reconciliation().await
+            }
+        };
+        let heads = read().await.unwrap();
+        let pid = daemon_pid(&state_dir);
+        daemons.0.push(pid.clone());
+
+        signal(sig, &pid);
+        let start = Instant::now();
+        let again = tokio::time::timeout(Duration::from_secs(15), read())
+            .await
+            .unwrap_or_else(|_| panic!("{state}: read hung"))
+            .unwrap_or_else(|err| panic!("{state}: read failed: {err}"));
+        let elapsed = start.elapsed();
+        assert_eq!(again, heads);
+        // A stopped daemon fails the RPC after the 1 s keepalive interval plus the 5 s timeout,
+        // which is kept that long so a busy daemon does not fail proxied writes.
+        let expected = if sig == "-STOP" {
+            Duration::from_secs(5)..Duration::from_secs(8)
+        } else {
+            Duration::ZERO..Duration::from_secs(1)
+        };
+        assert!(
+            expected.contains(&elapsed),
+            "{state}: read took {elapsed:?}, expected {expected:?}"
+        );
+        eprintln!("{state}: read after daemon {sig} took {elapsed:?}");
+    }
+
+    // A healthy daemon relaying jj-server's own failure is not a daemon failure: the read
+    // returns the relayed status instead of retrying directly and marking the daemon down.
+    let state_dir = dir.path().join("relayed");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("JJ_SERVER_DAEMON_DIR", &state_dir) };
+    store.get_op_heads_without_reconciliation().await.unwrap();
+    daemons.0.push(daemon_pid(&state_dir));
+    drop(server);
+    let err = store
+        .get_op_heads_without_reconciliation()
+        .await
+        .expect_err("jj-server is down");
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    let relayed = std::iter::from_fn(|| {
+        let cur = source?;
+        source = cur.source();
+        Some(cur)
+    })
+    .find_map(|e| e.downcast_ref::<tonic::Status>())
+    .unwrap_or_else(|| panic!("expected the daemon's relayed status, got: {err:?}"));
+    assert_eq!(relayed.code(), tonic::Code::Unavailable, "{relayed:?}");
+    // A status from a direct retry would carry its local transport error as `source`.
+    assert!(
+        std::error::Error::source(relayed).is_none(),
+        "the read was retried directly: {relayed:?}"
+    );
+    eprintln!("relayed: {relayed:?}");
+}

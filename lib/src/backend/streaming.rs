@@ -503,31 +503,40 @@ impl JjServerBackend {
         let symlink_id_hex = id.hex();
         let path_str = optional_repo_path_hint(path);
 
-        let target = run_on_tokio(async move {
-            let mut client = crate::util::connect_backend_client(server_url).await?;
-            let res = client
-                .read_symlink(tonic::Request::new(
-                    jj_server_common::backend::ReadSymlinkRequest {
-                        project_id,
-                        symlink_id: symlink_id_bytes,
-                        path: path_str,
-                    },
-                ))
-                .await;
+        let target = run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let project_id = project_id.clone();
+            let symlink_id_bytes = symlink_id_bytes.clone();
+            let symlink_id_hex = symlink_id_hex.clone();
+            let path_str = path_str.clone();
+            async move {
+                let mut client = crate::util::connect_backend_client(server_url).await?;
+                let res = client
+                    .read_symlink(tonic::Request::new(
+                        jj_server_common::backend::ReadSymlinkRequest {
+                            project_id,
+                            symlink_id: symlink_id_bytes,
+                            path: path_str,
+                        },
+                    ))
+                    .await;
 
-            match res {
-                Ok(r) => Ok(r.into_inner().target),
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    Err(Box::new(BackendError::ObjectNotFound {
-                        object_type: "symlink".into(),
-                        hash: symlink_id_hex,
-                        source: Some(status.into()),
-                    })
-                        as Box<dyn std::error::Error + Send + Sync>)
+                match res {
+                    Ok(r) => Ok(r.into_inner().target),
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        Err(Box::new(BackendError::ObjectNotFound {
+                            object_type: "symlink".into(),
+                            hash: symlink_id_hex,
+                            source: Some(status.into()),
+                        })
+                            as Box<dyn std::error::Error + Send + Sync>)
+                    }
+                    Err(status) => {
+                        Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>)
+                    }
                 }
-                Err(status) => Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>),
             }
-        })
+        }))
         .await
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
@@ -637,70 +646,77 @@ impl JjServerBackend {
         let tree_id_hex = id.hex();
         let path_str = optional_repo_path_hint(path);
 
-        let proto_entries = run_on_tokio(async move {
-            let mut client = crate::util::connect_backend_client(server_url).await?;
-            let mut all_entries = Vec::new();
-            let mut page_token = String::new();
-            loop {
-                let res = client
-                    .read_tree(tonic::Request::new(jj_server_common::backend::ReadTreeRequest {
-                        project_id: project_id.clone(),
-                        tree_id: tree_id_bytes.clone(),
-                        path: path_str.clone(),
-                        page_size: 0,
-                        page_token: page_token.clone(),
-                    }))
-                    .await;
+        let proto_entries = run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let project_id = project_id.clone();
+            let tree_id_bytes = tree_id_bytes.clone();
+            let tree_id_hex = tree_id_hex.clone();
+            let path_str = path_str.clone();
+            async move {
+                let mut client = crate::util::connect_backend_client(server_url).await?;
+                let mut all_entries = Vec::new();
+                let mut page_token = String::new();
+                loop {
+                    let res = client
+                        .read_tree(tonic::Request::new(jj_server_common::backend::ReadTreeRequest {
+                            project_id: project_id.clone(),
+                            tree_id: tree_id_bytes.clone(),
+                            path: path_str.clone(),
+                            page_size: 0,
+                            page_token: page_token.clone(),
+                        }))
+                        .await;
 
-                let resp = match res {
-                    Ok(r) => r.into_inner(),
-                    Err(status) if status.code() == tonic::Code::NotFound => {
-                        return Err(Box::new(BackendError::ObjectNotFound {
-                            object_type: "tree".into(),
-                            hash: tree_id_hex,
-                            source: Some(status.into()),
-                        })
+                    let resp = match res {
+                        Ok(r) => r.into_inner(),
+                        Err(status) if status.code() == tonic::Code::NotFound => {
+                            return Err(Box::new(BackendError::ObjectNotFound {
+                                object_type: "tree".into(),
+                                hash: tree_id_hex,
+                                source: Some(status.into()),
+                            })
+                                as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                        Err(status) => {
+                            return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                    };
+                    if !resp.tree_id.is_empty() && resp.tree_id != tree_id_bytes {
+                        return Err(Box::new(std::io::Error::other(format!(
+                            "ReadTree response tree_id {} did not match requested {tree_id_hex}",
+                            jj_lib::hex_util::encode_hex(&resp.tree_id),
+                        )))
                             as Box<dyn std::error::Error + Send + Sync>);
                     }
-                    Err(status) => {
-                        return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
+                    if resp.entries.is_empty() && !resp.next_page_token.is_empty() {
+                        return Err(Box::new(std::io::Error::other(format!(
+                            "ReadTree returned empty page with non-empty next_page_token for tree {tree_id_hex}"
+                        )))
+                            as Box<dyn std::error::Error + Send + Sync>);
                     }
-                };
-                if !resp.tree_id.is_empty() && resp.tree_id != tree_id_bytes {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "ReadTree response tree_id {} did not match requested {tree_id_hex}",
-                        jj_lib::hex_util::encode_hex(&resp.tree_id),
-                    )))
-                        as Box<dyn std::error::Error + Send + Sync>);
+                    if all_entries.len().saturating_add(resp.entries.len()) > MAX_TREE_ENTRIES {
+                        return Err(Box::new(std::io::Error::other(format!(
+                            "ReadTree exceeded maximum of {MAX_TREE_ENTRIES} entries for tree {tree_id_hex}"
+                        )))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    all_entries.extend(resp.entries);
+                    if resp.next_page_token.is_empty() {
+                        break;
+                    }
+                    if !page_token.is_empty()
+                        && resp.next_page_token.as_bytes() <= page_token.as_bytes()
+                    {
+                        return Err(Box::new(std::io::Error::other(format!(
+                            "read_tree pagination cursor did not advance for tree {tree_id_hex}"
+                        )))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    page_token = resp.next_page_token;
                 }
-                if resp.entries.is_empty() && !resp.next_page_token.is_empty() {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "ReadTree returned empty page with non-empty next_page_token for tree {tree_id_hex}"
-                    )))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                if all_entries.len().saturating_add(resp.entries.len()) > MAX_TREE_ENTRIES {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "ReadTree exceeded maximum of {MAX_TREE_ENTRIES} entries for tree {tree_id_hex}"
-                    )))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                all_entries.extend(resp.entries);
-                if resp.next_page_token.is_empty() {
-                    break;
-                }
-                if !page_token.is_empty()
-                    && resp.next_page_token.as_bytes() <= page_token.as_bytes()
-                {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "read_tree pagination cursor did not advance for tree {tree_id_hex}"
-                    )))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                page_token = resp.next_page_token;
+                Ok(all_entries)
             }
-            Ok(all_entries)
-        })
+        }))
         .await
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,
@@ -930,186 +946,204 @@ impl JjServerBackend {
         let path_str = optional_repo_path_hint(path);
         let batcher = self.batcher.clone();
 
-        let chunks = run_on_tokio(async move {
-            let mut client = crate::util::connect_backend_client(server_url).await?;
-            let res = client
-                .read_file(tonic::Request::new(
-                    jj_server_common::backend::ReadFileRequest {
-                        project_id,
-                        file_id: file_id_bytes.clone(),
-                        offset,
-                        max_bytes: length.unwrap_or(0),
-                        path: path_str,
-                    },
-                ))
-                .await;
-            let mut stream = match res {
-                Ok(r) => r.into_inner(),
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    return Err(Box::new(BackendError::ObjectNotFound {
-                        object_type: "file".into(),
-                        hash: file_id_hex,
-                        source: Some(status.into()),
-                    })
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                // The range starts past the end of the file. A whole read
-                // starts at 0, which is never past the end: there the file
-                // must be the empty one. jj-server checks the offset against
-                // the file's size before it streams anything, and reports a
-                // blob store's out-of-range after that as corruption, so this
-                // comes only as the call's status.
-                Err(status) if status.code() == tonic::Code::OutOfRange => {
-                    if check || hashed_size.is_some() {
-                        verify_git_blob_digest(b"", &file_id_bytes, "ReadFile").map_err(|err| {
-                            Box::new(err) as Box<dyn std::error::Error + Send + Sync>
-                        })?;
-                    }
-                    return Ok(None);
-                }
-                Err(status) => {
-                    return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-
-            // Read on the shared runtime, which drives the connection, and
-            // hand the chunks over to the caller's executor.
-            let (tx, rx) = tokio::sync::mpsc::channel(RANGE_READ_AHEAD_CHUNKS);
-            tokio::spawn(async move {
-                // Keeps the channel to the server while the stream is read.
-                let _client = client;
-                let status_error = |status: tonic::Status| {
-                    if status.code() == tonic::Code::NotFound {
-                        let mut source = Some(status.into());
-                        if let Some(batcher) = &batcher {
-                            batcher.explain_not_found(
-                                ObjectKind::File,
-                                &file_id_bytes,
-                                &mut source,
-                            );
-                        }
-                        BackendError::ObjectNotFound {
+        let chunks = run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let project_id = project_id.clone();
+            let file_id_bytes = file_id_bytes.clone();
+            let file_id_hex = file_id_hex.clone();
+            let path_str = path_str.clone();
+            let batcher = batcher.clone();
+            async move {
+                let mut client = crate::util::connect_backend_client(server_url).await?;
+                let res = client
+                    .read_file(tonic::Request::new(
+                        jj_server_common::backend::ReadFileRequest {
+                            project_id,
+                            file_id: file_id_bytes.clone(),
+                            offset,
+                            max_bytes: length.unwrap_or(0),
+                            path: path_str,
+                        },
+                    ))
+                    .await;
+                let mut stream = match res {
+                    Ok(r) => r.into_inner(),
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        return Err(Box::new(BackendError::ObjectNotFound {
                             object_type: "file".into(),
-                            hash: file_id_hex.clone(),
-                            source,
+                            hash: file_id_hex,
+                            source: Some(status.into()),
+                        })
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    // The range starts past the end of the file. A whole read
+                    // starts at 0, which is never past the end: there the file
+                    // must be the empty one. jj-server checks the offset against
+                    // the file's size before it streams anything, and reports a
+                    // blob store's out-of-range after that as corruption, so this
+                    // comes only as the call's status.
+                    Err(status) if status.code() == tonic::Code::OutOfRange => {
+                        if check || hashed_size.is_some() {
+                            verify_git_blob_digest(b"", &file_id_bytes, "ReadFile").map_err(|err| {
+                                Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+                            })?;
                         }
-                    } else {
-                        BackendError::Other(status.into())
+                        return Ok(None);
+                    }
+                    Err(status) => {
+                        return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
                     }
                 };
-                let mut content = check.then(Vec::new);
-                // (hasher, the size it was started with, bytes hashed)
-                let mut hashed = hashed_size.map(|size| {
-                    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
-                    hasher.update(&gix::objs::encode::loose_header(
-                        gix::objs::Kind::Blob,
-                        size,
-                    ));
-                    (hasher, size, 0u64)
-                });
-                let mut remaining = length.unwrap_or(u64::MAX);
-                while remaining > 0 {
-                    let chunk = tokio::select! {
-                        // The caller dropped the stream: dropping `stream`
-                        // ends the call, even while the server sends nothing.
-                        () = tx.closed() => return,
-                        chunk = stream.next() => chunk,
-                    };
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    let mut chunk = match chunk {
-                        Ok(chunk) => chunk.chunk,
-                        Err(status) => {
-                            tx.send(Err(status_error(status))).await.ok();
-                            return;
+
+                // Before any data reaches the caller, a daemon that fails here
+                // makes the read retry directly. Later failures are not replayed.
+                let first = match stream.next().await {
+                    Some(Err(status)) if crate::util::is_transport_failure(&status) => {
+                        return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                    other => other,
+                };
+                let mut stream = stream::iter(first).chain(stream);
+
+                // Read on the shared runtime, which drives the connection, and
+                // hand the chunks over to the caller's executor.
+                let (tx, rx) = tokio::sync::mpsc::channel(RANGE_READ_AHEAD_CHUNKS);
+                tokio::spawn(async move {
+                    // Keeps the channel to the server while the stream is read.
+                    let _client = client;
+                    let status_error = |status: tonic::Status| {
+                        if status.code() == tonic::Code::NotFound {
+                            let mut source = Some(status.into());
+                            if let Some(batcher) = &batcher {
+                                batcher.explain_not_found(
+                                    ObjectKind::File,
+                                    &file_id_bytes,
+                                    &mut source,
+                                );
+                            }
+                            BackendError::ObjectNotFound {
+                                object_type: "file".into(),
+                                hash: file_id_hex.clone(),
+                                source,
+                            }
+                        } else {
+                            BackendError::Other(status.into())
                         }
                     };
-                    // Some consumers take an empty chunk for the end of the
-                    // file.
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    // A server that sends more than asked for: keep only the
-                    // range.
-                    if chunk.len() as u64 > remaining {
-                        chunk.truncate(remaining as usize);
-                    }
-                    remaining -= chunk.len() as u64;
-                    if let Some((hasher, _, read)) = &mut hashed {
-                        hasher.update(&chunk);
-                        *read += chunk.len() as u64;
-                    }
-                    if let Some(content) = &mut content {
-                        if content
-                            .len()
-                            .checked_add(chunk.len())
-                            .is_none_or(|n| n > MAX_STREAM_FILE_BYTES)
-                        {
-                            let err = BackendError::Other(
-                                format!(
-                                    "ReadFile exceeded maximum allowed size of \
-                                     {MAX_STREAM_FILE_BYTES} bytes for file {file_id_hex}"
-                                )
-                                .into(),
-                            );
-                            tx.send(Err(err)).await.ok();
-                            return;
-                        }
-                        content.extend_from_slice(&chunk);
-                    }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        // The caller dropped the stream.
-                        return;
-                    }
-                }
-                // The range is complete, but the server may still end the call
-                // with an error, as when its blob store finds the object longer
-                // than its record only after the range's last byte. The server
-                // stops at `max_bytes`, so this reads no more data, unless it
-                // ignores `max_bytes`: then there is nothing more to learn.
-                if remaining == 0 {
-                    loop {
-                        let item = tokio::select! {
+                    let mut content = check.then(Vec::new);
+                    // (hasher, the size it was started with, bytes hashed)
+                    let mut hashed = hashed_size.map(|size| {
+                        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+                        hasher.update(&gix::objs::encode::loose_header(
+                            gix::objs::Kind::Blob,
+                            size,
+                        ));
+                        (hasher, size, 0u64)
+                    });
+                    let mut remaining = length.unwrap_or(u64::MAX);
+                    while remaining > 0 {
+                        let chunk = tokio::select! {
+                            // The caller dropped the stream: dropping `stream`
+                            // ends the call, even while the server sends nothing.
                             () = tx.closed() => return,
-                            item = stream.next() => item,
+                            chunk = stream.next() => chunk,
                         };
-                        match item {
-                            None => break,
-                            Some(Ok(extra)) if extra.chunk.is_empty() => {}
-                            Some(Ok(_)) => break,
-                            Some(Err(status)) => {
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        let mut chunk = match chunk {
+                            Ok(chunk) => chunk.chunk,
+                            Err(status) => {
                                 tx.send(Err(status_error(status))).await.ok();
                                 return;
                             }
+                        };
+                        // Some consumers take an empty chunk for the end of the
+                        // file.
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        // A server that sends more than asked for: keep only the
+                        // range.
+                        if chunk.len() as u64 > remaining {
+                            chunk.truncate(remaining as usize);
+                        }
+                        remaining -= chunk.len() as u64;
+                        if let Some((hasher, _, read)) = &mut hashed {
+                            hasher.update(&chunk);
+                            *read += chunk.len() as u64;
+                        }
+                        if let Some(content) = &mut content {
+                            if content
+                                .len()
+                                .checked_add(chunk.len())
+                                .is_none_or(|n| n > MAX_STREAM_FILE_BYTES)
+                            {
+                                let err = BackendError::Other(
+                                    format!(
+                                        "ReadFile exceeded maximum allowed size of \
+                                         {MAX_STREAM_FILE_BYTES} bytes for file {file_id_hex}"
+                                    )
+                                    .into(),
+                                );
+                                tx.send(Err(err)).await.ok();
+                                return;
+                            }
+                            content.extend_from_slice(&chunk);
+                        }
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            // The caller dropped the stream.
+                            return;
                         }
                     }
-                }
-                if let Some((hasher, size, read)) = hashed {
-                    let checked = if read == size {
-                        check_git_blob_digest(hasher.try_finalize(), &file_id_bytes, "ReadFile")
-                    } else {
-                        Err(BackendError::Other(
-                            format!(
-                                "ReadFile sent {read} bytes of file {file_id_hex} of size {size}"
-                            )
-                            .into(),
-                        ))
-                    };
-                    if let Err(err) = checked {
+                    // The range is complete, but the server may still end the call
+                    // with an error, as when its blob store finds the object longer
+                    // than its record only after the range's last byte. The server
+                    // stops at `max_bytes`, so this reads no more data, unless it
+                    // ignores `max_bytes`: then there is nothing more to learn.
+                    if remaining == 0 {
+                        loop {
+                            let item = tokio::select! {
+                                () = tx.closed() => return,
+                                item = stream.next() => item,
+                            };
+                            match item {
+                                None => break,
+                                Some(Ok(extra)) if extra.chunk.is_empty() => {}
+                                Some(Ok(_)) => break,
+                                Some(Err(status)) => {
+                                    tx.send(Err(status_error(status))).await.ok();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((hasher, size, read)) = hashed {
+                        let checked = if read == size {
+                            check_git_blob_digest(hasher.try_finalize(), &file_id_bytes, "ReadFile")
+                        } else {
+                            Err(BackendError::Other(
+                                format!(
+                                    "ReadFile sent {read} bytes of file {file_id_hex} of size {size}"
+                                )
+                                .into(),
+                            ))
+                        };
+                        if let Err(err) = checked {
+                            tx.send(Err(err)).await.ok();
+                        }
+                    }
+                    // The read is of the whole file if it ended before its length.
+                    if let Some(content) = content
+                        && (length.is_none() || remaining > 0)
+                        && let Err(err) = verify_git_blob_digest(&content, &file_id_bytes, "ReadFile")
+                    {
                         tx.send(Err(err)).await.ok();
                     }
-                }
-                // The read is of the whole file if it ended before its length.
-                if let Some(content) = content
-                    && (length.is_none() || remaining > 0)
-                    && let Err(err) = verify_git_blob_digest(&content, &file_id_bytes, "ReadFile")
-                {
-                    tx.send(Err(err)).await.ok();
-                }
-            });
-            Ok(Some(rx))
-        })
+                });
+                Ok(Some(rx))
+            }
+        }))
         .await
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,

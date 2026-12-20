@@ -381,35 +381,43 @@ impl Backend for JjServerBackend {
         let commit_id_bytes = id.to_bytes().to_vec();
         let commit_id_hex = id.hex();
 
-        let proto_commit = run_on_tokio(async move {
-            let mut client = crate::util::connect_backend_client(server_url).await?;
-            let res = client
-                .read_commit(tonic::Request::new(
-                    jj_server_common::backend::ReadCommitRequest {
-                        project_id,
-                        commit_id: commit_id_bytes,
-                    },
-                ))
-                .await;
+        let proto_commit = run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let project_id = project_id.clone();
+            let commit_id_bytes = commit_id_bytes.clone();
+            let commit_id_hex = commit_id_hex.clone();
+            async move {
+                let mut client = crate::util::connect_backend_client(server_url).await?;
+                let res = client
+                    .read_commit(tonic::Request::new(
+                        jj_server_common::backend::ReadCommitRequest {
+                            project_id,
+                            commit_id: commit_id_bytes,
+                        },
+                    ))
+                    .await;
 
-            match res {
-                Ok(r) => r.into_inner().commit.ok_or_else(|| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "server response should have contained commit data",
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                }),
-                Err(status) if status.code() == tonic::Code::NotFound => {
-                    Err(Box::new(BackendError::ObjectNotFound {
-                        object_type: "commit".into(),
-                        hash: commit_id_hex,
-                        source: Some(status.into()),
-                    })
-                        as Box<dyn std::error::Error + Send + Sync>)
+                match res {
+                    Ok(r) => r.into_inner().commit.ok_or_else(|| {
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "server response should have contained commit data",
+                        )) as Box<dyn std::error::Error + Send + Sync>
+                    }),
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        Err(Box::new(BackendError::ObjectNotFound {
+                            object_type: "commit".into(),
+                            hash: commit_id_hex,
+                            source: Some(status.into()),
+                        })
+                            as Box<dyn std::error::Error + Send + Sync>)
+                    }
+                    Err(status) => {
+                        Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>)
+                    }
                 }
-                Err(status) => Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>),
             }
-        })
+        }))
         .await
         .map_err(|e| match e.downcast::<BackendError>() {
             Ok(err) => *err,

@@ -89,27 +89,31 @@ impl JjServerOpHeadsStore {
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
 
-        run_on_tokio(async move {
-            let mut client = connect_op_store_client(server_url).await?;
-            let response = client.get_op_heads(GetOpHeadsRequest { repo_id }).await?;
-            let raw_heads = response.into_inner().op_head_ids;
-            if raw_heads.is_empty() {
-                return Err("GetOpHeadsResponse returned empty op_head_ids".into());
-            }
-            let mut head_ids = Vec::with_capacity(raw_heads.len());
-            for b in raw_heads {
-                if b.len() != jj_server_common::OPERATION_ID_LENGTH {
-                    return Err(format!(
-                        "invalid OperationId length in GetOpHeadsResponse: expected {} bytes, got {}",
-                        jj_server_common::OPERATION_ID_LENGTH,
-                        b.len()
-                    )
-                    .into());
+        run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let repo_id = repo_id.clone();
+            async move {
+                let mut client = connect_op_store_client(server_url).await?;
+                let response = client.get_op_heads(GetOpHeadsRequest { repo_id }).await?;
+                let raw_heads = response.into_inner().op_head_ids;
+                if raw_heads.is_empty() {
+                    return Err("GetOpHeadsResponse returned empty op_head_ids".into());
                 }
-                head_ids.push(OperationId::from_bytes(&b));
+                let mut head_ids = Vec::with_capacity(raw_heads.len());
+                for b in raw_heads {
+                    if b.len() != jj_server_common::OPERATION_ID_LENGTH {
+                        return Err(format!(
+                            "invalid OperationId length in GetOpHeadsResponse: expected {} bytes, got {}",
+                            jj_server_common::OPERATION_ID_LENGTH,
+                            b.len()
+                        )
+                        .into());
+                    }
+                    head_ids.push(OperationId::from_bytes(&b));
+                }
+                Ok(head_ids)
             }
-            Ok(head_ids)
-        })
+        }))
         .await
         .map_err(OpHeadsStoreError::Read)
     }
@@ -125,77 +129,81 @@ impl JjServerOpHeadsStore {
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
 
-        let reconciled = run_on_tokio(async move {
-            let mut client = connect_op_store_client(server_url).await?;
-            let inner = match client
-                .reconcile_op_heads(ReconcileOpHeadsRequest {
-                    repo_id: repo_id.clone(),
-                })
-                .await
-            {
-                Ok(resp) => resp.into_inner(),
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::Aborted | tonic::Code::Unimplemented
-                    ) =>
+        let reconciled = run_on_tokio(crate::util::read_with_direct_retry(move || {
+            let server_url = server_url.clone();
+            let repo_id = repo_id.clone();
+            async move {
+                let mut client = connect_op_store_client(server_url).await?;
+                let inner = match client
+                    .reconcile_op_heads(ReconcileOpHeadsRequest {
+                        repo_id: repo_id.clone(),
+                    })
+                    .await
                 {
-                    tracing::warn!(
-                        repo_id = %repo_id,
-                        code = ?status.code(),
-                        error = %status.message(),
-                        "ReconcileOpHeads unavailable or contended; falling back to GetOpHeads"
-                    );
-                    return Ok(None);
-                }
-                Err(status) if status.code() == tonic::Code::PermissionDenied => {
-                    tracing::debug!(
-                        repo_id = %repo_id,
-                        code = ?status.code(),
-                        error = %status.message(),
-                        "ReconcileOpHeads denied; falling back to GetOpHeads"
-                    );
-                    return Ok(None);
-                }
-                Err(status) => return Err(status.into()),
-            };
-            if inner.client_resolution_required {
-                let raw_heads = if inner.current_op_head_ids.is_empty() {
-                    client
-                        .get_op_heads(GetOpHeadsRequest { repo_id })
-                        .await?
-                        .into_inner()
-                        .op_head_ids
-                } else {
-                    inner.current_op_head_ids
-                };
-                if raw_heads.is_empty() {
-                    return Err("ReconcileOpHeads returned empty current_op_head_ids".into());
-                }
-                let mut parsed = Vec::with_capacity(raw_heads.len());
-                for b in raw_heads {
-                    if b.len() != jj_server_common::OPERATION_ID_LENGTH {
-                        return Err(format!(
-                            "invalid OperationId length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
-                            jj_server_common::OPERATION_ID_LENGTH,
-                            b.len()
-                        )
-                        .into());
+                    Ok(resp) => resp.into_inner(),
+                    Err(status)
+                        if matches!(
+                            status.code(),
+                            tonic::Code::Aborted | tonic::Code::Unimplemented
+                        ) =>
+                    {
+                        tracing::warn!(
+                            repo_id = %repo_id,
+                            code = ?status.code(),
+                            error = %status.message(),
+                            "ReconcileOpHeads unavailable or contended; falling back to GetOpHeads"
+                        );
+                        return Ok(None);
                     }
-                    parsed.push(OperationId::from_bytes(&b));
+                    Err(status) if status.code() == tonic::Code::PermissionDenied => {
+                        tracing::debug!(
+                            repo_id = %repo_id,
+                            code = ?status.code(),
+                            error = %status.message(),
+                            "ReconcileOpHeads denied; falling back to GetOpHeads"
+                        );
+                        return Ok(None);
+                    }
+                    Err(status) => return Err(status.into()),
+                };
+                if inner.client_resolution_required {
+                    let raw_heads = if inner.current_op_head_ids.is_empty() {
+                        client
+                            .get_op_heads(GetOpHeadsRequest { repo_id })
+                            .await?
+                            .into_inner()
+                            .op_head_ids
+                    } else {
+                        inner.current_op_head_ids
+                    };
+                    if raw_heads.is_empty() {
+                        return Err("ReconcileOpHeads returned empty current_op_head_ids".into());
+                    }
+                    let mut parsed = Vec::with_capacity(raw_heads.len());
+                    for b in raw_heads {
+                        if b.len() != jj_server_common::OPERATION_ID_LENGTH {
+                            return Err(format!(
+                                "invalid OperationId length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
+                                jj_server_common::OPERATION_ID_LENGTH,
+                                b.len()
+                            )
+                            .into());
+                        }
+                        parsed.push(OperationId::from_bytes(&b));
+                    }
+                    return Ok(Some(parsed));
                 }
-                return Ok(Some(parsed));
+                if inner.op_head.len() != jj_server_common::OPERATION_ID_LENGTH {
+                    return Err(format!(
+                        "invalid resolved op_head length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
+                        jj_server_common::OPERATION_ID_LENGTH,
+                        inner.op_head.len()
+                    )
+                    .into());
+                }
+                Ok(Some(vec![OperationId::from_bytes(&inner.op_head)]))
             }
-            if inner.op_head.len() != jj_server_common::OPERATION_ID_LENGTH {
-                return Err(format!(
-                    "invalid resolved op_head length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
-                    jj_server_common::OPERATION_ID_LENGTH,
-                    inner.op_head.len()
-                )
-                .into());
-            }
-            Ok(Some(vec![OperationId::from_bytes(&inner.op_head)]))
-        })
+        }))
         .await
         .map_err(OpHeadsStoreError::Read)?;
 
