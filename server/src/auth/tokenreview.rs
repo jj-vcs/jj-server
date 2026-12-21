@@ -50,12 +50,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-use super::bearer::{MAX_TOKEN_FILE_BYTES, ScrubbedToken, scrub_bytes, shown_token_path};
+use super::bearer::{MAX_TOKEN_FILE_BYTES, ScrubbedToken, scrub_bytes};
 use super::{
     Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_AUTH_TOKEN_BYTES, MAX_HTTP_BODY_BYTES,
     VerifiedAuth, VerifyError, build_http_client, effective_http_timeout, read_bounded_json,
     validate_endpoint_url, validate_identity_text,
 };
+use crate::bounded_read::{open_regular_file, open_regular_file_async, shown_path};
 
 use super::admission::VerifiedCredential;
 
@@ -151,7 +152,7 @@ fn parse_sa_token_bytes(raw_bytes: Vec<u8>, path: &Path) -> Result<String, Strin
         scrub_bytes(raw_bytes);
         return Err(format!(
             "Kubernetes ServiceAccount token file {} exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes",
-            shown_token_path(path)
+            shown_path(path)
         ));
     }
     let raw_string = match String::from_utf8(raw_bytes) {
@@ -160,7 +161,7 @@ fn parse_sa_token_bytes(raw_bytes: Vec<u8>, path: &Path) -> Result<String, Strin
             scrub_bytes(utf8_err.into_bytes());
             return Err(format!(
                 "Kubernetes ServiceAccount token file {} is not valid UTF-8",
-                shown_token_path(path)
+                shown_path(path)
             ));
         }
     };
@@ -171,7 +172,7 @@ fn parse_sa_token_bytes(raw_bytes: Vec<u8>, path: &Path) -> Result<String, Strin
     {
         Err(format!(
             "Kubernetes ServiceAccount token file {} contains an empty or malformed token",
-            shown_token_path(path)
+            shown_path(path)
         ))
     } else {
         Ok(trimmed.to_string())
@@ -181,10 +182,10 @@ fn parse_sa_token_bytes(raw_bytes: Vec<u8>, path: &Path) -> Result<String, Strin
 }
 
 fn read_sa_token_file(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|e| {
+    let file = open_regular_file(path).map_err(|e| {
         format!(
             "failed to read Kubernetes ServiceAccount token file {}: {e}",
-            shown_token_path(path)
+            shown_path(path)
         )
     })?;
     let mut raw_bytes = Vec::new();
@@ -195,17 +196,17 @@ fn read_sa_token_file(path: &Path) -> Result<String, String> {
         scrub_bytes(raw_bytes);
         return Err(format!(
             "failed to read Kubernetes ServiceAccount token file {}: {e}",
-            shown_token_path(path)
+            shown_path(path)
         ));
     }
     parse_sa_token_bytes(raw_bytes, path)
 }
 
 async fn read_sa_token_file_async(path: &Path) -> Result<String, String> {
-    let file = tokio::fs::File::open(path).await.map_err(|e| {
+    let file = open_regular_file_async(path).await.map_err(|e| {
         format!(
             "failed to read Kubernetes ServiceAccount token file {}: {e}",
-            shown_token_path(path)
+            shown_path(path)
         )
     })?;
     let mut raw_bytes = Vec::new();
@@ -217,7 +218,7 @@ async fn read_sa_token_file_async(path: &Path) -> Result<String, String> {
         scrub_bytes(raw_bytes);
         return Err(format!(
             "failed to read Kubernetes ServiceAccount token file {}: {e}",
-            shown_token_path(path)
+            shown_path(path)
         ));
     }
     parse_sa_token_bytes(raw_bytes, path)

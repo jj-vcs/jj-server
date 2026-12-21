@@ -1580,7 +1580,8 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
     let policy =
         Arc::new(ProjectAccessPolicy::parse("proj-cnt=system:serviceaccount:ns:agent").unwrap());
     let authorizer =
-        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
     let svc = JjServerBackendService::with_authorized_store(authorizer, ServerMetrics::new());
 
     store.register_project("proj-cnt", None).await.unwrap();

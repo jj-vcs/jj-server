@@ -30,6 +30,7 @@ use sha2::Sha256;
 use tonic::Status;
 
 use super::bearer::{MAX_TOKEN_FILE_BYTES, scrub_bytes};
+use crate::bounded_read::{open_regular_file, shown_path};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -185,21 +186,21 @@ impl CommitTokenAuthority {
             }
             Some(trimmed.as_bytes().to_vec())
         } else if let Some(path) = secret_file {
-            let file = std::fs::File::open(path)
-                .map_err(|e| format!("read commit token secret file {}: {e}", path.display()))?;
+            let file = open_regular_file(path)
+                .map_err(|e| format!("read commit token secret file {}: {e}", shown_path(path)))?;
             let mut buf = Vec::new();
             if let Err(e) = file.take(MAX_TOKEN_FILE_BYTES + 1).read_to_end(&mut buf) {
                 scrub_bytes(buf);
                 return Err(format!(
                     "read commit token secret file {}: {e}",
-                    path.display()
+                    shown_path(path)
                 ));
             }
             if buf.len() as u64 > MAX_TOKEN_FILE_BYTES {
                 scrub_bytes(buf);
                 return Err(format!(
                     "commit token secret file {} exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes",
-                    path.display()
+                    shown_path(path)
                 ));
             }
             let text = match String::from_utf8(buf) {
@@ -208,7 +209,7 @@ impl CommitTokenAuthority {
                     scrub_bytes(err.into_bytes());
                     return Err(format!(
                         "commit token secret file {} is not valid UTF-8",
-                        path.display()
+                        shown_path(path)
                     ));
                 }
             };
@@ -219,7 +220,7 @@ impl CommitTokenAuthority {
                 scrub_bytes(trimmed);
                 return Err(format!(
                     "commit token secret file {} is empty",
-                    path.display()
+                    shown_path(path)
                 ));
             }
             Some(trimmed)

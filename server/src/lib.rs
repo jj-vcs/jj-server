@@ -35,6 +35,7 @@
 
 pub mod auth;
 pub mod backend;
+pub(crate) mod bounded_read;
 pub mod hash_utils;
 pub mod jj_lib_adapters;
 pub mod metrics;

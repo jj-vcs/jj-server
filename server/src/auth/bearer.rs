@@ -198,7 +198,7 @@ impl Drop for ScrubbedToken {
 
 /// `path` for an error message. A token pasted where its file's path belongs must not reach the
 /// logs, so only an absolute path is shown.
-pub(super) fn shown_token_path(path: &Path) -> String {
+fn shown_token_path(path: &Path) -> String {
     if path.is_absolute() {
         format!("'{}'", path.display())
     } else {
@@ -212,6 +212,14 @@ pub(super) fn shown_token_path(path: &Path) -> String {
 /// configuration key that named it.
 pub fn load_tokens_from_file(setting: &str, path: &Path) -> Result<Vec<String>, String> {
     let shown = shown_token_path(path);
+    // Checked before opening, so a FIFO or device at the path fails start-up instead of blocking
+    // it. The path is operator-controlled, so a swap between the check and the open is not
+    // defended against.
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("failed to read {setting} {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{setting} {shown} is not a regular file"));
+    }
     let file =
         std::fs::File::open(path).map_err(|e| format!("failed to read {setting} {shown}: {e}"))?;
     let mut raw_bytes = Vec::new();
