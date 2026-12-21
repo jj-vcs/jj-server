@@ -53,7 +53,10 @@ use jj_server_common::op_store::{
 };
 use prost::Message as _;
 
-use crate::util::{connect_backend_client, connect_op_store_client, run_async};
+use crate::util::{
+    PUBLISH_TIMEOUT, connect_backend_client, connect_op_store_client, publish_timeout, run_async,
+    send_publish,
+};
 
 /// Maximum single-file size staged inline in `WriteBatcher` (1 MiB). Larger files bypass
 /// batching and stream immediately through `WriteFileStream`.
@@ -1010,7 +1013,8 @@ pub struct WriteBatcher {
     server_url: String,
     project_id: String,
     repo_id: String,
-    /// Notified whenever the server answers a request of a flush.
+    /// Notified whenever a request of a flush ends: the server answered, or a publish ran out
+    /// of its deadline.
     server_answered: tokio::sync::Notify,
     max_batch_total_bytes: usize,
     max_request_encoded_bytes: usize,
@@ -1708,6 +1712,10 @@ impl WriteBatcher {
     /// `new_op_head_id` in one `BatchWrite` RPC when possible, falling back to `PublishOperation`
     /// and legacy per-object RPCs when older servers return `UNIMPLEMENTED`. Operations staged
     /// before other writes of this transaction go first, in segments of their own.
+    ///
+    /// The RPC that publishes has a deadline ([`crate::util::publish_timeout`]); the flushes
+    /// before it don't. A publish that runs out of it fails with `DEADLINE_EXCEEDED`, and whether
+    /// the operation became a head is unknown: read the heads before publishing it again.
     pub async fn flush_and_publish(
         self: &Arc<Self>,
         old_op_head_ids: Vec<Vec<u8>>,
@@ -1795,13 +1803,15 @@ impl WriteBatcher {
                 this.send_unpublished((objects, views, operations), FlushLimit::None)
                     .await?;
                 let mut op_client = connect_op_store_client(this.server_url.clone()).await?;
-                op_client
-                    .update_op_heads(UpdateOpHeadsRequest {
-                        repo_id: this.repo_id.clone(),
-                        old_op_head_ids,
-                        new_op_head_id,
-                    })
-                    .await?;
+                let request = UpdateOpHeadsRequest {
+                    repo_id: this.repo_id.clone(),
+                    old_op_head_ids,
+                    new_op_head_id,
+                };
+                send_publish(request, PUBLISH_TIMEOUT, |request| {
+                    op_client.update_op_heads(request)
+                })
+                .await?;
                 Ok(())
             }
             .await;
@@ -1914,7 +1924,14 @@ impl WriteBatcher {
             };
             if req.encoded_len() <= self.max_request_encoded_bytes {
                 let mut client = connect_backend_client(self.server_url.clone()).await?;
-                let res = client.batch_write(tonic::Request::new(req)).await;
+                // Only a publish gets a deadline: a `BatchWrite` of objects alone changes no
+                // head, and may wait as long as the server takes.
+                let res = if publish.is_some() {
+                    let timeout = publish_timeout(req.encoded_len());
+                    send_publish(req, timeout, |request| client.batch_write(request)).await
+                } else {
+                    client.batch_write(tonic::Request::new(req)).await
+                };
                 self.server_answered.notify_one();
                 match res {
                     Ok(resp) => {
@@ -2067,15 +2084,18 @@ impl WriteBatcher {
         let (exp_view_id, exp_op_id) = expected_ids;
         let mut op_client = connect_op_store_client(self.server_url.clone()).await?;
         if self.publish_op_supported.load(Ordering::Relaxed) {
-            match op_client
-                .publish_operation(PublishOperationRequest {
-                    workspace: None,
-                    repo_id: self.repo_id.clone(),
-                    view: Some(view.clone()),
-                    operation: Some(operation.clone()),
-                    old_op_head_ids: old_op_head_ids.clone(),
-                })
-                .await
+            let request = PublishOperationRequest {
+                workspace: None,
+                repo_id: self.repo_id.clone(),
+                view: Some(view.clone()),
+                operation: Some(operation.clone()),
+                old_op_head_ids: old_op_head_ids.clone(),
+            };
+            let timeout = publish_timeout(request.encoded_len());
+            match send_publish(request, timeout, |request| {
+                op_client.publish_operation(request)
+            })
+            .await
             {
                 Ok(resp) => {
                     let inner = resp.into_inner();
@@ -2131,13 +2151,15 @@ impl WriteBatcher {
             )
             .into());
         }
-        op_client
-            .update_op_heads(UpdateOpHeadsRequest {
-                repo_id: self.repo_id.clone(),
-                old_op_head_ids,
-                new_op_head_id: op_id,
-            })
-            .await?;
+        let request = UpdateOpHeadsRequest {
+            repo_id: self.repo_id.clone(),
+            old_op_head_ids,
+            new_op_head_id: op_id,
+        };
+        send_publish(request, PUBLISH_TIMEOUT, |request| {
+            op_client.update_op_heads(request)
+        })
+        .await?;
         Ok(())
     }
 
@@ -2477,6 +2499,18 @@ mod tests {
         write_op_calls: Arc<AtomicUsize>,
         update_op_heads_calls: Arc<AtomicUsize>,
         publish_op_calls: Arc<AtomicUsize>,
+        /// Publishes (`UpdateOpHeads`, `PublishOperation`, a `BatchWrite` that publishes) that
+        /// came without a `grpc-timeout`.
+        publishes_without_deadline: Arc<AtomicUsize>,
+    }
+
+    impl CountingMockServer {
+        fn count_deadline<T>(&self, req: &Request<T>) {
+            if !req.metadata().contains_key("grpc-timeout") {
+                self.publishes_without_deadline
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     #[tonic::async_trait]
@@ -2709,6 +2743,9 @@ mod tests {
             req: Request<BatchWriteRequest>,
         ) -> Result<Response<BatchWriteResponse>, Status> {
             self.batch_write_calls.fetch_add(1, Ordering::SeqCst);
+            if req.get_ref().publish.is_some() {
+                self.count_deadline(&req);
+            }
             if self.stall_next_batch_write.swap(false, Ordering::SeqCst) {
                 self.batch_write_stalled.notify_one();
                 self.resume_batch_write.notified().await;
@@ -2964,6 +3001,7 @@ mod tests {
             req: Request<UpdateOpHeadsRequest>,
         ) -> Result<Response<UpdateOpHeadsResponse>, Status> {
             self.update_op_heads_calls.fetch_add(1, Ordering::SeqCst);
+            self.count_deadline(&req);
             Ok(Response::new(UpdateOpHeadsResponse {
                 current_op_head_ids: vec![req.into_inner().new_op_head_id],
             }))
@@ -2979,6 +3017,7 @@ mod tests {
             req: Request<PublishOperationRequest>,
         ) -> Result<Response<PublishOperationResponse>, Status> {
             self.publish_op_calls.fetch_add(1, Ordering::SeqCst);
+            self.count_deadline(&req);
             if !self.support_publish_op {
                 return Err(Status::unimplemented("old server"));
             }
@@ -3186,6 +3225,7 @@ mod tests {
         assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.update_op_heads_calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.publish_op_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(server.publishes_without_deadline.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -3211,6 +3251,7 @@ mod tests {
         assert_eq!(server.write_view_calls.load(Ordering::SeqCst), 1);
         assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 1);
         assert_eq!(server.update_op_heads_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.publishes_without_deadline.load(Ordering::SeqCst), 0);
         assert!(!batcher.batch_write_supported.load(Ordering::Relaxed));
         assert!(!batcher.write_files_supported.load(Ordering::Relaxed));
         assert!(!batcher.publish_op_supported.load(Ordering::Relaxed));
@@ -3307,6 +3348,7 @@ mod tests {
         );
         assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 1);
         assert_eq!(server.publish_op_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.publishes_without_deadline.load(Ordering::SeqCst), 0);
     }
 
     #[test]
