@@ -510,6 +510,27 @@ where
     }
 }
 
+/// Whether a client connected in the current [`read_with_direct_retry`] attempt went through
+/// jj-server-daemon.
+pub(crate) fn read_attempt_via_daemon() -> bool {
+    READ_ROUTE
+        .try_with(|(_, via_daemon)| via_daemon.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// [`connect_backend_client`], always directly to jj-server: for resuming a read whose stream
+/// through the daemon broke after it had delivered data.
+pub(crate) async fn connect_backend_client_direct(
+    server_url: impl Into<String>,
+) -> Result<AuthBackendClient, Box<dyn std::error::Error + Send + Sync>> {
+    READ_ROUTE
+        .scope(
+            (true, Arc::new(AtomicBool::new(false))),
+            connect_backend_client(server_url),
+        )
+        .await
+}
+
 /// Whether `err` is a failure of the local hop: a connection or protocol error, or a `Status`
 /// that tonic built from one (those carry a `source`). Statuses the daemon relays from jj-server
 /// arrive in trailers with no `source` and are the server's answer, so they are not retried and
