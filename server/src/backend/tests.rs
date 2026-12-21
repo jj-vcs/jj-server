@@ -3907,7 +3907,9 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
 /// `NOT_FOUND`.
 #[tokio::test]
 async fn a_confined_service_account_cannot_tell_absent_from_unreadable_repositories() {
-    use crate::auth::{AuthorizedStoreFactory, CallerKind, ProjectAccessPolicy, TestIdentity};
+    use crate::auth::{
+        AuthorizedStoreFactory, CallerKind, ProjectAccessPolicy, TestIdentity, perm,
+    };
 
     let store = Arc::new(CompositeStore::in_memory());
     for (project, repo) in [("proj-a", "repo-a"), ("proj-b", "repo-b")] {
@@ -3938,7 +3940,7 @@ async fn a_confined_service_account_cannot_tell_absent_from_unreadable_repositor
         async move {
             let read = factory.authorize_read(&request);
             let write = factory.authorize_write(&request).unwrap();
-            let results: [Result<(), tonic::Status>; 8] = [
+            let results: [Result<(), tonic::Status>; 10] = [
                 read.resolve_repo_project(repo, "test")
                     .await
                     .map(drop)
@@ -3949,6 +3951,15 @@ async fn a_confined_service_account_cannot_tell_absent_from_unreadable_repositor
                     .map_err(Into::into),
                 read.verify_repo_project(repo, "proj-a", "test")
                     .await
+                    .map_err(Into::into),
+                read.authorize_repo::<perm::RepoStateRead>(repo, "test")
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                write
+                    .authorize_repo_in_project::<perm::RepoStateWrite>(repo, "proj-a")
+                    .await
+                    .map(drop)
                     .map_err(Into::into),
                 read.get_op_heads(repo).await.map(drop).map_err(Into::into),
                 read.get_repo_project_and_op_heads(repo)

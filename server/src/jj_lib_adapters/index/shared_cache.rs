@@ -377,12 +377,14 @@ impl SharedCommitGraphCache {
         self: &Arc<Self>,
         project_id: Arc<str>,
         caller_key: CallerCacheKey,
+        store: Arc<CompositeStore>,
         _proof: CommitGraphCacheAuthProof,
     ) -> ScopedCommitGraphCache {
         ScopedCommitGraphCache {
             cache: Arc::clone(self),
             project_id,
             caller_key,
+            store,
         }
     }
 
@@ -422,6 +424,10 @@ pub struct ScopedCommitGraphCache {
     cache: Arc<SharedCommitGraphCache>,
     project_id: Arc<str>,
     caller_key: CallerCacheKey,
+    /// The store behind the authorization that minted this view, for callers that hold only an
+    /// `AuthorizedStore` (which never hands out its raw store): misses in `project_id` are
+    /// fetched from it by [`Self::get_or_fetch_batch_bound`].
+    store: Arc<CompositeStore>,
 }
 
 impl fmt::Debug for ScopedCommitGraphCache {
@@ -557,6 +563,17 @@ impl ScopedCommitGraphCache {
             self.log_audit_access(hits as usize, hits, 0, 0);
         }
         Ok(misses)
+    }
+
+    /// [`Self::get_or_fetch_batch`] from the store this view was minted over.
+    pub(super) async fn get_or_fetch_batch_bound(
+        &self,
+        ids: &[CommitId],
+        index_read_slots: &Arc<tokio::sync::Semaphore>,
+        detached_read_timeout: Duration,
+    ) -> StoreResult<HashMap<CommitId, CommitGraphNode>> {
+        self.get_or_fetch_batch(ids, &self.store, index_read_slots, detached_read_timeout)
+            .await
     }
 
     /// Resolves `ids` from the shared L2 LRU cache (coalescing concurrent misses for the same

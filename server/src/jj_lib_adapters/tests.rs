@@ -5266,7 +5266,251 @@ fn op_store_inner(err: &OpStoreError) -> Option<&(dyn std::error::Error + Send +
 }
 
 #[tokio::test]
-async fn a_backend_refusing_writes_refuses_every_object_write() {
+async fn a_full_read_overlay_drops_the_oldest_object_and_says_so() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let backend = ServerBackend::with_project(store, "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    // Two of these fit in the 64 MiB bound; the third pushes the first out.
+    let mut ids = Vec::new();
+    for byte in *b"abc" {
+        let contents = vec![byte; 30 * 1024 * 1024];
+        ids.push(
+            backend
+                .write_file(RepoPath::root(), &mut contents.as_slice())
+                .await
+                .unwrap(),
+        );
+    }
+    for id in &ids[1..] {
+        assert!(
+            backend.read_file(RepoPath::root(), id).await.is_ok(),
+            "the newest objects stay"
+        );
+    }
+    let missing = |res: jj_lib::backend::BackendResult<_>| match res {
+        Ok(_) => panic!("the object should be missing"),
+        Err(e) => e,
+    };
+    let dropped = missing(backend.read_file(RepoPath::root(), &ids[0]).await);
+    assert!(
+        matches!(&dropped, jj_lib::backend::BackendError::Other(e)
+            if matches!(e.downcast_ref(), Some(StoreError::ReadTooLarge(_)))),
+        "{dropped:?}"
+    );
+    // The caller is told why, not only that something ran out.
+    let reason = backend_inner(&dropped).and_then(|e| e.downcast_ref::<StoreError>());
+    let status = tonic::Status::from(reason.unwrap().clone());
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        status.message().contains("this merge is too large"),
+        "{status}"
+    );
+    // An object that never was in memory is still reported as missing.
+    let unknown = jj_lib::backend::FileId::new(vec![7; 20]);
+    let unknown = missing(backend.read_file(RepoPath::root(), &unknown).await);
+    assert!(
+        matches!(
+            unknown,
+            jj_lib::backend::BackendError::ObjectNotFound { .. }
+        ),
+        "{unknown:?}"
+    );
+}
+
+fn read_too_large(err: &jj_lib::backend::BackendError) -> Option<&str> {
+    match backend_inner(err)?.downcast_ref::<StoreError>()? {
+        StoreError::ReadTooLarge(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// The merged file of a clean merge is stored with the merge commit, so a read that merges it
+/// again works whatever its size. A merge resolved by hand has no such file in the store.
+#[tokio::test]
+async fn a_merged_file_over_the_bound_is_read_from_the_store() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let backend = || ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into());
+    let reader = backend().refusing_writes(true);
+    let contents = vec![b'm'; 65 * 1024 * 1024];
+    let refused = reader
+        .write_file(RepoPath::root(), &mut contents.as_slice())
+        .await
+        .unwrap_err();
+    assert!(
+        read_too_large(&refused).is_some_and(|reason| reason.contains("larger than")),
+        "{refused:?}"
+    );
+
+    let stored = backend()
+        .write_file(RepoPath::root(), &mut contents.as_slice())
+        .await
+        .unwrap();
+    let id = reader
+        .write_file(RepoPath::root(), &mut contents.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(id, stored);
+    let mut read = Vec::new();
+    let mut file = reader.read_file(RepoPath::root(), &id).await.unwrap();
+    futures::AsyncReadExt::read_to_end(&mut file, &mut read)
+        .await
+        .unwrap();
+    assert!(read == contents, "the file reads back whole");
+}
+
+/// All reads together keep a bounded amount: one that finds no room fails, says that it is
+/// worth trying again, and has room once another read ends. Objects the store holds need none.
+#[tokio::test]
+async fn read_overlays_share_one_budget() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let budget = Arc::new(crate::jj_lib_adapters::backend::OverlayBudget::new(1000));
+    let writable = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into());
+    let reader = || {
+        ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
+            .with_overlay_budget(Arc::clone(&budget))
+            .refusing_writes(true)
+    };
+    let write = async |backend: &ServerBackend, byte: u8, len: usize| {
+        backend
+            .write_file(RepoPath::root(), &mut vec![byte; len].as_slice())
+            .await
+    };
+    let (first, second) = (reader(), reader());
+    write(&first, b'a', 800).await.unwrap();
+    let refused = write(&second, b'b', 300).await.unwrap_err();
+    assert!(
+        read_too_large(&refused).is_some_and(|reason| reason.contains("try again later")),
+        "{refused:?}"
+    );
+
+    // What the store holds needs no room: files, symlinks and trees.
+    let stored = write(&writable, b'b', 300).await.unwrap();
+    assert_eq!(write(&second, b'b', 300).await.unwrap(), stored);
+    let target = "t".repeat(300);
+    assert!(
+        second
+            .write_symlink(RepoPath::root(), &target)
+            .await
+            .is_err()
+    );
+    let link = writable
+        .write_symlink(RepoPath::root(), &target)
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .write_symlink(RepoPath::root(), &target)
+            .await
+            .unwrap(),
+        link
+    );
+    let entry = (
+        jj_lib::repo_path::RepoPathComponentBuf::new("link").unwrap(),
+        jj_lib::backend::TreeValue::Symlink(link),
+    );
+    let tree = jj_lib::backend::Tree::from_sorted_entries(vec![entry]);
+    assert!(second.write_tree(RepoPath::root(), &tree).await.is_err());
+    let tree_id = writable.write_tree(RepoPath::root(), &tree).await.unwrap();
+    assert_eq!(
+        second.write_tree(RepoPath::root(), &tree).await.unwrap(),
+        tree_id
+    );
+
+    // A read that needs room drops its own objects first, and says why one is gone.
+    let small = write(&second, b'c', 150).await.unwrap();
+    write(&second, b'd', 180).await.unwrap();
+    let Err(gone) = second.read_file(RepoPath::root(), &small).await else {
+        panic!("the older object should be gone");
+    };
+    assert!(
+        read_too_large(&gone).is_some_and(|reason| reason.contains("try again later")),
+        "{gone:?}"
+    );
+
+    drop(first);
+    write(&second, b'e', 800).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_object_written_again_is_dropped_last() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let backend = ServerBackend::with_project(store, "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    let write = async |byte: u8, mib: usize| {
+        let contents = vec![byte; mib * 1024 * 1024];
+        backend
+            .write_file(RepoPath::root(), &mut contents.as_slice())
+            .await
+            .unwrap()
+    };
+    // An earlier merge wrote x and c. A later one writes x again, then y, which needs room:
+    // c goes, and both objects of the later merge stay.
+    let x = write(b'x', 20).await;
+    let c = write(b'c', 30).await;
+    assert_eq!(write(b'x', 20).await, x);
+    let y = write(b'y', 20).await;
+    for id in [&x, &y] {
+        assert!(backend.read_file(RepoPath::root(), id).await.is_ok());
+    }
+    assert!(backend.read_file(RepoPath::root(), &c).await.is_err());
+}
+
+/// [`an_object_written_again_is_dropped_last`] for trees and symlinks: written again after the
+/// oldest file, they outlive it when room is needed.
+#[tokio::test]
+async fn trees_and_symlinks_written_again_are_dropped_last() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let backend = ServerBackend::with_project(store, "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    let root = RepoPath::root();
+    let link = async || backend.write_symlink(root, "target").await.unwrap();
+    let tree = async || {
+        let entries = vec![(
+            jj_lib::repo_path::RepoPathComponentBuf::new("f".to_string()).unwrap(),
+            jj_lib::backend::TreeValue::Symlink(jj_lib::backend::SymlinkId::from_bytes(&[7; 20])),
+        )];
+        let tree = jj_lib::backend::Tree::from_sorted_entries(entries);
+        backend.write_tree(root, &tree).await.unwrap()
+    };
+    let file = async |byte: u8| {
+        let contents = vec![byte; 40 * 1024 * 1024];
+        let mut contents = contents.as_slice();
+        backend.write_file(root, &mut contents).await.unwrap()
+    };
+    let (link_id, tree_id) = (link().await, tree().await);
+    let old_file = file(b'a').await;
+    assert_eq!(
+        (link().await, tree().await),
+        (link_id.clone(), tree_id.clone())
+    );
+    file(b'b').await;
+    assert!(backend.read_file(root, &old_file).await.is_err());
+    assert!(backend.read_symlink(root, &link_id).await.is_ok());
+    assert!(backend.read_tree(root, &tree_id).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_backend_refusing_writes_refuses_commits_and_keeps_objects_in_memory() {
     use jj_lib::backend::{CopyHistory, CopyId, Tree, TreeValue};
     use jj_lib::repo_path::{RepoPathBuf, RepoPathComponentBuf};
 
@@ -5282,7 +5526,7 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
         .unwrap();
     let backend = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
         .refusing_writes(true);
-    // The same writes on a separate store give the content-addressed IDs a refused write would
+    // The same commit written to a separate store gives the ID a refused commit write would
     // have stored under, so the test can check that nothing reached `store`.
     let probe_store = Arc::new(CompositeStore::in_memory());
     probe_store
@@ -5290,42 +5534,49 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
         .await
         .unwrap();
     let probe = ServerBackend::with_project(probe_store, "ro-repo".into(), "ro-proj".into());
-    probe
-        .write_file(RepoPath::root(), &mut b"seed".as_slice())
-        .await
-        .unwrap();
 
-    let err = backend
-        .write_file(RepoPath::root(), &mut b"new".as_slice())
-        .await
-        .unwrap_err();
-    assert_write_refused("write_file", backend_inner(&err));
-    let refused_file = probe
+    // Files, symlinks and trees that jj-lib writes while reading (merging parent trees) are
+    // served back from memory under their content-addressed IDs and never reach the store.
+    let new_file = backend
         .write_file(RepoPath::root(), &mut b"new".as_slice())
         .await
         .unwrap();
-    assert!(
-        writable
-            .read_file(RepoPath::root(), &refused_file)
+    let mut read_back = Vec::new();
+    futures::AsyncReadExt::read_to_end(
+        &mut backend
+            .read_file(RepoPath::root(), &new_file)
             .await
-            .is_err(),
-        "a refused file write must store nothing"
+            .unwrap(),
+        &mut read_back,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_back, b"new");
+    assert_eq!(
+        new_file,
+        writable
+            .write_file(RepoPath::root(), &mut b"new".as_slice())
+            .await
+            .unwrap(),
+        "the in-memory ID is the store's ID"
     );
-    let err = backend
-        .write_symlink(RepoPath::root(), "target")
-        .await
-        .unwrap_err();
-    assert_write_refused("write_symlink", backend_inner(&err));
-    let refused_symlink = probe
+    let symlink = backend
         .write_symlink(RepoPath::root(), "target")
         .await
         .unwrap();
+    assert_eq!(
+        backend
+            .read_symlink(RepoPath::root(), &symlink)
+            .await
+            .unwrap(),
+        "target"
+    );
     assert!(
-        writable
-            .read_symlink(RepoPath::root(), &refused_symlink)
+        store
+            .get_symlink("ro-proj", symlink.as_bytes())
             .await
             .is_err(),
-        "a refused symlink write must store nothing"
+        "a read-only backend stored a symlink"
     );
     let err = backend
         .write_copy(&CopyHistory {
@@ -5344,19 +5595,19 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
             copy_id: CopyId::placeholder(),
         },
     )]);
-    let err = backend
-        .write_tree(RepoPath::root(), &tree)
-        .await
-        .unwrap_err();
-    assert_write_refused("write_tree", backend_inner(&err));
-    let refused_tree = probe.write_tree(RepoPath::root(), &tree).await.unwrap();
-    assert!(
-        writable
-            .read_tree(RepoPath::root(), &refused_tree)
-            .await
-            .is_err(),
-        "a refused tree write must store nothing"
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    assert_eq!(
+        backend.read_tree(RepoPath::root(), &tree_id).await.unwrap(),
+        tree
     );
+    assert!(
+        store.get_tree("ro-proj", tree_id.as_bytes()).await.is_err(),
+        "a read-only backend stored a tree"
+    );
+    // Another backend never sees this one's objects.
+    let other = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    assert!(other.read_tree(RepoPath::root(), &tree_id).await.is_err());
     let signature = Signature {
         name: "Alice".to_string(),
         email: "alice@example.com".to_string(),

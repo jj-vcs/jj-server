@@ -37,8 +37,8 @@ use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::store::Store as JjStore;
 use jj_server_common::v1::{ChangeEntry, ChangeKind};
 
+use super::engine::RepoContext;
 use crate::jj_lib_adapters::ServerBackend;
-use crate::store::CompositeStore;
 
 /// Maximum number of `ChangeEntry` records materialized by a single `diff_trees_to_changes` call.
 pub(crate) const MAX_DIFF_CHANGE_ENTRIES: usize = 100_000;
@@ -220,10 +220,9 @@ pub(crate) async fn read_file_bounded(
 }
 
 /// Applies `changes` onto `base_tree`, writing any new trees, and returns the resulting tree.
-/// File and symlink objects must already be persisted in `composite`.
-pub(crate) async fn apply_inline_changes_to_tree(
-    composite: &CompositeStore,
-    project_id: &str,
+/// File and symlink objects must already be persisted in `ctx`'s project.
+pub(crate) async fn apply_inline_changes_to_tree<A: crate::auth::AccessMode>(
+    ctx: &RepoContext<A>,
     store: &Arc<JjStore>,
     base_tree: &MergedTree,
     changes: &[PreparedInlineChange],
@@ -335,8 +334,7 @@ pub(crate) async fn apply_inline_changes_to_tree(
                                 let side_sizes = if unique_side_ids.is_empty() {
                                     HashMap::new()
                                 } else {
-                                    composite
-                                        .get_blob_sizes_batch(project_id, &unique_side_ids)
+                                    ctx.blob_sizes(&unique_side_ids)
                                         .await
                                         .map_err(tonic::Status::from)?
                                 };
@@ -373,9 +371,8 @@ pub(crate) async fn apply_inline_changes_to_tree(
                                     let marker_len =
                                         choose_materialized_conflict_marker_len(&old_contents);
                                     drop(old_contents);
-                                    let raw = composite
-                                        .get_file_range(
-                                            project_id,
+                                    let raw = ctx
+                                        .file_range(
                                             oid,
                                             0,
                                             Some(super::MAX_INLINE_FILE_BYTES as u64),
