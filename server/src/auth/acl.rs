@@ -174,7 +174,7 @@ mod tests {
     async fn authorized_store_delete_workspace_replays_with_and_without_project_policy() {
         use std::sync::Arc;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::store::CompositeStore;
         use crate::store::receipts::{Receipted, RequestReceipt};
 
@@ -186,13 +186,17 @@ mod tests {
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
         let factory =
             AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
-        let caller = |subject: &str, kind| CallerIdentity {
-            subject: subject.into(),
-            actor_uid: None,
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: false,
-            kind,
+        let caller = |subject: &str, kind| {
+            TestIdentity {
+                subject: subject.into(),
+                actor_uid: None,
+                actor_name: None,
+                atespace: None,
+                is_worker_for_actor: false,
+                kind,
+                ..TestIdentity::default()
+            }
+            .build()
         };
         // The service account goes through the project-checked branch, the OIDC user through
         // the one without a policy.
@@ -263,7 +267,7 @@ mod tests {
     async fn authorized_store_enforces_project_sa_allowlist_without_masking_error() {
         use std::sync::Arc;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::store::CompositeStore;
 
         let composite = Arc::new(CompositeStore::in_memory());
@@ -284,30 +288,36 @@ mod tests {
         let factory =
             AuthorizedStoreFactory::new(composite).with_project_access_policy(Some(policy));
 
-        let sa_a = CallerIdentity {
+        let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
-        let wildcard_sa = CallerIdentity {
+            ..TestIdentity::default()
+        }
+        .build();
+        let wildcard_sa = TestIdentity {
             subject: "system:serviceaccount:jj-server-system:admin".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
-        let oidc_user = CallerIdentity {
+            ..TestIdentity::default()
+        }
+        .build();
+        let oidc_user = TestIdentity {
             subject: "alice@example.com".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::OidcUser,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
 
         // Allowed SA can read/write proj-a and repo-a.
         let read_a = factory.authorize_read_identity(Some(&sa_a));
@@ -409,7 +419,7 @@ mod tests {
 
         use jj_server_common::workspace::WorkspaceState;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::store::CompositeStore;
 
         let composite = Arc::new(CompositeStore::in_memory());
@@ -430,14 +440,16 @@ mod tests {
 
         // Commit-scoped callers (which ServerAuthLayer marks `is_worker_for_actor: true`)
         // are rejected at authorize_write_identity with the commit-scoped error message.
-        let commit_scoped = CallerIdentity {
+        let commit_scoped = TestIdentity {
             subject: "jj-build".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: true,
             kind: CallerKind::CommitScoped,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let err = factory
             .authorize_write_identity(Some(&commit_scoped))
             .err()
@@ -449,14 +461,16 @@ mod tests {
             err.message()
         );
 
-        let sa_a = CallerIdentity {
+        let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let write_a = factory.authorize_write_identity(Some(&sa_a)).unwrap();
 
         // Deleting a workspace on an absent repo_id stays idempotent (`Ok(false)`) with ACL on.
@@ -523,7 +537,7 @@ mod tests {
         use jj_server_common::op_store::{Operation, OperationMetadata, View};
         use jj_server_common::workspace::WorkspaceState;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::hash_utils::{
             compute_git_tree_hash, hash_operation, hash_view, try_compute_git_blob_hash,
         };
@@ -556,14 +570,16 @@ mod tests {
         let factory =
             AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
 
-        let sa_a = CallerIdentity {
+        let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let read_a = factory.authorize_read_identity(Some(&sa_a));
         let write_a = factory.authorize_write_identity(Some(&sa_a)).unwrap();
 
@@ -1235,14 +1251,16 @@ mod tests {
             Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-both;proj-b=ns1/sa-both").unwrap());
         let both_factory = AuthorizedStoreFactory::new(composite.clone())
             .with_project_access_policy(Some(both_policy));
-        let sa_both = CallerIdentity {
+        let sa_both = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-both".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let read_both = both_factory.authorize_read_identity(Some(&sa_both));
         let write_both = both_factory
             .authorize_write_identity(Some(&sa_both))
@@ -1941,7 +1959,7 @@ mod tests {
      {
         use std::sync::Arc;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::store::{
             CompositeStore, CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore,
         };
@@ -1970,14 +1988,16 @@ mod tests {
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
         let factory =
             AuthorizedStoreFactory::new(composite).with_project_access_policy(Some(policy));
-        let sa_a = CallerIdentity {
+        let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let read_a = factory.authorize_read_identity(Some(&sa_a));
         let write_a = factory.authorize_write_identity(Some(&sa_a)).unwrap();
         let op_id = &jj_server_common::ROOT_OPERATION_ID_BYTES[..];
@@ -2053,7 +2073,7 @@ mod tests {
     async fn denied_probes_do_not_thrash_cached_repo_project_while_rebinds_and_deletes_heal() {
         use std::sync::Arc;
 
-        use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind};
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
         use crate::store::{
             CompositeStore, CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore,
             MetadataStore as _, StoreError,
@@ -2080,22 +2100,26 @@ mod tests {
             Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a;proj-b=ns1/sa-b").unwrap());
         let factory =
             AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
-        let sa_a = CallerIdentity {
+        let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
-        let sa_b = CallerIdentity {
+            ..TestIdentity::default()
+        }
+        .build();
+        let sa_b = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-b".into(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let read_a = factory.authorize_read_identity(Some(&sa_a));
         let read_b = factory.authorize_read_identity(Some(&sa_b));
         let op_id = &jj_server_common::ROOT_OPERATION_ID_BYTES[..];

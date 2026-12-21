@@ -50,10 +50,12 @@ use tokio::io::AsyncReadExt as _;
 
 use super::bearer::{MAX_TOKEN_FILE_BYTES, ScrubbedToken, scrub_bytes};
 use super::{
-    CallerIdentity, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_AUTH_TOKEN_BYTES, MAX_HTTP_BODY_BYTES,
-    VerifiedAuth, VerifyError, build_http_client, compute_stable_caller_key,
-    effective_http_timeout, read_bounded_json, validate_endpoint_url, validate_identity_text,
+    Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_AUTH_TOKEN_BYTES, MAX_HTTP_BODY_BYTES,
+    VerifiedAuth, VerifyError, build_http_client, effective_http_timeout, read_bounded_json,
+    validate_endpoint_url, validate_identity_text,
 };
+
+use super::admission::VerifiedCredential;
 
 const DEFAULT_TOKENREVIEW_CACHE_TTL: Duration = Duration::from_secs(30);
 const TOKENREVIEW_CACHE_CAPACITY: usize = 1024;
@@ -259,9 +261,9 @@ struct TokenReviewUser {
     uid: Option<String>,
 }
 
+/// A positive result, cached before admission: the verified credential, never an identity.
 struct CachedTokenReview {
-    identity: CallerIdentity,
-    stable_caller_key: Option<String>,
+    authenticated: Authenticated,
     expires_at: Instant,
 }
 
@@ -762,8 +764,7 @@ impl K8sTokenReviewValidator {
         if check_pos && let Some(entry) = caches.positive.get(token_digest) {
             if entry.expires_at > now {
                 let verified = VerifiedAuth {
-                    identity: entry.identity.clone(),
-                    stable_caller_key: entry.stable_caller_key.clone(),
+                    authenticated: entry.authenticated.clone(),
                     valid_until: Some(entry.expires_at),
                 };
                 caches.negative.pop(token_digest);
@@ -780,20 +781,6 @@ impl K8sTokenReviewValidator {
             caches.negative.pop(token_digest);
         }
         None
-    }
-
-    fn build_verified_auth(
-        &self,
-        identity: CallerIdentity,
-        valid_until: Option<Instant>,
-    ) -> VerifiedAuth {
-        let stable_caller_key =
-            compute_stable_caller_key(&identity, &self.endpoint_url, Some(&self.audience));
-        VerifiedAuth {
-            identity,
-            stable_caller_key,
-            valid_until,
-        }
     }
 
     async fn load_sa_token(
@@ -938,7 +925,7 @@ impl K8sTokenReviewValidator {
         })
     }
 
-    async fn execute_tokenreview(&self, token: &str) -> Result<CallerIdentity, TokenReviewFailure> {
+    async fn execute_tokenreview(&self, token: &str) -> Result<Authenticated, TokenReviewFailure> {
         let map_verify_err = |err: VerifyError| match err {
             VerifyError::DeadlineExceeded(msg) => TokenReviewFailure::DeadlineExceeded(msg),
             VerifyError::Backend(msg) | VerifyError::InvalidCredential(msg) => {
@@ -1063,14 +1050,13 @@ impl K8sTokenReviewValidator {
             None => None,
         };
 
-        Ok(CallerIdentity {
-            subject,
-            actor_uid,
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: false,
-            kind: CallerKind::K8sServiceAccount,
-        })
+        // The `TokenReview` endpoint is the verifying authority; it names no cluster identity,
+        // so the identity has no principal (see `CallerIdentity::principal`).
+        let mut authenticated = Authenticated::bare(CallerKind::K8sServiceAccount, subject);
+        authenticated.issuer = Some(Arc::from(self.endpoint_url.as_str()));
+        authenticated.audience = Some(Arc::from(self.audience.as_str()));
+        authenticated.actor_uid = actor_uid;
+        Ok(authenticated)
     }
 
     pub(super) async fn verify_detailed(&self, token: &str) -> Result<VerifiedAuth, VerifyError> {
@@ -1195,22 +1181,24 @@ impl K8sTokenReviewValidator {
                     };
 
                     let verified_result = match result {
-                        Ok(identity) => {
+                        Ok(authenticated) => {
                             let token_exp = extract_jwt_exp(token);
                             let valid_until = compute_positive_cache_expiry(
                                 review_started,
                                 self.cache_ttl,
                                 token_exp,
                             );
-                            let verified = self.build_verified_auth(identity, valid_until);
+                            let verified = VerifiedAuth {
+                                authenticated,
+                                valid_until,
+                            };
                             let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
                             caches.negative.pop(&token_digest);
                             if let Some(expires_at) = valid_until {
                                 caches.positive.put(
                                     token_digest,
                                     CachedTokenReview {
-                                        identity: verified.identity.clone(),
-                                        stable_caller_key: verified.stable_caller_key.clone(),
+                                        authenticated: verified.authenticated.clone(),
                                         expires_at,
                                     },
                                 );
@@ -1257,10 +1245,12 @@ impl K8sTokenReviewValidator {
     }
 
     /// Verifies `token` via Kubernetes `TokenReview`, serving fresh positive hits from cache.
-    pub async fn verify(&self, token: &str) -> Result<CallerIdentity, String> {
+    /// Returns what the token asserts, never a caller identity: only admission, on the request
+    /// path, builds one.
+    pub async fn verify(&self, token: &str) -> Result<VerifiedCredential, String> {
         self.verify_detailed(token)
             .await
-            .map(|verified| verified.identity)
+            .map(|verified| VerifiedCredential::new(verified.authenticated))
             .map_err(VerifyError::into_message)
     }
 }
