@@ -420,4 +420,4 @@ fn kill_group(child: &mut std::process::Child) {
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
