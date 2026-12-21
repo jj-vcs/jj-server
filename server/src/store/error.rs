@@ -122,7 +122,8 @@ impl From<StoreError> for tonic::Status {
             err @ StoreError::OutOfRange(_) => tonic::Status::out_of_range(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
-            err @ StoreError::AccessDenied(_) => tonic::Status::permission_denied(
+            // Every access denial is an authorization decision, so it carries the reason.
+            err @ StoreError::AccessDenied(_) => crate::auth::not_authorized(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             // Infrastructure/backend errors log full details server-side and return generic

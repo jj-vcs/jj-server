@@ -44,7 +44,9 @@ import "op_store.proto";
 // - `PERMISSION_DENIED`: Authenticated caller is not permitted to invoke the
 //   method (for example a `worker-for-actor` credential calling a mutating
 //   RPC, or an OIDC actor targeting a disallowed `repo_id` when actor suffix
-//   enforcement is enabled).
+//   enforcement is enabled). A Kubernetes ServiceAccount confined to some
+//   projects also gets it, instead of `NOT_FOUND`, for a repository or project
+//   that is not registered.
 // - `ALREADY_EXISTS`: `RegisterRepository` specifies a `repo_id` that is
 //   already registered under a different `project_id`.
 // - `NOT_FOUND`: `project_id` is unregistered, or the requested object digest
@@ -268,7 +270,8 @@ service BackendService {
   //   Cloud Spanner) after objects of earlier stages were stored.
   // - `NOT_FOUND`: `project_id` is neither a registered project nor a
   //   registered repository (whose project is then used), or `publish.repo_id`
-  //   is unregistered.
+  //   is unregistered. A ServiceAccount confined to some projects gets
+  //   `PERMISSION_DENIED` instead.
   // - `FAILED_PRECONDITION`: A tree references a file, symlink, or subtree, or
   //   a commit references a root tree or parent commit, that is neither in the
   //   batch nor stored in the project (submodule commits and conflict IDs in a

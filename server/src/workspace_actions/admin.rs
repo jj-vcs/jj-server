@@ -176,7 +176,7 @@ impl Admin for JjServerAdminService {
             }
             // Resolve the project (and check ProjectAccessPolicy) before taking the repo write mutex.
             let pre_lock_project = match store
-                .resolve_repo_project(repo_id, "deleting a repository")
+                .resolve_repo_project_or_absent(repo_id, "deleting a repository")
                 .await
             {
                 Ok(pid) => Some(pid),
@@ -186,7 +186,7 @@ impl Admin for JjServerAdminService {
             let guard = self.inner.repo_write_locks.lock_repo_write(repo_id).await?;
             // Re-resolve under the lock in case the repository was rebound while waiting.
             let post_lock_project = match store
-                .resolve_repo_project(repo_id, "deleting a repository")
+                .resolve_repo_project_or_absent(repo_id, "deleting a repository")
                 .await
             {
                 Ok(pid) => Some(pid),

@@ -45,7 +45,9 @@ package jj_server.v1;
 // - INVALID_ARGUMENT: malformed identifiers, paths, revsets, action fields,
 //   duplicate `inline_changes` paths, empty or >4,096-byte `symlink_target`,
 //   invalid `file_id` length, or malformed `expected_wc_commit_id`.
-// - NOT_FOUND: unknown repository, commit, or tree.
+// - NOT_FOUND: unknown repository, commit, or tree. A Kubernetes ServiceAccount
+//   confined to some projects gets PERMISSION_DENIED for an unknown repository
+//   or project.
 // - FAILED_PRECONDITION: quarantined/bypassed repository, divergent heads on
 //   read-only Query/Checkout, missing pre-uploaded `file_id`, stale working
 //   copy (`expected_wc_commit_id` mismatch), or a refused bookmark move.
@@ -109,7 +111,8 @@ service Workspaces {
   // ReadTree lists immediate entries of a Git tree object within `project_id`
   // along with object-metadata sizes without fetching blob bytes. Read-only
   // and idempotent. Returns INVALID_ARGUMENT on malformed IDs or paths,
-  // NOT_FOUND on missing projects/trees, PERMISSION_DENIED on scope mismatch,
+  // NOT_FOUND on missing projects/trees (PERMISSION_DENIED on a missing project
+  // for a confined ServiceAccount), PERMISSION_DENIED on scope mismatch,
   // and FAILED_PRECONDITION on raw conflict entries.
   rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
 
