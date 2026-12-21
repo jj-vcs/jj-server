@@ -343,6 +343,35 @@ Binding jj-server to a non-loopback `--host` or `--metrics-listen` address (such
 
 Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers. `jj_server.v1.Admin` gRPC is served on the main listener only, behind the server authentication layer.
 
+The flags above are legacy mode: every verified caller is a server admin, may delete any repository, and may create projects. Config mode (`--auth-config <file>`, `JJ_SERVER_AUTH_CONFIG`) replaces every `--auth-*` flag with a strict TOML file in which each authenticator names who it admits and who is an admin. A principal that no rule admits gets `PERMISSION_DENIED` with `x-jj-server-auth-reason: not-admitted`. Members read, write, and register repositories in existing projects; only admins delete repositories; only admins and rules with `create_projects = true` (default `false`) create projects. In config mode a non-loopback `--host` requires TLS, which is not built yet, so it needs `--insecure-plaintext-listener` (`JJ_SERVER_INSECURE_PLAINTEXT_LISTENER`) until then.
+
+```toml
+enforce_actor_repo_suffix = true # server-wide, for actors from every issuer
+
+[static_tokens]                  # optional; secrets stay in the token file
+token_file = "/etc/jj-server/tokens"
+role = "member"                  # required: "member" or "admin"
+create_projects = false
+
+[[oidc]]                         # any number, each with a distinct issuer
+id = "substrate"
+issuer = "https://idp.ate-system.svc"
+audience = "jj-server"
+claims = "actor"
+admit = { any = true }           # or { subjects = ["..."] }; required
+admin_subjects = []
+create_projects = false
+
+[tokenreview]                    # optional catch-all for ServiceAccount tokens
+# admit replaces --auth-k8s-allowed-service-accounts, so allowed_service_accounts is refused here.
+# --project-sa-allowlist still applies beside this file: after admission, it confines each
+# ServiceAccount, admins included, to its projects.
+url = "https://kubernetes.default.svc"
+audience = "jj-server"
+admit = { subjects = ["system:serviceaccount:ci:runner"] }
+admin_subjects = ["system:serviceaccount:platform:cleanup"]
+```
+
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 
 All storage backends compile into jj-server with no Cargo feature flags. For self-hosted PostgreSQL 17 and S3-compatible object storage (such as MinIO, Cloudflare R2, or Amazon S3), pair `--store-type=postgres` with `--blob-store=s3` (or Cloud Storage via `--gcs-bucket` / `GCS_BUCKET`). Supply PostgreSQL connection URLs with `POSTGRES_URL` or `DATABASE_URL` environment variables whenever a password is present so credentials stay out of process arguments; `--postgres-url`, `--postgres-max-conns`, `--postgres-auto-migrate`, and `--postgres-ca-cert` configure pool sizing, migrations, and TLS verification. PostgreSQL runs mutable transactions under explicit `READ COMMITTED` isolation with narrow row locks and lock-free `commits.commit_xid` (`xid8` / `pg_snapshot_xmin()`) incremental commit watermarks (no per-project mutable counter row lock). S3 accepts `--s3-bucket` plus optional `--s3-endpoint`, `--s3-location-id` (`S3_LOCATION_ID`), `--s3-region`, `--s3-access-key` (`S3_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID`), `--s3-path-style`, `--s3-auto-create-bucket`, and `--s3-peer-buckets`, reading secret credentials from `S3_SECRET_ACCESS_KEY` (or `AWS_SECRET_ACCESS_KEY`) and optional temporary session tokens from `S3_SESSION_TOKEN` (or `AWS_SESSION_TOKEN`) environment variables. Grant bucket credentials `s3:ListBucket` in addition to `s3:GetObject` and `s3:PutObject` so bucket existence probes and missing-object lookups return `404` rather than `403`. Set `--s3-location-id` (`S3_LOCATION_ID`) in multi-site shared-metadata deployments where separate S3 or MinIO clusters are reached through identical internal endpoint URLs such as `http://minio:9000`. Like `--store-type=spanner`, PostgreSQL requires an explicit blob store: Cloud Storage (`--gcs-bucket`) or S3 (`--s3-bucket`) is recommended, while `--blob-path` is safe only on single-replica deployments backed by a persistent volume and logs a startup warning when paired with PostgreSQL or Cloud Spanner. Cross-request in-process server caches are opt-in and disabled by default (`--server-project-cache-entries` and `--blob-cache-mb`, both defaulting to `0`), while operation-head reconciliation uses per-request caches.

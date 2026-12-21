@@ -1864,7 +1864,11 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         oidc: Some(oidc_cfg),
         ..Default::default()
     };
-    let factory = AuthorizedStoreFactory::from_auth_config(raw_store, &auth_cfg);
+    let factory = AuthorizedStoreFactory::from_auth_config(
+        raw_store,
+        &auth_cfg,
+        crate::auth::AuthLayerMode::Disabled,
+    );
     assert!(factory.enforce_actor_repo_suffix());
 
     let actor = TestIdentity {
@@ -2156,7 +2160,7 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
         .register_project("attr-boundary-proj", None)
         .await
         .unwrap();
-    let factory = AuthorizedStoreFactory::new(raw_store);
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Disabled);
 
     let make_spoofed_commit = |desc: &str| {
         let mut external_ids = HashMap::new();
@@ -2337,7 +2341,7 @@ async fn authorized_store_put_commits_batch_rejects_cross_caller_prepared_commit
         .register_project("batch-caller-proj", None)
         .await
         .unwrap();
-    let factory = AuthorizedStoreFactory::new(raw_store);
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Disabled);
 
     let make_commit = |desc: &str| Commit {
         commit_id: Vec::new(),
@@ -2511,7 +2515,11 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
         oidc: Some(oidc_cfg),
         ..Default::default()
     };
-    let factory = AuthorizedStoreFactory::from_auth_config(raw_store, &auth_cfg);
+    let factory = AuthorizedStoreFactory::from_auth_config(
+        raw_store,
+        &auth_cfg,
+        crate::auth::AuthLayerMode::Disabled,
+    );
     assert!(factory.enforce_actor_repo_suffix());
 
     let actor = TestIdentity {

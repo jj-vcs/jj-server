@@ -24,8 +24,8 @@
 //! set, and then never as admins. Configured issuers must be stampable as `actor-iss`.
 //!
 //! # Cross-Process and RPC Boundaries
-//! The caller selects either the legacy constructor or `ServerAuthLayer::from_config_file`.
-//! There is no reload. Secrets stay in files the config names, never in the config.
+//! Config mode excludes the legacy `--auth-*` flags (checked in `main.rs`) and takes effect by
+//! restart; there is no reload. Secrets stay in files the config names, never in the config.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -118,11 +118,17 @@ struct AdmitSection {
     subjects: Option<Vec<String>>,
 }
 
+/// Upper bound on the `--auth-config` file. Real files are a few KiB; the bound keeps a wrong
+/// path (a log, a device) from being read into memory at start-up.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 impl AuthConfigFile {
     /// Reads and parses `path`, rejecting unknown keys.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|err| format!("reading --auth-config {}: {err}", path.display()))?;
+        let bytes =
+            crate::bounded_read::read_regular_file(path, "--auth-config", MAX_CONFIG_BYTES)?;
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| format!("--auth-config {} is not valid UTF-8", path.display()))?;
         Self::parse(&raw).map_err(|err| format!("--auth-config {}: {err}", path.display()))
     }
 

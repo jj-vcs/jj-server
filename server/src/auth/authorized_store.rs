@@ -98,6 +98,19 @@ impl PreparedCommit {
     }
 }
 
+/// Whether requests reach the store through the server's authentication layer. It decides what
+/// a request that reaches authorization without a caller identity means, so
+/// [`AuthorizedStoreFactory`] takes it in every constructor and has no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthLayerMode {
+    /// [`super::ServerAuthLayer`] authenticates every request (commit tokens included). A
+    /// request without a caller identity bypassed it, so it is an internal error and is denied.
+    Enabled,
+    /// No authentication layer runs: a request without a caller identity is allowed, as before
+    /// authentication existed. Only for servers and tests that mount no auth layer.
+    Disabled,
+}
+
 /// Factory holding `Arc<CompositeStore>` privately and vending request-scoped
 /// [`AuthorizedStore`] handles to gRPC service implementations.
 #[derive(Clone)]
@@ -110,20 +123,28 @@ pub struct AuthorizedStoreFactory {
 
 impl AuthorizedStoreFactory {
     /// Creates an [`AuthorizedStoreFactory`] with actor repository suffix enforcement disabled.
-    pub fn new(store: Arc<CompositeStore>) -> Self {
+    /// `auth_mode` is required, with no default: it decides whether a request without a caller
+    /// identity is denied, so every construction site has to state it.
+    pub fn new(store: Arc<CompositeStore>, auth_mode: AuthLayerMode) -> Self {
         Self {
             store,
-            auth_enabled: false,
+            auth_enabled: auth_mode == AuthLayerMode::Enabled,
             enforce_actor_repo_suffix: false,
             project_access_policy: None,
         }
     }
 
     /// Creates an [`AuthorizedStoreFactory`] deriving policy flags from [`ServerAuthConfig`].
-    pub fn from_auth_config(store: Arc<CompositeStore>, auth_config: &ServerAuthConfig) -> Self {
+    /// `auth_mode` comes from the constructed layer ([`super::ServerAuthLayer::authorization_mode`]),
+    /// not from the config, because commit tokens alone also enable the layer.
+    pub fn from_auth_config(
+        store: Arc<CompositeStore>,
+        auth_config: &ServerAuthConfig,
+        auth_mode: AuthLayerMode,
+    ) -> Self {
         Self {
             store,
-            auth_enabled: false,
+            auth_enabled: auth_mode == AuthLayerMode::Enabled,
             enforce_actor_repo_suffix: auth_config.enforce_actor_repo_suffix(),
             project_access_policy: None,
         }
@@ -145,14 +166,6 @@ impl AuthorizedStoreFactory {
     /// reads remain shared across agents in the project for deduplication.
     pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
         self.enforce_actor_repo_suffix = enforce;
-        self
-    }
-
-    /// Records whether the auth layer is enabled. With it enabled, a request that reaches
-    /// authorization without a caller identity is denied as an internal error; with it disabled,
-    /// such a request is allowed, as before authentication existed.
-    pub fn with_auth_enabled(mut self, auth_enabled: bool) -> Self {
-        self.auth_enabled = auth_enabled;
         self
     }
 

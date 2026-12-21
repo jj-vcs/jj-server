@@ -200,6 +200,17 @@ impl Drop for ScrubbedToken {
 /// stripping whitespace-delimited `#` comments and blank entries while rejecting embedded `#`
 /// characters so secrets are never silently truncated.
 pub fn load_tokens_from_file(path: &Path) -> Result<Vec<String>, String> {
+    // Checked before opening, so a FIFO or device at the path fails start-up instead of blocking
+    // it. The path is operator-controlled, so a swap between the check and the open is not
+    // defended against.
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to read --auth-token-file '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "--auth-token-file '{}' is not a regular file",
+            path.display()
+        ));
+    }
     let file = std::fs::File::open(path)
         .map_err(|e| format!("failed to read --auth-token-file '{}': {e}", path.display()))?;
     let mut raw_bytes = Vec::new();
