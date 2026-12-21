@@ -148,8 +148,12 @@ check_source() {
   src_git_dir="$(git -C "$source_dir" rev-parse --absolute-git-dir 2>&1)" ||
     die_usage "--source is not a usable Git repository: $source_dir: $src_git_dir"
   # A linked worktree's git dir has no objects of its own; --git-path follows its commondir.
+  # Git before 2.31 does not reject --path-format: rev-parse passes an option it does not know
+  # through, so it prints that option and a relative path and exits 0. Accept one absolute path.
   src_objects="$(git -C "$source_dir" rev-parse --path-format=absolute --git-path objects)" ||
-    die_usage "Git 2.31 or later is required"
+    src_objects=""
+  [[ "$src_objects" == /* && "$src_objects" != *$'\n'* ]] ||
+    die_usage "Git 2.31 or later is required (for git rev-parse --path-format=absolute)"
 
   local ref
   for ref in "${refs[@]}"; do
