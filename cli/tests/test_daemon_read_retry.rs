@@ -13,12 +13,13 @@
 // limitations under the License.
 
 //! Reads through jj-server-daemon recover directly when the daemon dies or stops mid-process.
-//! The routing settings are process environment, so this file holds a single test.
+//! The routing settings are process environment, so each case runs in a child process of this
+//! test binary that gets them through `Command::env`.
 
 #![cfg(unix)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
@@ -45,8 +46,53 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Selects the case [`read_retry_case`] runs; unset in a normal test run.
+const CASE_ENV: &str = "JJ_SERVER_TEST_READ_RETRY_CASE";
+
+#[test]
+fn test_reads_retry_directly_when_daemon_dies_or_stops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        "killed",
+        "killed_reconcile",
+        "stopped",
+        "stopped_reconcile",
+        "relayed",
+    ];
+    for case in cases {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["read_retry_case", "--exact", "--ignored", "--nocapture"])
+            .env(CASE_ENV, case)
+            .env("JJ_SERVER_USE_DAEMON", "1")
+            .env("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path())
+            .env("JJ_SERVER_DAEMON_IDLE_SECS", "30")
+            .env("JJ_SERVER_DAEMON_DIR", dir.path().join(case))
+            .env("JJ_SERVER_CACHE_DIR", dir.path().join("cache"))
+            .env("JJ_SERVER_DAEMON_CONFIG", dir.path().join("daemon.toml"))
+            .env_remove("JJ_SERVER_DAEMON_SOCKET")
+            .env_remove("JJ_SERVER_DAEMON_LISTEN")
+            .output()
+            .expect("run the case in a child process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{case} failed:\n{stdout}\n{stderr}"
+        );
+        eprint!("{stderr}");
+    }
+}
+
+/// One case of [`test_reads_retry_directly_when_daemon_dies_or_stops`], which sets the daemon
+/// routing environment for it.
 #[tokio::test]
-async fn test_reads_retry_directly_when_daemon_dies_or_stops() {
+#[ignore = "run in a child process by test_reads_retry_directly_when_daemon_dies_or_stops"]
+async fn read_retry_case() {
+    // Fail rather than pass with nothing tested when the parent did not choose a case.
+    let case = std::env::var(CASE_ENV).unwrap_or_else(|_| {
+        panic!("{CASE_ENV} is unset: run test_reads_retry_directly_when_daemon_dies_or_stops")
+    });
+    let state_dir = PathBuf::from(std::env::var("JJ_SERVER_DAEMON_DIR").unwrap());
     let dir = tempfile::tempdir().expect("tempdir");
     let server = testutils::spawn_sqlite_server(&dir.path().join("retry.db")).await;
     let ws = dir.path().join("ws");
@@ -64,91 +110,75 @@ async fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         .success();
     let cfg = JjServerConfig::load_from_store(&ws).unwrap();
     let store = JjServerOpHeadsStore::new(cfg.repo_id.clone(), cfg.server_url.clone());
-    // `spawn_sqlite_server` forced direct routing; this test routes through its sandbox daemon.
+    // `spawn_sqlite_server` forced direct routing; this test routes through its own daemon.
     jj_server_lib::daemon_client::force_direct_routing(false);
-
-    // SAFETY: this binary holds only this test, and no client RPC runs while the environment
-    // changes.
-    unsafe {
-        std::env::set_var("JJ_SERVER_USE_DAEMON", "1");
-        std::env::set_var("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path());
-        std::env::set_var("JJ_SERVER_DAEMON_IDLE_SECS", "30");
-        std::env::set_var("JJ_SERVER_CACHE_DIR", dir.path().join("cache"));
-        std::env::set_var("JJ_SERVER_DAEMON_CONFIG", dir.path().join("daemon.toml"));
-        for var in ["JJ_SERVER_DAEMON_SOCKET", "JJ_SERVER_DAEMON_LISTEN"] {
-            std::env::remove_var(var);
-        }
-    }
     let mut daemons = KillOnDrop(Vec::new());
 
-    // ReconcileOpHeads is the first RPC of every command; GetOpHeads is its fallback.
-    for (sig, state, reconcile) in [
-        ("-KILL", "killed", false),
-        ("-KILL", "killed_reconcile", true),
-        ("-STOP", "stopped", false),
-        ("-STOP", "stopped_reconcile", true),
-    ] {
-        let state_dir = dir.path().join(state);
-        // SAFETY: as above.
-        unsafe { std::env::set_var("JJ_SERVER_DAEMON_DIR", &state_dir) };
-        let read = || async {
-            if reconcile {
-                store.get_op_heads_with_reconciliation().await
-            } else {
-                store.get_op_heads_without_reconciliation().await
-            }
-        };
-        let heads = read().await.unwrap();
-        let pid = daemon_pid(&state_dir);
-        daemons.0.push(pid.clone());
-
-        signal(sig, &pid);
-        let start = Instant::now();
-        let again = tokio::time::timeout(Duration::from_secs(15), read())
+    if case == "relayed" {
+        // A healthy daemon relaying jj-server's own failure is not a daemon failure: the read
+        // returns the relayed status instead of retrying directly and marking the daemon down.
+        store.get_op_heads_without_reconciliation().await.unwrap();
+        daemons.0.push(daemon_pid(&state_dir));
+        drop(server);
+        let err = store
+            .get_op_heads_without_reconciliation()
             .await
-            .unwrap_or_else(|_| panic!("{state}: read hung"))
-            .unwrap_or_else(|err| panic!("{state}: read failed: {err}"));
-        let elapsed = start.elapsed();
-        assert_eq!(again, heads);
-        // A stopped daemon fails the RPC after the 1 s keepalive interval plus the 5 s timeout,
-        // which is kept that long so a busy daemon does not fail proxied writes.
-        let expected = if sig == "-STOP" {
-            Duration::from_secs(5)..Duration::from_secs(8)
-        } else {
-            Duration::ZERO..Duration::from_secs(1)
-        };
+            .expect_err("jj-server is down");
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        let relayed = std::iter::from_fn(|| {
+            let cur = source?;
+            source = cur.source();
+            Some(cur)
+        })
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+        .unwrap_or_else(|| panic!("expected the daemon's relayed status, got: {err:?}"));
+        assert_eq!(relayed.code(), tonic::Code::Unavailable, "{relayed:?}");
+        // A status from a direct retry would carry its local transport error as `source`.
         assert!(
-            expected.contains(&elapsed),
-            "{state}: read took {elapsed:?}, expected {expected:?}"
+            std::error::Error::source(relayed).is_none(),
+            "the read was retried directly: {relayed:?}"
         );
-        eprintln!("{state}: read after daemon {sig} took {elapsed:?}");
+        eprintln!("relayed: {relayed:?}");
+        return;
     }
 
-    // A healthy daemon relaying jj-server's own failure is not a daemon failure: the read
-    // returns the relayed status instead of retrying directly and marking the daemon down.
-    let state_dir = dir.path().join("relayed");
-    // SAFETY: as above.
-    unsafe { std::env::set_var("JJ_SERVER_DAEMON_DIR", &state_dir) };
-    store.get_op_heads_without_reconciliation().await.unwrap();
-    daemons.0.push(daemon_pid(&state_dir));
-    drop(server);
-    let err = store
-        .get_op_heads_without_reconciliation()
+    // ReconcileOpHeads is the first RPC of every command; GetOpHeads is its fallback.
+    let (sig, reconcile) = match case.as_str() {
+        "killed" => ("-KILL", false),
+        "killed_reconcile" => ("-KILL", true),
+        "stopped" => ("-STOP", false),
+        "stopped_reconcile" => ("-STOP", true),
+        other => panic!("unknown case {other}"),
+    };
+    let read = || async {
+        if reconcile {
+            store.get_op_heads_with_reconciliation().await
+        } else {
+            store.get_op_heads_without_reconciliation().await
+        }
+    };
+    let heads = read().await.unwrap();
+    let pid = daemon_pid(&state_dir);
+    daemons.0.push(pid.clone());
+
+    signal(sig, &pid);
+    let start = Instant::now();
+    let again = tokio::time::timeout(Duration::from_secs(15), read())
         .await
-        .expect_err("jj-server is down");
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-    let relayed = std::iter::from_fn(|| {
-        let cur = source?;
-        source = cur.source();
-        Some(cur)
-    })
-    .find_map(|e| e.downcast_ref::<tonic::Status>())
-    .unwrap_or_else(|| panic!("expected the daemon's relayed status, got: {err:?}"));
-    assert_eq!(relayed.code(), tonic::Code::Unavailable, "{relayed:?}");
-    // A status from a direct retry would carry its local transport error as `source`.
+        .unwrap_or_else(|_| panic!("{case}: read hung"))
+        .unwrap_or_else(|err| panic!("{case}: read failed: {err}"));
+    let elapsed = start.elapsed();
+    assert_eq!(again, heads);
+    // A stopped daemon fails the RPC after the 1 s keepalive interval plus the 5 s timeout,
+    // which is kept that long so a busy daemon does not fail proxied writes.
+    let expected = if sig == "-STOP" {
+        Duration::from_secs(5)..Duration::from_secs(8)
+    } else {
+        Duration::ZERO..Duration::from_secs(1)
+    };
     assert!(
-        std::error::Error::source(relayed).is_none(),
-        "the read was retried directly: {relayed:?}"
+        expected.contains(&elapsed),
+        "{case}: read took {elapsed:?}, expected {expected:?}"
     );
-    eprintln!("relayed: {relayed:?}");
+    eprintln!("{case}: read after daemon {sig} took {elapsed:?}");
 }
