@@ -7,6 +7,7 @@ JJ Server isolates immutable objects by Project even when physical bytes dedupli
 * Optional within-project path restrictions layer onto deduplicated storage using path-bound file and symlink tables, canonical path normalization, and optional `path` fields on file, symlink, and tree RPCs. Concealing directory structure inside one Project (Merkle-opaque trees) is unproven.
 * Server caches stay per request by default. Any optional shared read cache (unproven) checks authorization, ownership, and audit logs before every hit. Object caches never store permission-denied results, and local caches partition by verified stable caller identity.
 * Planned Repository ACLs sit outside jj's operation log so `jj undo` and `jj op restore` cannot undo revocations. Copy, clone, and metadata RPCs share the same authorization middleware, and RPCs taking both a repository ID and a workspace ID verify that binding.
+* jj-server and jj-server-daemon never persist raw bearer tokens or trust unverified JWT claims. A client may cache the user's own short-lived token in process memory, in a verified memory-backed owner-only file, or in the OS keychain.
 * Milestone 1 stamps immutable first-writer provenance outside Git hashes. Planned governance adds dual-identity proxy checks, short-lived, least-privilege agent tokens pinned to immutable revisions, and deterministic server approval gates instead of LLM prompts.
 * Planned code-review services keep review state in separate typed tables that point stable Review IDs at immutable Commit IDs atomically without copying objects.
 
@@ -78,6 +79,14 @@ flowchart TD
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
+### Client Credential Stores
+
+jj-server and jj-server-daemon never persist raw bearer tokens and never key caches by them. A caller's token lives only for the request that carries it, and authentication caches key by token digest. A process's own outbound service credential, such as the projected ServiceAccount token jj-server sends to Kubernetes TokenReview, may stay in that process's memory for a short TTL.
+
+A client may keep a token it obtained itself, such as an ID token fetched from an identity provider, between commands, so that each short-lived CLI command does not call the provider. The store holds that one user's short-lived token, never a refresh token, and discards it at `exp`. It lives in the memory of the process using it, in the OS keychain, or in a `0600` file inside a non-symlinked per-user directory. The client opens that directory once and checks on the opened descriptor that it is owned by the caller's UID with mode `0700` (`fstat`) and sits on a memory-backed file system (`fstatfs` reporting tmpfs or ramfs on Linux); without such a file system the cache stays in memory. A memory-backed file can still reach swap or a hibernation image, the same residual risk as process memory. Token files that a user or operator provisions and the client only reads, such as `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`, jj-server-thin's `--token-file`, and projected ServiceAccount tokens, are outside this rule. So is operator tooling state, such as the owner-only `.jj-server/` files in which `cargo xtask` records the static token it configured on a server.
+
+Reading an unverified claim differs from trusting it. jj-server reads the unverified `iss` only to route a token to its verifier, which then fails closed on anything it cannot verify. A client may read the unverified `exp` and `email` claims of its own token to schedule refresh, to check that the token belongs to the account the user configured, and to choose error hints. A mismatch only makes the client discard the token or fetch a new one. No unverified claim ever decides identity, cache partitions, or access, in jj-server, jj-server-daemon, or a client: jj-server is the only verifier.
+
 ### Non-Versioned Repository ACLs
 
 Storing mutable repository permissions inside jj's operation log would let `jj undo` or `jj op restore` revert an access revocation. Planned Repository ACLs (not yet built or validated) therefore live in separate non-versioned tables outside the operation log and govern mutable repository state: operation logs, views, bookmarks, and workspaces. Project ACLs continue to protect immutable objects.
@@ -141,6 +150,7 @@ Rejected anti-patterns across these boundaries:
 
 * **Authoritative non-versioned ACL tables:** Project and Repository ACL tables keyed on opaque repository IDs (superseding interim actor repo-suffix scoping per [Hierarchy](hierarchy.md#keys-and-namespaces)) for content, copy/clone, and auxiliary metadata RPCs. Targets include compiled local policy snapshots, bounded group-cache TTLs, asynchronous deduplicated audits, active session invalidation, and read ACLs on mutable repository state.
 * **Delegation and governance:** Dual-identity proxy checks, controlling-human links, server-side commit author validation, boundary-checked path-restricted write identities, immutable-revision agent tokens, deterministic approval gates, and decoupled typed review tables.
+* **Client credential store:** Permitted for self-obtained short-lived tokens as [Client Credential Stores](#client-credential-stores) describes, not yet built.
 * **Path restrictions and shared caching:** Canonical `path` auth markers in both L1 and L2 or full local-cache disablement for path-restricted tenants, `(ProjectId, BlobId/SymlinkId, FilePath)` bindings, logical-to-physical blob obliteration, unproven Merkle-opaque trees, and any shared cross-request server read cache behind auth, ownership, and audit checks.
 
 ## Non-Negotiable Invariants
@@ -159,7 +169,9 @@ Rejected anti-patterns across these boundaries:
 * **DO** (Planned) normalize canonical paths before every path ACL, binding, or prefix check, and include canonical `path` in both L1 and L2 local cache auth markers (or disable local caching altogether) for path-restricted tenants.
 * **DO** (Planned) enforce dual-identity proxy scope intersection, pin short-lived agent tokens to immutable revisions, evaluate policy and approval gates in deterministic server code, and store code reviews in separate typed tables pointing stable Review IDs at immutable Commit IDs.
 * **DO NOT** cache permission-denied results in any object cache, or mix quota negative caches with authorization.
-* **DO NOT** store raw bearer tokens on disk, trust unverified local JWT claims, or place any digest-keyed read cache ahead of authorization, audit, or ownership checks.
+* **DO NOT** persist raw bearer tokens in jj-server or jj-server-daemon, or key any cache by them. A client caching a token it obtained itself keeps only the user's own short-lived token, never a refresh token, discarded at `exp`, in process memory, in the OS keychain, or in a file meeting the [Client Credential Stores](#client-credential-stores) checks.
+* **DO NOT** trust unverified local JWT claims for identity, cache partitioning, or access decisions. jj-server may read the unverified `iss` only to route a token to its verifier, and a client may read its own token's `exp` and `email` only to schedule refresh, discard a token for the wrong account, and choose hints.
+* **DO NOT** place any digest-keyed read cache ahead of authorization, audit, or ownership checks.
 * **DO NOT** store ACLs or revocations in jj views, operation logs, or snapshotted trees, or treat bare digests as cross-Project or cross-path capabilities.
 * **DO NOT** (Milestone 1+) trust client `actor-sub` or `actor-uid` claims.
 * **DO NOT** (Planned) trust proxy transport identity without end-user scope intersection, issue floating-head agent tokens, use LLM prompts as policy or approval gates, or store code-review state in untyped VCS tag bags.
