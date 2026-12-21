@@ -69,7 +69,7 @@ Containers cannot mount FUSE without extra privileges, while workstations on mul
 
 <!--
 Diagram styling and update instructions:
-- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, airy tinted blue subgraph panels (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
+- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for the default jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, airy tinted blue subgraph panels (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
 - To update: edit node or edge declarations below, keep labels wrapped with <br/> so width stays narrow, and preview in Markdown.
 -->
 ```mermaid
@@ -90,7 +90,7 @@ flowchart TD
     subgraph Workstations["Developer Workstations"]
         DevCli("jj CLI (jj-lib)"):::client
         Vfs("jj-vfs / jjfsd<br/>Planned Low-Level Linux FUSE"):::companion
-        Daemon("Optional jj-server-daemon<br/>UDS Proxy; M1 L1/L2 Cache"):::cache
+        Daemon("Default jj-server-daemon<br/>UDS Proxy; M1 L1/L2 Cache"):::cache
         DevCli -->|"Local gRPC (UDS)"| Daemon
         Vfs -->|"Local gRPC /<br/>Planned Shared L2 Cache"| Daemon
     end
@@ -121,7 +121,7 @@ flowchart TD
 
 On `main`, sandboxed containers call jj directly against jj-server over gRPC to hydrate a local working copy with no daemon or FUSE mount. That avoids `CAP_SYS_ADMIN`, `PR_SET_NO_NEW_PRIVS` `EPERM` on fusermount3, memory-snapshot volume conflicts, and egress blocks. It also avoids recursive inotify watchers (which hit `fs.inotify.max_user_instances` = 128 per UID and fall back to rescans) and custom non-`jj-lib` CLI parsers that drift from upstream flags and revsets.
 
-Mountless tmpfs seeding does not replace a virtual filesystem on workstations or multi-gigabyte monorepos, where full tree copies consume hundreds of MiB of RAM and add linear startup latency. Workstation FUSE in jj-vfs is a planned, unproven companion transport paired with optional jj-server-daemon caching under one eviction owner and mode `0700` L2 disk permissions. It uses the low-level Linux FUSE inode API for `Readdirplus`, monotonic synthetic mtimes for kernel directory auto-invalidation across historical checkouts, and flag-gated kernel passthrough. Local writes flush via detached background workers with deadlines so backend throttling never stalls callers in uninterruptible Linux D-state (unkillable even with `kill -9`), returning `ENOSPC` or `EDQUOT` when local capacity fills.
+Mountless tmpfs seeding does not replace a virtual filesystem on workstations or multi-gigabyte monorepos, where full tree copies consume hundreds of MiB of RAM and add linear startup latency. Workstation FUSE in jj-vfs is a planned, unproven companion transport paired with jj-server-daemon caching under one eviction owner and mode `0700` L2 disk permissions. It uses the low-level Linux FUSE inode API for `Readdirplus`, monotonic synthetic mtimes for kernel directory auto-invalidation across historical checkouts, and flag-gated kernel passthrough. Local writes flush via detached background workers with deadlines so backend throttling never stalls callers in uninterruptible Linux D-state (unkillable even with `kill -9`), returning `ENOSPC` or `EDQUOT` when local capacity fills.
 
 ### Operational Limits and Service Boundaries
 
@@ -154,7 +154,7 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 
 * Storage backends: All drivers compile into jj-server with no Cargo storage feature flags: Cloud Spanner, Spanner Omni, Spanner Emulator, PostgreSQL 17 (`deadpool-postgres`, `tokio-postgres`, `rustls`), WAL-mode SQLite (8-reader pool), in-memory, Cloud Storage, SigV4 S3 (redirects disabled), LocalFS, and `ReplicatedBlobStore`.
 * Concurrency and batching: PostgreSQL `READ COMMITTED` narrow locks, `REPEATABLE READ` commit-sync reads, advisory locks, and 5-attempt `40001`/`40P01` retries. Spanner interleaving, serializable read-write `Ready = FALSE` tree staging above 4,000 entries or 8 MiB (unproven), and 5,000-row delete batches.
-* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, optional jj-server-daemon L1/L2 cache, `jj-server.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth (including non-loopback `--metrics-listen` binds serving `jj_server.v1.Admin` gRPC), and `/healthz`, `/statz`, `/perfz`, `/metrics`.
+* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, default-on jj-server-daemon L1/L2 cache with direct fallback, `jj-server.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth (including non-loopback `--metrics-listen` binds serving `jj_server.v1.Admin` gRPC), and `/healthz`, `/statz`, `/perfz`, `/metrics`.
 
 ### Planned Evolution
 

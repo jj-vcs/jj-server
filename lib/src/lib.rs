@@ -15,7 +15,7 @@
 //! Client-side `jj_lib` storage and working-copy trait implementations backed by
 //! remote jj-server gRPC services (`JjServerBackend`, `JjServerOpStore`,
 //! `JjServerOpHeadsStore`, `JjServerIndexStore`, and `JjServerWorkingCopy`)
-//! with optional local caching proxy routing via [`daemon_client`].
+//! routed through the local jj-server-daemon caching proxy by default (see [`daemon_client`]).
 //!
 //! # Authority and Crash-Safety Ordering
 //! `jj_lib` transactions persist file blobs, symlinks, trees, and commits through

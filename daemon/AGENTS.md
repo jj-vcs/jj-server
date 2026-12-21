@@ -4,7 +4,7 @@ Apply these crate-specific invariants alongside [AGENTS.md](../AGENTS.md) whenev
 
 ## Authority and Write Semantics
 
-* **Cache Proxy Only:** Keep jj-server-daemon as an optional per-user local proxy and read cache; repository authority, mutable head ordering, and reconciliation stay on stateless jj-server. Never run an authoritative local database inside the daemon, proxy CLI commands over a PTY or typed gRPC delegation fork, or build VCS control planes on VFS magic files.
+* **Cache Proxy Only:** Keep jj-server-daemon a per-user local proxy and read cache that clients use by default but never need (they fall back to direct gRPC); repository authority, mutable head ordering, and reconciliation stay on stateless jj-server. Never run an authoritative local database inside the daemon, proxy CLI commands over a PTY or typed gRPC delegation fork, or build VCS control planes on VFS magic files.
 * **Synchronous Writes & Retries:** Milestone 1: proxy mutating RPCs synchronously to the server and pass workspace RPCs through uncached (Milestone 1+ for uncached workspace RPCs). Milestone 2+ (once daemon retries are added): tag already-retried upstream errors with a retry-suppression marker so the CLI retries only local transport drops.
 * **Async Work Log:** Milestone 2+: gate any asynchronous rolling work log on measured WAN latency. Require synchronous pre-enqueue write-permission checks, pre-append deduplication, count-and-byte batch caps, chunked large-file bypass (no whole-file RAM buffering), detached flush deadlines with foreground cancellation propagation, per-repository flush barriers off read-cache locks, and fail-closed containment so no later operation references an unpersisted object (per-repository quarantine is unproven).
 
