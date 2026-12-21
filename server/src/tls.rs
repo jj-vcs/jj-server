@@ -12,22 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Validate a server certificate chain and its private key before configuring tonic.
+//! TLS for the main gRPC listener: start-up validation, the plaintext-listener rule, the
+//! handshake deadline, and the readiness self-check.
 //!
 //! # Invariants
-//! Only bounded regular files are accepted. The key must match the leaf certificate.
-//! Re-encode the validated DER for tonic instead of forwarding the raw input.
+//! * [`ServerTlsIdentity::load`] fails closed before any listener binds: both files are bounded
+//!   regular files, the key file holds exactly one private key, the key matches the end-entity
+//!   certificate, and the certificate names the server in `subjectAltName`, is not a CA, and
+//!   allows `serverAuth`. Every certificate in the file is inside its validity window and is
+//!   issued, as clients check it, by the one after it. tonic then receives a PEM re-encoded from
+//!   exactly the DER that was checked, never the raw file.
+//! * The identity is fixed for the life of the process: rotation is a rolling restart. tonic's
+//!   own accept path performs every handshake; nothing here accepts connections.
+//! * [`check_listener_transport`] decides whether a plaintext listener may carry credentials:
+//!   with [`PlaintextListenerRule::Warn`] (what the binary passes today) it only warns; a stricter
+//!   configuration mode can pass `Refuse` to stop start-up unless `--insecure-plaintext-listener`.
+//!   [`HandshakeLimiter`] caps concurrent handshakes and closes connections over the cap before
+//!   tonic sees them; one extra slot for local peers keeps the `/readyz` self-check working.
+//!   Full slots are reported (pending count, refusal count, a rate-limited warning), not
+//!   reflected in readiness.
+//! * [`HandshakeDeadline`] wraps each accepted TCP stream. Until tonic takes the connection info
+//!   of the finished handshake it bounds the handshake, and turns every I/O error into one that
+//!   tonic 0.12's accept stream treats as a failed handshake, because any other error kind
+//!   (for example `TimedOut` from a vanished peer) would end the accept stream and stop the
+//!   listener. After that the stream is untouched.
+//! * [`TlsSelfCheck`] completes a real handshake against the bound listener and accepts only the
+//!   exact configured certificate, so `/readyz` fails when the TLS port is wedged.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::future::Future as _;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
 
-use rustls::crypto::CryptoProvider;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::{PemObject as _, SectionKind};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tonic::transport::server::Connected;
 use x509_cert::Certificate;
 use x509_cert::der::Decode as _;
 use x509_cert::der::asn1::ObjectIdentifier;
@@ -36,6 +66,15 @@ use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, SubjectAltName};
 
 /// Largest accepted `--tls-cert` or `--tls-key` file (1 MiB); a certificate chain is a few KiB.
 pub const MAX_TLS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Default for `--tls-max-pending-handshakes`.
+pub const DEFAULT_TLS_MAX_PENDING_HANDSHAKES: usize = 256;
+
+/// Default for `--tls-handshake-timeout-secs`.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one [`TlsSelfCheck`] handshake, below the 5 s `/readyz` deadline.
+pub const TLS_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fewer days than this to expiry at start-up logs a warning.
 const EXPIRY_WARNING_DAYS: u64 = 14;
@@ -205,6 +244,11 @@ impl ServerTlsIdentity {
             format_time(self.not_after)
         );
         (msg, days < EXPIRY_WARNING_DAYS)
+    }
+
+    /// A readiness check that handshakes with the listener bound at `bound`.
+    pub fn self_check(&self, bound: SocketAddr) -> TlsSelfCheck {
+        TlsSelfCheck::new(self.chain[0].clone(), bound, TLS_SELF_CHECK_TIMEOUT)
     }
 }
 
@@ -578,6 +622,505 @@ fn pem_encode(label: &str, der: &[u8]) -> String {
         &pem::Pem::new(label, der),
         pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
     )
+}
+
+/// How [`check_listener_transport`] treats a plaintext, non-loopback listener on a server whose
+/// auth layer is enabled (commit-scoped tokens included).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaintextListenerRule {
+    /// Legacy `--auth-*` flags: start with a warning, so existing deployments keep working.
+    Warn,
+    /// For a stricter configuration mode (not wired in the binary yet): refuse to start unless
+    /// the operator passed `--insecure-plaintext-listener`.
+    Refuse,
+}
+
+/// Decides whether the main listener may serve in plaintext. Returns a warning to log, or an
+/// error that must stop start-up. `listen_addrs` are the addresses the listener may bind.
+pub fn check_listener_transport(
+    listen_addrs: &[SocketAddr],
+    auth_layer_enabled: bool,
+    tls_enabled: bool,
+    insecure_plaintext_listener: bool,
+    rule: PlaintextListenerRule,
+) -> Result<Option<String>, String> {
+    if tls_enabled || !auth_layer_enabled || listen_addrs.iter().all(|addr| addr.ip().is_loopback())
+    {
+        return Ok(None);
+    }
+    if insecure_plaintext_listener {
+        return Ok(Some(format!(
+            "the gRPC listener on non-loopback address(es) {listen_addrs:?} serves plaintext \
+             (--insecure-plaintext-listener): bearer credentials cross the network in clear"
+        )));
+    }
+    match rule {
+        PlaintextListenerRule::Warn => Ok(Some(format!(
+            "the gRPC listener on non-loopback address(es) {listen_addrs:?} serves plaintext \
+             while authentication is enabled, so bearer credentials cross the network in clear; \
+             set --tls-cert and --tls-key, or pass --insecure-plaintext-listener to acknowledge"
+        ))),
+        PlaintextListenerRule::Refuse => Err(format!(
+            "refusing to serve plaintext gRPC on non-loopback address(es) {listen_addrs:?} \
+             while authentication is enabled; set --tls-cert and --tls-key, or pass \
+             --insecure-plaintext-listener"
+        )),
+    }
+}
+
+/// Caps the TLS handshakes in progress on the main listener (`--tls-max-pending-handshakes`).
+///
+/// tonic 0.12 spawns a task per accepted connection for its handshake and bounds neither their
+/// number nor their duration; [`HandshakeDeadline`] bounds the duration and this bounds the
+/// number. A connection accepted while every slot is taken is closed at once and never reaches
+/// tonic, so it cannot end tonic's accept stream; `dropped` counts it. A slot is freed when the
+/// handshake finishes (tonic takes the connection info) or the connection is dropped.
+///
+/// The cap is global, not per source address: behind a load balancer or proxy every client
+/// shares a few source addresses, so a per-address share would refuse ordinary clients first.
+/// The price is that peers holding every slot with silent connections refuse every new
+/// connection until their handshakes time out. That is made visible, not hidden: `pending`
+/// shows the slots in use, `dropped` counts each refused connection, and the first refusal in
+/// each [`DROP_WARNING_INTERVAL`] logs a warning. Readiness deliberately ignores it (see
+/// `docs/observability.md`): a replica whose slots are full is unready only for new
+/// connections, and failing readiness would hand the attacker the whole Service, since the
+/// same connections then fill the slots of each replica still ready.
+#[derive(Clone, Debug)]
+pub struct HandshakeLimiter {
+    permits: Arc<tokio::sync::Semaphore>,
+    /// One slot outside the cap for local peers (see [`is_local_peer`]), so the `/readyz`
+    /// self-check still connects while outside peers hold every regular one. A sidecar proxy
+    /// that relays outside clients from loopback makes them local too.
+    local_reserve: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    counters: HandshakeCounters,
+    drop_warnings: Arc<DropWarnings>,
+}
+
+/// Counters a [`HandshakeLimiter`] maintains, exported by `ServerMetrics`.
+#[derive(Clone, Debug, Default)]
+pub struct HandshakeCounters {
+    /// Connections closed at accept because every slot was taken.
+    pub dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// Handshakes cut off by the handshake deadline.
+    pub timed_out: Arc<std::sync::atomic::AtomicU64>,
+    /// Handshakes holding a slot now, the reserved local slot included.
+    pub pending: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// At most one warning per this interval when the limiter refuses connections.
+pub const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Rate limit for the warning a [`HandshakeLimiter`] logs when it refuses connections, so a
+/// flood of refused connections cannot flood the log.
+#[derive(Debug)]
+struct DropWarnings {
+    start: std::time::Instant,
+    /// Milliseconds after `start` at which the next warning may be logged.
+    next_ms: std::sync::atomic::AtomicU64,
+    /// Refusals not yet reported in a warning.
+    unreported: std::sync::atomic::AtomicU64,
+}
+
+impl DropWarnings {
+    fn new(start: std::time::Instant) -> Self {
+        Self {
+            start,
+            next_ms: std::sync::atomic::AtomicU64::new(0),
+            unreported: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Records one refusal at `now`; returns the number of refusals to report when a warning is
+    /// due, which is at the first refusal and then at most once per [`DROP_WARNING_INTERVAL`].
+    fn record(&self, now: std::time::Instant) -> Option<u64> {
+        self.unreported.fetch_add(1, Ordering::Relaxed);
+        let now_ms = u64::try_from(now.saturating_duration_since(self.start).as_millis())
+            .unwrap_or(u64::MAX);
+        let next = self.next_ms.load(Ordering::Relaxed);
+        if now_ms < next {
+            return None;
+        }
+        let interval_ms = DROP_WARNING_INTERVAL.as_millis() as u64;
+        // One caller per interval wins the exchange and reports.
+        self.next_ms
+            .compare_exchange(
+                next,
+                now_ms.saturating_add(interval_ms),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(self.unreported.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// A [`HandshakeLimiter`] slot: frees the slot and lowers the pending count when dropped.
+#[derive(Debug)]
+struct HandshakeSlot {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    pending: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl HandshakeLimiter {
+    pub fn new(max_pending: usize, timeout: Duration, counters: HandshakeCounters) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(max_pending)),
+            local_reserve: Arc::new(tokio::sync::Semaphore::new(1)),
+            timeout,
+            counters,
+            drop_warnings: Arc::new(DropWarnings::new(std::time::Instant::now())),
+        }
+    }
+
+    /// Wraps `io` in a [`HandshakeDeadline`] holding a slot, or drops it when none is free.
+    /// `local` peers fall back to the reserved slot when the regular ones are taken.
+    pub fn admit<IO>(&self, io: IO, local: bool) -> Option<HandshakeDeadline<IO>> {
+        let permit = Arc::clone(&self.permits).try_acquire_owned().or_else(|e| {
+            if local {
+                Arc::clone(&self.local_reserve).try_acquire_owned()
+            } else {
+                Err(e)
+            }
+        });
+        match permit {
+            Ok(permit) => {
+                let mut guarded = HandshakeDeadline::new(io, self.timeout);
+                guarded.timed_out_counter = Some(Arc::clone(&self.counters.timed_out));
+                self.counters.pending.fetch_add(1, Ordering::Relaxed);
+                let slot = HandshakeSlot {
+                    _permit: permit,
+                    pending: Arc::clone(&self.counters.pending),
+                };
+                *guarded.permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+                Some(guarded)
+            }
+            Err(_) => {
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                if let Some(refused) = self.drop_warnings.record(std::time::Instant::now()) {
+                    tracing::warn!(
+                        refused,
+                        "every TLS handshake slot (--tls-max-pending-handshakes) is taken, so new \
+                         connections to the gRPC listener are closed at once; peers that connect \
+                         and stay silent can cause this. See \
+                         jj_server_tls_handshakes_pending and \
+                         jj_server_tls_handshakes_dropped_total"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Free regular handshake slots.
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+}
+
+/// Whether a connection comes from this host: from loopback, or from the address it was accepted
+/// on, which is where the `/readyz` self-check connects from when the listener is bound to a
+/// specific address. A remote peer cannot finish a TCP handshake with either as its source.
+pub fn is_local_peer(peer: IpAddr, local: IpAddr) -> bool {
+    is_loopback_peer(peer) || peer == local
+}
+
+/// Whether a peer address is loopback (IPv4-mapped IPv6 loopback included).
+pub fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// An accepted TCP stream with a deadline on its TLS handshake.
+///
+/// Armed from accept until tonic calls [`Connected::connect_info`], which tonic 0.12 does once,
+/// right after the handshake, before handing the connection to HTTP/2. While armed, I/O past the
+/// deadline fails, and every I/O error becomes `ConnectionAborted` (kept as its source):
+/// tonic's accept stream skips that kind as a failed handshake, but ends, and stops the
+/// listener, on kinds such as `TimedOut` or `HostUnreachable`.
+pub struct HandshakeDeadline<IO> {
+    inner: IO,
+    armed: AtomicBool,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// A [`HandshakeLimiter`] slot, held while armed and released when the handshake ends.
+    permit: std::sync::Mutex<Option<HandshakeSlot>>,
+    timed_out: bool,
+    timed_out_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl<IO> HandshakeDeadline<IO> {
+    /// Must be called inside a Tokio runtime.
+    pub fn new(inner: IO, timeout: Duration) -> Self {
+        Self {
+            inner,
+            armed: AtomicBool::new(true),
+            deadline: Some(Box::pin(tokio::time::sleep(timeout))),
+            permit: std::sync::Mutex::new(None),
+            timed_out: false,
+            timed_out_counter: None,
+        }
+    }
+
+    /// Checks the deadline while armed; `Some(err)` means fail this call.
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        if !self.armed.load(Ordering::Acquire) {
+            self.deadline = None;
+            return None;
+        }
+        let deadline = self.deadline.as_mut()?;
+        if deadline.as_mut().poll(cx).is_ready() {
+            if !self.timed_out {
+                self.timed_out = true;
+                if let Some(counter) = &self.timed_out_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS handshake did not complete before the deadline",
+            ));
+        }
+        None
+    }
+
+    fn map_err(&self, err: io::Error) -> io::Error {
+        if !self.armed.load(Ordering::Acquire)
+            || matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+            )
+        {
+            return err;
+        }
+        io::Error::new(io::ErrorKind::ConnectionAborted, err)
+    }
+}
+
+impl<IO: Connected> Connected for HandshakeDeadline<IO> {
+    type ConnectInfo = IO::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.armed.store(false, Ordering::Release);
+        self.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.inner.connect_info()
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for HandshakeDeadline<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(err) = this.poll_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
+            .poll_read(cx, buf)
+            .map_err(|e| this.map_err(e))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for HandshakeDeadline<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(err) = this.poll_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
+            .poll_write(cx, buf)
+            .map_err(|e| this.map_err(e))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(err) = this.poll_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
+            .poll_write_vectored(cx, bufs)
+            .map_err(|e| this.map_err(e))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(err) = this.poll_deadline(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut this.inner)
+            .poll_flush(cx)
+            .map_err(|e| this.map_err(e))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner)
+            .poll_shutdown(cx)
+            .map_err(|e| this.map_err(e))
+    }
+}
+
+/// Readiness check: a full TLS handshake against the main listener that accepts only the exact
+/// configured end-entity certificate and requires `h2` ALPN.
+#[derive(Clone)]
+pub struct TlsSelfCheck {
+    connector: tokio_rustls::TlsConnector,
+    target: SocketAddr,
+    timeout: Duration,
+}
+
+impl fmt::Debug for TlsSelfCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsSelfCheck")
+            .field("target", &self.target)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TlsSelfCheck {
+    /// `bound` is the listener's local address; an unspecified IP is reached over loopback.
+    pub fn new(
+        expected_leaf: CertificateDer<'static>,
+        bound: SocketAddr,
+        timeout: Duration,
+    ) -> Self {
+        let provider = provider();
+        let verifier = Arc::new(PinnedLeafVerifier {
+            expected: expected_leaf,
+            provider: Arc::clone(&provider),
+        });
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let ip = match bound.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        Self {
+            connector: tokio_rustls::TlsConnector::from(Arc::new(config)),
+            target: SocketAddr::new(ip, bound.port()),
+            timeout,
+        }
+    }
+
+    /// `Ok` once a handshake with the pinned certificate and `h2` completes within the timeout.
+    pub async fn check(&self) -> Result<(), String> {
+        let target = self.target;
+        let attempt = async {
+            let tcp = tokio::net::TcpStream::connect(target)
+                .await
+                .map_err(|e| format!("TLS self-check cannot connect to {target}: {e}"))?;
+            let tls = self
+                .connector
+                .connect(ServerName::IpAddress(target.ip().into()), tcp)
+                .await
+                .map_err(|e| format!("TLS self-check handshake with {target} failed: {e}"))?;
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(format!("TLS self-check with {target} did not negotiate h2"));
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(self.timeout, attempt).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "TLS self-check handshake with {target} did not finish within {:?}",
+                self.timeout
+            )),
+        }
+    }
+}
+
+/// Accepts exactly one end-entity certificate, whatever the name or date, and verifies the
+/// handshake signature with it. Used only by [`TlsSelfCheck`] against this process's own
+/// listener; date and name checks happen at start-up and on real clients.
+#[derive(Debug)]
+struct PinnedLeafVerifier {
+    expected: CertificateDer<'static>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedLeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.expected.as_ref() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[cfg(test)]

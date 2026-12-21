@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
+use futures::StreamExt as _;
 use testutils::tls::{LeafSpec, TestCa, TestKey};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
@@ -530,4 +532,688 @@ fn files_are_bounded_regular_files() {
         let err = ServerTlsIdentity::load(&cert, &fifo, SystemTime::now()).expect_err("fifo");
         assert!(err.contains("not a regular file"), "{err}");
     }
+}
+
+#[test]
+fn plaintext_listener_rule() {
+    let public: Vec<SocketAddr> = vec!["0.0.0.0:8080".parse().unwrap()];
+    let loopback: Vec<SocketAddr> = vec![
+        "127.0.0.1:8080".parse().unwrap(),
+        "[::1]:8080".parse().unwrap(),
+    ];
+    let mixed: Vec<SocketAddr> = vec![
+        "127.0.0.1:8080".parse().unwrap(),
+        "10.0.0.1:8080".parse().unwrap(),
+    ];
+    use PlaintextListenerRule::{Refuse, Warn};
+
+    for rule in [Warn, Refuse] {
+        // TLS, no auth, or loopback only: nothing to say.
+        assert_eq!(
+            check_listener_transport(&public, true, true, false, rule),
+            Ok(None)
+        );
+        assert_eq!(
+            check_listener_transport(&public, false, false, false, rule),
+            Ok(None)
+        );
+        assert_eq!(
+            check_listener_transport(&loopback, true, false, false, rule),
+            Ok(None)
+        );
+        // The explicit flag always starts, with a warning.
+        let warning = check_listener_transport(&public, true, false, true, rule)
+            .expect("the flag must allow plaintext")
+            .expect("the flag must still warn");
+        assert!(
+            warning.contains("--insecure-plaintext-listener"),
+            "{warning}"
+        );
+    }
+    // Legacy flags: warn and start.
+    for addrs in [&public, &mixed] {
+        let warning = check_listener_transport(addrs, true, false, false, Warn)
+            .expect("legacy mode must start")
+            .expect("legacy mode must warn");
+        assert!(warning.contains("--tls-cert"), "{warning}");
+    }
+    // Config mode: refuse.
+    for addrs in [&public, &mixed] {
+        let err = check_listener_transport(addrs, true, false, false, Refuse)
+            .expect_err("config mode must refuse plaintext");
+        assert!(err.contains("refusing to serve plaintext"), "{err}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_deadline_fails_stalled_io_while_armed() {
+    let (server_side, _client_side) = tokio::io::duplex(64);
+    let mut guarded = HandshakeDeadline::new(server_side, Duration::from_secs(10));
+    let mut buf = [0u8; 8];
+    let started = tokio::time::Instant::now();
+    // The outer timeout turns a missing deadline into a failure instead of a hang.
+    let err = tokio::time::timeout(Duration::from_secs(60), guarded.read(&mut buf))
+        .await
+        .expect("the handshake deadline must fire before 60 s")
+        .expect_err("a stalled handshake must fail");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_deadline_is_disarmed_by_connect_info() {
+    let (server_side, mut client_side) = tokio::io::duplex(64);
+    let mut guarded = HandshakeDeadline::new(server_side, Duration::from_secs(10));
+    guarded.connect_info();
+    let mut buf = [0u8; 8];
+    assert!(
+        tokio::time::timeout(Duration::from_secs(60), guarded.read(&mut buf))
+            .await
+            .is_err(),
+        "an established connection must not hit the handshake deadline"
+    );
+    client_side.write_all(b"ok").await.unwrap();
+    assert_eq!(guarded.read(&mut buf).await.unwrap(), 2);
+}
+
+/// I/O that fails every call with one error kind.
+struct FailingIo(io::ErrorKind);
+
+impl Connected for FailingIo {
+    type ConnectInfo = ();
+    fn connect_info(&self) {}
+}
+
+impl AsyncRead for FailingIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::from(self.0)))
+    }
+}
+
+impl AsyncWrite for FailingIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::from(self.0)))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::from(self.0)))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::from(self.0)))
+    }
+}
+
+#[tokio::test]
+async fn handshake_errors_are_aborts_until_connected() {
+    let mut buf = [0u8; 8];
+    for kind in [
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::Other,
+    ] {
+        let mut guarded = HandshakeDeadline::new(FailingIo(kind), Duration::from_secs(10));
+        let err = guarded.read(&mut buf).await.expect_err("read fails");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{kind:?}");
+        let err = guarded.write(b"x").await.expect_err("write fails");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{kind:?}");
+
+        guarded.connect_info();
+        let err = guarded.read(&mut buf).await.expect_err("read fails");
+        assert_eq!(err.kind(), kind, "after the handshake errors pass through");
+    }
+}
+
+/// One accepted connection: either a real socket or one whose I/O fails with `TimedOut`.
+enum TestIo {
+    Tcp(tokio::net::TcpStream),
+    TimesOut(FailingIo),
+}
+
+impl Connected for TestIo {
+    type ConnectInfo = ();
+    fn connect_info(&self) {}
+}
+
+impl AsyncRead for TestIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TestIo::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            TestIo::TimesOut(f) => Pin::new(f).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TestIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TestIo::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            TestIo::TimesOut(f) => Pin::new(f).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TestIo::Tcp(s) => Pin::new(s).poll_flush(cx),
+            TestIo::TimesOut(f) => Pin::new(f).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TestIo::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            TestIo::TimesOut(f) => Pin::new(f).poll_shutdown(cx),
+        }
+    }
+}
+
+fn limiter(max_pending: usize, timeout: Duration) -> HandshakeLimiter {
+    HandshakeLimiter::new(max_pending, timeout, HandshakeCounters::default())
+}
+
+/// A finished TLS handshake with `addr`, trusting `ca`, offering `h2`.
+async fn tls_client(
+    addr: SocketAddr,
+    ca: &TestCa,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.cert_der().to_vec()))
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("handshake with the CA-issued certificate")
+}
+
+/// Sends the HTTP/2 preface and an empty SETTINGS frame; the server must answer SETTINGS.
+async fn assert_h2_answers(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) {
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .expect("the connection must accept writes");
+    let mut frame = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut frame))
+        .await
+        .expect("the server should answer")
+        .expect("the connection must be open");
+    assert_eq!(frame[3], 0x4, "the server's first HTTP/2 frame is SETTINGS");
+    // Consume the payload so later reads start at a frame boundary.
+    let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+    let mut payload = vec![0u8; len];
+    tls.read_exact(&mut payload)
+        .await
+        .expect("SETTINGS payload");
+}
+
+/// Sends an HTTP/2 PING and reads frames until its ACK; the connection must be served.
+async fn assert_h2_pings(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) {
+    tls.write_all(b"\x00\x00\x08\x06\x00\x00\x00\x00\x00pingpong")
+        .await
+        .expect("the connection must accept writes");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut header = [0u8; 9];
+            tls.read_exact(&mut header)
+                .await
+                .expect("the connection must be open");
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0u8; len];
+            tls.read_exact(&mut payload).await.expect("frame payload");
+            if header[3] == 0x6 && header[4] & 0x1 == 0x1 {
+                assert_eq!(payload, b"pingpong");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the server should answer the PING");
+}
+
+/// `true` when the peer closed `stream` within `within`; `false` when it is still open.
+async fn closed_within(stream: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    let mut buf = [0u8; 16];
+    match tokio::time::timeout(within, stream.read(&mut buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => true,
+        Ok(Ok(_)) => panic!("the server must send nothing before a ClientHello"),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn limiter_admits_up_to_the_cap_and_frees_slots() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let counters = HandshakeCounters::default();
+    let limiter = HandshakeLimiter::new(2, Duration::from_secs(10), counters.clone());
+    let first = limiter
+        .admit(tokio::io::duplex(8).0, false)
+        .expect("slot 1");
+    let second = limiter
+        .admit(tokio::io::duplex(8).0, false)
+        .expect("slot 2");
+    assert!(
+        limiter.admit(tokio::io::duplex(8).0, false).is_none(),
+        "the third outside handshake is over the cap"
+    );
+    assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
+    // A loopback peer gets the one reserved slot, and only one.
+    let reserved = limiter
+        .admit(tokio::io::duplex(8).0, true)
+        .expect("the reserved loopback slot");
+    assert!(
+        limiter.admit(tokio::io::duplex(8).0, true).is_none(),
+        "the reserve holds one slot"
+    );
+    assert_eq!(counters.dropped.load(Ordering::Relaxed), 2);
+    // Every slot in use is pending, the reserved one included; refused connections are not.
+    assert_eq!(counters.pending.load(Ordering::Relaxed), 3);
+    // A finished handshake frees its slot.
+    first.connect_info();
+    assert_eq!(limiter.available(), 1);
+    assert_eq!(counters.pending.load(Ordering::Relaxed), 2);
+    // So does a dropped connection.
+    drop(second);
+    assert_eq!(limiter.available(), 2);
+    assert_eq!(counters.pending.load(Ordering::Relaxed), 1);
+    drop(reserved);
+    assert_eq!(counters.pending.load(Ordering::Relaxed), 0);
+    // Dropping a connection whose handshake finished does not count it out twice.
+    drop(first);
+    assert_eq!(counters.pending.load(Ordering::Relaxed), 0);
+    assert!(limiter.admit(tokio::io::duplex(8).0, true).is_some());
+}
+
+/// Appends everything written to a shared buffer, for capturing log output.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn refused_connections_log_one_warning_per_interval() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let log = LogBuffer::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let limiter = limiter(1, Duration::from_secs(10));
+    tracing::subscriber::with_default(subscriber, || {
+        let _held = limiter.admit(tokio::io::duplex(8).0, false).expect("slot");
+        for _ in 0..3 {
+            assert!(limiter.admit(tokio::io::duplex(8).0, false).is_none());
+        }
+    });
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("every TLS handshake slot").count(),
+        1,
+        "three refusals inside one interval log one warning: {text}"
+    );
+    assert!(
+        text.contains("WARN") && text.contains("refused=1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn refusal_warnings_are_rate_limited() {
+    let start = std::time::Instant::now();
+    let warnings = DropWarnings::new(start);
+    // The first refusal warns at once.
+    assert_eq!(warnings.record(start), Some(1));
+    // Refusals inside the interval are counted, not logged.
+    for i in 1..=5 {
+        assert_eq!(
+            warnings.record(start + Duration::from_millis(i * 1000)),
+            None
+        );
+    }
+    // The next warning after the interval reports every refusal since the last one.
+    assert_eq!(warnings.record(start + DROP_WARNING_INTERVAL), Some(6));
+    assert_eq!(
+        warnings.record(start + DROP_WARNING_INTERVAL + Duration::from_secs(1)),
+        None
+    );
+    assert_eq!(
+        warnings.record(start + 2 * DROP_WARNING_INTERVAL + Duration::from_secs(1)),
+        Some(2)
+    );
+}
+
+#[test]
+fn loopback_peers_are_recognised() {
+    for ip in ["127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1"] {
+        assert!(is_loopback_peer(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["10.0.0.1", "0.0.0.0", "::", "::ffff:10.0.0.1", "fe80::1"] {
+        assert!(!is_loopback_peer(ip.parse().unwrap()), "{ip}");
+    }
+    // A listener bound to a specific address sees the self-check come from that address.
+    let pod: IpAddr = "10.0.0.7".parse().unwrap();
+    assert!(is_local_peer(pod, pod));
+    assert!(is_local_peer("127.0.0.1".parse().unwrap(), pod));
+    assert!(!is_local_peer("10.0.0.8".parse().unwrap(), pod));
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_timeouts_are_counted_once() {
+    let counters = HandshakeCounters::default();
+    let limiter = HandshakeLimiter::new(2, Duration::from_secs(5), counters.clone());
+    let (client, _server_end) = tokio::io::duplex(8);
+    let mut guarded = limiter.admit(client, false).unwrap();
+    let mut buf = [0u8; 1];
+    let err = tokio::time::timeout(Duration::from_secs(60), guarded.read(&mut buf))
+        .await
+        .expect("the deadline must end the read")
+        .expect_err("the deadline must fail the read");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    let _ = guarded.read(&mut buf).await;
+    assert_eq!(counters.timed_out.load(Ordering::Relaxed), 1);
+    // A finished handshake is never counted.
+    let (client, _server_end) = tokio::io::duplex(8);
+    let finished = limiter.admit(client, false).unwrap();
+    finished.connect_info();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(counters.timed_out.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn handshake_cap_drops_new_connections_and_keeps_established_ones() {
+    let ca = TestCa::new("unit CA");
+    let leaf = localhost_leaf(&ca);
+    let identity = load(&leaf.cert_pem(), &leaf.key_pem()).unwrap();
+    let counters = HandshakeCounters::default();
+    let dropped = &counters.dropped;
+    let limiter = HandshakeLimiter::new(2, Duration::from_secs(30), counters.clone());
+    let (addr, server) = serve_tls(&identity, None, limiter.clone()).await;
+
+    // A finished handshake holds no slot. Speaking HTTP/2 first makes sure the server has
+    // taken the connection over from the handshake.
+    let mut established = tls_client(addr, &ca).await;
+    assert_h2_answers(&mut established).await;
+
+    // Two silent outside clients take both slots.
+    let mut silent_a = connect_from_outside(addr).await;
+    let mut silent_b = connect_from_outside(addr).await;
+    let started = std::time::Instant::now();
+    while limiter.available() > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the silent clients should take both slots (the established one holds none)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The next connection is closed at once, long before the 30 s handshake deadline.
+    let mut over_cap = connect_from_outside(addr).await;
+    assert!(
+        closed_within(&mut over_cap, Duration::from_secs(2)).await,
+        "a connection over the cap must be closed at once"
+    );
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert!(!closed_within(&mut silent_a, Duration::from_millis(100)).await);
+    assert!(!closed_within(&mut silent_b, Duration::from_millis(100)).await);
+    // Outside peers holding every slot do not starve the readiness self-check: it comes from
+    // loopback and takes the reserved slot.
+    identity
+        .self_check(addr)
+        .check()
+        .await
+        .expect("the self-check must pass while outside peers hold every slot");
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+    // Established connections keep working, and the listener survives.
+    assert_h2_pings(&mut established).await;
+    assert!(!server.is_finished());
+    drop(silent_a);
+    drop(silent_b);
+    let started = std::time::Instant::now();
+    while limiter.available() < 2 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "closed silent clients must free their slots"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    identity
+        .self_check(addr)
+        .check()
+        .await
+        .expect("the listener must accept handshakes again");
+}
+
+/// Connects to `addr` from 127.0.0.2, which `serve_tls` treats as an outside peer.
+async fn connect_from_outside(addr: SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket
+        .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0))
+        .unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// Serves gRPC health over tonic's TLS on loopback, accepting `first` before real sockets.
+/// Only peers from 127.0.0.1 count as loopback, so tests can play outside peers from
+/// 127.0.0.2 (see `connect_from_outside`).
+async fn serve_tls(
+    identity: &ServerTlsIdentity,
+    first: Option<TestIo>,
+    limiter: HandshakeLimiter,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let real =
+        tokio_stream::wrappers::TcpListenerStream::new(listener).map(|res| res.map(TestIo::Tcp));
+    let incoming = futures::stream::iter(first.map(Ok::<_, io::Error>))
+        .chain(real)
+        .filter_map(move |res| {
+            futures::future::ready(match res {
+                Ok(io) => {
+                    let from_127_0_0_1 = |a: SocketAddr| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST);
+                    let loopback = matches!(
+                        &io,
+                        TestIo::Tcp(s) if s.peer_addr().is_ok_and(from_127_0_0_1)
+                    );
+                    limiter.admit(io, loopback).map(Ok)
+                }
+                Err(err) => Some(Err(err)),
+            })
+        });
+    let (_reporter, health) = tonic_health::server::health_reporter();
+    let server = tonic::transport::Server::builder()
+        .tls_config(identity.tonic_config().unwrap())
+        .expect("tls config")
+        .add_service(health);
+    let handle = tokio::spawn(server.serve_with_incoming(incoming));
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn self_check_succeeds_against_the_tls_listener() {
+    let ca = TestCa::new("unit CA");
+    let leaf = localhost_leaf(&ca);
+    let identity = load(&leaf.cert_pem(), &leaf.key_pem()).unwrap();
+    let (addr, _server) = serve_tls(&identity, None, limiter(256, Duration::from_secs(10))).await;
+    identity
+        .self_check(addr)
+        .check()
+        .await
+        .expect("the self-check should complete a handshake");
+    // An unspecified bind address is checked over loopback.
+    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port());
+    identity
+        .self_check(unspecified)
+        .check()
+        .await
+        .expect("0.0.0.0 should be checked through 127.0.0.1");
+}
+
+#[tokio::test]
+async fn self_check_fails_when_the_port_is_wedged() {
+    // The kernel completes the TCP handshake (backlog) but nothing ever answers TLS: what a
+    // stalled accept loop or a starved runtime looks like from outside.
+    let wedged = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = wedged.local_addr().unwrap();
+    let ca = TestCa::new("unit CA");
+    let leaf = localhost_leaf(&ca);
+    let identity = load(&leaf.cert_pem(), &leaf.key_pem()).unwrap();
+    let check = TlsSelfCheck::new(identity.chain[0].clone(), addr, Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let err = check
+        .check()
+        .await
+        .expect_err("a wedged port must not be ready");
+    assert!(err.contains("did not finish within"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(wedged);
+
+    let err = check
+        .check()
+        .await
+        .expect_err("a closed port must not be ready");
+    assert!(err.contains("cannot connect"), "{err}");
+}
+
+#[tokio::test]
+async fn self_check_accepts_only_the_configured_certificate() {
+    let ca = TestCa::new("unit CA");
+    let served = localhost_leaf(&ca);
+    let served_identity = load(&served.cert_pem(), &served.key_pem()).unwrap();
+    let (addr, _server) = serve_tls(
+        &served_identity,
+        None,
+        limiter(256, Duration::from_secs(10)),
+    )
+    .await;
+    // Same CA, same names, different certificate: not this process's listener.
+    let other = localhost_leaf(&ca);
+    let other_identity = load(&other.cert_pem(), &other.key_pem()).unwrap();
+    let err = other_identity
+        .self_check(addr)
+        .check()
+        .await
+        .expect_err("another certificate must fail the self-check");
+    assert!(err.contains("handshake"), "{err}");
+}
+
+#[tokio::test]
+async fn listener_survives_handshake_io_errors_and_silent_clients() {
+    let ca = TestCa::new("unit CA");
+    let leaf = localhost_leaf(&ca);
+    let identity = load(&leaf.cert_pem(), &leaf.key_pem()).unwrap();
+    // The first accepted connection fails its handshake with `TimedOut`, which tonic 0.12's
+    // accept stream would treat as fatal without `HandshakeDeadline`.
+    let (addr, server) = serve_tls(
+        &identity,
+        Some(TestIo::TimesOut(FailingIo(io::ErrorKind::TimedOut))),
+        limiter(256, Duration::from_millis(500)),
+    )
+    .await;
+
+    // A client that connects and never speaks is dropped at the deadline.
+    let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut buf))
+        .await
+        .expect("the server must close a silent connection after the handshake deadline")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "the server must send nothing to a silent client");
+
+    // A client that sends garbage instead of a ClientHello.
+    let mut garbage = tokio::net::TcpStream::connect(addr).await.unwrap();
+    garbage.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+
+    assert!(!server.is_finished(), "the TLS listener must keep serving");
+    identity
+        .self_check(addr)
+        .check()
+        .await
+        .expect("the listener must still complete handshakes");
+
+    // gRPC works through the guarded TLS stream.
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{}", addr.port()))
+            .unwrap()
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(ca.cert_pem())),
+            )
+            .unwrap()
+            .connect()
+            .await
+            .expect("a client trusting the CA should connect");
+    tonic_health::pb::health_client::HealthClient::new(channel)
+        .check(tonic_health::pb::HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("health check over TLS");
+
+    // An established connection outlives the handshake deadline: finish the handshake, stay
+    // silent past the deadline, then speak HTTP/2 and get the server's SETTINGS back.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.cert_der().to_vec()))
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("handshake with the CA-issued certificate");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .expect("the connection must still accept writes after the deadline");
+    let mut frame = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut frame))
+        .await
+        .expect("the server should answer")
+        .expect("the connection must still be open after the handshake deadline");
+    assert_eq!(frame[3], 0x4, "the server's first HTTP/2 frame is SETTINGS");
 }
