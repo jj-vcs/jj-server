@@ -109,6 +109,7 @@ async fn cold_read_file_serves_fetched_bytes_that_neither_cache_tier_kept() {
     }
     // Only the full cold miss `(0, 0)` attempts L2 caching; the ranged cold miss forwards
     // directly to upstream without touching L2.
+    proxy.wait_for_read_commits(1).await;
     assert_eq!(cache.stats().l2_write_errors, 1);
 }
 
@@ -430,6 +431,7 @@ async fn read_file_out_of_range_and_eof_empty_stream() {
         .collect()
         .await;
         assert!(frames.is_empty());
+        proxy.wait_for_read_commits(1).await;
     }
     // Empty file at offset 1 returns OUT_OF_RANGE from cache.
     let err = BackendService::read_file(
@@ -497,6 +499,7 @@ async fn read_file_out_of_range_and_eof_empty_stream() {
         .flat_map(|f| f.unwrap().chunk)
         .collect();
     assert_eq!(warm_body, b"abcdef");
+    proxy.wait_for_read_commits(2).await;
     let calls_after_warm = mock.state.lock().unwrap().read_file_calls;
 
     let err = BackendService::read_file(
@@ -1081,6 +1084,7 @@ async fn cold_full_read_file_spills_to_l2_staging_and_streams_above_l2_cap_witho
     .await;
     let got: Vec<u8> = frames.into_iter().flat_map(|f| f.unwrap().chunk).collect();
     assert_eq!(got, spilled_payload);
+    proxy.wait_for_read_commits(1).await;
     assert_eq!(mock.state.lock().unwrap().read_file_calls, 1);
     assert_eq!(cache.stats().l1_entries, 0);
     assert!(
@@ -1149,6 +1153,7 @@ async fn cold_full_read_file_spills_to_l2_staging_and_streams_above_l2_cap_witho
         .flat_map(|f| f.unwrap().chunk)
         .collect();
     assert_eq!(big_body, above_cap_payload);
+    proxy.wait_for_read_commits(2).await;
     assert!(
         !cache
             .object_path(&scope, ObjectKind::File, &above_cap_id)
@@ -2285,6 +2290,7 @@ async fn cold_full_read_file_populates_l1_when_l2_disabled_or_capped_below_l1_li
             .flat_map(|f| f.unwrap().chunk)
             .collect();
         assert_eq!(cold_body, payload);
+        proxy.wait_for_read_commits(1).await;
         assert_eq!(mock.state.lock().unwrap().read_file_calls, 1);
         assert_eq!(
             cache.stats().l1_entries,
@@ -2424,4 +2430,68 @@ async fn write_file_respects_effective_l1_cap_in_ram_only_mode() {
     assert!(!zero_cache.is_authorized(&scope, ObjectKind::File, &empty_id));
     assert_eq!(zero_cache.stats().write_through_objects, 0);
     assert_eq!(zero_cache.stats().l1_entries, 0);
+}
+
+#[tokio::test]
+async fn cold_read_file_ends_caller_stream_before_cache_commit() {
+    let mock = MockUpstream::default();
+    let payload = Bytes::from(
+        (0..(MAX_L1_OBJECT_BYTES + 64 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let file_id = git_blob_id(&payload);
+    mock.state
+        .lock()
+        .unwrap()
+        .files
+        .insert(file_id.clone(), payload.clone());
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj");
+    let read = || {
+        BackendService::read_file(
+            &proxy,
+            req_with_upstream(
+                ReadFileRequest {
+                    project_id: "proj".to_string(),
+                    file_id: file_id.clone(),
+                    offset: 0,
+                    max_bytes: 0,
+                    path: String::new(),
+                },
+                &url,
+                None,
+            ),
+        )
+    };
+
+    // Hold the cache commit; the caller must still see end-of-stream.
+    proxy.inner.read_commit_gate.send_replace(false);
+    let stream = read().await.unwrap().into_inner();
+    let frames: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.collect::<Vec<_>>(),
+    )
+    .await
+    .expect("caller stream must end before the cache commit finishes");
+    let got: Vec<u8> = frames.into_iter().flat_map(|f| f.unwrap().chunk).collect();
+    assert_eq!(got, payload);
+    assert_eq!(*proxy.inner.read_commits_done.borrow(), 0);
+    assert!(
+        !cache
+            .object_path(&scope, ObjectKind::File, &file_id)
+            .unwrap()
+            .exists()
+    );
+
+    // Once the commit runs, the next read is served from L2 without calling upstream.
+    proxy.inner.read_commit_gate.send_replace(true);
+    proxy.wait_for_read_commits(1).await;
+    let frames: Vec<_> = read().await.unwrap().into_inner().collect().await;
+    let got: Vec<u8> = frames.into_iter().flat_map(|f| f.unwrap().chunk).collect();
+    assert_eq!(got, payload);
+    assert_eq!(mock.state.lock().unwrap().read_file_calls, 1);
 }

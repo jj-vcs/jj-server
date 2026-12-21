@@ -450,6 +450,7 @@ async fn delete_repository_purges_cached_views_ops_commits_and_file_authorizatio
         got.extend_from_slice(&frame.unwrap().chunk);
     }
     assert_eq!(got, file_bytes.as_ref());
+    proxy.wait_for_read_commits(1).await;
 
     // Delete repository on upstream and remove its objects from mock state (simulating server
     // deletion + re-binding under a different project that does not have those objects).
@@ -804,6 +805,7 @@ async fn delete_repository_during_inflight_cold_read_file_does_not_resurrect_aut
     // must reject caching/authorizing under the deleted repository's scope.
     release_read.notify_one();
     assert_eq!(inflight_read.await.unwrap(), file_bytes.as_ref());
+    proxy.wait_for_read_commits(1).await;
     assert!(
         !cache.is_authorized(&scope, ObjectKind::File, &file_id),
         "in-flight cold ReadFile must not resurrect authorization marker after DeleteRepository"
@@ -937,6 +939,7 @@ async fn register_repository_purges_stale_cache_after_out_of_band_delete() {
         got.extend_from_slice(&frame.unwrap().chunk);
     }
     assert_eq!(got, file_bytes.as_ref());
+    proxy.wait_for_read_commits(1).await;
 
     // Another client deletes `reused-repo` directly on the server (bypassing this daemon).
     {
@@ -2062,6 +2065,7 @@ async fn register_repository_preserves_warm_cache_when_project_unchanged_and_pur
         got.extend_from_slice(&frame.unwrap().chunk);
     }
     assert_eq!(got, file_bytes.as_ref());
+    proxy.wait_for_read_commits(1).await;
 
     // Idempotent `RegisterRepository` returning the same `project_id` (e.g. `clone --project-id`,
     // `import-git --repo-id --project-id`, `export-git --project-id`) must preserve warm cache.
