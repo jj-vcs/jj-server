@@ -53,6 +53,7 @@ use crate::credentials::{CredentialsFile, SourceSpec, default_credentials_path};
 use crate::error::{AuthError, LocalFailure};
 use crate::managed::ManagedToken;
 use crate::origin::Origin;
+use crate::source::gce_metadata::GceMetadataSource;
 use crate::source::gcloud::GcloudSource;
 use crate::token_file::{TokenFileReader, bearer_header};
 
@@ -192,7 +193,7 @@ enum CredentialKind {
     Managed(Arc<ManagedToken>),
 }
 
-/// The credential decision for one origin. A `gcloud` source keeps one
+/// The credential decision for one origin. A `gcloud` or `gce_metadata` source keeps one
 /// refreshing token per origin for the life of the process.
 #[derive(Debug)]
 pub struct OriginCredential {
@@ -240,7 +241,7 @@ impl OriginCredential {
         }
     }
 
-    /// Makes the credential ready for synchronous use: for a `gcloud`
+    /// Makes the credential ready for synchronous use: for a `gcloud` or `gce_metadata`
     /// source, awaits a token (running the source off the request path, on its own thread).
     /// Works on any executor, including a current-thread Tokio runtime.
     pub async fn prepare(&self) -> Result<(), AuthError> {
@@ -379,6 +380,9 @@ impl ClientAuth {
                 } => CredentialKind::Managed(Arc::new(ManagedToken::new(Arc::new(
                     GcloudSource::new(gcloud_path.clone(), account.clone()),
                 )))),
+                SourceSpec::GceMetadata { audience } => CredentialKind::Managed(Arc::new(
+                    ManagedToken::new(Arc::new(GceMetadataSource::new(audience.clone()))),
+                )),
             };
             return Ok(OriginCredential {
                 origin: origin.clone(),

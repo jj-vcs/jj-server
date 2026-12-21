@@ -47,13 +47,15 @@ const MAX_HINT_CHARS: usize = 400;
 
 /// Validates a pinned account: a user's email address that cannot be read as an option.
 /// Service accounts are refused: gcloud's identity tokens for them may carry no `email`, so
-/// the pin could never be checked.
+/// the pin could never be checked; a VM uses `gce_metadata` instead.
 pub(crate) fn validate_account(account: &str) -> Result<(), String> {
     if account
         .to_ascii_lowercase()
         .ends_with(".gserviceaccount.com")
     {
-        return Err("`account` is a service account".to_string());
+        return Err(
+            "`account` is a service account; use source = \"gce_metadata\" on a VM".to_string(),
+        );
     }
     let ok = !account.is_empty()
         && account.len() <= 254

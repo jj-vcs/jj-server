@@ -157,7 +157,7 @@ impl AuthInterceptor {
         self.commit_token.is_some()
     }
 
-    /// Makes the bearer ready: a `gcloud` source fetches its token here,
+    /// Makes the bearer ready: a `gcloud` or `gce_metadata` source fetches its token here,
     /// off the request path, and its refresh task starts on the current Tokio runtime. A
     /// failure is reported before any request is sent.
     pub async fn prepare(&self) -> Result<()> {

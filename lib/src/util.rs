@@ -393,7 +393,7 @@ fn may_use_daemon_hop(
 pub(crate) async fn connect_routed_channel_for(
     credential: Arc<OriginCredential>,
 ) -> Result<(RoutedChannel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
-    // A `gcloud` source fetches here, off the request path; the interceptor
+    // A `gcloud` or `gce_metadata` source fetches here, off the request path; the interceptor
     // then reads the warm token. The refresh task lives on the shared runtime, which outlives
     // any caller's runtime.
     credential
