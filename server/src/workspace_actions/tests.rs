@@ -31,7 +31,7 @@ use tonic::{Code, Request};
 use super::{JjServerWorkspacesService, ServerInfo, WorkspacesConfig};
 use crate::auth::{
     ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, AuthorizedStoreFactory, CallerIdentity,
-    CallerKind,
+    CallerKind, TestIdentity,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::metrics::ServerMetrics;
@@ -452,14 +452,16 @@ async fn concurrent_open_on_two_postgres_replicas_converges_to_one_op_head() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn commits_carry_verified_actor_attribution() {
     let h = harness(Arc::new(CompositeStore::in_memory()));
-    let identity = CallerIdentity {
+    let identity = TestIdentity {
         subject: "actor/jj-server-agents/e0-smoke".into(),
         actor_uid: Some("uid-e0".into()),
         actor_name: Some("e0-smoke".into()),
         atespace: Some("jj-server-agents".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let project = unique("proj");
     let repo = unique("repo");
     let mut open = Request::new(OpenWorkspaceRequest {
@@ -499,7 +501,7 @@ async fn commits_carry_verified_actor_attribution() {
             .external_ids
             .get(ACTOR_SUB_EXTERNAL_ID_KEY)
             .map(Vec::as_slice),
-        Some(identity.subject.as_bytes())
+        Some(identity.subject().as_bytes())
     );
     assert_eq!(
         stored
@@ -1074,14 +1076,16 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
     assert_eq!(neg_err.code(), Code::InvalidArgument);
 
     // Read-only worker-for-actor identity can call Query without needing write access.
-    let worker_id = CallerIdentity {
+    let worker_id = TestIdentity {
         subject: "worker/ns/bot".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: true,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut ro_query = Request::new(QueryRequest {
         workspace_id: ws.clone(),
         min_seq: 0,
@@ -1755,14 +1759,16 @@ async fn admin_delete_repository_does_not_leak_foreign_project_id_and_enforces_a
     // K8s SA authorized only on `proj-allowed` calling DeleteRepository with a forbidden
     // `project_id="proj-other"` on `repo-secret` must get PermissionDenied mentioning only
     // `proj-other` and NEVER leaking `proj-secret`.
-    let sa_identity = CallerIdentity {
+    let sa_identity = TestIdentity {
         subject: "system:serviceaccount:ns:sa-allowed".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut req = Request::new(DeleteRepositoryRequest {
         project_id: "proj-other".into(),
         repo_id: "repo-secret".into(),
@@ -1778,14 +1784,16 @@ async fn admin_delete_repository_does_not_leak_foreign_project_id_and_enforces_a
 
     // OIDC actor attempting to delete another actor's repo must be rejected by
     // ensure_repo_write_authorized before any lookup.
-    let actor_identity = CallerIdentity {
+    let actor_identity = TestIdentity {
         subject: "actor/ns/alice".into(),
         actor_uid: Some("uid-alice".into()),
         actor_name: Some("alice".into()),
         atespace: Some("ns".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut actor_req = Request::new(DeleteRepositoryRequest {
         project_id: String::new(),
         repo_id: "repo-secret".into(),
@@ -1827,14 +1835,16 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
 
     // Unauthorized actor targeting quarantined repo must get PermissionDenied (NOT
     // FailedPrecondition) and must NOT increment the quarantine metric.
-    let alice = CallerIdentity {
+    let alice = TestIdentity {
         subject: "actor/ns/alice".into(),
         actor_uid: Some("uid-alice".into()),
         actor_name: Some("alice".into()),
         atespace: Some("ns".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut open_req = Request::new(OpenWorkspaceRequest {
         project_id: "proj-q".into(),
         repo_id: "app_ns_bob".into(),
@@ -1888,14 +1898,16 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
     assert_eq!(metrics.snapshot().reconcile_kill_switch_quarantine_total, 0);
 
     // Authorized owner hitting quarantined repo gets FailedPrecondition and increments metric.
-    let bob = CallerIdentity {
+    let bob = TestIdentity {
         subject: "actor/ns/bob".into(),
         actor_uid: Some("uid-bob".into()),
         actor_name: Some("bob".into()),
         atespace: Some("ns".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut bob_open = Request::new(OpenWorkspaceRequest {
         project_id: "proj-q".into(),
         repo_id: "app_ns_bob".into(),
@@ -2000,14 +2012,16 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats_and_get_serve
         .mint(&project, &opened.wc_commit_id, None, None, Some(300), "bot")
         .unwrap();
     let scope = CommitTokenScope::from(&authority.verify(&tok).unwrap());
-    let commit_identity = CallerIdentity {
+    let commit_identity = TestIdentity {
         subject: "bot".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: true,
         kind: CallerKind::CommitScoped,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     // Query rejects both CommitTokenScope and CallerKind::CommitScoped.
     let mut q_scope = Request::new(QueryRequest {
@@ -2746,14 +2760,16 @@ async fn open_workspace_checks_repo_ownership_before_quarantine_and_hides_bound_
     // SA authorized only on `proj-allowed` targeting quarantined `repo-secret` in `proj-secret`
     // must get PermissionDenied before quarantine is checked, with zero quarantine metric bumps
     // and no `proj-secret` leak.
-    let sa_identity = CallerIdentity {
+    let sa_identity = TestIdentity {
         subject: "system:serviceaccount:ns:sa-allowed".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut sa_req = Request::new(OpenWorkspaceRequest {
         project_id: "proj-allowed".into(),
         repo_id: "repo-secret".into(),
@@ -2796,25 +2812,29 @@ async fn small_hardening_fixes_regressions() {
     let store = Arc::new(CompositeStore::in_memory());
 
     // 1. author_for_identity sanitizes <, >, \r, \n.
-    let dirty = CallerIdentity {
+    let dirty = TestIdentity {
         subject: "alice<evil>\r\n".into(),
         actor_uid: None,
         actor_name: Some("act<or>\n".into()),
         atespace: Some("ns\r>".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let (name, email) = author_for_identity(Some(&dirty));
     assert_eq!(name, "actor");
     assert_eq!(email, "actor@ns.actors.jj-server.local");
-    let dirty_user = CallerIdentity {
+    let dirty_user = TestIdentity {
         subject: "<>\r\n".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let (uname, uemail) = author_for_identity(Some(&dirty_user));
     assert_eq!(uname, "jj-server");
     assert_eq!(uemail, "jj-server@users.jj-server.local");
@@ -4255,14 +4275,18 @@ async fn checkout_commit_scope_fail_closed_hides_foreign_project_and_noop_squash
         from_tree_id: String::new(),
         to_commit_id: opened.wc_commit_id.clone(),
     });
-    missing_scope_req.extensions_mut().insert(CallerIdentity {
-        subject: "bot".into(),
-        actor_uid: None,
-        actor_name: None,
-        atespace: None,
-        is_worker_for_actor: true,
-        kind: CallerKind::CommitScoped,
-    });
+    missing_scope_req.extensions_mut().insert(
+        TestIdentity {
+            subject: "bot".into(),
+            actor_uid: None,
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: true,
+            kind: CallerKind::CommitScoped,
+            ..TestIdentity::default()
+        }
+        .build(),
+    );
     assert_eq!(
         h.svc.checkout(missing_scope_req).await.unwrap_err().code(),
         Code::PermissionDenied
@@ -7276,14 +7300,16 @@ async fn commit_scoped_caller_without_scope_rejected_on_read_rpcs() {
     let project = unique("proj-missing-scope");
     h.store.register_project(&project, None).await.unwrap();
 
-    let commit_identity = CallerIdentity {
+    let commit_identity = TestIdentity {
         subject: "bot".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: true,
         kind: CallerKind::CommitScoped,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     let mut tree_req = Request::new(ReadTreeRequest {
         project_id: project.clone(),
@@ -7409,29 +7435,34 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     let repo = unique("repo-rc-iso");
     store.register_project(&project, None).await.unwrap();
 
-    let caller_a = CallerIdentity {
+    let caller_a = TestIdentity {
         subject: "actor/ns/alice".into(),
         actor_uid: Some("uid-a1".into()),
         actor_name: Some("alice".into()),
         atespace: Some("ns".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     // Same subject, author_name, and atespace as caller_a, differing only in actor_uid.
-    let caller_diff_uid = CallerIdentity {
+    let caller_diff_uid = TestIdentity {
         actor_uid: Some("uid-a2".into()),
-        ..caller_a.clone()
-    };
+        ..caller_a.to_test()
+    }
+    .build();
     // Same subject, actor_uid, and atespace as caller_diff_uid, differing only in actor_name.
-    let caller_diff_name = CallerIdentity {
+    let caller_diff_name = TestIdentity {
         actor_name: Some("alice-alt".into()),
-        ..caller_diff_uid.clone()
-    };
+        ..caller_diff_uid.to_test()
+    }
+    .build();
     // Same author_name ("alice") and actor_uid as caller_a, differing in subject.
-    let caller_same_author_diff_sub = CallerIdentity {
+    let caller_same_author_diff_sub = TestIdentity {
         subject: "actor/ns/alice-other".into(),
-        ..caller_a.clone()
-    };
+        ..caller_a.to_test()
+    }
+    .build();
 
     let mut open_req = Request::new(OpenWorkspaceRequest {
         project_id: project.clone(),
@@ -7534,6 +7565,26 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     let r_sub = run_commit(caller_same_author_diff_sub, "same author diff sub").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
     assert_eq!(svc.inner.repo_cache.len(), 4);
+
+    // Identities that differ only in their verified email (which will feed the Git author) or only
+    // in their issuer (the same `sub` from another identity provider) never share a cached
+    // repository.
+    let caller_diff_email = TestIdentity {
+        email: Some("alice@example.com".into()),
+        ..caller_a.to_test()
+    }
+    .build();
+    let _ = run_commit(caller_diff_email, "diff email").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 5);
+    let caller_diff_issuer = TestIdentity {
+        issuer: Some("https://other-idp.example".into()),
+        ..caller_a.to_test()
+    }
+    .build();
+    let _ = run_commit(caller_diff_issuer, "diff issuer").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 6);
 
     let stored_r1 = store
         .get_commit(&project, &hex::decode(&r1.created_commit_id).unwrap())
@@ -9587,14 +9638,16 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
     let initial_heads = store.get_op_heads(&repo).await.unwrap();
 
     // worker-for-actor cannot mutate via inline_changes on Query.
-    let worker_id = CallerIdentity {
+    let worker_id = TestIdentity {
         subject: "worker/ns/bot".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: true,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut worker_req = Request::new(QueryRequest {
         workspace_id: ws.clone(),
         min_seq: 0,
@@ -9610,14 +9663,16 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
     assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
 
     // CommitScoped callers cannot call Query with inline_changes either.
-    let commit_scoped_id = CallerIdentity {
+    let commit_scoped_id = TestIdentity {
         subject: "commit-reader".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::CommitScoped,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut commit_scoped_req = Request::new(QueryRequest {
         workspace_id: ws.clone(),
         min_seq: 0,
@@ -9639,14 +9694,16 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
-    let mismatched_actor = CallerIdentity {
+    let mismatched_actor = TestIdentity {
         subject: "oidc-actor/ns/alice".into(),
         actor_uid: Some("uid-alice".into()),
         actor_name: Some("alice".into()),
         atespace: Some("ns".into()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut suffix_ro_req = Request::new(QueryRequest {
         workspace_id: ws.clone(),
         min_seq: 0,
@@ -15599,7 +15656,7 @@ async fn shared_commit_graph_cache_reuses_entries_across_resolve_change_prefix_a
     use jj_server_common::backend::backend_service_server::BackendService as _;
     use jj_server_common::backend::{ObjectPrefixStatus, ResolveChangePrefixRequest};
 
-    use crate::auth::{CallerIdentity, CallerKind};
+    use crate::auth::CallerKind;
     use crate::backend::JjServerBackendService;
     use crate::jj_lib_adapters::SharedCommitGraphCache;
     use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
@@ -15680,22 +15737,26 @@ async fn shared_commit_graph_cache_reuses_entries_across_resolve_change_prefix_a
         tip_change_id = ra.wc_change_id;
     }
 
-    let alice = CallerIdentity {
+    let alice = TestIdentity {
         subject: "alice@example.com".to_string(),
         actor_uid: Some("uid-alice".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
-    let bob = CallerIdentity {
+        ..TestIdentity::default()
+    }
+    .build();
+    let bob = TestIdentity {
         subject: "bob@example.com".to_string(),
         actor_uid: Some("uid-bob".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     // 1) Alice calls ResolveChangePrefix (cold): fetches graph nodes from MetadataStore and warms L2.
     meta.reset_commit_reads();
@@ -15868,7 +15929,7 @@ async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_den
     use jj_server_common::v1::DeleteRepositoryRequest;
     use jj_server_common::v1::admin_server::Admin as _;
 
-    use crate::auth::{CallerIdentity, CallerKind, ProjectAccessPolicy};
+    use crate::auth::{CallerKind, ProjectAccessPolicy};
     use crate::jj_lib_adapters::SharedCommitGraphCache;
     use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
 
@@ -15921,30 +15982,36 @@ async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_den
     );
     let admin = svc.admin_service(memory_info());
 
-    let sa_both = CallerIdentity {
+    let sa_both = TestIdentity {
         subject: "system:serviceaccount:ns:sa-both".to_string(),
         actor_uid: Some("uid-sa-both".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
-    let sa_a_only = CallerIdentity {
+        ..TestIdentity::default()
+    }
+    .build();
+    let sa_a_only = TestIdentity {
         subject: "system:serviceaccount:ns:sa-a-only".to_string(),
         actor_uid: Some("uid-sa-a-only".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
-    let sa_denied = CallerIdentity {
+        ..TestIdentity::default()
+    }
+    .build();
+    let sa_denied = TestIdentity {
         subject: "system:serviceaccount:ns:sa-denied".to_string(),
         actor_uid: Some("uid-sa-denied".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     // 1) Open workspace in `proj_a`, write two commits, and warm BOTH RepoCache and
     //    SharedCommitGraphCache for `sa_both` and `sa_a_only`.

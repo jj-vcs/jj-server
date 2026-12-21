@@ -870,7 +870,7 @@ pub(super) fn reject_commit_scoped<T>(request: &tonic::Request<T>) -> Result<(),
         || request
             .extensions()
             .get::<CallerIdentity>()
-            .is_some_and(|id| id.kind == CallerKind::CommitScoped)
+            .is_some_and(|id| id.kind() == CallerKind::CommitScoped)
     {
         return Err(tonic::Status::permission_denied(
             "commit-scoped tokens are restricted to single-commit read RPCs",
@@ -888,7 +888,7 @@ fn extract_commit_scope<T>(
     if request
         .extensions()
         .get::<CallerIdentity>()
-        .is_some_and(|id| id.kind == CallerKind::CommitScoped)
+        .is_some_and(|id| id.kind() == CallerKind::CommitScoped)
     {
         return Err(tonic::Status::permission_denied(
             "commit-scoped token is missing verified CommitTokenScope",
@@ -1374,7 +1374,7 @@ async fn sync_workspace_table_best_effort(
     pre_publish_op_id: Option<&[u8]>,
 ) {
     let user = identity
-        .map(|c| c.subject.clone())
+        .map(|c| c.subject().to_string())
         .unwrap_or_else(|| "jj-server".to_string());
     let tree_ids: Vec<Vec<u8>> = wc
         .tree_ids()

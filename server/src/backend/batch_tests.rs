@@ -22,9 +22,7 @@ use tokio_stream::StreamExt as _;
 use tonic::Request;
 
 use super::JjServerBackendService;
-use crate::auth::{
-    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, CallerIdentity, CallerKind,
-};
+use crate::auth::{ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, CallerKind, TestIdentity};
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode};
@@ -374,14 +372,18 @@ async fn batch_write_topologically_orders_trees_commits_and_publishes_atomically
             old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         }),
     });
-    req.extensions_mut().insert(CallerIdentity {
-        kind: CallerKind::OidcUser,
-        subject: "verified-user".to_string(),
-        actor_uid: Some("uid-42".to_string()),
-        actor_name: None,
-        atespace: None,
-        is_worker_for_actor: false,
-    });
+    req.extensions_mut().insert(
+        TestIdentity {
+            kind: CallerKind::OidcUser,
+            subject: "verified-user".to_string(),
+            actor_uid: Some("uid-42".to_string()),
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: false,
+            ..TestIdentity::default()
+        }
+        .build(),
+    );
 
     let resp = svc.batch_write(req).await.unwrap().into_inner();
     assert_eq!(resp.file_ids, vec![file_id]);
@@ -1582,14 +1584,16 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
     let svc = JjServerBackendService::with_authorized_store(authorizer, ServerMetrics::new());
 
     store.register_project("proj-cnt", None).await.unwrap();
-    let sa_caller = CallerIdentity {
+    let sa_caller = TestIdentity {
         kind: CallerKind::K8sServiceAccount,
         subject: "system:serviceaccount:ns:agent".to_string(),
         actor_uid: Some("sa-uid".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     // WriteFiles with 10 files: 1 `is_project_registered` lookup, 1 `put_blob_records_batch`,
     // 0 single-row `put_blob_record` calls.

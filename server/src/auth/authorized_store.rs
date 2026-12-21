@@ -189,12 +189,12 @@ impl AuthorizedStoreFactory {
         identity: Option<&CallerIdentity>,
     ) -> Result<AuthorizedStore<'_, WriteAccess>, Status> {
         if let Some(caller) = identity {
-            if caller.kind == CallerKind::CommitScoped {
+            if caller.kind() == CallerKind::CommitScoped {
                 return Err(Status::permission_denied(
                     "commit-scoped tokens are restricted to read-only RPCs",
                 ));
             }
-            if caller.is_worker_for_actor {
+            if caller.is_worker_for_actor() {
                 return Err(Status::permission_denied(
                     "worker-for-actor credentials are restricted to read-only RPCs",
                 ));
@@ -260,7 +260,7 @@ impl<M> AuthorizedStore<'_, M> {
     fn project_access_check(&self) -> Option<(&ProjectAccessPolicy, &str)> {
         let policy = self.project_access_policy.as_deref()?;
         let caller = self.identity.as_ref()?;
-        (caller.kind == CallerKind::K8sServiceAccount).then_some((policy, caller.subject.as_str()))
+        (caller.kind() == CallerKind::K8sServiceAccount).then_some((policy, caller.subject()))
     }
 
     fn enforces_project_access_policy(&self) -> bool {
@@ -447,7 +447,7 @@ impl<M> AuthorizedStore<'_, M> {
             return Ok(None);
         }
         let caller = self.identity.as_ref();
-        if caller.is_some_and(|c| c.kind == CallerKind::CommitScoped) {
+        if caller.is_some_and(|c| c.kind() == CallerKind::CommitScoped) {
             tracing::info!(
                 target: "audit",
                 event = "shared_commit_graph_cache_bypass",
@@ -462,9 +462,9 @@ impl<M> AuthorizedStore<'_, M> {
             target: "audit",
             event = "shared_commit_graph_cache_bind",
             project_id = %project_id,
-            caller_kind = caller.map_or("unauthenticated", |c| c.kind.as_str()),
-            caller_subject = ?caller.map(|c| c.subject.as_str()),
-            caller_uid = ?caller.and_then(|c| c.actor_uid.as_deref()),
+            caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str()),
+            caller_subject = ?caller.map(|c| c.subject()),
+            caller_uid = ?caller.and_then(|c| c.actor_uid()),
             "Authorized shared commit-graph cache access"
         );
         let caller_key = CallerCacheKey::from_identity(caller);
@@ -834,7 +834,7 @@ impl AuthorizedStore<'_, WriteAccess> {
                     && self
                         .identity
                         .as_ref()
-                        .is_some_and(|caller| caller.kind == CallerKind::OidcActor)
+                        .is_some_and(|caller| caller.kind() == CallerKind::OidcActor)
                 {
                     return Err(Status::invalid_argument(
                         "explicit repo_id matching <alnum>_<atespace>_<actorName> is required \

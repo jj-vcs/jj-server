@@ -149,6 +149,92 @@ impl TestSigningKey {
     }
 }
 
+/// The fields of a [`CallerIdentity`] these tests compare. Identities are built only by the
+/// server's admission step, so tests read them through getters.
+#[derive(Debug, PartialEq, Eq)]
+struct ExpectedIdentity {
+    subject: String,
+    actor_uid: Option<String>,
+    actor_name: Option<String>,
+    atespace: Option<String>,
+    is_worker_for_actor: bool,
+    kind: CallerKind,
+}
+
+impl ExpectedIdentity {
+    fn of(identity: &CallerIdentity) -> Self {
+        Self {
+            subject: identity.subject().to_string(),
+            actor_uid: identity.actor_uid().map(str::to_string),
+            actor_name: identity.actor_name().map(str::to_string),
+            atespace: identity.atespace().map(str::to_string),
+            is_worker_for_actor: identity.is_worker_for_actor(),
+            kind: identity.kind(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn verification_records_issuer_audience_and_principal() {
+    let key = TestSigningKey::generate_es256("ec-provenance");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let validator = OidcValidator::new(OidcAuthConfig::new(&oidc.issuer, "jj-server")).unwrap();
+    let jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "aud": "jj-server",
+        "sub": "human-dev@example.com",
+        "exp": now_unix_secs() + 600,
+    }));
+    let user = validator
+        .verify(&jwt)
+        .await
+        .expect("OIDC user JWT verifies");
+    assert_eq!(user.issuer(), Some(oidc.issuer.as_str()));
+    assert_eq!(user.audience(), Some("jj-server"));
+    assert_eq!(user.email(), None);
+    assert_eq!(
+        user.principal().map(|p| p.encode()),
+        Some(format!(
+            "p1:{}:{}human-dev@example.com",
+            oidc.issuer.len(),
+            oidc.issuer
+        ))
+    );
+
+    let k8s = MockK8sServer::start(None).await;
+    let tokenreview =
+        K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"))
+            .unwrap();
+    let sa_token = make_k8s_sa_jwt("provenance");
+    k8s.register_token(
+        &sa_token,
+        "system:serviceaccount:ci:runner",
+        Some("sa-uid"),
+        Some("jj-server"),
+    );
+    let sa = tokenreview
+        .verify(&sa_token)
+        .await
+        .expect("SA token verifies");
+    // The verifying authority is the normalised TokenReview endpoint, as in the caller key.
+    assert_eq!(
+        sa.issuer(),
+        Some(
+            format!(
+                "{}/apis/authentication.k8s.io/v1/tokenreviews",
+                k8s.base_url
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(sa.audience(), Some("jj-server"));
+    assert_eq!(
+        sa.principal(),
+        None,
+        "Kubernetes accounts have no issuer-qualified principal yet"
+    );
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -961,8 +1047,11 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
         .await
         .expect("RS256 actor JWT should succeed");
     assert_eq!(
-        srv.spy.take_last_identity(),
-        Some(CallerIdentity {
+        srv.spy
+            .take_last_identity()
+            .as_ref()
+            .map(ExpectedIdentity::of),
+        Some(ExpectedIdentity {
             subject: "system:actor:oss-demo:coder-1".to_string(),
             actor_uid: Some("11111111-2222-3333-4444-555555555555".to_string()),
             actor_name: Some("coder-1".to_string()),
@@ -989,8 +1078,11 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
         .await
         .expect("ES256 actor JWT should succeed");
     assert_eq!(
-        srv.spy.take_last_identity(),
-        Some(CallerIdentity {
+        srv.spy
+            .take_last_identity()
+            .as_ref()
+            .map(ExpectedIdentity::of),
+        Some(ExpectedIdentity {
             subject: "system:actor:oss-demo:reviewer-1".to_string(),
             actor_uid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
             actor_name: Some("reviewer-1".to_string()),
@@ -1012,8 +1104,11 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
         .await
         .expect("OIDC user JWT should succeed");
     assert_eq!(
-        srv.spy.take_last_identity(),
-        Some(CallerIdentity {
+        srv.spy
+            .take_last_identity()
+            .as_ref()
+            .map(ExpectedIdentity::of),
+        Some(ExpectedIdentity {
             subject: "human-dev@example.com".to_string(),
             actor_uid: None,
             actor_name: None,
@@ -1303,7 +1398,7 @@ async fn worker_for_actor_allows_read_only_and_denies_mutating_rpcs() {
             .read_commit(with_bearer(ReadCommitRequest::default(), &jwt))
             .await
             .unwrap_or_else(|e| panic!("{label} ReadCommit failed: {e}"));
-        assert!(srv.spy.take_last_identity().unwrap().is_worker_for_actor);
+        assert!(srv.spy.take_last_identity().unwrap().is_worker_for_actor());
 
         backend
             .list_commits(with_bearer(ListCommitsRequest::default(), &jwt))
@@ -1748,8 +1843,11 @@ async fn k8s_tokenreview_accepts_caches_rotates_sa_token_and_rejects_invalid() {
         Some("Bearer server-sa-v1".to_string())
     );
     assert_eq!(
-        srv.spy.take_last_identity(),
-        Some(CallerIdentity {
+        srv.spy
+            .take_last_identity()
+            .as_ref()
+            .map(ExpectedIdentity::of),
+        Some(ExpectedIdentity {
             subject: "system:serviceaccount:jj:runner".to_string(),
             actor_uid: Some("sa-uid-42".to_string()),
             actor_name: None,
@@ -1849,7 +1947,7 @@ async fn static_bearer_token_and_health_check_coexist_with_oidc_and_k8s() {
     assert_eq!(oidc.jwks_fetches(), 0);
     assert_eq!(k8s.requests(), 0);
     assert_eq!(
-        srv.spy.take_last_identity().map(|id| id.kind),
+        srv.spy.take_last_identity().map(|id| id.kind()),
         Some(CallerKind::StaticToken)
     );
 }
@@ -2420,7 +2518,7 @@ async fn oidc_ttl_expiry_rediscovers_rotated_jwks_uri() {
         "sub": "actor-v1",
         "exp": now + 600,
     }));
-    assert_eq!(validator.verify(&jwt1).await.unwrap().subject, "actor-v1");
+    assert_eq!(validator.verify(&jwt1).await.unwrap().subject(), "actor-v1");
     assert_eq!(oidc.discovery_fetches(), 1);
     assert_eq!(oidc.jwks_fetches(), 1);
 
@@ -2435,7 +2533,7 @@ async fn oidc_ttl_expiry_rediscovers_rotated_jwks_uri() {
         "sub": "actor-v2",
         "exp": now + 600,
     }));
-    assert_eq!(validator.verify(&jwt2).await.unwrap().subject, "actor-v2");
+    assert_eq!(validator.verify(&jwt2).await.unwrap().subject(), "actor-v2");
     assert_eq!(
         oidc.discovery_fetches(),
         2,
@@ -2463,7 +2561,10 @@ async fn kidless_expired_jwt_does_not_trigger_forced_jwks_refresh() {
         "sub": "alice",
         "exp": now + 600,
     }));
-    assert_eq!(validator.verify(&valid_jwt).await.unwrap().subject, "alice");
+    assert_eq!(
+        validator.verify(&valid_jwt).await.unwrap().subject(),
+        "alice"
+    );
     assert_eq!(oidc.jwks_fetches(), 1);
 
     // An expired kid-less JWT signed by the valid cached key must NOT burn a forced JWKS refresh.
@@ -2503,7 +2604,7 @@ async fn concurrent_kidless_key_rotation_succeeds_for_all_waiters_with_single_re
         "exp": now + 600,
     }));
     assert_eq!(
-        validator.verify(&warmup_jwt).await.unwrap().subject,
+        validator.verify(&warmup_jwt).await.unwrap().subject(),
         "warmup-actor"
     );
     assert_eq!(oidc.jwks_fetches(), 1);
@@ -2530,11 +2631,11 @@ async fn concurrent_kidless_key_rotation_succeeds_for_all_waiters_with_single_re
     assert_eq!(
         res_a
             .expect("first concurrent kid-less rotation request should succeed")
-            .subject,
+            .subject(),
         "concurrent-a"
     );
     assert_eq!(
-        res_b.expect("second concurrent kid-less rotation request must reuse refreshed JWKS instead of hitting cooldown").subject,
+        res_b.expect("second concurrent kid-less rotation request must reuse refreshed JWKS instead of hitting cooldown").subject(),
         "concurrent-b"
     );
     assert_eq!(
@@ -2587,7 +2688,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
             .verify(&unknown_kid_jwt)
             .await
             .expect("real rotation right after cold-cache miss must still refresh")
-            .subject,
+            .subject(),
         "actor-k2"
     );
     assert_eq!(oidc.jwks_fetches(), 2);
@@ -2608,7 +2709,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
         "exp": now + 600,
     }));
     assert_eq!(
-        ttl_validator.verify(&warm_jwt).await.unwrap().subject,
+        ttl_validator.verify(&warm_jwt).await.unwrap().subject(),
         "actor-k1"
     );
     assert_eq!(oidc_ttl.jwks_fetches(), 1);
@@ -2636,7 +2737,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
             .verify(&invalid_kidless_jwt)
             .await
             .expect("real rotation right after TTL-expired miss must still refresh")
-            .subject,
+            .subject(),
         "actor-k3"
     );
     assert_eq!(oidc_ttl.jwks_fetches(), 3);
@@ -2688,7 +2789,7 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
             .verify(&jwt)
             .await
             .expect("OIDC verification should recover after outage backoff expires")
-            .subject,
+            .subject(),
         "outage-actor"
     );
     assert_eq!(oidc.discovery_fetches(), 2);
@@ -2703,11 +2804,13 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
 
     let (res_c, res_d) = tokio::join!(validator.verify(&jwt), validator.verify(&jwt));
     assert_eq!(
-        res_c.expect("stale fallback within max stale age").subject,
+        res_c
+            .expect("stale fallback within max stale age")
+            .subject(),
         "outage-actor"
     );
     assert_eq!(
-        res_d.expect("stale fallback during cooldown").subject,
+        res_d.expect("stale fallback during cooldown").subject(),
         "outage-actor"
     );
     for _ in 0..3 {
@@ -2716,7 +2819,7 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
                 .verify(&jwt)
                 .await
                 .expect("cooldown call within max stale age")
-                .subject,
+                .subject(),
             "outage-actor"
         );
     }
@@ -2740,7 +2843,7 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
             .verify(&jwt)
             .await
             .expect("OIDC verification should recover after TTL-expired outage backoff")
-            .subject,
+            .subject(),
         "outage-actor"
     );
     assert_eq!(oidc.discovery_fetches(), 5);
@@ -2767,7 +2870,7 @@ async fn oidc_explicit_jwks_uri_bypasses_discovery() {
         .verify(&jwt)
         .await
         .expect("explicit jwks_uri should verify JWT without discovery");
-    assert_eq!(identity.subject, "explicit-jwks-actor");
+    assert_eq!(identity.subject(), "explicit-jwks-actor");
     assert_eq!(
         oidc.discovery_fetches(),
         0,
@@ -2799,7 +2902,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         .verify(&ttl_token)
         .await
         .expect("initial K8s TokenReview should succeed");
-    assert_eq!(first.subject, "system:serviceaccount:jj:ttl-sa");
+    assert_eq!(first.subject(), "system:serviceaccount:jj:ttl-sa");
     assert_eq!(k8s.requests(), 1);
 
     k8s.revoke_token(&ttl_token);
@@ -2808,7 +2911,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
             .verify(&ttl_token)
             .await
             .expect("cached hit within TTL should succeed")
-            .subject,
+            .subject(),
         "system:serviceaccount:jj:ttl-sa"
     );
     assert_eq!(k8s.requests(), 1);
@@ -2837,8 +2940,8 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
     .await;
     for res in results {
         let id = res.expect("coalesced TokenReview caller should succeed");
-        assert_eq!(id.subject, "system:serviceaccount:jj:burst-sa");
-        assert_eq!(id.actor_uid.as_deref(), Some("burst-uid"));
+        assert_eq!(id.subject(), "system:serviceaccount:jj:burst-sa");
+        assert_eq!(id.actor_uid(), Some("burst-uid"));
     }
     assert_eq!(
         k8s.requests(),
@@ -2891,7 +2994,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         .expect("waiter must not hang when singleflight leader is cancelled")
         .expect("waiter task should not panic")
         .expect("waiter should promote to leader and succeed");
-    assert_eq!(promoted.subject, "system:serviceaccount:jj:cancel-sa");
+    assert_eq!(promoted.subject(), "system:serviceaccount:jj:cancel-sa");
     assert_eq!(k8s.requests(), 5);
 
     // Extreme cache TTL (`Duration::MAX`) must not panic on `Instant` addition overflow.
@@ -2902,7 +3005,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         .verify(&burst_token)
         .await
         .expect("Duration::MAX cache TTL must not overflow-panic");
-    assert_eq!(max_ttl_id.subject, "system:serviceaccount:jj:burst-sa");
+    assert_eq!(max_ttl_id.subject(), "system:serviceaccount:jj:burst-sa");
 }
 
 #[tokio::test]
@@ -3897,7 +4000,7 @@ async fn oidc_enforces_custom_ca_cert_over_loopback_https() {
         .spy
         .take_last_identity()
         .expect("verified OIDC identity");
-    assert_eq!(id.subject, "oidc-https-actor");
+    assert_eq!(id.subject(), "oidc-https-actor");
     assert_eq!(https.requests(), 2);
     assert_eq!(https.tls_handshake_errors(), 2);
 }
@@ -4036,8 +4139,8 @@ async fn k8s_tokenreview_enforces_custom_ca_cert_over_loopback_https() {
         .spy
         .take_last_identity()
         .expect("verified K8s identity");
-    assert_eq!(id.subject, "system:serviceaccount:tls-ns:runner");
-    assert_eq!(id.actor_uid.as_deref(), Some("k8s-https-uid-1"));
+    assert_eq!(id.subject(), "system:serviceaccount:tls-ns:runner");
+    assert_eq!(id.actor_uid(), Some("k8s-https-uid-1"));
     assert_eq!(https.requests(), 1);
     assert_eq!(https.tls_handshake_errors(), 2);
 }
