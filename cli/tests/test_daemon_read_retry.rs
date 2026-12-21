@@ -22,6 +22,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
+use jj_lib::backend::{
+    Backend as _, ChangeId, Commit, CommitId, CopyId, FileId, MillisSinceEpoch, Signature,
+    SymlinkId, Timestamp, Tree, TreeId, TreeValue,
+};
+use jj_lib::merge::Merge;
+use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
+use jj_server_lib::backend::JjServerBackend;
 use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
 use jj_server_lib::util::JjServerConfig;
 
@@ -58,6 +66,10 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "stopped",
         "stopped_reconcile",
         "relayed",
+        "commit",
+        "tree",
+        "symlink",
+        "file",
     ];
     for case in cases {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -142,6 +154,13 @@ async fn read_retry_case() {
         return;
     }
 
+    if let Some(object_case) = ObjectCase::parse(&case) {
+        object_case
+            .run(&ws, &state_dir, server.url(), &mut daemons)
+            .await;
+        return;
+    }
+
     // ReconcileOpHeads is the first RPC of every command; GetOpHeads is its fallback.
     let (sig, reconcile) = match case.as_str() {
         "killed" => ("-KILL", false),
@@ -181,4 +200,164 @@ async fn read_retry_case() {
         "{case}: read took {elapsed:?}, expected {expected:?}"
     );
     eprintln!("{case}: read after daemon {sig} took {elapsed:?}");
+}
+
+/// A read of one kind of object right after the daemon was killed.
+#[derive(Clone, Copy, Debug)]
+enum ObjectCase {
+    Commit,
+    Tree,
+    Symlink,
+    File,
+}
+
+/// Objects written through the daemon for an [`ObjectCase`].
+struct Objects {
+    file_id: FileId,
+    symlink_id: SymlinkId,
+    tree_id: TreeId,
+    commit_id: CommitId,
+}
+
+const SMALL_FILE: &[u8] = b"small file\n";
+
+impl ObjectCase {
+    fn parse(case: &str) -> Option<Self> {
+        Some(match case {
+            "commit" => Self::Commit,
+            "tree" => Self::Tree,
+            "symlink" => Self::Symlink,
+            "file" => Self::File,
+            _ => return None,
+        })
+    }
+
+    async fn run(self, ws: &Path, state_dir: &Path, server_url: &str, daemons: &mut KillOnDrop) {
+        let backend = JjServerBackend::load(&ws.join(".jj/repo/store")).unwrap();
+        // The writes go through the daemon, which starts it.
+        let objects = write_objects(&backend).await;
+        kill_daemon_with_route_cached(state_dir, server_url, daemons).await;
+
+        // Each read is the first after the kill: it fails through the daemon and must retry
+        // directly. The daemon is then marked down, so one read per process is tested.
+        let read = async {
+            match self {
+                Self::Commit => {
+                    let commit = backend.read_commit(&objects.commit_id).await?;
+                    assert_eq!(commit.description, "retry\n");
+                }
+                Self::Tree => {
+                    let tree = backend
+                        .read_tree(RepoPath::root(), &objects.tree_id)
+                        .await?;
+                    let name = RepoPathComponentBuf::new("l").unwrap();
+                    assert_eq!(
+                        tree.value(&name),
+                        Some(&TreeValue::Symlink(objects.symlink_id.clone()))
+                    );
+                }
+                Self::Symlink => {
+                    let target = backend.read_symlink(path("l"), &objects.symlink_id).await?;
+                    assert_eq!(target, "target");
+                }
+                Self::File => {
+                    let content =
+                        read_whole_file(&backend, &objects.file_id, SMALL_FILE.len()).await?;
+                    assert_eq!(content, SMALL_FILE);
+                }
+            }
+            Ok::<_, jj_lib::backend::BackendError>(())
+        };
+        tokio::time::timeout(Duration::from_secs(15), read)
+            .await
+            .unwrap_or_else(|_| panic!("{self:?}: read hung"))
+            .unwrap_or_else(|err| panic!("{self:?}: read failed: {err}"));
+    }
+}
+
+fn path(name: &str) -> &RepoPath {
+    RepoPath::from_internal_string(name).unwrap()
+}
+
+async fn write_objects(backend: &JjServerBackend) -> Objects {
+    let file_id = backend
+        .write_file(
+            path("f"),
+            &mut futures::io::Cursor::new(SMALL_FILE.to_vec()),
+        )
+        .await
+        .unwrap();
+    let symlink_id = backend.write_symlink(path("l"), "target").await.unwrap();
+    let tree = Tree::from_sorted_entries(vec![
+        (
+            RepoPathComponentBuf::new("f").unwrap(),
+            TreeValue::File {
+                id: file_id.clone(),
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            },
+        ),
+        (
+            RepoPathComponentBuf::new("l").unwrap(),
+            TreeValue::Symlink(symlink_id.clone()),
+        ),
+    ]);
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    let signature = Signature {
+        name: "Retry Tester".to_string(),
+        email: "retry@example.com".to_string(),
+        timestamp: Timestamp {
+            timestamp: MillisSinceEpoch(1_730_000_000_000),
+            tz_offset: 0,
+        },
+    };
+    let commit = Commit {
+        parents: vec![backend.root_commit_id().clone()],
+        predecessors: vec![],
+        root_tree: Merge::resolved(tree_id.clone()),
+        conflict_labels: Merge::resolved(String::new()),
+        change_id: ChangeId::from_bytes(&[0x42; 16]),
+        description: "retry\n".to_string(),
+        author: signature.clone(),
+        committer: signature,
+        secure_sig: None,
+    };
+    let (commit_id, _) = backend.write_commit(commit, None).await.unwrap();
+    Objects {
+        file_id,
+        symlink_id,
+        tree_id,
+        commit_id,
+    }
+}
+
+/// Reads a file of `size` bytes whole, so the read checks it against its id.
+async fn read_whole_file(
+    backend: &JjServerBackend,
+    id: &FileId,
+    size: usize,
+) -> Result<Vec<u8>, jj_lib::backend::BackendError> {
+    let mut chunks = backend
+        .read_file_range(path("f"), id, 0, None, Some(size as u64))
+        .await?;
+    let mut content = Vec::with_capacity(size);
+    while let Some(chunk) = chunks.next().await {
+        content.extend_from_slice(&chunk?);
+    }
+    Ok(content)
+}
+
+/// Kills the daemon right after a client re-verified the cached route to it, so the next RPC
+/// takes the dead daemon's cached connection (for 2 s) instead of starting a new daemon.
+async fn kill_daemon_with_route_cached(
+    state_dir: &Path,
+    server_url: &str,
+    daemons: &mut KillOnDrop,
+) {
+    jj_server_lib::util::connect_backend_client(server_url)
+        .await
+        .unwrap();
+    let pid = daemon_pid(state_dir);
+    daemons.0.push(pid.clone());
+    signal("-KILL", &pid);
 }
