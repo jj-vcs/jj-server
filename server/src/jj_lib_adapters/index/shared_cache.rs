@@ -69,7 +69,7 @@ pub struct CallerCacheKey(Option<Arc<CallerIdentity>>);
 impl CallerCacheKey {
     pub(crate) fn from_identity(identity: Option<&CallerIdentity>) -> Self {
         debug_assert!(
-            identity.is_none_or(|c| c.kind != CallerKind::CommitScoped),
+            identity.is_none_or(|c| c.kind() != CallerKind::CommitScoped),
             "CommitScoped callers must bypass SharedCommitGraphCache"
         );
         Self(identity.map(|id| Arc::new(id.clone())))
@@ -78,11 +78,11 @@ impl CallerCacheKey {
     fn kind_label(&self) -> &'static str {
         self.0
             .as_deref()
-            .map_or("unauthenticated", |c| c.kind.as_str())
+            .map_or("unauthenticated", |c| c.kind().as_str())
     }
 
     fn subject(&self) -> Option<&str> {
-        self.0.as_deref().map(|c| c.subject.as_str())
+        self.0.as_deref().map(|c| c.subject())
     }
 }
 
@@ -1116,7 +1116,7 @@ mod tests {
     use jj_server_common::backend::Commit as ProtoCommit;
 
     use super::*;
-    use crate::auth::{AuthorizedStoreFactory, ProjectAccessPolicy};
+    use crate::auth::{AuthorizedStoreFactory, ProjectAccessPolicy, TestIdentity};
     use crate::jj_lib_adapters::index::tests::CountingMetadataStore;
     use crate::jj_lib_adapters::{
         IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, ServerBackend, ServerIndex,
@@ -1156,14 +1156,16 @@ mod tests {
     }
 
     fn test_identity(subject: &str, kind: CallerKind) -> CallerIdentity {
-        CallerIdentity {
+        TestIdentity {
             subject: subject.to_string(),
             actor_uid: Some(format!("uid-{subject}")),
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind,
+            ..TestIdentity::default()
         }
+        .build()
     }
 
     fn make_store(meta: Arc<dyn MetadataStore>) -> Arc<CompositeStore> {
@@ -1239,10 +1241,11 @@ mod tests {
 
         let alice = test_identity("alice", CallerKind::OidcUser);
         let bob = test_identity("bob", CallerKind::OidcUser);
-        let alice_worker = CallerIdentity {
+        let alice_worker = TestIdentity {
             is_worker_for_actor: true,
-            ..alice.clone()
-        };
+            ..alice.to_test()
+        }
+        .build();
 
         let scoped_alice = authorizer
             .authorize_read_identity(Some(&alice))
@@ -1506,14 +1509,16 @@ mod tests {
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
 
         // 1) CommitScoped caller always bypasses L2 (returns Ok(None)).
-        let commit_scoped = CallerIdentity {
+        let commit_scoped = TestIdentity {
             subject: "commit-scoped-token".to_string(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: true,
             kind: CallerKind::CommitScoped,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let auth_cs = authorizer.authorize_read_identity(Some(&commit_scoped));
         assert!(
             auth_cs
@@ -1524,14 +1529,16 @@ mod tests {
         );
 
         // 2) K8sServiceAccount denied by ProjectAccessPolicy fails closed with AccessDenied.
-        let denied_sa = CallerIdentity {
+        let denied_sa = TestIdentity {
             subject: "system:serviceaccount:ns:sa-denied".to_string(),
             actor_uid: Some("sa-uid".to_string()),
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let auth_denied = authorizer.authorize_read_identity(Some(&denied_sa));
         let err = auth_denied
             .authorized_commit_graph_cache("proj-allowed", Some(&shared))
@@ -1539,14 +1546,16 @@ mod tests {
         assert!(matches!(err, StoreError::AccessDenied(_)));
 
         // 3) Allowed K8sServiceAccount receives a scoped view when enabled, or None when disabled.
-        let allowed_sa = CallerIdentity {
+        let allowed_sa = TestIdentity {
             subject: "system:serviceaccount:ns:sa-ok".to_string(),
             actor_uid: Some("sa-uid-ok".to_string()),
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind: CallerKind::K8sServiceAccount,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         let auth_ok = authorizer.authorize_read_identity(Some(&allowed_sa));
         assert!(
             auth_ok

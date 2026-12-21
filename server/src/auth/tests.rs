@@ -403,14 +403,16 @@ fn oidc_and_k8s_config_validation_and_url_normalization() {
 
 #[test]
 fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
-    let actor = CallerIdentity {
+    let actor = TestIdentity {
         subject: "actor-sub-1".to_string(),
         actor_uid: Some("uid-1".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("demo".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     assert!(enforce_actor_repo_suffix(Some(&actor), true, "a1b2c3d4_demo_coder-1").is_ok());
     assert!(enforce_actor_repo_suffix(Some(&actor), false, "other-repo").is_ok());
 
@@ -448,14 +450,16 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
     }
 
     // Hyphenated atespace + hyphenated actorName succeeds only with `<alnum>_<atespace>_<actorName>`.
-    let prod_actor = CallerIdentity {
+    let prod_actor = TestIdentity {
         subject: "actor-prod".to_string(),
         actor_uid: Some("uid-prod".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("prod-space".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     assert!(
         enforce_actor_repo_suffix(Some(&prod_actor), true, "1234abcd_prod-space_coder-1").is_ok()
     );
@@ -476,11 +480,12 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
 
     // Victim (atespace="demo", actorName="coder-1") vs attacker
     // (atespace="coder", actorName="1").
-    let attacker_coder_1 = CallerIdentity {
+    let attacker_coder_1 = TestIdentity {
         atespace: Some("coder".to_string()),
         actor_name: Some("1".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     for repo in [
         "a1b2c3d4_demo_coder-1",
         "demo_coder-1",
@@ -498,11 +503,12 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
 
     // Victim (atespace="prod-space", actorName="coder-1") vs attacker
     // (atespace="space", actorName="coder-1").
-    let attacker_space_coder = CallerIdentity {
+    let attacker_space_coder = TestIdentity {
         atespace: Some("space".to_string()),
         actor_name: Some("coder-1".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     for repo in [
         "1234abcd_prod-space_coder-1",
         "prod-space_coder-1",
@@ -521,10 +527,11 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
     // Victim (atespace="demo", actorName="coder-1") vs attacker with missing or
     // blank `atespace` must always fail closed.
     for missing_space in [None, Some("   ".to_string())] {
-        let unscoped_attacker = CallerIdentity {
+        let unscoped_attacker = TestIdentity {
             atespace: missing_space,
-            ..actor.clone()
-        };
+            ..actor.to_test()
+        }
+        .build();
         for repo in [
             "a1b2c3d4_demo_coder-1",
             "demo_coder-1",
@@ -544,16 +551,18 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
 
     // Victim (atespace="prod", actorName="space-coder") vs attacker
     // (atespace="prod-space", actorName="coder"), and vice versa.
-    let prod_space_coder_actor = CallerIdentity {
+    let prod_space_coder_actor = TestIdentity {
         atespace: Some("prod".to_string()),
         actor_name: Some("space-coder".to_string()),
-        ..actor.clone()
-    };
-    let prod_space_and_coder_actor = CallerIdentity {
+        ..actor.to_test()
+    }
+    .build();
+    let prod_space_and_coder_actor = TestIdentity {
         atespace: Some("prod-space".to_string()),
         actor_name: Some("coder".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     assert!(
         enforce_actor_repo_suffix(
             Some(&prod_space_coder_actor),
@@ -606,11 +615,12 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
             "collision 5 (mixed delimiter) must be denied on {mixed:?}"
         );
     }
-    let underscore_atespace = CallerIdentity {
+    let underscore_atespace = TestIdentity {
         atespace: Some("prod_space".to_string()),
         actor_name: Some("coder".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     assert_eq!(
         enforce_actor_repo_suffix(
             Some(&underscore_atespace),
@@ -621,11 +631,12 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
         .code(),
         Code::PermissionDenied
     );
-    let underscore_actor_name = CallerIdentity {
+    let underscore_actor_name = TestIdentity {
         atespace: Some("prod".to_string()),
         actor_name: Some("space_coder".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     assert_eq!(
         enforce_actor_repo_suffix(
             Some(&underscore_actor_name),
@@ -638,16 +649,18 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
     );
 
     // Same actorName in different atespaces (`space-a` vs `space-b`) cannot cross-write.
-    let space_a_actor = CallerIdentity {
+    let space_a_actor = TestIdentity {
         actor_name: Some("coder-1".to_string()),
         atespace: Some("space-a".to_string()),
-        ..actor.clone()
-    };
-    let space_b_actor = CallerIdentity {
+        ..actor.to_test()
+    }
+    .build();
+    let space_b_actor = TestIdentity {
         actor_name: Some("coder-1".to_string()),
         atespace: Some("space-b".to_string()),
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     assert!(
         enforce_actor_repo_suffix(Some(&space_a_actor), true, "1234abcd_space-a_coder-1").is_ok()
     );
@@ -664,10 +677,11 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
         Code::PermissionDenied
     );
 
-    let missing_name_actor = CallerIdentity {
+    let missing_name_actor = TestIdentity {
         actor_name: None,
-        ..actor.clone()
-    };
+        ..actor.to_test()
+    }
+    .build();
     assert_eq!(
         enforce_actor_repo_suffix(Some(&missing_name_actor), true, "a1b2c3d4_demo_coder-1")
             .unwrap_err()
@@ -680,14 +694,16 @@ fn enforce_actor_repo_suffix_handles_boundaries_and_caller_kinds() {
         CallerKind::OidcUser,
         CallerKind::K8sServiceAccount,
     ] {
-        let caller = CallerIdentity {
+        let caller = TestIdentity {
             subject: "other".to_string(),
             actor_uid: None,
             actor_name: None,
             atespace: None,
             is_worker_for_actor: false,
             kind,
-        };
+            ..TestIdentity::default()
+        }
+        .build();
         assert!(enforce_actor_repo_suffix(Some(&caller), true, "any-repo").is_ok());
     }
     assert!(enforce_actor_repo_suffix(None, true, "any-repo").is_ok());
@@ -874,14 +890,16 @@ fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
         .external_ids
         .insert("git-sha1".to_string(), vec![0xaa; 20]);
 
-    let actor = CallerIdentity {
+    let actor = TestIdentity {
         subject: "real-sub".to_string(),
         actor_uid: Some("real-uid".to_string()),
         actor_name: Some("agent".to_string()),
         atespace: Some("ns".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     apply_commit_actor_attribution(Some(&actor), &mut commit);
     assert_eq!(
         commit.external_ids.get(ACTOR_SUB_EXTERNAL_ID_KEY),
@@ -894,14 +912,16 @@ fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
     assert_eq!(commit.external_ids.get("git-sha1"), Some(&vec![0xaa; 20]));
 
     // Identity without actor_uid clears any previously supplied actor-uid.
-    let user_without_uid = CallerIdentity {
+    let user_without_uid = TestIdentity {
         subject: "human@example.com".to_string(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     apply_commit_actor_attribution(Some(&user_without_uid), &mut commit);
     assert_eq!(
         commit.external_ids.get(ACTOR_SUB_EXTERNAL_ID_KEY),
@@ -916,14 +936,16 @@ fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
     commit
         .external_ids
         .insert(ACTOR_UID_EXTERNAL_ID_KEY.to_string(), b"spoof".to_vec());
-    let static_caller = CallerIdentity {
+    let static_caller = TestIdentity {
         subject: "static-bearer-token".to_string(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::StaticToken,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     apply_commit_actor_attribution(Some(&static_caller), &mut commit);
     assert!(!commit.external_ids.contains_key(ACTOR_SUB_EXTERNAL_ID_KEY));
     assert!(!commit.external_ids.contains_key(ACTOR_UID_EXTERNAL_ID_KEY));
@@ -940,46 +962,66 @@ fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
 fn apply_commit_actor_attribution_strips_every_client_actor_prefixed_key() {
     let identities = [
         None,
-        Some(CallerIdentity {
-            subject: "static-bearer-token".to_string(),
-            actor_uid: None,
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: false,
-            kind: CallerKind::StaticToken,
-        }),
-        Some(CallerIdentity {
-            subject: "real-sub".to_string(),
-            actor_uid: Some("real-uid".to_string()),
-            actor_name: Some("agent".to_string()),
-            atespace: Some("ns".to_string()),
-            is_worker_for_actor: false,
-            kind: CallerKind::OidcActor,
-        }),
-        Some(CallerIdentity {
-            subject: "1234567890".to_string(),
-            actor_uid: None,
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: false,
-            kind: CallerKind::OidcUser,
-        }),
-        Some(CallerIdentity {
-            subject: "system:serviceaccount:ci:builder".to_string(),
-            actor_uid: Some("k8s-uid".to_string()),
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: false,
-            kind: CallerKind::K8sServiceAccount,
-        }),
-        Some(CallerIdentity {
-            subject: "commit-token".to_string(),
-            actor_uid: None,
-            actor_name: None,
-            atespace: None,
-            is_worker_for_actor: true,
-            kind: CallerKind::CommitScoped,
-        }),
+        Some(
+            TestIdentity {
+                subject: "static-bearer-token".to_string(),
+                actor_uid: None,
+                actor_name: None,
+                atespace: None,
+                is_worker_for_actor: false,
+                kind: CallerKind::StaticToken,
+                ..TestIdentity::default()
+            }
+            .build(),
+        ),
+        Some(
+            TestIdentity {
+                subject: "real-sub".to_string(),
+                actor_uid: Some("real-uid".to_string()),
+                actor_name: Some("agent".to_string()),
+                atespace: Some("ns".to_string()),
+                is_worker_for_actor: false,
+                kind: CallerKind::OidcActor,
+                ..TestIdentity::default()
+            }
+            .build(),
+        ),
+        Some(
+            TestIdentity {
+                subject: "1234567890".to_string(),
+                actor_uid: None,
+                actor_name: None,
+                atespace: None,
+                is_worker_for_actor: false,
+                kind: CallerKind::OidcUser,
+                ..TestIdentity::default()
+            }
+            .build(),
+        ),
+        Some(
+            TestIdentity {
+                subject: "system:serviceaccount:ci:builder".to_string(),
+                actor_uid: Some("k8s-uid".to_string()),
+                actor_name: None,
+                atespace: None,
+                is_worker_for_actor: false,
+                kind: CallerKind::K8sServiceAccount,
+                ..TestIdentity::default()
+            }
+            .build(),
+        ),
+        Some(
+            TestIdentity {
+                subject: "commit-token".to_string(),
+                actor_uid: None,
+                actor_name: None,
+                atespace: None,
+                is_worker_for_actor: true,
+                kind: CallerKind::CommitScoped,
+                ..TestIdentity::default()
+            }
+            .build(),
+        ),
     ];
     let client_actor_keys = [
         "actor-",
@@ -1365,14 +1407,14 @@ async fn k8s_tokenreview_bounds_in_flight_entries_and_permit_wait_timeout() {
     // Releasing `tok_1` drains `in_flight` back to zero and allows `tok_3` to succeed.
     let _ = gate_tx.send(true);
     let id_1 = flight_1.await.unwrap().expect("tok-1 should succeed");
-    assert_eq!(id_1.identity.subject, "system:serviceaccount:ns:sa");
+    assert_eq!(id_1.identity().subject(), "system:serviceaccount:ns:sa");
     assert_eq!(validator.in_flight_len(), 0);
 
     let id_3 = validator
         .verify_detailed(&tok_3)
         .await
         .expect("tok-3 should succeed once capacity frees");
-    assert_eq!(id_3.identity.subject, "system:serviceaccount:ns:sa");
+    assert_eq!(id_3.identity().subject(), "system:serviceaccount:ns:sa");
     assert_eq!(validator.in_flight_len(), 0);
 
     server.abort();
@@ -1630,84 +1672,115 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
 }
 #[test]
 fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
-    let base = CallerIdentity {
+    let base = TestIdentity {
         subject: "actor/dev/coder-1".to_string(),
         actor_uid: Some("uid-1".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("dev".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
+        issuer: Some("https://idp.example".to_string()),
+        audience: Some("jj-server".to_string()),
+        ..TestIdentity::default()
     };
-    let key = compute_stable_caller_key(&base, "https://idp.example", Some("jj-server"))
+    let key = compute_stable_caller_key(&base.clone().build())
         .expect("OIDC actor emits stable caller key");
     assert!(jj_server_common::is_valid_caller_key_hex(&key));
     assert_eq!(
-        compute_stable_caller_key(&base, "https://idp.example", Some("jj-server")).as_deref(),
+        compute_stable_caller_key(&base.clone().build()).as_deref(),
         Some(key.as_str()),
         "identical verified claims must hash deterministically"
     );
 
     // Every security-relevant field or authority change must yield a distinct key.
-    let mut worker = base.clone();
-    worker.is_worker_for_actor = true;
-    assert_ne!(
-        compute_stable_caller_key(&worker, "https://idp.example", Some("jj-server")).unwrap(),
-        key
+    let variants: Vec<(&str, TestIdentity)> = vec![
+        (
+            "worker",
+            TestIdentity {
+                is_worker_for_actor: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "uid",
+            TestIdentity {
+                actor_uid: Some("uid-2".to_string()),
+                ..base.clone()
+            },
+        ),
+        (
+            "kind",
+            TestIdentity {
+                kind: CallerKind::OidcUser,
+                ..base.clone()
+            },
+        ),
+        (
+            "issuer",
+            TestIdentity {
+                issuer: Some("https://other-idp.example".to_string()),
+                ..base.clone()
+            },
+        ),
+        (
+            "audience",
+            TestIdentity {
+                audience: Some("other-aud".to_string()),
+                ..base.clone()
+            },
+        ),
+        (
+            "role",
+            TestIdentity {
+                role: ServerRole::Member,
+                ..base.clone()
+            },
+        ),
+    ];
+    for (label, variant) in variants {
+        assert_ne!(
+            compute_stable_caller_key(&variant.build()).unwrap(),
+            key,
+            "{label} must change the caller key"
+        );
+    }
+
+    // Email and hosted domain do not enter the caller key (the daemon cache partition), only the
+    // identity's `Hash`.
+    let with_email = TestIdentity {
+        email: Some("dev@example.com".to_string()),
+        hosted_domain: Some("example.com".to_string()),
+        ..base.clone()
+    };
+    assert_eq!(
+        compute_stable_caller_key(&with_email.build()).as_deref(),
+        Some(key.as_str())
     );
 
-    let mut diff_uid = base.clone();
-    diff_uid.actor_uid = Some("uid-2".to_string());
-    assert_ne!(
-        compute_stable_caller_key(&diff_uid, "https://idp.example", Some("jj-server")).unwrap(),
-        key
-    );
-
-    let mut diff_kind = base.clone();
-    diff_kind.kind = CallerKind::OidcUser;
-    assert_ne!(
-        compute_stable_caller_key(&diff_kind, "https://idp.example", Some("jj-server")).unwrap(),
-        key
-    );
-
-    assert_ne!(
-        compute_stable_caller_key(&base, "https://other-idp.example", Some("jj-server")).unwrap(),
-        key
-    );
-    assert_ne!(
-        compute_stable_caller_key(&base, "https://idp.example", Some("other-aud")).unwrap(),
-        key
-    );
-
-    let k8s = CallerIdentity {
+    let k8s = TestIdentity {
         subject: "system:serviceaccount:ns:sa".to_string(),
         actor_uid: Some("k8s-uid-1".to_string()),
-        actor_name: None,
-        atespace: None,
-        is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
-    let k8s_key = compute_stable_caller_key(
-        &k8s,
-        "https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews",
-        None,
-    )
-    .expect("K8s SA emits stable caller key");
+        issuer: Some("https://k8s.example/apis/authentication.k8s.io/v1/tokenreviews".to_string()),
+        ..TestIdentity::default()
+    }
+    .build();
+    let k8s_key = compute_stable_caller_key(&k8s).expect("K8s SA emits stable caller key");
     assert!(jj_server_common::is_valid_caller_key_hex(&k8s_key));
     assert_ne!(k8s_key, key);
 
-    let static_id = CallerIdentity {
-        subject: "static-bearer-token".to_string(),
-        actor_uid: None,
-        actor_name: None,
-        atespace: None,
-        is_worker_for_actor: false,
-        kind: CallerKind::StaticToken,
-    };
-    assert_eq!(
-        compute_stable_caller_key(&static_id, "static", None),
-        None,
-        "static tokens must not emit a shared verified caller key"
-    );
+    for kind in [CallerKind::StaticToken, CallerKind::CommitScoped] {
+        let id = TestIdentity {
+            kind,
+            ..TestIdentity::default()
+        }
+        .build();
+        assert_eq!(
+            compute_stable_caller_key(&id),
+            None,
+            "{kind:?} must not emit a shared verified caller key"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1739,14 +1812,16 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     let factory = AuthorizedStoreFactory::from_auth_config(raw_store, &auth_cfg);
     assert!(factory.enforce_actor_repo_suffix());
 
-    let actor = CallerIdentity {
+    let actor = TestIdentity {
         subject: "system:actor:demo:coder-1".to_string(),
         actor_uid: Some("uid-actor-1".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("demo".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut actor_req = tonic::Request::new(());
     actor_req.extensions_mut().insert(actor.clone());
 
@@ -1980,10 +2055,11 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     );
 
     // `worker-for-actor` credentials are blocked at the write boundary while read handles succeed.
-    let worker = CallerIdentity {
+    let worker = TestIdentity {
         is_worker_for_actor: true,
-        ..actor
-    };
+        ..actor.to_test()
+    }
+    .build();
     let mut worker_req = tonic::Request::new(());
     worker_req.extensions_mut().insert(worker);
     assert_eq!(
@@ -2075,53 +2151,69 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
 
     let cases: Vec<(Option<CallerIdentity>, Option<&[u8]>, Option<&[u8]>, &str)> = vec![
         (
-            Some(CallerIdentity {
-                subject: "system:actor:ns:bot".to_string(),
-                actor_uid: Some("uid-bot-1".to_string()),
-                actor_name: Some("bot".to_string()),
-                atespace: Some("ns".to_string()),
-                is_worker_for_actor: false,
-                kind: CallerKind::OidcActor,
-            }),
+            Some(
+                TestIdentity {
+                    subject: "system:actor:ns:bot".to_string(),
+                    actor_uid: Some("uid-bot-1".to_string()),
+                    actor_name: Some("bot".to_string()),
+                    atespace: Some("ns".to_string()),
+                    is_worker_for_actor: false,
+                    kind: CallerKind::OidcActor,
+                    ..TestIdentity::default()
+                }
+                .build(),
+            ),
             Some(b"system:actor:ns:bot"),
             Some(b"uid-bot-1"),
             "oidc actor commit\n",
         ),
         (
-            Some(CallerIdentity {
-                subject: "alice@example.com".to_string(),
-                actor_uid: None,
-                actor_name: None,
-                atespace: None,
-                is_worker_for_actor: false,
-                kind: CallerKind::OidcUser,
-            }),
+            Some(
+                TestIdentity {
+                    subject: "alice@example.com".to_string(),
+                    actor_uid: None,
+                    actor_name: None,
+                    atespace: None,
+                    is_worker_for_actor: false,
+                    kind: CallerKind::OidcUser,
+                    ..TestIdentity::default()
+                }
+                .build(),
+            ),
             Some(b"alice@example.com"),
             None,
             "oidc user commit\n",
         ),
         (
-            Some(CallerIdentity {
-                subject: "system:serviceaccount:ci:builder".to_string(),
-                actor_uid: Some("k8s-uid-9".to_string()),
-                actor_name: None,
-                atespace: None,
-                is_worker_for_actor: false,
-                kind: CallerKind::K8sServiceAccount,
-            }),
+            Some(
+                TestIdentity {
+                    subject: "system:serviceaccount:ci:builder".to_string(),
+                    actor_uid: Some("k8s-uid-9".to_string()),
+                    actor_name: None,
+                    atespace: None,
+                    is_worker_for_actor: false,
+                    kind: CallerKind::K8sServiceAccount,
+                    ..TestIdentity::default()
+                }
+                .build(),
+            ),
             Some(b"system:serviceaccount:ci:builder"),
             Some(b"k8s-uid-9"),
             "k8s sa commit\n",
         ),
         (
-            Some(CallerIdentity {
-                subject: "static-bearer-token".to_string(),
-                actor_uid: None,
-                actor_name: None,
-                atespace: None,
-                is_worker_for_actor: false,
-                kind: CallerKind::StaticToken,
-            }),
+            Some(
+                TestIdentity {
+                    subject: "static-bearer-token".to_string(),
+                    actor_uid: None,
+                    actor_name: None,
+                    atespace: None,
+                    is_worker_for_actor: false,
+                    kind: CallerKind::StaticToken,
+                    ..TestIdentity::default()
+                }
+                .build(),
+            ),
             None,
             None,
             "static token commit\n",
@@ -2221,22 +2313,26 @@ async fn authorized_store_put_commits_batch_rejects_cross_caller_prepared_commit
         external_ids: HashMap::new(),
     };
 
-    let caller_a = CallerIdentity {
+    let caller_a = TestIdentity {
         subject: "alice@example.com".to_string(),
         actor_uid: Some("uid-a".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
-    let caller_b = CallerIdentity {
+        ..TestIdentity::default()
+    }
+    .build();
+    let caller_b = TestIdentity {
         subject: "bob@example.com".to_string(),
         actor_uid: Some("uid-b".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::OidcUser,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     let writer_a = factory.authorize_write_identity(Some(&caller_a)).unwrap();
     let writer_b = factory.authorize_write_identity(Some(&caller_b)).unwrap();
@@ -2363,14 +2459,16 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     let factory = AuthorizedStoreFactory::from_auth_config(raw_store, &auth_cfg);
     assert!(factory.enforce_actor_repo_suffix());
 
-    let actor = CallerIdentity {
+    let actor = TestIdentity {
         subject: "system:actor:demo:coder-1".to_string(),
         actor_uid: Some("uid-coder-1".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("demo".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
     let mut actor_req = tonic::Request::new(());
     actor_req.extensions_mut().insert(actor);
 
@@ -2701,7 +2799,7 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
         .await
         .expect("token should re-verify and succeed after negative cache TTL expiry");
     assert_eq!(
-        verified.identity.subject,
+        verified.identity().subject(),
         "system:serviceaccount:ns:transiently-invalid-tok"
     );
     assert_eq!(state.requests.load(Ordering::SeqCst), 2);
@@ -2709,7 +2807,10 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
         .verify_detailed(&transiently_invalid_tok)
         .await
         .expect("fresh valid verification should populate positive cache");
-    assert_eq!(cached_hit.identity.subject, verified.identity.subject);
+    assert_eq!(
+        cached_hit.identity().subject(),
+        verified.identity().subject()
+    );
     assert_eq!(state.requests.load(Ordering::SeqCst), 2);
 
     // 3. Backend outages (HTTP 503 -> VerifyError::Backend) are NEVER cached negatively and
@@ -2737,7 +2838,7 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
         .await
         .expect("valid token must recover immediately after backend outage ends");
     assert_eq!(
-        recovered.identity.subject,
+        recovered.identity().subject(),
         "system:serviceaccount:ns:outage-tok"
     );
     assert_eq!(state.requests.load(Ordering::SeqCst), 5);
@@ -2985,13 +3086,10 @@ async fn k8s_tokenreview_prefilter_blocks_320_distinct_junk_tokens_without_starv
         .unwrap()
         .expect("valid ServiceAccount JWT must succeed without UNAVAILABLE during 320-junk flood");
     assert_eq!(
-        valid_res.identity.subject,
+        valid_res.identity().subject(),
         "system:serviceaccount:ci:valid-runner"
     );
-    assert_eq!(
-        valid_res.identity.actor_uid.as_deref(),
-        Some("sa-uid-valid")
-    );
+    assert_eq!(valid_res.identity().actor_uid(), Some("sa-uid-valid"));
     assert_eq!(
         requests.load(Ordering::SeqCst),
         1,
@@ -3241,7 +3339,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
         .verify_detailed(&valid_jwt)
         .await
         .expect("initial JWKS load should succeed");
-    assert_eq!(warm.identity.subject, "stale-actor");
+    assert_eq!(warm.identity().subject(), "stale-actor");
     assert_eq!(state.jwks_fetches.load(Ordering::SeqCst), 1);
 
     // 2. Expire `jwks_ttl` (60ms) while remaining well inside `jwks_max_stale_age` (240ms), and
@@ -3254,7 +3352,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
         .verify_detailed(&valid_jwt)
         .await
         .expect("expired-TTL refresh failure within jwks_max_stale_age must serve stale keys");
-    assert_eq!(stale_first.identity.subject, "stale-actor");
+    assert_eq!(stale_first.identity().subject(), "stale-actor");
     assert_eq!(state.jwks_fetches.load(Ordering::SeqCst), 2);
 
     for _ in 0..3 {
@@ -3262,7 +3360,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
             .verify_detailed(&valid_jwt)
             .await
             .expect("cooldown call within jwks_max_stale_age must keep serving stale keys");
-        assert_eq!(stale_cooldown.identity.subject, "stale-actor");
+        assert_eq!(stale_cooldown.identity().subject(), "stale-actor");
     }
     // Unknown `kid` during stale fallback must NOT re-hit the downed IDP and must report
     // `VerifyError::Backend` (not `InvalidCredential`).
@@ -3292,7 +3390,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
         .verify_detailed(&valid_jwt)
         .await
         .expect("verification should recover once IDP is healthy again");
-    assert_eq!(recovered.identity.subject, "stale-actor");
+    assert_eq!(recovered.identity().subject(), "stale-actor");
     assert_eq!(state.jwks_fetches.load(Ordering::SeqCst), 4);
 
     server.abort();
@@ -3445,7 +3543,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
         .verify_detailed(&short_exp_tok)
         .await
         .expect("short_exp_tok should initially verify");
-    assert!(first.stable_caller_key.is_some());
+    assert!(first.stable_caller_key().is_some());
     let valid_until = first
         .valid_until
         .expect("unexpired JWT should populate positive cache");
@@ -3461,8 +3559,8 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
         .verify_detailed(&short_exp_tok)
         .await
         .expect("call before exp should hit positive cache");
-    assert_eq!(cached.identity.subject, first.identity.subject);
-    assert_eq!(cached.stable_caller_key, first.stable_caller_key);
+    assert_eq!(cached.identity().subject(), first.identity().subject());
+    assert_eq!(cached.stable_caller_key(), first.stable_caller_key());
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
 
     // Wait past `valid_until` (JWT `exp`), reject upstream, and verify TokenReview is re-queried
@@ -3606,7 +3704,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         .verify_detailed(&token_k1)
         .await
         .expect("initial fetch must not be blocked by cooldown after DeadlineExceeded");
-    assert_eq!(id1.identity.subject, "actor-1");
+    assert_eq!(id1.identity().subject(), "actor-1");
     assert_eq!(jwks_requests.load(Ordering::SeqCst), 2);
 
     // 2. Miss-triggered forced JWKS refresh hitting a tight caller deadline must NOT poison
@@ -3630,7 +3728,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         .verify_detailed(&token_k2)
         .await
         .expect("forced refresh must not be blocked by cooldown after DeadlineExceeded");
-    assert_eq!(id2.identity.subject, "actor-1");
+    assert_eq!(id2.identity().subject(), "actor-1");
     assert_eq!(jwks_requests.load(Ordering::SeqCst), 4);
 
     server.abort();
@@ -3735,7 +3833,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
         .unwrap()
         .expect("coalesced waiter with longer budget must promote and succeed");
     assert_eq!(
-        waiter_id.identity.subject,
+        waiter_id.identity().subject(),
         "system:serviceaccount:ns:promoted-sa"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 2);
@@ -3806,7 +3904,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
     let _ = release_first_tx.send(true);
     let occupier_id = occupier.await.unwrap().expect("occupier should succeed");
     assert_eq!(
-        occupier_id.identity.subject,
+        occupier_id.identity().subject(),
         "system:serviceaccount:ns:promoted-sa"
     );
     let promoted_id = queued_waiter
@@ -3814,7 +3912,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
         .unwrap()
         .expect("queued waiter must promote after leader's permit wait hits DeadlineExceeded");
     assert_eq!(
-        promoted_id.identity.subject,
+        promoted_id.identity().subject(),
         "system:serviceaccount:ns:promoted-sa"
     );
     assert_eq!(limited_validator.in_flight_len(), 0);
@@ -3971,11 +4069,14 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
 
     let console = validator.verify_detailed(&console_token).await.unwrap();
     assert_eq!(
-        console.identity.subject,
+        console.identity().subject(),
         "system:serviceaccount:local:console"
     );
     let seed = validator.verify_detailed(&seed_token).await.unwrap();
-    assert_eq!(seed.identity.subject, "system:serviceaccount:local:seed");
+    assert_eq!(
+        seed.identity().subject(),
+        "system:serviceaccount:local:seed"
+    );
     let intruder = validator.verify_detailed(&intruder_token).await;
     assert_eq!(
         intruder,
@@ -4008,7 +4109,7 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
         .await
         .unwrap();
     assert_eq!(
-        intruder_open.identity.subject,
+        intruder_open.identity().subject(),
         "system:serviceaccount:local:intruder"
     );
 

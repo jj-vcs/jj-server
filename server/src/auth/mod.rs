@@ -47,13 +47,13 @@ use std::time::{Duration, Instant};
 
 use jj_server_common::{ACTOR_EXTERNAL_ID_PREFIX, MAX_ACTOR_EXTERNAL_ID_LEN};
 use serde::de::DeserializeOwned;
-use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use tracing::{debug, warn};
 
 use crate::metrics::AuthRejection;
 
 pub mod acl;
+mod admission;
 mod authorized_store;
 mod bearer;
 pub mod commit_token;
@@ -64,6 +64,10 @@ mod tests;
 mod tokenreview;
 
 pub use acl::ProjectAccessPolicy;
+#[cfg(test)]
+pub(crate) use admission::TestIdentity;
+use admission::{Authenticated, admit_legacy, commit_scoped_identity, compute_stable_caller_key};
+pub use admission::{CallerIdentity, CallerKind, Principal, ServerRole};
 pub use authorized_store::{
     AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
@@ -200,90 +204,27 @@ fn log_backend_failure(limiter: &BackendWarnRateLimiter, backend: &str, reason: 
     }
 }
 
-/// Distinguishes how a gRPC caller was authenticated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CallerKind {
-    StaticToken,
-    OidcActor,
-    OidcUser,
-    K8sServiceAccount,
-    CommitScoped,
-}
-
-impl CallerKind {
-    /// Returns a stable lowercase label for structured audit logs and diagnostics.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::StaticToken => "static_token",
-            Self::OidcActor => "oidc_actor",
-            Self::OidcUser => "oidc_user",
-            Self::K8sServiceAccount => "k8s_service_account",
-            Self::CommitScoped => "commit_scoped",
-        }
-    }
-}
-
-/// Verified identity attached to gRPC request extensions by [`ServerAuthLayer`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CallerIdentity {
-    pub subject: String,
-    pub actor_uid: Option<String>,
-    pub actor_name: Option<String>,
-    pub atespace: Option<String>,
-    pub is_worker_for_actor: bool,
-    pub kind: CallerKind,
-}
-
-/// Internal authentication result carrying both [`CallerIdentity`] and the optional
-/// server-derived stable cache principal key + monotonic validity deadline for rotating
-/// OIDC / Kubernetes credentials.
+/// Internal authentication result: a verified credential that admission has not yet turned into
+/// a [`CallerIdentity`], plus the monotonic deadline until which it stays valid for daemon cache
+/// scoping (`None` emits `x-jj-server-caller-ttl-secs: 0`). Re-evaluated after `inner.call(req)`
+/// completes so slow or streaming RPCs never emit stale pre-RPC TTLs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifiedAuth {
-    pub(super) identity: CallerIdentity,
-    pub(super) stable_caller_key: Option<String>,
-    /// Monotonic deadline until which this authenticated credential remains positively valid for
-    /// daemon cache scoping. Re-evaluated after `inner.call(req)` completes so slow or streaming
-    /// RPCs never emit stale pre-RPC TTLs; `None` emits `x-jj-server-caller-ttl-secs: 0`.
-    pub(super) valid_until: Option<Instant>,
+    pub(in crate::auth) authenticated: Authenticated,
+    pub(in crate::auth) valid_until: Option<Instant>,
 }
 
-/// Computes the 64-character lowercase hex SHA-256 stable cache key for a cryptographically
-/// verified OIDC or Kubernetes caller identity. Returns `None` for static Bearer tokens so
-/// distinct static tokens remain isolated by their raw token fingerprint.
-pub(super) fn compute_stable_caller_key(
-    identity: &CallerIdentity,
-    authority: &str,
-    audience: Option<&str>,
-) -> Option<String> {
-    let kind_tag = match identity.kind {
-        CallerKind::StaticToken | CallerKind::CommitScoped => return None,
-        CallerKind::OidcActor => "oidc-actor",
-        CallerKind::OidcUser => "oidc-user",
-        CallerKind::K8sServiceAccount => "k8s-sa",
-    };
-    let write_str = |h: &mut Sha256, s: &str| {
-        h.update((s.len() as u64).to_be_bytes());
-        h.update(s.as_bytes());
-    };
-    let write_opt = |h: &mut Sha256, opt: Option<&str>| match opt {
-        Some(s) => {
-            h.update([1u8]);
-            write_str(h, s);
-        }
-        None => h.update([0u8]),
-    };
+#[cfg(test)]
+impl VerifiedAuth {
+    /// The identity legacy admission builds from this credential.
+    pub(super) fn identity(&self) -> CallerIdentity {
+        admit_legacy(self.authenticated.clone())
+    }
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"jj-server-caller-key-v1\0");
-    write_str(&mut hasher, kind_tag);
-    write_str(&mut hasher, authority);
-    write_opt(&mut hasher, audience);
-    write_str(&mut hasher, &identity.subject);
-    write_opt(&mut hasher, identity.actor_uid.as_deref());
-    write_opt(&mut hasher, identity.actor_name.as_deref());
-    write_opt(&mut hasher, identity.atespace.as_deref());
-    hasher.update([u8::from(identity.is_worker_for_actor)]);
-    Some(hex::encode(hasher.finalize()))
+    /// The caller key the layer emits for this credential under legacy admission.
+    pub(super) fn stable_caller_key(&self) -> Option<String> {
+        compute_stable_caller_key(&self.identity())
+    }
 }
 
 /// Combined server authentication configuration spanning static tokens, OIDC, and Kubernetes
@@ -599,25 +540,15 @@ pub fn enforce_actor_repo_suffix(
     let Some(caller) = identity else {
         return Ok(());
     };
-    if caller.kind != CallerKind::OidcActor {
+    if caller.kind() != CallerKind::OidcActor {
         return Ok(());
     }
-    let Some(atespace) = caller
-        .atespace
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(atespace) = caller.atespace().map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(Status::permission_denied(
             "OIDC actor token is missing atespace claim required for repository writes",
         ));
     };
-    let Some(actor_name) = caller
-        .actor_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(actor_name) = caller.actor_name().map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(Status::permission_denied(
             "OIDC actor token is missing actorName claim required for repository writes",
         ));
@@ -664,24 +595,19 @@ pub fn apply_commit_actor_attribution(
         return;
     };
     if !matches!(
-        caller.kind,
+        caller.kind(),
         CallerKind::OidcActor | CallerKind::OidcUser | CallerKind::K8sServiceAccount
     ) {
         return;
     }
 
-    if !caller.subject.is_empty() {
+    if !caller.subject().is_empty() {
         commit.external_ids.insert(
             ACTOR_SUB_EXTERNAL_ID_KEY.to_string(),
-            caller.subject.as_bytes().to_vec(),
+            caller.subject().as_bytes().to_vec(),
         );
     }
-    if let Some(uid) = caller
-        .actor_uid
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(uid) = caller.actor_uid().map(str::trim).filter(|s| !s.is_empty()) {
         commit.external_ids.insert(
             ACTOR_UID_EXTERNAL_ID_KEY.to_string(),
             uid.as_bytes().to_vec(),
@@ -745,15 +671,7 @@ impl ServerAuthState {
         }
         if self.static_tokens.verify_token_str(token) {
             return Ok(VerifiedAuth {
-                identity: CallerIdentity {
-                    subject: "static-bearer-token".to_string(),
-                    actor_uid: None,
-                    actor_name: None,
-                    atespace: None,
-                    is_worker_for_actor: false,
-                    kind: CallerKind::StaticToken,
-                },
-                stable_caller_key: None,
+                authenticated: Authenticated::bare(CallerKind::StaticToken, "static-bearer-token"),
                 valid_until: None,
             });
         }
@@ -966,14 +884,7 @@ where
                     .into_http());
                 }
                 let scope = CommitTokenScope::from(&claims);
-                let identity = CallerIdentity {
-                    subject: claims.sub,
-                    actor_uid: None,
-                    actor_name: None,
-                    atespace: None,
-                    is_worker_for_actor: true,
-                    kind: CallerKind::CommitScoped,
-                };
+                let identity = commit_scoped_identity(claims.sub);
                 req.extensions_mut().insert(identity);
                 req.extensions_mut().insert(scope);
                 return inner.call(req).await;
@@ -1005,17 +916,18 @@ where
                     // The credential is valid, so the outcome, even a scope rejection, is
                     // recorded.
                     crate::metrics::mark_authenticated(&req);
-                    if verified.identity.is_worker_for_actor && !is_read_only_grpc_path(path) {
+                    let VerifiedAuth {
+                        authenticated,
+                        valid_until,
+                    } = verified;
+                    let identity = admit_legacy(authenticated);
+                    if identity.is_worker_for_actor() && !is_read_only_grpc_path(path) {
                         return Ok(Status::permission_denied(
                             "worker-for-actor credentials are restricted to read-only RPCs",
                         )
                         .into_http());
                     }
-                    let VerifiedAuth {
-                        identity,
-                        stable_caller_key,
-                        valid_until,
-                    } = verified;
+                    let stable_caller_key = compute_stable_caller_key(&identity);
                     req.extensions_mut().insert(identity);
                     let mut resp = inner.call(req).await?;
                     // Attach verified caller cache metadata only when the RPC did not fail with a

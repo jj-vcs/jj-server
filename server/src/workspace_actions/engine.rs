@@ -573,17 +573,15 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
     let Some(caller) = identity else {
         return ("jj-server".to_string(), "jj-server@localhost".to_string());
     };
-    match caller.kind {
+    match caller.kind() {
         CallerKind::OidcActor => {
             let raw_name = caller
-                .actor_name
-                .as_deref()
+                .actor_name()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&caller.subject);
+                .unwrap_or(caller.subject());
             let name = sanitize_git_ident(raw_name, "jj-server");
             let raw_space = caller
-                .atespace
-                .as_deref()
+                .atespace()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default");
             let space = sanitize_git_ident(raw_space, "default");
@@ -592,7 +590,7 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
         }
         CallerKind::K8sServiceAccount => {
             // `system:serviceaccount:<namespace>:<name>`
-            let mut parts = caller.subject.rsplitn(2, ':');
+            let mut parts = caller.subject().rsplitn(2, ':');
             let raw_name = parts.next().unwrap_or_default();
             let raw_namespace = parts
                 .next()
@@ -604,7 +602,7 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
             (name, email)
         }
         CallerKind::OidcUser => {
-            let name = sanitize_git_ident(&caller.subject, "jj-server");
+            let name = sanitize_git_ident(caller.subject(), "jj-server");
             let email = if name.contains('@') {
                 name.clone()
             } else {

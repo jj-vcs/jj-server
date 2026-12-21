@@ -2033,38 +2033,50 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
         .unwrap();
     }
 
-    let foreign_actor = crate::auth::CallerIdentity {
+    let foreign_actor = crate::auth::TestIdentity {
         subject: "system:actor:demo:coder-1".to_string(),
         actor_uid: Some("uid-coder-1".to_string()),
         actor_name: Some("coder-1".to_string()),
         atespace: Some("demo".to_string()),
         is_worker_for_actor: false,
         kind: crate::auth::CallerKind::OidcActor,
-    };
-    let k8s_sa = crate::auth::CallerIdentity {
+        issuer: Some("https://idp.example.test".to_string()),
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
+    let k8s_sa = crate::auth::TestIdentity {
         subject: "system:serviceaccount:ci:cleanup".to_string(),
         actor_uid: Some("k8s-uid-42".to_string()),
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: crate::auth::CallerKind::K8sServiceAccount,
-    };
-    let oidc_user = crate::auth::CallerIdentity {
+        issuer: Some("https://k8s.example.test".to_string()),
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
+    let oidc_user = crate::auth::TestIdentity {
         subject: "alice@example.com".to_string(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: crate::auth::CallerKind::OidcUser,
-    };
-    let static_token_caller = crate::auth::CallerIdentity {
+        issuer: Some("https://idp.example.test".to_string()),
+        email: Some("alice@example.com".to_string()),
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
+    let static_token_caller = crate::auth::TestIdentity {
         subject: "static-bearer-token".to_string(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: crate::auth::CallerKind::StaticToken,
-    };
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
 
     // Direct in-process calls (no TCP transport) record `remote_addr=unknown`.
     async {
@@ -2232,7 +2244,12 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             && lines[0].contains("remote_addr=unknown")
             && lines[0].contains("caller_kind=\"oidc_actor\"")
             && lines[0].contains("caller_subject=Some(\"system:actor:demo:coder-1\")")
+            && lines[0].contains(
+                "caller_principal=Some(\"p1:24:https://idp.example.testsystem:actor:demo:coder-1\")"
+            )
             && lines[0].contains("caller_uid=Some(\"uid-coder-1\")")
+            && lines[0].contains("caller_email=None")
+            && lines[0].contains("caller_role=Some(admin)")
             && lines[0].contains("code=PermissionDenied"),
         "unexpected permission-denied audit line: {}",
         lines[0]
@@ -2247,6 +2264,8 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             && lines[1].contains("caller_kind=\"unauthenticated\"")
             && lines[1].contains("caller_subject=None")
             && lines[1].contains("caller_uid=None")
+            && lines[1].contains("caller_email=None")
+            && lines[1].contains("caller_role=None")
             && lines[1].contains("code=FailedPrecondition"),
         "unexpected rejected audit line: {}",
         lines[1]
@@ -2259,6 +2278,7 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             && lines[2].contains("remote_addr=unknown")
             && lines[2].contains("caller_kind=\"k8s_service_account\"")
             && lines[2].contains("caller_subject=Some(\"system:serviceaccount:ci:cleanup\")")
+            && lines[2].contains("caller_principal=None")
             && lines[2].contains("caller_uid=Some(\"k8s-uid-42\")")
             && lines[2].contains("existed=true"),
         "unexpected k8s delete audit line: {}",
@@ -2272,7 +2292,12 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             && lines[3].contains("remote_addr=unknown")
             && lines[3].contains("caller_kind=\"oidc_user\"")
             && lines[3].contains("caller_subject=Some(\"alice@example.com\")")
+            && lines[3].contains(
+                "caller_principal=Some(\"p1:24:https://idp.example.testalice@example.com\")"
+            )
             && lines[3].contains("caller_uid=None")
+            && lines[3].contains("caller_email=Some(\"alice@example.com\")")
+            && lines[3].contains("caller_role=Some(admin)")
             && lines[3].contains("existed=true"),
         "unexpected oidc user delete audit line: {}",
         lines[3]
@@ -2285,6 +2310,7 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             && lines[4].contains("remote_addr=unknown")
             && lines[4].contains("caller_kind=\"static_token\"")
             && lines[4].contains("caller_subject=Some(\"static-bearer-token\")")
+            && lines[4].contains("caller_principal=None")
             && lines[4].contains("caller_uid=None")
             && lines[4].contains("existed=true"),
         "unexpected static token delete audit line: {}",
@@ -3722,7 +3748,7 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind, ProjectAccessPolicy};
+    use crate::auth::{AuthorizedStoreFactory, CallerKind, ProjectAccessPolicy, TestIdentity};
     use crate::workspace_actions::{JjServerWorkspacesService, WorkspacesConfig};
 
     #[derive(Clone, Default)]
@@ -3771,14 +3797,16 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
     let backend = JjServerBackendService::with_authorized_store(authorizer, ServerMetrics::new())
         .with_workspace_repo_cleanup(cleanup.clone());
 
-    let sa_caller = CallerIdentity {
+    let sa_caller = TestIdentity {
         subject: "system:serviceaccount:ns1:sa-a".into(),
         actor_uid: None,
         actor_name: None,
         atespace: None,
         is_worker_for_actor: false,
         kind: CallerKind::K8sServiceAccount,
-    };
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
 
     let captured = BufferWriter::default();
     let subscriber = tracing_subscriber::registry().with(
