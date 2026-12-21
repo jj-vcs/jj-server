@@ -41,6 +41,8 @@ use crate::error::{AuthError, LocalFailure};
 use crate::resolve::is_credential_env_var;
 
 pub(crate) const GCLOUD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a killed gcloud may take to be reaped, and its pipes to close.
+const KILL_GRACE: Duration = Duration::from_secs(1);
 const MAX_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_HINT_CHARS: usize = 400;
@@ -306,30 +308,41 @@ pub(crate) fn run_bounded(
     let mut child = spawn(&mut cmd).map_err(RunError::Spawn)?;
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
-    if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let _ = out_tx.send(drain(stdout, MAX_STDOUT_BYTES));
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let _ = err_tx.send(drain(stderr, MAX_STDERR_BYTES));
-        });
+    let readers = (|| -> std::io::Result<()> {
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::Builder::new()
+                .name("gcloud-stdout".into())
+                .spawn(move || {
+                    let _ = out_tx.send(drain(stdout, MAX_STDOUT_BYTES));
+                })?;
+        }
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::Builder::new()
+                .name("gcloud-stderr".into())
+                .spawn(move || {
+                    let _ = err_tx.send(drain(stderr, MAX_STDERR_BYTES));
+                })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = readers {
+        kill_group(&mut child);
+        let _ = reap(child, KILL_GRACE);
+        return Err(RunError::Spawn(err));
     }
     let deadline = Instant::now() + timeout;
     let exited = wait_for_exit_without_reaping(&mut child, deadline);
     kill_group(&mut child);
-    let status = child.wait();
+    let status = reap(child, KILL_GRACE);
     // The group is dead, so the pipes close; a helper that escaped the group cannot hold the
     // fetch open for more than a second.
-    let grace = Duration::from_secs(1);
-    let (stdout, stdout_overflowed) = out_rx.recv_timeout(grace).unwrap_or_default();
-    let (stderr, _) = err_rx.recv_timeout(grace).unwrap_or_default();
+    let (stdout, stdout_overflowed) = out_rx.recv_timeout(KILL_GRACE).unwrap_or_default();
+    let (stderr, _) = err_rx.recv_timeout(KILL_GRACE).unwrap_or_default();
     if !exited {
         crate::token_file::scrub(stdout);
         return Err(RunError::TimedOut);
     }
-    let status = status.map_err(RunError::Spawn)?;
+    let status = status.map_err(RunError::Spawn)?.ok_or(RunError::TimedOut)?;
     Ok(RunOutput {
         success: status.success(),
         code: status.code(),
@@ -337,6 +350,30 @@ pub(crate) fn run_bounded(
         stdout_overflowed,
         stderr,
     })
+}
+
+/// Reaps `child`, which has exited or been killed; `None` when it is not gone within `grace`. A
+/// killed process stuck in the kernel (on a dead network mount, say) goes only when that call
+/// returns, so a thread is then left to reap it and the fetch does not wait.
+fn reap(
+    mut child: std::process::Child,
+    grace: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Best effort: without a thread the process is reaped when this one exits.
+    let _ = std::thread::Builder::new()
+        .name("gcloud-reaper".into())
+        .spawn(move || child.wait());
+    Ok(None)
 }
 
 /// Spawns `cmd`, retrying briefly while the program is open for writing elsewhere (`ETXTBSY`),
