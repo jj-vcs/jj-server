@@ -234,7 +234,7 @@ That one-to-one match describes the current implementation and may change. The p
 
 Enabling the per-user [local caching daemon](daemon/) routes workspace traffic over a local socket and serves warm commit, tree, symlink, file, view, and operation reads from memory and local disk. Pairing with [jj-vfs](https://github.com/jj-vcs/jj-vfs) mounts trees on demand without downloading untouched files.
 
-On the server, the metadata store and the blob store are independent choices; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
+On the server, the metadata store and the blob store are independent choices; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, Kubernetes `TokenReview`, and (in config mode) Google Workspace ID-token authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
 
 ## Documentation
 
@@ -253,7 +253,7 @@ Design and internals:
 * **[Design Decisions](docs/decisions/README.md):** Why core boundaries exist, which designs were rejected, and the invariants across storage, reconciliation, process boundaries, hierarchy, portability, and access control.
 * **[Data Model and Storage Layout](docs/data-model.md):** Domain entities (projects, repositories, operations, views, workspaces, commits, trees, and blobs), canonical hashing, comparison with local Git storage, and database schemas.
 * **[Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md):** Separating graph metadata from file byte streams, Spanner table layout, lock-free operation-head concurrency, and cross-region replication-lag recovery.
-* **[Google Sign-In Design](docs/google-sign-in-design.md):** Planned caller authentication with Google identities: admission rules and roles, origin-bound client credentials, TLS, and the rollout.
+* **[Google Sign-In Design](docs/google-sign-in-design.md):** Caller authentication with Google identities: admission rules and roles, origin-bound client credentials, TLS, and the rollout.
 * **[Access Control Design](docs/access-control-design.md):** Draft, not agreed yet: Project and Repository permissions built on the admission and authorization interfaces.
 
 Project:
