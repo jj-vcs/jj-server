@@ -70,6 +70,8 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "tree",
         "symlink",
         "file",
+        "file_killed_mid_read",
+        "file_stopped_mid_read",
     ];
     for case in cases {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -154,6 +156,14 @@ async fn read_retry_case() {
         return;
     }
 
+    if let Some(sig) = case
+        .strip_prefix("file_")
+        .and_then(|rest| rest.strip_suffix("_mid_read"))
+    {
+        let sig = if sig == "killed" { "-KILL" } else { "-STOP" };
+        read_file_with_daemon_failing_mid_read(sig, &ws, &state_dir, &mut daemons).await;
+        return;
+    }
     if let Some(object_case) = ObjectCase::parse(&case) {
         object_case
             .run(&ws, &state_dir, server.url(), &mut daemons)
@@ -360,4 +370,49 @@ async fn kill_daemon_with_route_cached(
     let pid = daemon_pid(state_dir);
     daemons.0.push(pid.clone());
     signal("-KILL", &pid);
+}
+
+/// A file read through the daemon that fails (`-KILL`) or stops answering (`-STOP`) after the
+/// first chunk reached the caller resumes directly and returns the whole, checked file.
+async fn read_file_with_daemon_failing_mid_read(
+    sig: &str,
+    ws: &Path,
+    state_dir: &Path,
+    daemons: &mut KillOnDrop,
+) {
+    let backend = JjServerBackend::load(&ws.join(".jj/repo/store")).unwrap();
+    // Far more than the HTTP/2 windows and the read-ahead hold, so most of it is still to come
+    // when the daemon fails.
+    let big: Vec<u8> = (0..16u32 << 20)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let id = backend
+        .write_file(path("f"), &mut futures::io::Cursor::new(big.clone()))
+        .await
+        .unwrap();
+    let read = async {
+        let mut chunks = backend
+            .read_file_range(path("f"), &id, 0, None, Some(big.len() as u64))
+            .await?;
+        let mut content = chunks.next().await.expect("a first chunk")?;
+        assert!(content.len() < big.len(), "{} bytes", content.len());
+        let pid = daemon_pid(state_dir);
+        daemons.0.push(pid.clone());
+        signal(sig, &pid);
+        while let Some(chunk) = chunks.next().await {
+            content.extend_from_slice(&chunk?);
+        }
+        Ok::<_, jj_lib::backend::BackendError>(content)
+    };
+    let start = Instant::now();
+    let content = tokio::time::timeout(Duration::from_secs(15), read)
+        .await
+        .unwrap_or_else(|_| panic!("{sig}: read hung"))
+        .unwrap_or_else(|err| panic!("{sig}: read failed: {err}"));
+    assert!(
+        content == big,
+        "{sig}: read {} bytes, not the file",
+        content.len()
+    );
+    eprintln!("{sig} mid-read: whole file read in {:?}", start.elapsed());
 }

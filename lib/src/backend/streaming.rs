@@ -954,7 +954,11 @@ impl JjServerBackend {
             let path_str = path_str.clone();
             let batcher = batcher.clone();
             async move {
+                let resume_url = server_url.clone();
+                let resume_project_id = project_id.clone();
+                let resume_path = path_str.clone();
                 let mut client = crate::util::connect_backend_client(server_url).await?;
+                let via_daemon = crate::util::read_attempt_via_daemon();
                 let res = client
                     .read_file(tonic::Request::new(
                         jj_server_common::backend::ReadFileRequest {
@@ -996,14 +1000,15 @@ impl JjServerBackend {
                 };
 
                 // Before any data reaches the caller, a daemon that fails here
-                // makes the read retry directly. Later failures are not replayed.
+                // makes the read retry directly. A later failure resumes the read
+                // directly where the daemon stopped (see below).
                 let first = match stream.next().await {
                     Some(Err(status)) if crate::util::is_transport_failure(&status) => {
                         return Err(Box::new(status) as Box<dyn std::error::Error + Send + Sync>);
                     }
                     other => other,
                 };
-                let mut stream = stream::iter(first).chain(stream);
+                let mut stream = stream::iter(first).chain(stream).boxed();
 
                 // Read on the shared runtime, which drives the connection, and
                 // hand the chunks over to the caller's executor.
@@ -1011,6 +1016,11 @@ impl JjServerBackend {
                 tokio::spawn(async move {
                     // Keeps the channel to the server while the stream is read.
                     let _client = client;
+                    let mut _resumed_client = None;
+                    // Bytes sent to the caller, and whether the read already resumed
+                    // directly after the daemon failed.
+                    let mut delivered = 0u64;
+                    let mut resumed = false;
                     let status_error = |status: tonic::Status| {
                         if status.code() == tonic::Code::NotFound {
                             let mut source = Some(status.into());
@@ -1053,6 +1063,59 @@ impl JjServerBackend {
                         };
                         let mut chunk = match chunk {
                             Ok(chunk) => chunk.chunk,
+                            // The daemon failed after part of the file reached the
+                            // caller: read the rest directly, feeding the same checks.
+                            Err(status)
+                                if via_daemon
+                                    && !resumed
+                                    && crate::util::is_transport_failure(&status) =>
+                            {
+                                tracing::debug!(
+                                    "ReadFile through jj-server-daemon failed after {delivered} \
+                                     bytes ({status}); resuming directly"
+                                );
+                                crate::daemon_client::mark_daemon_unavailable();
+                                resumed = true;
+                                let resume = async {
+                                    let mut client =
+                                        crate::util::connect_backend_client_direct(
+                                            resume_url.clone(),
+                                        )
+                                        .await
+                                        .map_err(|err| tonic::Status::unavailable(err.to_string()))?;
+                                    let res = client
+                                        .read_file(tonic::Request::new(
+                                            jj_server_common::backend::ReadFileRequest {
+                                                project_id: resume_project_id.clone(),
+                                                file_id: file_id_bytes.clone(),
+                                                offset: offset + delivered,
+                                                max_bytes: if length.is_some() {
+                                                    remaining
+                                                } else {
+                                                    0
+                                                },
+                                                path: resume_path.clone(),
+                                            },
+                                        ))
+                                        .await?;
+                                    Ok::<_, tonic::Status>((client, res.into_inner()))
+                                };
+                                match resume.await {
+                                    Ok((client, resumed_stream)) => {
+                                        _resumed_client = Some(client);
+                                        stream = resumed_stream.boxed();
+                                        continue;
+                                    }
+                                    // The daemon had sent the whole file.
+                                    Err(status) if status.code() == tonic::Code::OutOfRange => {
+                                        break;
+                                    }
+                                    Err(status) => {
+                                        tx.send(Err(status_error(status))).await.ok();
+                                        return;
+                                    }
+                                }
+                            }
                             Err(status) => {
                                 tx.send(Err(status_error(status))).await.ok();
                                 return;
@@ -1069,6 +1132,7 @@ impl JjServerBackend {
                             chunk.truncate(remaining as usize);
                         }
                         remaining -= chunk.len() as u64;
+                        delivered += chunk.len() as u64;
                         if let Some((hasher, _, read)) = &mut hashed {
                             hasher.update(&chunk);
                             *read += chunk.len() as u64;
