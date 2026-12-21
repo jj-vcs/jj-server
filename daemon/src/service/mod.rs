@@ -254,6 +254,12 @@ struct DaemonProxyInner {
     /// plus monotonic revocation epochs. Never persisted to disk and never caches negative
     /// authentication denials.
     verified_callers: Mutex<VerifiedCallersState>,
+    /// Test hook: cold `ReadFile` cache commits wait until this is `true`.
+    #[cfg(test)]
+    read_commit_gate: tokio::sync::watch::Sender<bool>,
+    /// Test hook: number of cold `ReadFile` cache commits that have returned.
+    #[cfg(test)]
+    read_commits_done: tokio::sync::watch::Sender<u64>,
 }
 
 struct ActiveRpcGuard {
@@ -357,6 +363,10 @@ impl DaemonProxy {
                 verified_callers: Mutex::new(VerifiedCallersState::new(
                     NonZeroUsize::new(MAX_VERIFIED_CALLERS).unwrap(),
                 )),
+                #[cfg(test)]
+                read_commit_gate: tokio::sync::watch::Sender::new(true),
+                #[cfg(test)]
+                read_commits_done: tokio::sync::watch::Sender::new(0),
             }),
         }
     }

@@ -1626,8 +1626,6 @@ fn write_stats_file_enforces_strict_0600_mode() {
 
 #[tokio::test]
 async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
-    use std::time::Duration;
-
     use bytes::Bytes;
     use futures::StreamExt as _;
     use jj_server_common::backend::File;
@@ -1825,8 +1823,7 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
     )
     .await
     .unwrap();
-    // Wait briefly for the spawned ReadFile spooler task to finish committing to L1/L2.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    proxy.wait_for_read_commits(1).await;
 
     // 2. Rotate to `oidc-jwt-v2`: an uncached `GetOpHeads` call verifies `oidc-jwt-v2` and warms
     //    `verified_callers` to `alice_key` for free, so EVERY cached read hits L1/L2 with zero

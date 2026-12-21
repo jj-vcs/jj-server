@@ -30,6 +30,7 @@ use sha1::{Digest, Sha1};
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status, Streaming};
 
+use super::DaemonProxy;
 use super::backend_tree::slice_tree_page;
 use crate::upstream::UPSTREAM_HEADER;
 
@@ -1033,4 +1034,19 @@ fn req_with_upstream<T>(payload: T, url: &str, auth: Option<&str>) -> Request<T>
             .insert("authorization", auth.parse().unwrap());
     }
     req
+}
+
+impl DaemonProxy {
+    /// Waits until `n` cold `ReadFile` cache commits have returned. A cold read ends the
+    /// caller's stream before its commit, so tests that expect a cached entry wait here.
+    async fn wait_for_read_commits(&self, n: u64) {
+        let mut done = self.inner.read_commits_done.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            done.wait_for(|&count| count >= n),
+        )
+        .await
+        .expect("timed out waiting for cold ReadFile cache commits")
+        .unwrap();
+    }
 }

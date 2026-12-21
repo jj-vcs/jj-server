@@ -22,7 +22,9 @@
 //! # Cross-Process and RPC Boundaries
 //! Ranged cold `ReadFile` misses forward the exact requested byte range to upstream instead
 //! of fetching the full object, and `TrackedReadFileStream` keeps the active-RPC guard alive
-//! until the response stream completes or drops.
+//! until the response stream completes or drops. A full cold `ReadFile` ends the caller's
+//! stream before committing the spooled bytes, so a read of the same file during the commit
+//! goes upstream again.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -297,7 +299,23 @@ impl DaemonProxy {
                 }
             }
             if clean_eof {
+                // End the caller's stream before committing: the commit re-reads the staged
+                // bytes for SHA-1, syncs and renames them, which takes ~100 ms per 100 MiB.
+                // A commit failure only means the next read misses the cache.
+                drop(tx);
+                #[cfg(test)]
+                let _ = proxy_for_pump
+                    .inner
+                    .read_commit_gate
+                    .subscribe()
+                    .wait_for(|&open| open)
+                    .await;
                 spooler.commit(scope, file_id, false).await;
+                #[cfg(test)]
+                proxy_for_pump
+                    .inner
+                    .read_commits_done
+                    .send_modify(|done| *done += 1);
             } else {
                 spooler.discard().await;
             }
