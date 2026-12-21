@@ -93,7 +93,7 @@ pub(super) fn build_health_endpoint(url: &str) -> Result<Endpoint, BoxError> {
         .timeout(Duration::from_secs(5));
     if is_https_url(url) {
         ensure_rustls_crypto_provider();
-        let mut tls = ClientTlsConfig::new().with_enabled_roots();
+        let mut tls = ClientTlsConfig::new().with_native_roots();
         if let Some(host) = ep.uri().host()
             && let Some(unbracketed) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         {

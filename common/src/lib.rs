@@ -206,10 +206,13 @@ pub fn validate_optional_repo_path(path: &str) -> Result<(), &'static str> {
 
 /// Metadata header sent by `jj-server-lib` clients to negotiate the CLI/daemon wire protocol version.
 pub const DAEMON_WIRE_VERSION_HEADER: &str = "x-jj-server-daemon-wire-version";
-/// Current CLI-to-daemon wire protocol version.
-pub const DAEMON_WIRE_VERSION: u32 = 1;
+/// Current CLI-to-daemon wire protocol version. Version 2: the daemon refuses a credentialed
+/// request to a plaintext non-loopback upstream unless the client marks it with
+/// `x-jj-server-plaintext-credential`, which version 1 clients never send; the version check
+/// gives them "run `jj server daemon stop`" instead of an UNAUTHENTICATED they cannot explain.
+pub const DAEMON_WIRE_VERSION: u32 = 2;
 /// ASCII string form of [`DAEMON_WIRE_VERSION`] for gRPC metadata headers.
-pub const DAEMON_WIRE_VERSION_STR: &str = "1";
+pub const DAEMON_WIRE_VERSION_STR: &str = "2";
 
 /// Linux `sockaddr_un.sun_path` buffer length in bytes (including trailing NUL byte).
 pub const LINUX_UNIX_SOCKET_PATH_BYTES: usize = 108;

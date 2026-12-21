@@ -99,7 +99,7 @@ This runs one jj-server with SQLite on a persistent volume and a generated beare
 
 ### Your First Remote Repository
 
-These commands are the same for all three paths once `SERVER` is set in your client shell, along with `JJ_SERVER_CLIENT_AUTH_TOKEN` on Kubernetes.
+These commands are the same for all three paths once `SERVER` is set in your client shell, along with `JJ_SERVER_CLIENT_AUTH_TOKEN` and `JJ_SERVER_CLIENT_AUTH_ORIGINS` on Kubernetes.
 
 ```bash
 export JJ_USER="Your Name" JJ_EMAIL=you@example.com

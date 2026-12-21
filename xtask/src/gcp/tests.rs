@@ -1567,6 +1567,72 @@ fn substrate_actor_init_enforces_injective_repo_id_format() {
     );
 }
 
+/// jj refuses a legacy token sent in clear to a non-loopback `http://` server unless
+/// `JJ_SERVER_CLIENT_AUTH_ORIGINS` binds it, so the init script binds the token to
+/// `JJ_SERVER_URL` when the caller did not bind it, and leaves an explicit binding alone.
+#[cfg(unix)]
+#[test]
+fn substrate_actor_init_binds_the_token_to_the_server_url() {
+    let _proc_guard = crate::lock_test_proc();
+    let root = workspace_root();
+    let script = root.join("deploy/k8s/gcp/substrate-actor-init.sh");
+    let tmp = tempfile::tempdir().unwrap();
+    let env_log = tmp.path().join("jj-env.log");
+    let fake_jj = tmp.path().join("fake-jj.sh");
+    write_executable(
+        &fake_jj,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{JJ_SERVER_CLIENT_AUTH_ORIGINS-<unset>}}\" >> \"{}\"\nexit 0\n",
+            env_log.display()
+        ),
+    );
+    let run = |vars: &[(&str, &str)]| {
+        let _ = fs::remove_file(&env_log);
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script)
+            .env("JJ_BIN", &fake_jj)
+            .env("WORKSPACE_DIR", tmp.path().join("ws"))
+            .env("JJ_SERVER_URL", "http://jj-server:50051")
+            .env("JJ_SERVER_PROJECT_ID", "proj")
+            .env("ATESPACE", "space")
+            .env("ACTOR_NAME", "coder-1")
+            .env("BASE_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+            .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
+            .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
+            .env_remove("JJ_SERVER_CLIENT_AUTH_ORIGINS");
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = fs::read_to_string(&env_log).unwrap();
+        let seen: Vec<&str> = log.lines().collect();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|l| *l == seen[0]), "{log}");
+        seen[0].to_string()
+    };
+    assert_eq!(
+        run(&[("JJ_SERVER_CLIENT_AUTH_TOKEN", "tok")]),
+        "http://jj-server:50051"
+    );
+    assert_eq!(
+        run(&[("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", "/run/tok")]),
+        "http://jj-server:50051"
+    );
+    assert_eq!(
+        run(&[
+            ("JJ_SERVER_CLIENT_AUTH_TOKEN", "tok"),
+            ("JJ_SERVER_CLIENT_AUTH_ORIGINS", "https://other.example"),
+        ]),
+        "https://other.example"
+    );
+    assert_eq!(run(&[]), "<unset>");
+}
+
 #[cfg(unix)]
 #[test]
 fn locate_kubectl_validates_explicit_and_candidate_binaries() {

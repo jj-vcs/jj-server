@@ -203,7 +203,7 @@ impl ThinClient {
 
         if origin.is_https() {
             ensure_rustls_crypto_provider();
-            let mut tls = ClientTlsConfig::new().with_enabled_roots();
+            let mut tls = ClientTlsConfig::new().with_native_roots();
             if let Some(host) = endpoint.uri().host()
                 && let Some(unbracketed) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             {

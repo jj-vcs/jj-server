@@ -256,6 +256,7 @@ services:
     environment:
       - SMOKE_PEER_SERVER_URL
       - JJ_SERVER_CLIENT_AUTH_TOKEN
+      - JJ_SERVER_CLIENT_AUTH_ORIGINS
     entrypoint: ["xtask"]
     command:
       - "smoke"
