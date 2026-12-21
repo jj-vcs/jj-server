@@ -64,6 +64,8 @@ async fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         .success();
     let cfg = JjServerConfig::load_from_store(&ws).unwrap();
     let store = JjServerOpHeadsStore::new(cfg.repo_id.clone(), cfg.server_url.clone());
+    // `spawn_sqlite_server` forced direct routing; this test routes through its sandbox daemon.
+    jj_server_lib::daemon_client::force_direct_routing(false);
 
     // SAFETY: this binary holds only this test, and no client RPC runs while the environment
     // changes.

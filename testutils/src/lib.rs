@@ -497,6 +497,12 @@ async fn try_spawn_listening_child(
 }
 
 pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str]) -> ServerGuard {
+    // Clients this test process runs in-process (backends, op stores, `connect_*_client`) talk to
+    // the test server directly, not through a daemon in the developer's default state dir. The
+    // switch is process-wide: a test that wants daemon routing in-process turns it off again only
+    // in a child process of its own, as test_daemon_read_retry does, never in the shared test
+    // process.
+    jj_server_lib::daemon_client::force_direct_routing(true);
     let server_binary_path = server_binary_path();
 
     let mut cmd = std::process::Command::new(server_binary_path);

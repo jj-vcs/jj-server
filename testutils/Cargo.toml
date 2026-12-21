@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 tokio = { version = "1.39", features = ["process", "io-util", "rt", "sync", "time", "net"] }
 assert_cmd = "2.0"
+jj-server-lib = { path = "../lib" }
 tempfile = "3.10"
 
 [target.'cfg(unix)'.dependencies]
