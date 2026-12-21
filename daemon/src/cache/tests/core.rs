@@ -161,6 +161,148 @@ async fn cached_file_range_serves_partial_slices_across_l1_and_large_l2_blobs() 
     assert_eq!(l1_joined, &small[100..100 + CACHE_STREAM_CHUNK_BYTES + 500]);
 }
 
+/// Caches a large blob in L2, then changes its first byte on disk when `corrupt` is set, as
+/// a disk fault would. Returns the cache, its scope, the id, the original bytes and the path.
+fn large_l2_entry(
+    dir: &tempfile::TempDir,
+    corrupt: bool,
+) -> (
+    TwoTierCache,
+    CacheScope,
+    Vec<u8>,
+    Vec<u8>,
+    std::path::PathBuf,
+) {
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 0).unwrap();
+    let scope = CacheScope::new("http://127.0.0.1:8080", "disk-fault");
+    let payload = vec![42u8; MAX_L1_OBJECT_BYTES + 65536];
+    let id = git_blob_id(&payload);
+    cache.put_write_through(&scope, ObjectKind::File, &id, Bytes::from(payload.clone()));
+    let path = cache.object_path(&scope, ObjectKind::File, &id).unwrap();
+    if corrupt {
+        let mut on_disk = fs::read(&path).unwrap();
+        on_disk[0] = 43;
+        fs::write(&path, on_disk).unwrap();
+    }
+    (cache, scope, id, payload, path)
+}
+
+/// Drains a range stream; returns the bytes received and the trailing error, if any.
+async fn drain_range(
+    mut rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+) -> (Vec<u8>, Option<std::io::Error>) {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        match chunk {
+            Ok(chunk) => bytes.extend(chunk),
+            Err(err) => {
+                assert!(rx.recv().await.is_none(), "nothing follows the error");
+                return (bytes, Some(err));
+            }
+        }
+    }
+    (bytes, None)
+}
+
+async fn assert_whole_hit_of_changed_entry_fails_and_drops_it(max_bytes: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, scope, id, payload, path) = large_l2_entry(&dir, true);
+    let rx = cache
+        .read_cached_file_range(&scope, &id, 0, max_bytes)
+        .await
+        .unwrap()
+        .expect("present in L2");
+    let (bytes, err) = drain_range(rx).await;
+    assert_eq!(
+        bytes.len(),
+        payload.len(),
+        "every chunk is sent before the check"
+    );
+    assert_eq!(
+        err.expect("a changed entry must not end cleanly").kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(!path.exists(), "the changed entry is discarded");
+    assert!(
+        cache
+            .read_cached_file_range(&scope, &id, 0, max_bytes)
+            .await
+            .unwrap()
+            .is_none(),
+        "the next read is a miss"
+    );
+}
+
+#[tokio::test]
+async fn whole_hit_of_a_changed_large_l2_entry_fails_and_drops_it() {
+    assert_whole_hit_of_changed_entry_fails_and_drops_it(0).await;
+}
+
+#[tokio::test]
+async fn open_ended_hit_from_offset_zero_is_checked_too() {
+    assert_whole_hit_of_changed_entry_fails_and_drops_it(u64::MAX).await;
+}
+
+#[tokio::test]
+async fn finite_whole_hit_of_a_changed_large_l2_entry_is_checked_too() {
+    let len = (MAX_L1_OBJECT_BYTES + 65536) as u64;
+    for max_bytes in [len, len + 1] {
+        assert_whole_hit_of_changed_entry_fails_and_drops_it(max_bytes).await;
+    }
+}
+
+#[tokio::test]
+async fn prefix_hit_of_a_good_large_l2_entry_is_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, scope, id, payload, path) = large_l2_entry(&dir, false);
+    let rx = cache
+        .read_cached_file_range(&scope, &id, 0, 4096)
+        .await
+        .unwrap()
+        .expect("present in L2");
+    let (bytes, err) = drain_range(rx).await;
+    assert!(err.is_none(), "unexpected error: {err:?}");
+    assert_eq!(bytes, &payload[..4096]);
+    assert!(path.exists(), "a good entry stays cached");
+}
+
+#[tokio::test]
+async fn whole_hit_of_a_large_entry_with_a_32_byte_id_ends_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 0).unwrap();
+    let scope = CacheScope::new("http://127.0.0.1:8080", "long-id");
+    let payload = vec![7u8; MAX_L1_OBJECT_BYTES + 65536];
+    let id = vec![0xabu8; 32];
+    cache.put_write_through(&scope, ObjectKind::File, &id, Bytes::from(payload.clone()));
+    let path = cache.object_path(&scope, ObjectKind::File, &id).unwrap();
+    let rx = cache
+        .read_cached_file_range(&scope, &id, 0, 0)
+        .await
+        .unwrap()
+        .expect("present in L2");
+    let (bytes, err) = drain_range(rx).await;
+    assert!(err.is_none(), "unexpected error: {err:?}");
+    assert_eq!(bytes, payload);
+    assert!(path.exists(), "only 20-byte ids are checked");
+}
+
+#[tokio::test]
+async fn whole_hit_of_a_good_large_l2_entry_ends_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, scope, id, payload, path) = large_l2_entry(&dir, false);
+    for max_bytes in [0, payload.len() as u64] {
+        let rx = cache
+            .read_cached_file_range(&scope, &id, 0, max_bytes)
+            .await
+            .unwrap()
+            .expect("present in L2");
+        let (bytes, err) = drain_range(rx).await;
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(bytes, payload);
+        assert!(path.exists(), "a good entry stays cached");
+    }
+}
+
 #[tokio::test]
 async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
     let dir = tempfile::tempdir().unwrap();
