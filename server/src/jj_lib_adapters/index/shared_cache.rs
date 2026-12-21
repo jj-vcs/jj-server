@@ -1185,6 +1185,7 @@ mod tests {
         .build()
     }
 
+    #[cfg(test)]
     fn make_store(meta: Arc<dyn MetadataStore>) -> Arc<CompositeStore> {
         Arc::new(CompositeStore::with_config(
             meta,
