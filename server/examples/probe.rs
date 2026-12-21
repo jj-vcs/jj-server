@@ -56,6 +56,7 @@ async fn main() {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let credential = credential_for_url(&args.url).map_err(|e| format!("{e}"))?;
+    credential.prepare().await?;
     let channel = connect_channel(credential.origin())
         .await
         .map_err(|e| format!("cannot connect to {}: {e}", credential.origin()))?;
