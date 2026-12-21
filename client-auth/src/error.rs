@@ -42,6 +42,9 @@ pub enum LocalFailure {
     Plaintext,
     /// A legacy variable and a credentials-file entry both apply to one origin.
     Conflict,
+    /// The user configured credentials, but none is bound to this origin, so the request is
+    /// not sent.
+    Unbound,
     /// The configured source could not produce a token.
     TokenUnavailable,
 }
@@ -54,6 +57,7 @@ impl LocalFailure {
             Self::InvalidOrigin => "invalid-origin",
             Self::Plaintext => "plaintext",
             Self::Conflict => "conflict",
+            Self::Unbound => "unbound",
             Self::TokenUnavailable => "token-unavailable",
         }
     }
@@ -65,6 +69,7 @@ impl LocalFailure {
             Self::InvalidOrigin,
             Self::Plaintext,
             Self::Conflict,
+            Self::Unbound,
             Self::TokenUnavailable,
         ]
         .into_iter()
@@ -140,6 +145,7 @@ mod tests {
             LocalFailure::InvalidOrigin,
             LocalFailure::Plaintext,
             LocalFailure::Conflict,
+            LocalFailure::Unbound,
             LocalFailure::TokenUnavailable,
         ] {
             let status = AuthError::new(kind, "msg").to_status();
