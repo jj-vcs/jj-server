@@ -44,7 +44,7 @@ use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -812,6 +812,11 @@ impl ServerMetrics {
             "Total number of caught panics in gRPC request handlers",
             panics.clone(),
         );
+        registry.register(
+            "jj_server_auth_jwks_stale_served",
+            "Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE",
+            JWKS_STALE_KEYS_SERVED.clone(),
+        );
         registry.register_collector(Box::new(ScrapeTimeMetrics(Arc::clone(&scrape_time))));
         Self {
             inner: Arc::new(ServerMetricsInner {
@@ -1300,6 +1305,11 @@ pub enum AuthRejection {
     /// A valid credential whose principal no admission rule admits (config mode only).
     NotAdmitted,
 }
+
+/// Token verifications that used cached JWKS signing keys because a refresh failed. Process-wide,
+/// since the OIDC validators that count it are built before [`ServerMetrics`]; every
+/// [`ServerMetrics`] registers the same counter.
+pub(crate) static JWKS_STALE_KEYS_SERVED: LazyLock<Counter> = LazyLock::new(Counter::default);
 
 impl AuthRejection {
     const ALL: [Self; 7] = [
@@ -2841,6 +2851,8 @@ jj_server_active_workspaces 0
 # HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
 # TYPE jj_server_panics_total counter
 jj_server_panics_total 0
+# HELP jj_server_auth_jwks_stale_served_total Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE.
+# TYPE jj_server_auth_jwks_stale_served_total counter
 # HELP jj_server_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0).
 # TYPE jj_server_cas_mirror_dropped_total counter
 jj_server_cas_mirror_dropped_total 0
@@ -2903,6 +2915,11 @@ jj_server_commit_graph_cache_singleflight_coalesced_total 0
         let (mut in_flight, rest): (Vec<&str>, Vec<&str>) = rest
             .into_iter()
             .partition(|line| line.starts_with("jj_server_rpc_in_flight{"));
+        // Process-wide, so another test in the same process may have counted already.
+        let (stale, rest): (Vec<&str>, Vec<&str>) = rest
+            .into_iter()
+            .partition(|line| line.starts_with("jj_server_auth_jwks_stale_served_total "));
+        assert_eq!(stale.len(), 1, "{stale:?}");
         assert_eq!(rest.concat(), expected);
         in_flight.sort_unstable();
         assert_eq!(

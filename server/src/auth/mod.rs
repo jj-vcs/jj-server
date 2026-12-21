@@ -59,6 +59,7 @@ mod authorized_store;
 mod bearer;
 pub mod commit_token;
 mod config_file;
+mod google;
 mod issuer;
 mod oidc;
 mod registry;
@@ -91,6 +92,7 @@ pub use commit_token::{
     is_commit_scoped_allowed_path, is_commit_scoped_token,
 };
 pub use config_file::AuthConfigFile;
+pub(crate) use google::git_author_from_email;
 pub use oidc::{OidcAuthConfig, OidcValidator};
 use registry::{AuthenticatorRegistry, JwtAuthenticator, Verdict};
 
@@ -293,12 +295,22 @@ enum VerifyError {
     InvalidCredential(String),
     Backend(String),
     DeadlineExceeded(String),
+    /// A validly signed token that fits no identity class (Google only), with the message for
+    /// the caller. `PERMISSION_DENIED` with the `not-admitted` reason.
+    NotAdmissible(String),
+    /// A validly signed token that has expired (Google only). Reported only after the
+    /// signature verified, so a forged expired token gets the generic message.
+    Expired(String),
 }
 
 impl VerifyError {
     fn into_message(self) -> String {
         match self {
-            Self::InvalidCredential(msg) | Self::Backend(msg) | Self::DeadlineExceeded(msg) => msg,
+            Self::InvalidCredential(msg)
+            | Self::Backend(msg)
+            | Self::DeadlineExceeded(msg)
+            | Self::NotAdmissible(msg)
+            | Self::Expired(msg) => msg,
         }
     }
 }
@@ -794,6 +806,21 @@ impl ServerAuthLayer {
     }
 }
 
+#[cfg(test)]
+impl ServerAuthLayer {
+    /// A layer over `registry` with commit tokens disabled, for in-process tests.
+    pub(in crate::auth) fn from_registry_for_test(
+        registry: registry::AuthenticatorRegistry,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ServerAuthState::new(
+                registry,
+                Arc::new(CommitTokenAuthority::disabled()),
+            )),
+        }
+    }
+}
+
 impl<S> tower::Layer<S> for ServerAuthLayer {
     type Service = ServerAuthService<S>;
 
@@ -974,6 +1001,7 @@ where
                 Err(status) => {
                     let reason = match status.code() {
                         tonic::Code::DeadlineExceeded => AuthRejection::DeadlineExceeded,
+                        tonic::Code::PermissionDenied => AuthRejection::NotAdmitted,
                         tonic::Code::Unavailable => AuthRejection::VerifierUnavailable,
                         tonic::Code::Unauthenticated => AuthRejection::Invalid,
                         code => {

@@ -19165,3 +19165,33 @@ async fn admin_delete_repository_requires_the_admin_role() {
     .build();
     assert!(delete(&admin).await.unwrap().into_inner().deleted);
 }
+
+#[test]
+fn workspace_users_author_commits_with_their_verified_email() {
+    let identity = crate::auth::TestIdentity {
+        kind: crate::auth::CallerKind::OidcUser,
+        subject: "112233445566778899001".into(),
+        issuer: Some("https://accounts.google.com".into()),
+        email: Some("alice@example.com".into()),
+        hosted_domain: Some("example.com".into()),
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
+    assert_eq!(
+        super::engine::author_for_identity(Some(&identity)),
+        ("alice".to_string(), "alice@example.com".to_string())
+    );
+    // Without a verified email, the subject-based fallback is unchanged.
+    let generic = crate::auth::TestIdentity {
+        email: None,
+        ..identity.to_test()
+    }
+    .build();
+    assert_eq!(
+        super::engine::author_for_identity(Some(&generic)),
+        (
+            "112233445566778899001".to_string(),
+            "112233445566778899001@users.jj-server.local".to_string()
+        )
+    );
+}

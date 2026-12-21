@@ -58,6 +58,7 @@ impl JwtAuthenticator {
 
     fn label(&self) -> &'static str {
         match self {
+            Self::Oidc(oidc) if oidc.is_google() => "Google ID-token verification",
             Self::Oidc(_) => "OIDC JWT verification",
         }
     }
@@ -271,6 +272,14 @@ fn map_verdict(
         Err(VerifyError::InvalidCredential(reason)) => {
             debug!("{label} rejected credential: {reason}");
             Err(Status::unauthenticated("invalid bearer token"))
+        }
+        Err(VerifyError::Expired(reason)) => {
+            debug!("{label} rejected expired credential: {reason}");
+            Err(Status::unauthenticated("bearer token expired"))
+        }
+        Err(VerifyError::NotAdmissible(message)) => {
+            debug!("{label}: validly signed token fits no identity class");
+            Err(super::not_admitted_status(super::NotAdmitted { message }))
         }
     }
 }

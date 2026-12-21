@@ -951,9 +951,10 @@ impl K8sTokenReviewValidator {
     async fn execute_tokenreview(&self, token: &str) -> Result<Authenticated, TokenReviewFailure> {
         let map_verify_err = |err: VerifyError| match err {
             VerifyError::DeadlineExceeded(msg) => TokenReviewFailure::DeadlineExceeded(msg),
-            VerifyError::Backend(msg) | VerifyError::InvalidCredential(msg) => {
-                TokenReviewFailure::Backend(msg)
-            }
+            VerifyError::Backend(msg)
+            | VerifyError::InvalidCredential(msg)
+            | VerifyError::NotAdmissible(msg)
+            | VerifyError::Expired(msg) => TokenReviewFailure::Backend(msg),
         };
         let payload = TokenReviewRequest {
             api_version: "authentication.k8s.io/v1",
