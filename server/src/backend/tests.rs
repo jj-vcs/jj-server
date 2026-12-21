@@ -4207,6 +4207,9 @@ async fn test_legacy_git_trees_full_roundtrip_import_read_tree_export_and_fsck()
     use jj_server_lib::git_bridge::{GitExportOptions, GitExporter, GitImportOptions, GitImporter};
     use jj_server_lib::util::JjServerConfig;
 
+    // The importer, exporter and backend below run in this process: keep them off the
+    // developer's own jj-server-daemon.
+    jj_server_lib::daemon_client::force_direct_routing(true);
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src_legacy.git");
     let src_repo = gix::init_bare(&src_dir).unwrap();

@@ -37,6 +37,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex as StdMutex};
 
 use serde::{Deserialize, Serialize};
@@ -325,11 +326,24 @@ fn verify_user_config_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether jj-server repositories route RPCs through jj-server-daemon: the explicit preference
-/// from [`daemon_preference`], else on. This crate's own unit tests always connect directly, so a
-/// developer's installed daemon, env or config cannot change them.
+static FORCE_DIRECT_ROUTING: AtomicBool = AtomicBool::new(false);
+
+/// Makes every jj-server client in this process connect directly (`true`) or follow
+/// [`daemon_preference`] again (`false`), whatever the env or user config says. Tests in other
+/// crates that run clients in-process use it so that they never reach the developer's own daemon
+/// and cache; `testutils` sets it when it starts a test server.
+pub fn force_direct_routing(force: bool) {
+    FORCE_DIRECT_ROUTING.store(force, Ordering::Relaxed);
+}
+
+/// Whether jj-server repositories route RPCs through jj-server-daemon: off after
+/// [`force_direct_routing`], else the explicit preference from [`daemon_preference`], else on.
+/// This crate's own unit tests always connect directly, so a developer's installed daemon, env or
+/// config cannot change them.
 pub fn is_daemon_enabled() -> bool {
-    !cfg!(test) && daemon_preference().unwrap_or(true)
+    !cfg!(test)
+        && !FORCE_DIRECT_ROUTING.load(Ordering::Relaxed)
+        && daemon_preference().unwrap_or(true)
 }
 
 /// The explicit routing preference: `JJ_SERVER_USE_DAEMON` (`0`/`1`, `off`/`on`, ...) wins over the

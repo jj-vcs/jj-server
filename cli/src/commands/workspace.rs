@@ -510,6 +510,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_all_workspaces_rejects_empty_page_with_next_page_token() {
+        // The client below runs in this process: keep it off the developer's own jj-server-daemon.
+        jj_server_lib::daemon_client::force_direct_routing(true);
         let url = run_on_tokio(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -594,6 +596,8 @@ mod tests {
             }
         }
 
+        // As above, keep the in-process client off the developer's daemon.
+        jj_server_lib::daemon_client::force_direct_routing(true);
         let pages_served = Arc::new(AtomicUsize::new(0));
         let pages_bg = Arc::clone(&pages_served);
         let url = run_on_tokio(async move {
