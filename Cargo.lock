@@ -4406,6 +4406,7 @@ dependencies = [
  "lru 0.16.4",
  "opentelemetry",
  "opentelemetry_sdk",
+ "pem",
  "pollster 0.4.0",
  "predicates",
  "prometheus-client",
@@ -4425,6 +4426,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "tokio-rustls",
  "tokio-stream",
  "toml 0.8.23",
  "tonic 0.12.3",
@@ -4435,6 +4437,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x509-cert",
 ]
 
 [[package]]
@@ -7135,10 +7138,13 @@ name = "testutils"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "base64 0.22.1",
  "jj-server-lib",
  "nix 0.31.3",
+ "ring",
  "tempfile",
  "tokio",
+ "x509-cert",
 ]
 
 [[package]]
