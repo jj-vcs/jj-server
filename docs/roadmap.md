@@ -68,7 +68,7 @@ Today jj-server-daemon forwards writes inline, waiting for jj-server before retu
 
 ### Server-side workspace actions API
 
-The high-level jj_server.v1 Workspaces and Admin gRPC services provide ReadTree and ReadBlob endpoints, stateless inline working-copy changes, opt-in in-memory RepoCache acceleration, authenticated Admin RPCs on the metrics listener, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-server lets hosted IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
+The high-level jj_server.v1 Workspaces and Admin gRPC services provide ReadTree and ReadBlob endpoints, stateless inline working-copy changes, opt-in in-memory RepoCache acceleration, authenticated Admin RPCs on the main gRPC port, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-server lets hosted IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
 
 ### Standalone thin client
 

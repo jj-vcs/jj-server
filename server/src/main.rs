@@ -30,8 +30,8 @@
 //! Kubernetes `TokenReview`). Fails closed on empty or partial auth specs and
 //! unauthenticated non-loopback `--host` and `--metrics-listen` binds (unless
 //! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/readyz`,
-//! `/statz`, `/perfz`, and `/metrics` open for readiness and scraping (`jj_server.v1.Admin` gRPC on
-//! `--metrics-listen` uses the server auth layer and the same 64 KiB HTTP/2 header limit).
+//! `/statz`, `/perfz`, and `/metrics` open for readiness and scraping. `jj_server.v1.Admin` gRPC
+//! is served on the main listener only.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -55,8 +55,8 @@ use jj_server::backend::{
 };
 use jj_server::jj_lib_adapters::SharedCommitGraphCache;
 use jj_server::metrics::{
-    GRPC_HTTP2_MAX_HEADER_LIST_SIZE, Http2GrpcOnlyLayer, MetricsLayer, ReadinessProbe,
-    ServerMetrics, bind_and_serve_metrics_with_readiness,
+    GRPC_HTTP2_MAX_HEADER_LIST_SIZE, MetricsLayer, ReadinessProbe, ServerMetrics,
+    bind_and_serve_metrics_with_readiness,
 };
 use jj_server::op_store::JjServerOpStoreService;
 use jj_server::reconcile_op_heads::ReconcileKillSwitch;
@@ -573,8 +573,7 @@ struct Args {
 
     /// Optional HTTP/h2c listen address for unauthenticated observability endpoints
     /// (`/healthz`, `/readyz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only
-    /// `POST /perfz/reset`) and authenticated `jj_server.v1.Admin` gRPC (64 KiB HTTP/2 header
-    /// limit matching the main gRPC port; non-loopback binds fail closed without auth unless
+    /// `POST /perfz/reset`; non-loopback binds fail closed without auth unless
     /// `--allow-unauthenticated`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
@@ -759,8 +758,8 @@ fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retr
 }
 
 /// Refuses to bind `--metrics-listen` to a non-loopback interface without authentication unless
-/// `--allow-unauthenticated` is set, because `--metrics-listen` also serves `jj_server.v1.Admin`
-/// gRPC (`RegisterProject`, `DeleteRepository`, `MirrorTree`, `GetStats`, `GetServerInfo`).
+/// `--allow-unauthenticated` is set, as for the main listener. `jj_server.v1.Admin` is no longer
+/// served there, but the startup rule is kept so existing deployments start exactly as before.
 fn enforce_metrics_listen_auth_policy(
     metrics_listen_addr: Option<std::net::SocketAddr>,
     auth_enabled: bool,
@@ -770,7 +769,7 @@ fn enforce_metrics_listen_auth_policy(
         return Ok(());
     };
     enforce_bind_auth_policy(&addr.ip().to_string(), auth_enabled, allow_unauthenticated)
-        .map_err(|err| format!("--metrics-listen '{addr}' serves jj_server.v1.Admin gRPC: {err}"))
+        .map_err(|err| format!("--metrics-listen '{addr}': {err}"))
 }
 
 fn parse_grpc_max_message_bytes(raw: &str) -> Result<usize, String> {
@@ -2242,27 +2241,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
     let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
-        // Also serve authenticated `jj_server.v1.Admin` gRPC on the metrics/admin listener so
-        // callers targeting the admin port share the HTTP/1.1 + h2c listener with `/healthz`,
-        // `/readyz`, `/statz`, `/perfz`, and `/metrics`. `Http2GrpcOnlyLayer` rejects HTTP/1.1,
-        // non-POST, and non-gRPC requests before auth, metrics, or handler dispatch. The other
-        // layers nest as on the main listener below.
-        let admin_grpc = tower::ServiceBuilder::new()
-            .map_response(|res: http::Response<_>| res.map(axum::body::Body::new))
-            .layer(Http2GrpcOnlyLayer)
-            .layer(MetricsLayer::new(metrics.clone()))
-            .layer(
-                ResilienceLayer::new(metrics.clone())
-                    .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
-            )
-            .layer(auth_layer.clone())
-            .service(
-                AdminServer::new(admin_service.clone())
-                    .max_decoding_message_size(admin_max_message_bytes)
-                    .max_encoding_message_size(admin_max_message_bytes),
-            );
-        let admin_router =
-            axum::Router::new().route_service("/jj_server.v1.Admin/*rest", admin_grpc);
+        // `jj_server.v1.Admin` is served on the main listener only: a second gRPC route here
+        // would be another plaintext path for bearer tokens, outside the main listener's rules.
         let readiness = ReadinessProbe::new(move || {
             let store = Arc::clone(&readiness_store);
             async move { store.ping().await.map_err(|e| e.to_string()) }
@@ -2271,7 +2251,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             metrics_addr,
             metrics.clone(),
             Some(readiness),
-            Some(admin_router),
+            None,
             async move {
                 let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
             },
@@ -2289,16 +2269,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(bound) = bound_metrics_addr {
         if !bound.ip().is_loopback() {
-            let admin_auth_status = if strict_auth_enabled {
-                "jj_server.v1.Admin gRPC requires authentication"
-            } else {
-                "jj_server.v1.Admin gRPC is UNAUTHENTICATED (--allow-unauthenticated)"
-            };
             warn!(
-                "Observability/admin server (--metrics-listen) bound to non-loopback address {}; \
-                 observability endpoints /healthz, /readyz, /statz, /perfz, and /metrics are unauthenticated (read-only); \
-                 {}",
-                bound, admin_auth_status
+                "Observability server (--metrics-listen) bound to non-loopback address {}; \
+                 observability endpoints /healthz, /readyz, /statz, /perfz, and /metrics are \
+                 unauthenticated (read-only)",
+                bound
             );
         }
         info!("jj-server metrics server bound to {}", bound);
@@ -4127,7 +4102,6 @@ mod tests {
             let err = enforce_metrics_listen_auth_policy(Some(addr), false, false)
                 .expect_err("non-loopback --metrics-listen without auth must fail closed");
             assert!(err.contains("--metrics-listen"));
-            assert!(err.contains("jj_server.v1.Admin"));
             assert!(enforce_metrics_listen_auth_policy(Some(addr), true, false).is_ok());
             assert!(enforce_metrics_listen_auth_policy(Some(addr), false, true).is_ok());
         }
