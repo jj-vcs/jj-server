@@ -2457,10 +2457,52 @@ fn grpc_length_prefixed_frame(msg: &impl prost::Message) -> Vec<u8> {
     frame
 }
 
-#[tokio::test]
-async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
+/// Asserts that the metrics listener serves no `jj_server.v1.Admin` route, with or without a
+/// valid credential: Admin gRPC is served on the main listener only.
+async fn assert_no_admin_grpc_on_metrics(addr: std::net::SocketAddr, bearer: Option<&str>) {
     use jj_server_common::v1::admin_client::AdminClient;
     use jj_server_common::v1::{ObjectFormat, RegisterProjectRequest};
+
+    let frame = grpc_length_prefixed_frame(&RegisterProjectRequest {
+        project_id: "metrics-port-proj".to_string(),
+        object_format: ObjectFormat::Sha1 as i32,
+    });
+    let mut raw = format!(
+        "POST /jj_server.v1.Admin/RegisterProject HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/grpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        frame.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&frame);
+    let resp = raw_http1_bytes_request(addr, &raw).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 404 Not Found"),
+        "metrics listener must not route Admin requests, got: {resp}"
+    );
+
+    let channel =
+        tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", addr.port()))
+            .expect("valid metrics endpoint")
+            .connect()
+            .await
+            .expect("connect gRPC to the metrics port");
+    let mut admin = AdminClient::new(channel);
+    let mut req = Request::new(RegisterProjectRequest {
+        project_id: "metrics-port-proj".to_string(),
+        object_format: ObjectFormat::Sha1 as i32,
+    });
+    if let Some(token) = bearer {
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    let err = admin
+        .register_project(req)
+        .await
+        .expect_err("Admin gRPC must not be served on the metrics listener");
+    assert_eq!(err.code(), Code::Unimplemented, "{err:?}");
+}
+
+#[tokio::test]
+async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     // 1. Loopback --host paired with non-loopback --metrics-listen without auth or
@@ -2518,7 +2560,6 @@ async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         for expected in [
             "--metrics-listen",
-            "jj_server.v1.Admin",
             "refusing to bind non-loopback",
             "--allow-unauthenticated",
             "JJ_SERVER_ALLOW_UNAUTHENTICATED=true",
@@ -2545,24 +2586,7 @@ async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
         .metrics_addr()
         .expect("metrics listener address should be logged");
     assert_eq!(unauth_bound.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let unauth_channel = tonic::transport::Endpoint::from_shared(format!(
-        "http://127.0.0.1:{}",
-        unauth_bound.port()
-    ))
-    .expect("valid loopback admin endpoint")
-    .connect()
-    .await
-    .expect("connect to 0.0.0.0 metrics/admin port via 127.0.0.1");
-    let mut unauth_admin = AdminClient::new(unauth_channel);
-    let unauth_ok = unauth_admin
-        .register_project(Request::new(RegisterProjectRequest {
-            project_id: "unauth-metrics-proj".to_string(),
-            object_format: ObjectFormat::Sha1 as i32,
-        }))
-        .await
-        .expect("Admin/RegisterProject should succeed with --allow-unauthenticated")
-        .into_inner();
-    assert_eq!(unauth_ok.project_id, "unauth-metrics-proj");
+    assert_no_admin_grpc_on_metrics(unauth_bound, None).await;
     drop(unauth_server);
 
     // 3. Non-loopback --metrics-listen with --auth-token succeeds (both with loopback --host and
@@ -2610,37 +2634,7 @@ async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
             "expected 404 from POST /perfz/reset on non-loopback 0.0.0.0, got: {reset_resp}"
         );
 
-        let channel =
-            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", bound.port()))
-                .expect("valid loopback admin endpoint")
-                .connect()
-                .await
-                .expect("connect to authenticated 0.0.0.0 metrics/admin port via 127.0.0.1");
-        let mut admin = AdminClient::new(channel);
-
-        let err = admin
-            .register_project(Request::new(RegisterProjectRequest {
-                project_id: "authed-metrics-proj".to_string(),
-                object_format: ObjectFormat::Sha1 as i32,
-            }))
-            .await
-            .expect_err("unauthenticated Admin/RegisterProject must fail when --auth-token is set");
-        assert_eq!(err.code(), Code::Unauthenticated);
-
-        let mut req = Request::new(RegisterProjectRequest {
-            project_id: "authed-metrics-proj".to_string(),
-            object_format: ObjectFormat::Sha1 as i32,
-        });
-        req.metadata_mut().insert(
-            "authorization",
-            "Bearer metrics-bind-secret".parse().unwrap(),
-        );
-        let ok = admin
-            .register_project(req)
-            .await
-            .expect("authenticated Admin/RegisterProject should succeed")
-            .into_inner();
-        assert_eq!(ok.project_id, "authed-metrics-proj");
+        assert_no_admin_grpc_on_metrics(loopback_peer, Some("metrics-bind-secret")).await;
     }
 
     // 4. Loopback --host and loopback --metrics-listen without auth succeeds (local demo flow),
@@ -2653,50 +2647,11 @@ async fn test_metrics_listen_enforces_non_loopback_bind_auth_policy() {
         .expect("loopback metrics listener address should be logged");
     assert!(loopback_bound.ip().is_loopback());
 
-    let csrf_frame = grpc_length_prefixed_frame(&RegisterProjectRequest {
-        project_id: "loopback-metrics-proj".to_string(),
-        object_format: ObjectFormat::Sha1 as i32,
-    });
-    let mut csrf_req = format!(
-        "POST /jj_server.v1.Admin/RegisterProject HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        csrf_frame.len()
-    )
-    .into_bytes();
-    csrf_req.extend_from_slice(&csrf_frame);
-    let csrf_resp = raw_http1_bytes_request(loopback_bound, &csrf_req).await;
-    assert!(
-        csrf_resp.starts_with("HTTP/1.1 426 Upgrade Required"),
-        "expected 426 Upgrade Required for unauthenticated HTTP/1.1 text/plain Admin POST, got: {csrf_resp}"
-    );
-    assert!(
-        !csrf_resp.to_ascii_lowercase().contains("\r\ngrpc-status:"),
-        "HTTP/1.1 request must be rejected before gRPC/AdminServer dispatch, got: {csrf_resp}"
-    );
-
-    let loopback_channel =
-        tonic::transport::Endpoint::from_shared(format!("http://{loopback_bound}"))
-            .expect("valid loopback admin endpoint")
-            .connect()
-            .await
-            .expect("connect to loopback metrics/admin port");
-    let mut loopback_admin = AdminClient::new(loopback_channel);
-    let loopback_ok = loopback_admin
-        .register_project(Request::new(RegisterProjectRequest {
-            project_id: "loopback-metrics-proj".to_string(),
-            object_format: ObjectFormat::Sha1 as i32,
-        }))
-        .await
-        .expect("loopback unauthenticated Admin/RegisterProject should succeed")
-        .into_inner();
-    assert_eq!(loopback_ok.project_id, "loopback-metrics-proj");
-    assert!(
-        loopback_ok.created,
-        "HTTP/1.1 CSRF-style Admin POST must not have registered the project"
-    );
+    assert_no_admin_grpc_on_metrics(loopback_bound, None).await;
 }
 
 #[tokio::test]
-async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc() {
+async fn test_metrics_listen_serves_observability_and_no_admin_grpc() {
     use jj_server_common::v1::admin_client::AdminClient;
     use jj_server_common::v1::{ObjectFormat, RegisterProjectRequest};
 
@@ -2756,110 +2711,17 @@ async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc()
         "expected 404 Not Found for unknown route, got: {unknown_resp}"
     );
 
-    // 2. HTTP/1.1 requests to jj_server.v1.Admin (including POST with Content-Type: text/plain and
-    //    a valid raw gRPC frame, or Content-Type: application/grpc) are rejected with 426 before
-    //    reaching ServerAuthLayer or AdminServer; HTTP/2 non-POST and non-gRPC Content-Type are
-    //    rejected with 405 and 415 respectively.
-    let raw_register_frame = grpc_length_prefixed_frame(&RegisterProjectRequest {
-        project_id: "admin-port-proj".to_string(),
-        object_format: ObjectFormat::Sha1 as i32,
-    });
-    let mut http1_text_plain_post = format!(
-        "POST /jj_server.v1.Admin/RegisterProject HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer admin-port-secret\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        raw_register_frame.len()
-    )
-    .into_bytes();
-    http1_text_plain_post.extend_from_slice(&raw_register_frame);
-    let mut http1_grpc_post = format!(
-        "POST /jj_server.v1.Admin/RegisterProject HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer admin-port-secret\r\nContent-Type: application/grpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        raw_register_frame.len()
-    )
-    .into_bytes();
-    http1_grpc_post.extend_from_slice(&raw_register_frame);
-    for (label, raw_req) in [
-        (
-            "HTTP/1.1 POST application/grpc (unauth)",
-            b"POST /jj_server.v1.Admin/RegisterProject HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/grpc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_vec(),
-        ),
-        (
-            "HTTP/1.1 POST text/plain with raw gRPC frame",
-            http1_text_plain_post,
-        ),
-        (
-            "HTTP/1.1 POST application/grpc with raw gRPC frame",
-            http1_grpc_post,
-        ),
-        (
-            "HTTP/1.1 GET",
-            b"GET /jj_server.v1.Admin/GetStats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-                .to_vec(),
-        ),
-    ] {
-        let resp = raw_http1_bytes_request(admin_addr, &raw_req).await;
-        let lower = resp.to_ascii_lowercase();
-        assert!(
-            resp.starts_with("HTTP/1.1 426 Upgrade Required"),
-            "expected 426 Upgrade Required for {label}, got: {resp}"
-        );
-        assert!(
-            lower.contains("\r\nupgrade: h2c\r\n"),
-            "expected Upgrade: h2c header for {label}, got: {resp}"
-        );
-        assert!(
-            !lower.contains("\r\ngrpc-status:"),
-            "{label} must be rejected before auth/AdminServer, got: {resp}"
-        );
-    }
-
-    let h2_client = reqwest::Client::builder()
-        .http2_prior_knowledge()
-        .build()
-        .expect("build HTTP/2 client");
-    let h2_get = h2_client
-        .get(format!("http://{admin_addr}/jj_server.v1.Admin/GetStats"))
-        .header("content-type", "application/grpc")
-        .send()
-        .await
-        .expect("send HTTP/2 GET to Admin");
-    assert_eq!(h2_get.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(h2_get.headers().get("allow").unwrap(), "POST");
-
-    let h2_text_plain = h2_client
-        .post(format!(
-            "http://{admin_addr}/jj_server.v1.Admin/RegisterProject"
-        ))
-        .header("authorization", "Bearer admin-port-secret")
-        .header("content-type", "text/plain")
-        .body(raw_register_frame)
-        .send()
-        .await
-        .expect("send HTTP/2 text/plain POST to Admin");
-    assert_eq!(
-        h2_text_plain.status(),
-        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-
-    // 3. gRPC jj_server.v1.Admin on --metrics-listen enforces auth and accepts >16 KiB HTTP/2
-    //    header lists (64 KiB cap matching the main gRPC port).
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://{admin_addr}"))
-        .expect("valid admin endpoint")
+    // 2. Admin gRPC is served on the main listener only, so the metrics listener refuses it
+    //    even with a valid credential, while the main listener still serves it.
+    assert_no_admin_grpc_on_metrics(admin_addr, Some("admin-port-secret")).await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid main endpoint")
         .connect()
         .await
-        .expect("connect gRPC to metrics/admin port");
+        .expect("connect gRPC to the main listener");
     let mut admin = AdminClient::new(channel);
-
-    let unauth_err = admin
-        .register_project(Request::new(RegisterProjectRequest {
-            project_id: "admin-port-proj".to_string(),
-            object_format: ObjectFormat::Sha1 as i32,
-        }))
-        .await
-        .expect_err("unauthenticated Admin/RegisterProject on metrics port must fail");
-    assert_eq!(unauth_err.code(), Code::Unauthenticated);
-
     let mut authed_req = Request::new(RegisterProjectRequest {
-        project_id: "admin-port-proj".to_string(),
+        project_id: "admin-main-proj".to_string(),
         object_format: ObjectFormat::Sha1 as i32,
     });
     authed_req
@@ -2868,17 +2730,13 @@ async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc()
     let ok = admin
         .register_project(authed_req)
         .await
-        .expect("authenticated Admin/RegisterProject on metrics port should succeed")
+        .expect("authenticated Admin/RegisterProject on the main listener should succeed")
         .into_inner();
-    assert_eq!(ok.project_id, "admin-port-proj");
-    assert!(
-        ok.created,
-        "rejected HTTP/1.1 and text/plain requests must not have registered admin-port-proj"
-    );
+    assert!(ok.created);
 
-    // A 16 KiB Bearer token pushes total HTTP/2 header-list size past hyper's default 16 KiB
-    // limit; with the 64 KiB cap it reaches ServerAuthLayer and returns UNAUTHENTICATED rather
-    // than failing HTTP/2 header framing.
+    // A 16 KiB Bearer token pushes the HTTP/2 header list past hyper's default 16 KiB limit;
+    // with the 64 KiB cap it reaches ServerAuthLayer and returns UNAUTHENTICATED rather than
+    // failing HTTP/2 header framing.
     let mut large_header_req = Request::new(RegisterProjectRequest {
         project_id: "admin-port-large-header".to_string(),
         object_format: ObjectFormat::Sha1 as i32,
@@ -2891,14 +2749,10 @@ async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc()
         .register_project(large_header_req)
         .await
         .expect_err("large invalid Bearer token must be rejected by ServerAuthLayer");
-    assert_eq!(
-        large_err.code(),
-        Code::Unauthenticated,
-        "expected gRPC UNAUTHENTICATED from ServerAuthLayer (not HTTP/2 framing error), got: {large_err:?}"
-    );
+    assert_eq!(large_err.code(), Code::Unauthenticated, "{large_err:?}");
     assert!(
         large_err.message().contains("invalid bearer token"),
-        "expected ServerAuthLayer rejection message, got: {large_err:?}"
+        "{large_err:?}"
     );
 }
 

@@ -341,7 +341,7 @@ Binding jj-server to a non-loopback `--host` or `--metrics-listen` address (such
 * **Kubernetes `TokenReview`:** Pass `--auth-k8s-tokenreview-url` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL`) and `--auth-k8s-tokenreview-aud` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD`), with optional `--auth-k8s-ca-cert` and `--auth-k8s-sa-token-file`. Only ServiceAccount users (`system:serviceaccount:<namespace>:<name>`) are accepted; node and human credentials are rejected even when the API server accepts them.
 * **Explicit Unauthenticated Mode:** Set `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED=true`) behind an authenticating proxy such as Cloud Run IAM or an isolated container network.
 
-Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers, while `jj_server.v1.Admin` gRPC on `--metrics-listen` uses the server authentication layer. When `--allow-unauthenticated` is set, `jj_server.v1.Admin` on `--metrics-listen` also runs without authentication, so isolate `--metrics-listen` behind the same authenticating proxy or a strict network policy.
+Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers. `jj_server.v1.Admin` gRPC is served on the main listener only, behind the server authentication layer.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 
