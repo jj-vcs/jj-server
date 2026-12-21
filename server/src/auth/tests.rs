@@ -1586,10 +1586,23 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
     .unwrap();
     let state = &layer.inner;
 
-    assert!(!state.oidc_backend_warn_limiter.has_logged());
-    assert_eq!(state.oidc_backend_warn_limiter.suppressed_count(), 0);
-    assert!(!state.k8s_backend_warn_limiter.has_logged());
-    assert_eq!(state.k8s_backend_warn_limiter.suppressed_count(), 0);
+    assert!(!state.registry.jwt_warn_limiter(0).has_logged());
+    assert_eq!(state.registry.jwt_warn_limiter(0).suppressed_count(), 0);
+    assert!(
+        !state
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .has_logged()
+    );
+    assert_eq!(
+        state
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .suppressed_count(),
+        0
+    );
 
     let b64 = |val: &serde_json::Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(val).unwrap())
@@ -1608,8 +1621,14 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
             .code(),
         Code::Unauthenticated
     );
-    assert!(!state.oidc_backend_warn_limiter.has_logged());
-    assert!(!state.k8s_backend_warn_limiter.has_logged());
+    assert!(!state.registry.jwt_warn_limiter(0).has_logged());
+    assert!(
+        !state
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .has_logged()
+    );
 
     // Repeated OIDC backend failures rate-limit only the OIDC limiter and return UNAVAILABLE
     // (never UNAUTHENTICATED) so callers and daemons do not misinterpret outages as revocation.
@@ -1628,13 +1647,26 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
             err.message(),
             "authentication backend temporarily unavailable"
         );
-        assert!(state.oidc_backend_warn_limiter.has_logged());
+        assert!(state.registry.jwt_warn_limiter(0).has_logged());
         assert_eq!(
-            state.oidc_backend_warn_limiter.suppressed_count(),
+            state.registry.jwt_warn_limiter(0).suppressed_count(),
             expected_suppressed
         );
-        assert!(!state.k8s_backend_warn_limiter.has_logged());
-        assert_eq!(state.k8s_backend_warn_limiter.suppressed_count(), 0);
+        assert!(
+            !state
+                .registry
+                .catch_all_warn_limiter()
+                .unwrap()
+                .has_logged()
+        );
+        assert_eq!(
+            state
+                .registry
+                .catch_all_warn_limiter()
+                .unwrap()
+                .suppressed_count(),
+            0
+        );
     }
 
     // Non-JWT opaque tokens are pre-filtered before touching TokenReview or its backend limiter.
@@ -1646,8 +1678,21 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
             .code(),
         Code::Unauthenticated
     );
-    assert!(!state.k8s_backend_warn_limiter.has_logged());
-    assert_eq!(state.k8s_backend_warn_limiter.suppressed_count(), 0);
+    assert!(
+        !state
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .has_logged()
+    );
+    assert_eq!(
+        state
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .suppressed_count(),
+        0
+    );
 
     // Kubernetes TokenReview failures use their own independent limiter, return UNAVAILABLE
     // (never UNAUTHENTICATED), and emit immediately even while OIDC warnings are suppressed.
@@ -1662,12 +1707,22 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
             err.message(),
             "authentication backend temporarily unavailable"
         );
-        assert!(state.k8s_backend_warn_limiter.has_logged());
+        assert!(
+            state
+                .registry
+                .catch_all_warn_limiter()
+                .unwrap()
+                .has_logged()
+        );
         assert_eq!(
-            state.k8s_backend_warn_limiter.suppressed_count(),
+            state
+                .registry
+                .catch_all_warn_limiter()
+                .unwrap()
+                .suppressed_count(),
             expected_suppressed
         );
-        assert_eq!(state.oidc_backend_warn_limiter.suppressed_count(), 2);
+        assert_eq!(state.registry.jwt_warn_limiter(0).suppressed_count(), 2);
     }
 }
 #[test]
@@ -4185,10 +4240,56 @@ async fn k8s_tokenreview_http_201_rejection_with_omitted_authenticated_and_empty
         .expect_err("ServerAuthLayer must reject HTTP 201 TokenReview rejection");
     assert_eq!(status.code(), Code::Unauthenticated);
     assert!(
-        !layer.inner.k8s_backend_warn_limiter.has_logged(),
+        !layer
+            .inner
+            .registry
+            .catch_all_warn_limiter()
+            .unwrap()
+            .has_logged(),
         "real K8s rejection payload must not be misclassified as a backend/deserialization error"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     server.abort();
+}
+
+#[test]
+fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
+    let make = |issuer: &str| {
+        super::registry::JwtAuthenticator::Oidc(
+            OidcValidator::new(OidcAuthConfig::new(issuer, "jj-server")).unwrap(),
+        )
+    };
+    for (a, b) in [
+        ("https://idp.example.test", "https://idp.example.test"),
+        ("https://idp.example.test", "HTTPS://IDP.Example.Test./"),
+        ("https://idp.example.test", "https://idp.example.test:443//"),
+        (
+            "https://idp.example.test/tenant",
+            "https://IDP.example.test/tenant/",
+        ),
+    ] {
+        let err = super::registry::AuthenticatorRegistry::new(
+            BearerAuthInterceptor::default(),
+            vec![make(a), make(b)],
+            None,
+        )
+        .expect_err("two authenticators must not claim one issuer");
+        assert!(
+            err.contains("two authenticators claim the issuer"),
+            "{a} {b}: {err}"
+        );
+    }
+    // Different paths are different issuers.
+    assert!(
+        super::registry::AuthenticatorRegistry::new(
+            BearerAuthInterceptor::default(),
+            vec![
+                make("https://idp.example.test/a"),
+                make("https://idp.example.test/b"),
+            ],
+            None,
+        )
+        .is_ok()
+    );
 }

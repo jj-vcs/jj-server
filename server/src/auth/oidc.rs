@@ -16,9 +16,9 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Discovery documents must match the configured issuer exactly and cannot downgrade an
-//! HTTPS issuer to a plaintext `jwks_uri`. Routing normalizes issuer scheme/host case and
-//! trailing `/` so OIDC issuer variants stay pinned to OIDC verification (where decoding still
-//! requires exact issuer equality) instead of falling through to other authenticators.
+//! HTTPS issuer to a plaintext `jwks_uri`. The authenticator registry routes every spelling of
+//! the configured issuer here (see `issuer::normalize_issuer`), where decoding still requires
+//! exact issuer equality, so variants never fall through to other authenticators.
 //! Construction refuses known public multi-tenant issuers in every normalised spelling, because
 //! this validator admits every verified token and has no allowlist.
 //!
@@ -39,7 +39,7 @@ use jsonwebtoken::jwk::{
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
-use super::issuer::public_issuer_host;
+use super::issuer::{normalize_issuer, public_issuer_host};
 use super::{
     Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
     VerifyError, build_http_client, effective_http_timeout, read_bounded_json,
@@ -193,7 +193,7 @@ struct UnverifiedIssuerClaim {
     iss: Option<String>,
 }
 
-fn extract_unverified_issuer(token: &str) -> Option<String> {
+pub(super) fn extract_unverified_issuer(token: &str) -> Option<String> {
     // Decode only the base64url payload segment (tolerating trailing `=` padding) without
     // parsing `Header.alg`, so tokens with unsupported/unrecognized algorithms (for example
     // `ES512` or `none`) or padded base64url payloads claiming our OIDC issuer are still
@@ -218,16 +218,6 @@ fn extract_unverified_issuer(token: &str) -> Option<String> {
     serde_json::from_slice::<UnverifiedIssuerClaim>(&decoded)
         .ok()
         .and_then(|claims| claims.iss)
-}
-
-fn normalize_issuer_for_routing(issuer: &str) -> Option<String> {
-    let trimmed = issuer.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // `url::Url::parse` lowercases ASCII scheme and host while preserving path case.
-    let parsed = url::Url::parse(trimmed).ok()?;
-    Some(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 #[derive(Deserialize)]
@@ -326,8 +316,9 @@ impl OidcValidator {
                  paths included; configure a deployment-private issuer"
             ));
         }
-        let (issuer, parsed_issuer) = validate_endpoint_url(&config.issuer, "OIDC issuer", false)?;
-        let normalized_issuer = parsed_issuer.as_str().trim_end_matches('/').to_string();
+        let (issuer, _) = validate_endpoint_url(&config.issuer, "OIDC issuer", false)?;
+        let normalized_issuer = normalize_issuer(&issuer)
+            .ok_or_else(|| format!("OIDC issuer {issuer:?} has no host to route by"))?;
         let audience = config.audience.trim().to_string();
         if audience.is_empty() {
             return Err("OIDC audience must not be empty".to_string());
@@ -686,13 +677,15 @@ impl OidcValidator {
         )))
     }
 
+    /// The issuer in [`normalize_issuer`] form, which the authenticator registry routes by.
+    pub(super) fn normalized_issuer(&self) -> &str {
+        &self.normalized_issuer
+    }
+
+    #[cfg(test)]
     pub(super) fn unverified_issuer_matches(&self, token: &str) -> bool {
-        // Normalize scheme/host case and trailing `/` for authenticator routing only, so an OIDC
-        // token with a trailing-slash or host-case variant still routes authoritatively to OIDC
-        // verification (where `decode_with_keys` enforces strict OIDC Core issuer equality)
-        // instead of falling through to Kubernetes TokenReview without `worker-for-actor` checks.
         extract_unverified_issuer(token)
-            .and_then(|iss| normalize_issuer_for_routing(&iss))
+            .and_then(|iss| normalize_issuer(&iss))
             .is_some_and(|normalized| normalized == self.normalized_issuer)
     }
 

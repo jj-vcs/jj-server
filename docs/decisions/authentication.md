@@ -31,7 +31,7 @@ A deployment authenticates callers with static tokens, one OIDC issuer, or Kuber
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for the request, the commit-token path, and AuthorizedStore, which exist on main, dashed subtle blue (#4C7BD90A / #4C7BD9) for planned steps and outcomes, dashed indigo (#4051B5 / #6C7EE1) for the planned admission gate, and #4C7BD9 arrows. Solid arrows mark the commit-token path on main; dotted arrows mark the planned bearer path through admission.
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for the request, the commit-token path, bearer routing, and AuthorizedStore, which exist on main, dashed subtle blue (#4C7BD90A / #4C7BD9) for planned steps and outcomes, dashed indigo (#4051B5 / #6C7EE1) for the planned admission gate, and #4C7BD9 arrows. Solid arrows mark paths on main; dotted arrows mark the planned bearer path through admission rules.
 - To update: edit node labels or edges below; keep flowchart TD narrow for page readability.
 -->
 ```mermaid
@@ -43,13 +43,13 @@ flowchart TD
 
     Req("gRPC Request<br/>Bearer or Commit Token"):::client
     Commit("Commit-Scoped Token<br/>HMAC Capability, Read-Only"):::client
-    Route("Route by Shape, then<br/>Normalized Issuer<br/>No Fall-Through"):::planned
-    Auth("Authenticator Verdict<br/>Invalid: UNAUTHENTICATED<br/>Backend Down: UNAVAILABLE"):::planned
+    Route("Route by Shape, then<br/>Normalized Issuer<br/>No Fall-Through"):::client
+    Auth("Authenticator Verdict<br/>Invalid: UNAUTHENTICATED<br/>Backend Down: UNAVAILABLE"):::client
     Admit("Admission<br/>Explicit Rules, Role"):::gate
     Deny("PERMISSION_DENIED<br/>Reason not-admitted<br/>No Caller Key, Not Cached"):::planned
     Store("AuthorizedStore<br/>Planned: Admin-Only<br/>DeleteRepository"):::client
 
-    Req -.->|"Bearer"| Route -.-> Auth
+    Req -->|"Bearer"| Route --> Auth
     Req -->|"Commit Token"| Commit
     Auth -.->|"Authenticated"| Admit
     Admit -.->|"No Rule Matches"| Deny
@@ -59,7 +59,7 @@ flowchart TD
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
-* **Routing:** A `jjscs1.` commit-scoped token, in the bearer or the `x-jj-server-commit-token` header, goes to the commit-token verifier. Otherwise an exact static token goes to the static authenticator, a compact JWT whose normalized unverified `iss` is in the issuer table goes to that issuer's authenticator, and any other bearer goes to the one catch-all, Kubernetes TokenReview, which then accepts only `system:serviceaccount:` usernames. One normalization function serves all routing, while verification still accepts exact issuer strings, so a variant spelling reaches its authenticator and fails there. A credential an authenticator claims never falls through to another, and a backend outage returns `UNAVAILABLE`, never `UNAUTHENTICATED`.
+* **Routing:** A `jjscs1.` commit-scoped token, in the bearer or the `x-jj-server-commit-token` header, goes to the commit-token verifier. Otherwise an exact static token goes to the static authenticator, a compact JWT whose normalized unverified `iss` is in the issuer table goes to that issuer's authenticator, a JWT whose `iss` cannot be normalized is refused while any JWT authenticator is configured, and any other bearer goes to the one catch-all, Kubernetes TokenReview, which then accepts only `system:serviceaccount:` usernames. One normalization function serves all routing, while verification still accepts exact issuer strings, so a variant spelling reaches its authenticator and fails there. A credential an authenticator claims never falls through to another, and a backend outage returns `UNAVAILABLE`, never `UNAUTHENTICATED`.
 * **Identity:** An authenticator returns an `Authenticated` value that grants nothing. Only admission builds a `CallerIdentity`, which carries the verifying issuer (the exact issuer string the token was verified against, which is also the token's own `iss`), subject, matched audience, verified email, hosted domain, and role. Cache partitions, the caller key, the audit log, and provenance derive from it, so equal subjects from different issuers never share any of them. Email stays in the cache partition because the Git author of server-side workspace actions derives from it.
 * **Google classes:** Google verification is a claims variant of the shared OIDC core, with a pinned JWKS endpoint, RS256 only, and 60 s leeway. The JWKS endpoint is reachable from the VPC through [Private Google Access](https://cloud.google.com/vpc/docs/private-google-access). The matched audience selects the class: a Workspace user (a user audience, `hd` present, verified email) or a service account (a separate audience, a verified `gserviceaccount.com` email, no `hd`). gcloud user tokens carry `azp` equal to `aud`, and service-account tokens carry `azp` equal to `sub`, so `azp` is compared with the audience for users only. A token with a valid signature that fits no class, such as a personal account, builds no identity and gets `PERMISSION_DENIED` with a hint. Domain membership is decided by `hd` alone, never by email suffix.
 * **Admission rules:** Rules exist per authenticator and per class: domains, emails, and admin emails for Google users; emails and subjects for service accounts with admins identified by numeric subject; `any` or subjects, plus admin subjects, for other authenticators. A deleted service account's email can be recreated for a new account, so a service-account email rule grants membership only: admins, Project creators, and later ACL grants name the numeric subject, which is never reused. Startup refuses empty, duplicate, wildcard, or whitespace selectors, emails without exactly one `@`, and consumer domains such as `gmail.com` as hosted domains. Emails and domains are lowercased, and subjects are kept verbatim. A denial returns `PERMISSION_DENIED` with `x-jj-server-auth-reason: not-admitted`, emits no caller key, and is never cached. A token is reported as expired only after its signature verifies.
@@ -159,7 +159,7 @@ Rejected anti-patterns:
 
 **On `main` today (Milestone 1):**
 
-* **Authentication chain:** Commit-scoped tokens first, then static tokens, then OIDC when the unverified `iss` matches the one configured issuer (authoritative), then TokenReview. Backend failures return `UNAVAILABLE`. One issuer and one audience; legacy admission admits every verified caller as an admin. `--auth-k8s-allowed-service-accounts` rejects unlisted ServiceAccounts inside TokenReview as `UNAUTHENTICATED`, cached for 5 s; legacy mode keeps it, and config mode replaces it with TokenReview `subjects` rules.
+* **Authenticator registry:** Commit-scoped tokens take their own path first. A registry routes every other bearer by shape, then by normalized issuer: an exact static token goes to the static authenticator, a compact JWT whose normalized unverified `iss` is in the issuer table goes to the authenticator that registered it, a JWT whose issuer cannot be normalized is refused as `UNAUTHENTICATED` because it could spell a configured issuer, and any other bearer goes to TokenReview. The authenticator that claims a credential gives the final verdict, and its verifier still checks the exact configured issuer. One function maps verdicts to statuses: an invalid credential is `UNAUTHENTICATED`, a backend outage `UNAVAILABLE`, and an expired deadline `DEADLINE_EXCEEDED`. The registry refuses two authenticators that claim one normalized issuer. TokenReview accepts only `system:serviceaccount:<namespace>:<name>` users. The legacy flags configure one issuer and one audience, and legacy admission admits every verified caller as an admin. `--auth-k8s-allowed-service-accounts` rejects unlisted ServiceAccounts inside TokenReview as `UNAUTHENTICATED`, cached for 5 s.
 * **Public issuers and the `actor-` prefix:** `--auth-oidc-issuer` refuses at startup every issuer on the host of a known public multi-tenant provider (Google, Microsoft Entra ID and Microsoft consumer accounts, GitHub Actions, GitLab.com, Sign in with Apple, Facebook), tenant paths and every spelling included, through the one issuer normalizer. The list is a denylist and cannot be complete, so the flag still needs a deployment-private issuer. Commit writes strip every client `actor-*` key, and the external-ID validator follows [Provenance](#provenance).
 * **Admission-only identities:** Authenticators return an `Authenticated` value that grants nothing, and only the admission module builds a `CallerIdentity`, whose fields are private to it. The identity carries the verifying issuer (the exact configured OIDC issuer, or the TokenReview endpoint), the matched audience, a verified email and hosted domain, and the role, and its hash covers all of them. Legacy admission makes every caller an admin, and commit-scoped tokens get a member identity from the same module. The caller key (`x-jj-server-caller-key`, `v2`) hashes the kind, issuer, audience, subject, actor UID, actor name, `atespace`, whether the caller is a worker acting for the actor, and role, but not the email or hosted domain. `Principal`, the issuer-qualified subject that logs and audit lines record, exists for OIDC callers only.
 * **Daemon upstream allowlist:** jj-server-daemon can restrict the upstreams it reaches to an operator-configured list (`JJ_SERVER_DAEMON_ALLOW_UPSTREAM`), normalized by its own origin parser.
@@ -167,19 +167,18 @@ Rejected anti-patterns:
 
 **Planned evolution (not yet implemented or validated):** Lands in this order. Each step moves its items into the list above, and its invariants below from Planned to current, in the PR that ships it:
 
-1. Replace the hard-coded chain with the authenticator registry and shape-first routing, and limit TokenReview to `system:serviceaccount:` usernames.
-2. Add admission, roles, admin-only `DeleteRepository` and Project rename, the `ProjectCreate` capability, config mode, the `not-admitted` reason, and `actor-iss` stamping, and serve `Admin` gRPC on the main listener only.
-3. Serve TLS from jj-server, then add Google Workspace users, then Google service accounts. Count a key set with no usable key as a failed refresh, and hold readiness at startup until every issuer's keys were fetched once.
-4. On the client, add bound origins, the fixed sources, the token cache, and machine-readable denial reasons, then make legacy token variables strict.
-5. Write one audit line for each change to operation heads or a workspace.
-6. In the jj fork, warn the user when a mount's background snapshots stop reaching the server.
+1. Add admission, roles, admin-only `DeleteRepository` and Project rename, the `ProjectCreate` capability, config mode, the `not-admitted` reason, and `actor-iss` stamping, and serve `Admin` gRPC on the main listener only.
+2. Serve TLS from jj-server, then add Google Workspace users, then Google service accounts. Count a key set with no usable key as a failed refresh, and hold readiness at startup until every issuer's keys were fetched once.
+3. On the client, add bound origins, the fixed sources, the token cache, and machine-readable denial reasons, then make legacy token variables strict.
+4. Write one audit line for each change to operation heads or a workspace.
+5. In the jj fork, warn the user when a mount's background snapshots stop reaching the server.
 
 
 ## Non-Negotiable Invariants
 
 * **DO** (`main`) return `UNAVAILABLE`, never `UNAUTHENTICATED`, when an authentication backend fails.
 * **DO** (`main`) strip every client-supplied `actor-*` external ID on commit writes, and refuse known public issuers on the legacy OIDC flag as a second check behind admission rules.
-* **DO** (Planned) route credentials by shape, then by issuer through one normalization function, and never let a credential that an authenticator claimed fall through to another.
+* **DO** (`main`) route credentials by shape, then by issuer through one normalization function, and never let a credential that an authenticator claimed fall through to another.
 * **DO** (`main`) construct `CallerIdentity` only in admission.
 * **DO** (Planned) in config mode require explicit admission rules and roles for every authenticator. Refuse the `any` rule for public-issuer types, and refuse two authenticators claiming one normalized issuer or overlapping audience classes.
 * **DO** (Planned) decide Google domain membership by `hd` alone, use an email only when `email_verified` is true (requiring `hd` for user rules), classify a token by the audience it matched, and build no identity for a token that fits no class.
