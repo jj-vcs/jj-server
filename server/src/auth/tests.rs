@@ -937,6 +937,142 @@ fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
 }
 
 #[test]
+fn apply_commit_actor_attribution_strips_every_client_actor_prefixed_key() {
+    let identities = [
+        None,
+        Some(CallerIdentity {
+            subject: "static-bearer-token".to_string(),
+            actor_uid: None,
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: false,
+            kind: CallerKind::StaticToken,
+        }),
+        Some(CallerIdentity {
+            subject: "real-sub".to_string(),
+            actor_uid: Some("real-uid".to_string()),
+            actor_name: Some("agent".to_string()),
+            atespace: Some("ns".to_string()),
+            is_worker_for_actor: false,
+            kind: CallerKind::OidcActor,
+        }),
+        Some(CallerIdentity {
+            subject: "1234567890".to_string(),
+            actor_uid: None,
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: false,
+            kind: CallerKind::OidcUser,
+        }),
+        Some(CallerIdentity {
+            subject: "system:serviceaccount:ci:builder".to_string(),
+            actor_uid: Some("k8s-uid".to_string()),
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: false,
+            kind: CallerKind::K8sServiceAccount,
+        }),
+        Some(CallerIdentity {
+            subject: "commit-token".to_string(),
+            actor_uid: None,
+            actor_name: None,
+            atespace: None,
+            is_worker_for_actor: true,
+            kind: CallerKind::CommitScoped,
+        }),
+    ];
+    let client_actor_keys = [
+        "actor-",
+        "actor-iss",
+        "actor-sub",
+        "actor-uid",
+        "actor-on-behalf-of",
+        "actor-x.y_z",
+    ];
+    let lookalike_keys = ["actor", "actor_sub", "actorsub", "xactor-sub", "git-sha1"];
+    for identity in &identities {
+        let mut commit = jj_server_common::backend::Commit::default();
+        for key in client_actor_keys.iter().chain(lookalike_keys.iter()) {
+            commit
+                .external_ids
+                .insert((*key).to_string(), b"client-value".to_vec());
+        }
+        apply_commit_actor_attribution(identity.as_ref(), &mut commit);
+        for (key, value) in &commit.external_ids {
+            if key.starts_with("actor-") {
+                assert_ne!(
+                    value.as_slice(),
+                    b"client-value",
+                    "client {key:?} survived for {identity:?}"
+                );
+                assert!(
+                    key == ACTOR_SUB_EXTERNAL_ID_KEY || key == ACTOR_UID_EXTERNAL_ID_KEY,
+                    "unexpected {key:?} for {identity:?}"
+                );
+            }
+        }
+        for key in lookalike_keys {
+            assert_eq!(
+                commit.external_ids.get(key).map(Vec::as_slice),
+                Some(b"client-value".as_slice()),
+                "{key:?} is outside the reserved prefix and must be kept for {identity:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_oidc_config_refuses_public_issuers_in_every_spelling() {
+    let hosts = [
+        "accounts.google.com",
+        "login.microsoftonline.com",
+        "token.actions.githubusercontent.com",
+    ];
+    for host in hosts {
+        for spelling in super::issuer::issuer_spellings(host, "") {
+            let err = ServerAuthLayer::new(ServerAuthConfig {
+                oidc: Some(OidcAuthConfig::new(spelling.clone(), "jj-server")),
+                ..ServerAuthConfig::default()
+            })
+            .expect_err("a public issuer must be refused");
+            assert!(
+                err.contains("public multi-tenant OIDC issuer"),
+                "{spelling:?}: {err}"
+            );
+            let err = OidcValidator::new(OidcAuthConfig::new(spelling.clone(), "jj-server"))
+                .expect_err("a public issuer must be refused");
+            assert!(
+                err.contains("public multi-tenant OIDC issuer"),
+                "{spelling:?}: {err}"
+            );
+        }
+    }
+    // The refusal names the normalised host, never the configured spelling, whose user info
+    // may hold a secret.
+    let err = OidcValidator::new(OidcAuthConfig::new(
+        "https://operator:hunter2-secret@ACCOUNTS.google.com./o",
+        "jj-server",
+    ))
+    .expect_err("a public issuer must be refused");
+    assert!(err.contains("\"accounts.google.com\""), "{err}");
+    assert!(
+        !err.contains("hunter2") && !err.contains("operator"),
+        "the refusal printed the issuer's user info: {err}"
+    );
+    // A deployment-private issuer still starts.
+    assert!(
+        ServerAuthLayer::new(ServerAuthConfig {
+            oidc: Some(OidcAuthConfig::new(
+                "https://idp.ate-system.svc",
+                "jj-server"
+            )),
+            ..ServerAuthConfig::default()
+        })
+        .is_ok()
+    );
+}
+
+#[test]
 fn discovery_document_requires_exact_issuer_and_blocks_https_downgrade() {
     // Missing `issuer` field fails deserialization.
     assert!(
@@ -1902,6 +2038,10 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
             ACTOR_UID_EXTERNAL_ID_KEY.to_string(),
             b"spoofed-uid".to_vec(),
         );
+        // Every key under the reserved `actor-` prefix is stripped, including keys the server
+        // only stamps in some modes (`actor-iss`) and keys it never stamps.
+        external_ids.insert("actor-iss".to_string(), b"https://spoofed.example".to_vec());
+        external_ids.insert("actor-custom".to_string(), b"spoofed".to_vec());
         external_ids.insert("custom-ref".to_string(), b"keep-me".to_vec());
         Commit {
             commit_id: Vec::new(),
@@ -2028,6 +2168,12 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
             Some(b"keep-me".as_slice()),
             "non-actor external_ids must be preserved for {desc:?}"
         );
+        for key in ["actor-iss", "actor-custom"] {
+            assert!(
+                !persisted.external_ids.contains_key(key),
+                "client {key:?} must be stripped for {desc:?}"
+            );
+        }
     }
 }
 
