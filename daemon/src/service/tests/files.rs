@@ -2495,3 +2495,67 @@ async fn cold_read_file_ends_caller_stream_before_cache_commit() {
     assert_eq!(got, payload);
     assert_eq!(mock.state.lock().unwrap().read_file_calls, 1);
 }
+
+#[tokio::test]
+async fn read_file_of_a_changed_l2_entry_ends_with_an_error_then_refetches() {
+    let mock = MockUpstream::default();
+    let payload = Bytes::from(
+        (0..(MAX_L1_OBJECT_BYTES + 64 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let file_id = git_blob_id(&payload);
+    mock.state
+        .lock()
+        .unwrap()
+        .files
+        .insert(file_id.clone(), payload.clone());
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let scope = CacheScope::new(&url, "proj");
+    let read = || async {
+        let stream = BackendService::read_file(
+            &proxy,
+            req_with_upstream(
+                ReadFileRequest {
+                    project_id: "proj".to_string(),
+                    file_id: file_id.clone(),
+                    offset: 0,
+                    max_bytes: 0,
+                    path: String::new(),
+                },
+                &url,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        stream.collect::<Vec<_>>().await
+    };
+
+    // The first read caches the blob in L2; a disk fault then changes one byte of it.
+    assert!(read().await.iter().all(Result::is_ok));
+    proxy.wait_for_read_commits(1).await;
+    let path = cache
+        .object_path(&scope, ObjectKind::File, &file_id)
+        .unwrap();
+    let mut on_disk = fs::read(&path).unwrap();
+    on_disk[0] ^= 1;
+    fs::write(&path, on_disk).unwrap();
+
+    let frames = read().await;
+    let Some(Err(status)) = frames.last() else {
+        panic!("a changed L2 entry must not end cleanly");
+    };
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(!path.exists(), "the changed entry is discarded");
+    assert_eq!(mock.state.lock().unwrap().read_file_calls, 1);
+
+    let frames = read().await;
+    let got: Vec<u8> = frames.into_iter().flat_map(|f| f.unwrap().chunk).collect();
+    assert_eq!(got, payload);
+    assert_eq!(mock.state.lock().unwrap().read_file_calls, 2);
+}

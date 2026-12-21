@@ -27,9 +27,11 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! `read_cached_file_range` streams L1 or L2 file slices in 64 KiB chunks over a bounded
-//! `mpsc` channel without loading large (`> MAX_L1_OBJECT_BYTES`) blobs into RAM. Large L2
-//! blobs rely on write-time SHA-1 verification and discard the cached file if a ranged read
-//! hits `UnexpectedEof` truncation.
+//! `mpsc` channel without loading large (`> MAX_L1_OBJECT_BYTES`) blobs into RAM. A whole read
+//! of a large L2 blob (offset 0, covering the file) hashes the chunks it sends and, if the
+//! SHA-1 differs from the id, discards the file and ends the stream with `InvalidData` after
+//! the last chunk. Ranged reads of large blobs are not verified. Any read that hits
+//! `UnexpectedEof` truncation discards the file.
 
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -253,6 +255,14 @@ impl TwoTierCache {
         } else {
             max_bytes.min(total_len - offset)
         };
+        // A whole read can check the blob id from the bytes it sends anyway.
+        let mut hasher =
+            (offset == 0 && remaining == total_len && file_id.len() == 20).then(|| {
+                let mut hasher = Sha1::new();
+                hasher.update(format!("blob {total_len}\0").as_bytes());
+                hasher
+            });
+        let id_vec = file_id.to_vec();
         let (tx, rx) = mpsc::channel(CACHE_STREAM_CHANNEL_CAPACITY);
         tokio::spawn(async move {
             let mut remaining = remaining;
@@ -277,6 +287,9 @@ impl TwoTierCache {
                     Ok(n) => {
                         buf.truncate(n);
                         remaining -= n as u64;
+                        if let Some(hasher) = &mut hasher {
+                            hasher.update(&buf);
+                        }
                         if tx.send(Ok(buf)).await.is_err() {
                             return;
                         }
@@ -287,6 +300,17 @@ impl TwoTierCache {
                         return;
                     }
                 }
+            }
+            if let Some(hasher) = hasher
+                && hasher.finalize().as_slice() != id_vec
+            {
+                discard_invalid_l2_entry_async(path).await;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "cached L2 blob does not match its id",
+                    )))
+                    .await;
             }
         });
         Ok(Some(rx))
