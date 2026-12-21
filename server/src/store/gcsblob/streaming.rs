@@ -26,6 +26,8 @@
 //! # Concurrency and Merge Invariants
 //! Uploads set `if_generation_match(0)` and treat HTTP 412 (`FailedPrecondition`) as
 //! idempotent success so concurrent uploads of identical digests avoid overwrite contention.
+//! File uploads pass a precomputed CRC32C (`with_known_crc32c`), so it travels in the upload
+//! metadata and Cloud Storage refuses a mismatching payload before the object exists.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -43,6 +45,32 @@ use super::{
 use crate::store::{
     BlobRecord, BlobStore, StoreError, StoreResult, expected_range_len, stream_inline_blob,
 };
+
+/// Reads `file` to its end and returns it rewound, with the CRC32C of its contents.
+async fn file_crc32c(
+    mut file: tokio::fs::File,
+    path: &Path,
+) -> StoreResult<(tokio::fs::File, u32)> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let read_err = |e: std::io::Error| {
+        StoreError::Backend(format!(
+            "failed to read staged blob {}: {e}",
+            path.display()
+        ))
+    };
+    let mut crc = 0;
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).await.map_err(read_err)?;
+        if n == 0 {
+            break;
+        }
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
+    }
+    file.rewind().await.map_err(read_err)?;
+    Ok((file, crc))
+}
 
 fn check_reported_object_size(
     blob_id: &[u8],
@@ -392,9 +420,16 @@ where
                 )));
             }
 
+            // Sent with the upload, so Cloud Storage refuses a payload that does not match it
+            // before the object exists. Without it, an upload under the client's resumable
+            // threshold sends the CRC32C as a trailing multipart part, which fake-gcs-server
+            // stores as object data (jj-vcs/jj-server#110). Larger uploads read the file
+            // twice either way: the client precomputes their CRC32C itself.
+            let (file, crc32c) = file_crc32c(file, temp_path).await?;
             let res = self
                 .client
                 .write_object(&self.bucket_resource, key, file)
+                .with_known_crc32c(crc32c)
                 .set_if_generation_match(0)
                 .set_cache_control(IMMUTABLE_CACHE_CONTROL)
                 .set_content_type("application/octet-stream")

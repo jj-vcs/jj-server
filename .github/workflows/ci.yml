@@ -156,14 +156,6 @@ jobs:
       # The ci profile in .config/nextest.toml retries a failed test once, so
       # a flaky test shows up as FLAKY in the report instead of failing the
       # job, and ends a test that hangs after 5 minutes.
-      #
-      # gcs_blob_store_contract_suite_emulator fails against fake-gcs-server
-      # (jj-vcs/jj-server#110: the emulator stores the upload's CRC32C part as
-      # data). It is the only test that uses the GCS emulator, so until #110 is
-      # fixed nothing here exercises it and JJ_SERVER_REQUIRE_GCS has no effect.
-      # Remove the filter as part of the fix for #110.
-      - run: >-
-          cargo nextest run --workspace --locked --profile ci
-          -E 'not test(=store::gcsblob::tests::gcs_blob_store_contract_suite_emulator)'
+      - run: cargo nextest run --workspace --locked --profile ci
       # nextest does not run doctests.
       - run: cargo test --workspace --locked --doc

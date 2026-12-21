@@ -4385,6 +4385,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "crc32c",
  "deadpool-postgres",
  "futures 0.3.32",
  "gix 0.85.0",

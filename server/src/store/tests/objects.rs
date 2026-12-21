@@ -2318,7 +2318,6 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
     }
     assert_eq!(streamed, b"23456789");
 
-    // Before the temp-file upload, which fails on the Cloud Storage emulator (#110).
     super::ranges::run_blob_range_contract_tests(blobs.clone()).await;
 
     // Temp-file upload roundtrips identically.
