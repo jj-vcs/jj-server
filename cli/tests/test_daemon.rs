@@ -741,6 +741,18 @@ async fn test_stopped_daemon_falls_back_to_direct_quickly() {
         .output()
         .unwrap();
     signal("-CONT");
+    // The same command without the daemon, so the bound below is on what the stopped daemon
+    // adds, whatever this machine and build take for `jj log` itself.
+    let start = std::time::Instant::now();
+    let direct = jj_daemon_cmd(&ws, &xdg, &daemon_dir, &cache_dir)
+        .env("JJ_SERVER_USE_DAEMON", "0")
+        .args(["log", "-r", "@"])
+        .output()
+        .unwrap();
+    let direct_elapsed = start.elapsed();
+    assert!(direct.status.success(), "{direct:?}");
+    let cost = elapsed.saturating_sub(direct_elapsed);
+    eprintln!("the stopped daemon added {cost:?} to {direct_elapsed:?}");
     let status = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(
         status.contains(&format!(
@@ -749,9 +761,11 @@ async fn test_stopped_daemon_falls_back_to_direct_quickly() {
         "status must report the stopped daemon: {status}"
     );
     assert!(out.status.success(), "{out:?}");
+    // About 0.6 s (one 500 ms health probe); about 1.7 s without the check for a live but
+    // silent daemon.
     assert!(
-        elapsed < std::time::Duration::from_millis(1500),
-        "a stopped daemon cost {elapsed:?}"
+        cost < std::time::Duration::from_millis(1000),
+        "a stopped daemon cost {cost:?}"
     );
 }
 
