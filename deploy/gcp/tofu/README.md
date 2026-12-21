@@ -123,6 +123,7 @@ Then, on the client:
 
 ```bash
 export JJ_SERVER_CLIENT_AUTH_TOKEN="$(jj-demo-token)"
+export JJ_SERVER_CLIENT_AUTH_ORIGINS="$SERVER"   # send the token only to this server
 jj server clone --server "$SERVER" hello-repo ~/ws
 ```
 
@@ -144,6 +145,7 @@ In a second terminal, give the client the server address and token:
 ```bash
 export SERVER=http://127.0.0.1:8080
 export JJ_SERVER_CLIENT_AUTH_TOKEN="$(gcloud secrets versions access latest --secret=jj-gcp-auth-token --project=YOUR_PROJECT)"
+export JJ_SERVER_CLIENT_AUTH_ORIGINS="$SERVER"   # send the token only to this server
 export JJ_SERVER_USE_DAEMON=0
 ```
 

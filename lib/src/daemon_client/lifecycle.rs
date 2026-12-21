@@ -23,8 +23,8 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! Spawned daemons run in an independent process group on Unix with stdout and
-//! stderr appended to `0600` `<state_dir>/daemon.log` and `JJ_SERVER_CLIENT_AUTH_TOKEN`
-//! and `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` cleared from the child environment. Termination checks
+//! stderr appended to `0600` `<state_dir>/daemon.log` and every `JJ_SERVER_CLIENT_AUTH*`
+//! variable and `JJ_SERVER_COMMIT_TOKEN` cleared from the child environment. Termination checks
 //! OS process identity (or Unix `SO_PEERCRED` peer verification) before signaling a PID.
 
 use std::fs;
@@ -135,11 +135,23 @@ pub(super) fn build_daemon_command(
         .arg(abs(state_dir))
         .arg("--cache-dir")
         .arg(abs(cache_dir))
-        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
-        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
+    // The daemon holds no credentials: strip every client credential variable.
+    for (name, _) in std::env::vars_os() {
+        if jj_server_client_auth::is_credential_env_var(&name) {
+            cmd.env_remove(name);
+        }
+    }
+    for name in [
+        jj_server_client_auth::AUTH_TOKEN_VAR,
+        jj_server_client_auth::AUTH_TOKEN_FILE_VAR,
+        jj_server_client_auth::AUTH_ORIGINS_VAR,
+        jj_server_client_auth::COMMIT_TOKEN_VAR,
+    ] {
+        cmd.env_remove(name);
+    }
 
     #[cfg(unix)]
     {

@@ -33,9 +33,16 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) fn git_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if jj_server_client_auth::is_credential_env_var(&name) {
+            cmd.env_remove(name);
+        }
+    }
     for var in [
-        "JJ_SERVER_CLIENT_AUTH_TOKEN",
-        "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
+        jj_server_client_auth::AUTH_TOKEN_VAR,
+        jj_server_client_auth::AUTH_TOKEN_FILE_VAR,
+        jj_server_client_auth::AUTH_ORIGINS_VAR,
+        jj_server_client_auth::COMMIT_TOKEN_VAR,
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
@@ -674,5 +681,7 @@ mod tests {
             .collect();
         assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")));
         assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")));
+        assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_ORIGINS")));
+        assert!(removed.contains(OsStr::new("JJ_SERVER_COMMIT_TOKEN")));
     }
 }

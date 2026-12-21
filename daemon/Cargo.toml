@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 bytes = "1"
+jj-server-client-auth = { path = "../client-auth" }
 jj-server-common = { path = "../common" }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"

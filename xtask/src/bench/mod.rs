@@ -85,6 +85,9 @@ const ISOLATED_REPO_DISABLE_SYNC_ARGS: &[&str] = &[
 #[derive(Clone, Copy)]
 struct BenchCommandOptions<'a> {
     auth_token: Option<&'a str>,
+    /// The server URL the token is bound to (`JJ_SERVER_CLIENT_AUTH_ORIGINS`): jj refuses a
+    /// legacy token sent in clear to a non-loopback `http://` server that nothing binds.
+    token_origin: &'a str,
     daemon_ctx: Option<(&'a Path, &'a Path, &'a Path)>,
     sync_project_commits: bool,
 }
@@ -319,6 +322,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
             &xdg_dir,
             BenchCommandOptions {
                 auth_token: auth_token.as_deref(),
+                token_origin: &target_url,
                 daemon_ctx: Some((dbin, &daemon_state_dir, &daemon_cache_dir)),
                 sync_project_commits,
             },
@@ -355,6 +359,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
         &xdg_dir,
         BenchCommandOptions {
             auth_token: auth_token.as_deref(),
+            token_origin: &target_url,
             daemon_ctx: daemon_bin
                 .as_deref()
                 .map(|b| (b, daemon_state_dir.as_path(), daemon_cache_dir.as_path())),
@@ -385,6 +390,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
         &xdg_dir,
         BenchCommandOptions {
             auth_token: auth_token.as_deref(),
+            token_origin: &target_url,
             daemon_ctx: daemon_bin
                 .as_deref()
                 .map(|b| (b, daemon_state_dir.as_path(), daemon_cache_dir.as_path())),
@@ -431,6 +437,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 .map(|(b, s, c)| (b.as_path(), s.as_path(), c.as_path()));
             let cmd_opts = BenchCommandOptions {
                 auth_token: auth.as_deref(),
+                token_origin: url.as_str(),
                 daemon_ctx: d_ref,
                 sync_project_commits: !isolated,
             };
@@ -461,6 +468,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                     &ws_dir,
                     &xdg,
                     auth.as_deref(),
+                    &url,
                     d_ref,
                 );
                 execute_bench_jj_command(disable_sync_cmd, ISOLATED_REPO_DISABLE_SYNC_ARGS).await?;
@@ -508,6 +516,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
         let jj = Arc::clone(&shared_jj);
         let xdg = Arc::clone(&shared_xdg);
         let auth = Arc::clone(&shared_auth);
+        let url = Arc::clone(&shared_url);
         let daemon_ctx = Arc::clone(&shared_daemon);
         let commits_k = opts.commits_per_agent;
         let barrier = Arc::clone(&barrier);
@@ -520,6 +529,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 .map(|(b, s, c)| (b.as_path(), s.as_path(), c.as_path()));
             let cmd_opts = BenchCommandOptions {
                 auth_token: auth.as_deref(),
+                token_origin: url.as_str(),
                 daemon_ctx: d_ref,
                 sync_project_commits,
             };
@@ -580,6 +590,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
         let jj = Arc::clone(&shared_jj);
         let xdg = Arc::clone(&shared_xdg);
         let auth = Arc::clone(&shared_auth);
+        let url = Arc::clone(&shared_url);
         let daemon_ctx = Arc::clone(&shared_daemon);
         collect_set.spawn(async move {
             let d_ref = daemon_ctx
@@ -592,6 +603,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 &xdg,
                 BenchCommandOptions {
                     auth_token: auth.as_deref(),
+                    token_origin: url.as_str(),
                     daemon_ctx: d_ref,
                     sync_project_commits,
                 },
@@ -628,6 +640,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
         verify_set.spawn(async move {
             let cmd_opts = BenchCommandOptions {
                 auth_token: auth.as_deref(),
+                token_origin: url.as_str(),
                 daemon_ctx: None,
                 sync_project_commits,
             };
@@ -677,6 +690,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
     if let Some(dbin) = &daemon_bin {
         let daemon_read_opts = BenchCommandOptions {
             auth_token: auth_token.as_deref(),
+            token_origin: &target_url,
             daemon_ctx: Some((dbin, &daemon_state_dir, &daemon_cache_dir)),
             sync_project_commits,
         };
@@ -713,6 +727,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
             &xdg_dir,
             BenchCommandOptions {
                 auth_token: auth_token.as_deref(),
+                token_origin: &target_url,
                 daemon_ctx: Some((dbin, &daemon_state_dir, &daemon_cache_dir)),
                 sync_project_commits,
             },
@@ -989,9 +1004,11 @@ fn build_bench_jj_command(
         cmd.env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0");
     }
     if let Some(tok) = cmd_opts.auth_token {
-        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok);
+        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok)
+            .env("JJ_SERVER_CLIENT_AUTH_ORIGINS", cmd_opts.token_origin);
     } else {
-        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
+            .env_remove("JJ_SERVER_CLIENT_AUTH_ORIGINS");
     }
     if let Some((daemon_bin, state_dir, cache_dir)) = cmd_opts.daemon_ctx {
         cmd.env("JJ_SERVER_USE_DAEMON", "1")
@@ -1009,6 +1026,7 @@ fn build_isolated_repo_disable_sync_command(
     ws_dir: &Path,
     xdg_dir: &Path,
     auth_token: Option<&str>,
+    token_origin: &str,
     daemon_ctx: Option<(&Path, &Path, &Path)>,
 ) -> TokioCommand {
     let args: Vec<&OsStr> = ISOLATED_REPO_DISABLE_SYNC_ARGS
@@ -1021,6 +1039,7 @@ fn build_isolated_repo_disable_sync_command(
         xdg_dir,
         BenchCommandOptions {
             auth_token,
+            token_origin,
             daemon_ctx,
             sync_project_commits: false,
         },
