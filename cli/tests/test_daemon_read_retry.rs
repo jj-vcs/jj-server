@@ -72,6 +72,7 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "file",
         "file_killed_mid_read",
         "file_stopped_mid_read",
+        "list_commits",
     ];
     for case in cases {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -162,6 +163,10 @@ async fn read_retry_case() {
     {
         let sig = if sig == "killed" { "-KILL" } else { "-STOP" };
         read_file_with_daemon_failing_mid_read(sig, &ws, &state_dir, &mut daemons).await;
+        return;
+    }
+    if case == "list_commits" {
+        list_commits_after_daemon_killed(&ws, &state_dir, server.url(), &store, &mut daemons).await;
         return;
     }
     if let Some(object_case) = ObjectCase::parse(&case) {
@@ -415,4 +420,63 @@ async fn read_file_with_daemon_failing_mid_read(
         content.len()
     );
     eprintln!("{sig} mid-read: whole file read in {:?}", start.elapsed());
+}
+
+/// The project commit sync (`ListCommits`) of an index load retries directly when the daemon
+/// died: a commit written since the last sync is indexed. Without the retry the sync fails, the
+/// load keeps the local index with a warning, and the commit is missing.
+async fn list_commits_after_daemon_killed(
+    ws: &Path,
+    state_dir: &Path,
+    server_url: &str,
+    op_heads: &JjServerOpHeadsStore,
+    daemons: &mut KillOnDrop,
+) {
+    use jj_lib::index_store::IndexStore as _;
+
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
+    let repo = ws.join(".jj/repo");
+    let backend = JjServerBackend::load(&repo.join("store")).unwrap();
+    let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
+    let store = jj_lib::store::Store::new(
+        Box::new(JjServerBackend::load(&repo.join("store")).unwrap()),
+        signer,
+        settings.merge_options().unwrap(),
+    );
+    let op_store: std::sync::Arc<dyn jj_lib::op_store::OpStore> = std::sync::Arc::new(
+        jj_server_lib::op_store::JjServerOpStore::load(&repo.join("store")).unwrap(),
+    );
+    let op_id = op_heads
+        .get_op_heads_without_reconciliation()
+        .await
+        .unwrap()
+        .remove(0);
+    let op_data = op_store.read_operation(&op_id).await.unwrap();
+    let op = jj_lib::operation::Operation::new(op_store, op_id, op_data);
+    let index_store =
+        jj_server_lib::index_store::JjServerIndexStore::load(&settings, &repo.join("index"))
+            .unwrap();
+    // Through the daemon, which the writes below start.
+    let objects = write_objects(&backend).await;
+    index_store.get_index_at_op(&op, &store).await.unwrap();
+    let mut later = backend.read_commit(&objects.commit_id).await.unwrap();
+    later.description = "written after the first sync\n".to_string();
+    let (later_id, _) = backend.write_commit(later, None).await.unwrap();
+
+    kill_daemon_with_route_cached(state_dir, server_url, daemons).await;
+    let index = tokio::time::timeout(
+        Duration::from_secs(15),
+        index_store.get_index_at_op(&op, &store),
+    )
+    .await
+    .expect("index load hung")
+    .unwrap();
+    assert!(
+        index.as_index().has_id(&later_id).await.unwrap(),
+        "the commit written after the first sync is not indexed: ListCommits did not retry"
+    );
 }

@@ -745,100 +745,109 @@ async fn list_project_commits_with_max_pages(
     max_pages: usize,
     cursor_reset: Arc<AtomicBool>,
 ) -> Result<(Vec<CommitId>, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
-    run_on_tokio(async move {
-        let mut client = connect_backend_client(server_url).await?;
-        let mut active_since = since_token;
-        let mut all_ids = Vec::new();
-        let mut page_token = Vec::new();
-        let mut seen_page_tokens: HashSet<Vec<u8>> = HashSet::new();
-        let mut final_sync_token = Vec::new();
-        let mut pages_fetched: usize = 0;
-        loop {
-            match client
-                .list_commits(tonic::Request::new(
-                    jj_server_common::backend::ListCommitsRequest {
-                        project_id: project_id.clone(),
-                        page_token: page_token.clone(),
-                        page_size: LIST_COMMITS_PAGE_SIZE,
-                        since_token: active_since.clone(),
-                    },
-                ))
-                .await
-            {
-                Ok(resp) => {
-                    pages_fetched += 1;
-                    let res = resp.into_inner();
-                    if res.commit_ids.is_empty() && !res.next_page_token.is_empty() {
-                        return Err(format!(
-                            "ListCommits returned empty page with non-empty next_page_token for project {project_id}"
-                        )
-                        .into());
-                    }
-                    // A full scan's watermark is read before its first page, so keep the first
-                    // one; each incremental page advances the watermark, so keep the latest.
-                    if !res.sync_token.is_empty()
-                        && (final_sync_token.is_empty() || !active_since.is_empty())
-                    {
-                        final_sync_token = res.sync_token;
-                    }
-                    for b in res.commit_ids {
-                        if b.len() != jj_server_common::COMMIT_ID_LENGTH {
+    // A listing is a read: if jj-server-daemon fails during it, it starts over directly.
+    run_on_tokio(crate::util::read_with_direct_retry(move || {
+        let server_url = server_url.clone();
+        let project_id = project_id.clone();
+        let since_token = since_token.clone();
+        let cursor_path = cursor_path.clone();
+        let cursor_lock = Arc::clone(&cursor_lock);
+        let cursor_reset = Arc::clone(&cursor_reset);
+        async move {
+            let mut client = connect_backend_client(server_url).await?;
+            let mut active_since = since_token;
+            let mut all_ids = Vec::new();
+            let mut page_token = Vec::new();
+            let mut seen_page_tokens: HashSet<Vec<u8>> = HashSet::new();
+            let mut final_sync_token = Vec::new();
+            let mut pages_fetched: usize = 0;
+            loop {
+                match client
+                    .list_commits(tonic::Request::new(
+                        jj_server_common::backend::ListCommitsRequest {
+                            project_id: project_id.clone(),
+                            page_token: page_token.clone(),
+                            page_size: LIST_COMMITS_PAGE_SIZE,
+                            since_token: active_since.clone(),
+                        },
+                    ))
+                    .await
+                {
+                    Ok(resp) => {
+                        pages_fetched += 1;
+                        let res = resp.into_inner();
+                        if res.commit_ids.is_empty() && !res.next_page_token.is_empty() {
                             return Err(format!(
-                                "ListCommits returned invalid commit_id length {} (expected {})",
-                                b.len(),
-                                jj_server_common::COMMIT_ID_LENGTH
+                                "ListCommits returned empty page with non-empty next_page_token for project {project_id}"
                             )
                             .into());
                         }
-                        all_ids.push(CommitId::from_bytes(&b));
-                    }
-                    if res.next_page_token.is_empty() {
-                        break;
-                    }
-                    if pages_fetched >= max_pages {
-                        return Err(ListCommitsPageLimitError {
-                            max_pages,
-                            project_id,
+                        // A full scan's watermark is read before its first page, so keep the first
+                        // one; each incremental page advances the watermark, so keep the latest.
+                        if !res.sync_token.is_empty()
+                            && (final_sync_token.is_empty() || !active_since.is_empty())
+                        {
+                            final_sync_token = res.sync_token;
                         }
-                        .into());
+                        for b in res.commit_ids {
+                            if b.len() != jj_server_common::COMMIT_ID_LENGTH {
+                                return Err(format!(
+                                    "ListCommits returned invalid commit_id length {} (expected {})",
+                                    b.len(),
+                                    jj_server_common::COMMIT_ID_LENGTH
+                                )
+                                .into());
+                            }
+                            all_ids.push(CommitId::from_bytes(&b));
+                        }
+                        if res.next_page_token.is_empty() {
+                            break;
+                        }
+                        if pages_fetched >= max_pages {
+                            return Err(ListCommitsPageLimitError {
+                                max_pages,
+                                project_id,
+                            }
+                            .into());
+                        }
+                        if !seen_page_tokens.insert(res.next_page_token.clone()) {
+                            return Err(format!(
+                                "ListCommits pagination cursor repeated or failed to advance for project {project_id}"
+                            )
+                            .into());
+                        }
+                        page_token = res.next_page_token;
                     }
-                    if !seen_page_tokens.insert(res.next_page_token.clone()) {
-                        return Err(format!(
-                            "ListCommits pagination cursor repeated or failed to advance for project {project_id}"
-                        )
-                        .into());
+                    Err(status)
+                        if matches!(
+                            status.code(),
+                            tonic::Code::InvalidArgument | tonic::Code::Unimplemented
+                        ) && !active_since.is_empty() =>
+                    {
+                        tracing::warn!(
+                            project_id = %project_id,
+                            error = %status,
+                            "Server rejected saved JjServerIndexStore sync_token; clearing cursor and falling back to full sync"
+                        );
+                        let lock = Arc::clone(&cursor_lock);
+                        let path = cursor_path.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || clear_cursor_file_locked(&lock, &path))
+                                .await;
+                        cursor_reset.store(true, Ordering::SeqCst);
+                        active_since.clear();
+                        all_ids.clear();
+                        page_token.clear();
+                        seen_page_tokens.clear();
+                        final_sync_token.clear();
+                        pages_fetched = 0;
                     }
-                    page_token = res.next_page_token;
+                    Err(status) => return Err(status.into()),
                 }
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::InvalidArgument | tonic::Code::Unimplemented
-                    ) && !active_since.is_empty() =>
-                {
-                    tracing::warn!(
-                        project_id = %project_id,
-                        error = %status,
-                        "Server rejected saved JjServerIndexStore sync_token; clearing cursor and falling back to full sync"
-                    );
-                    let lock = Arc::clone(&cursor_lock);
-                    let path = cursor_path.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || clear_cursor_file_locked(&lock, &path))
-                            .await;
-                    cursor_reset.store(true, Ordering::SeqCst);
-                    active_since.clear();
-                    all_ids.clear();
-                    page_token.clear();
-                    seen_page_tokens.clear();
-                    final_sync_token.clear();
-                    pages_fetched = 0;
-                }
-                Err(status) => return Err(status.into()),
             }
+            Ok((all_ids, final_sync_token))
         }
-        Ok((all_ids, final_sync_token))
-    })
+    }))
     .await
 }
 
