@@ -19195,3 +19195,22 @@ fn workspace_users_author_commits_with_their_verified_email() {
         )
     );
 }
+
+#[test]
+fn google_service_accounts_author_commits_with_their_email() {
+    let identity = crate::auth::TestIdentity {
+        kind: crate::auth::CallerKind::OidcServiceAccount,
+        subject: "109876543210987654321".into(),
+        issuer: Some("https://accounts.google.com".into()),
+        email: Some("ci@proj.iam.gserviceaccount.com".into()),
+        ..crate::auth::TestIdentity::default()
+    }
+    .build();
+    assert_eq!(
+        super::engine::author_for_identity(Some(&identity)),
+        (
+            "ci".to_string(),
+            "ci@proj.iam.gserviceaccount.com".to_string()
+        )
+    );
+}

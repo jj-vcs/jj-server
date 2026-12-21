@@ -372,6 +372,13 @@ emails = ["contractor@partner.example"] # Workspace accounts (hd present), any d
 admin_emails = ["lead@example.com"]      # keep small: see the note below
 create_projects = false
 
+[google.service_accounts]        # Google service accounts (VMs, CI) with format=full tokens
+audiences = ["https://jj.example.com"] # server-specific, not secret; never a client ID
+emails = ["ci@my-project.iam.gserviceaccount.com"]
+subjects = []                    # numeric unique IDs, never reused after deletion
+admin_subjects = []              # admins by unique ID only; there is no admin_emails here
+create_projects = false
+
 [tokenreview]                    # optional catch-all for ServiceAccount tokens
 # admit replaces --auth-k8s-allowed-service-accounts, so allowed_service_accounts is refused here.
 # --project-sa-allowlist still applies beside this file: after admission, it confines each
@@ -383,6 +390,8 @@ admin_subjects = ["system:serviceaccount:platform:cleanup"]
 ```
 
 The gcloud audience is shared: a token minted with `gcloud auth print-identity-token` is accepted by every service that trusts that audience, so any such service can replay it here as its user until it expires (about an hour). Hand these tokens only to services you trust, and keep `admin_emails` small. Email and domain rules trust the current owner of the domain: if a listed domain changes hands, its new owner's accounts match the same rules.
+
+The service-account audience is not a secret: any service account can mint a token for it, so only the email and unique-ID rules decide who gets in. A deleted service account's email can be reused by a new account, so email rules trust whoever may create service accounts in that project. That is accepted for membership only: service-account admins are named by unique ID (`admin_subjects`), which is never reused. For the same reason `create_projects = true` is refused in a section that lists `emails`: admit the service accounts that may create projects by unique ID (`subjects`). A service account gets a token for the audience with its email included: on a VM, from the metadata server's `identity?audience=<audience>&format=full`, or with `gcloud auth print-identity-token --audiences=<audience> --include-email`. A token without the email gets `not-admitted` with that hint. Without `[google.users]`, a user's gcloud token matches no audience and gets the generic `invalid bearer token`. The ServiceAccount project allowlist (`JJ_SERVER_PROJECT_SA_ALLOWLIST`) applies to Kubernetes service accounts only.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 

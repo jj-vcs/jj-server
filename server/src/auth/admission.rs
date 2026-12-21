@@ -45,6 +45,8 @@ pub enum CallerKind {
     StaticToken,
     OidcActor,
     OidcUser,
+    /// A Google service account, verified from a Google ID token with its email.
+    OidcServiceAccount,
     K8sServiceAccount,
     CommitScoped,
 }
@@ -56,6 +58,7 @@ impl CallerKind {
             Self::StaticToken => "static_token",
             Self::OidcActor => "oidc_actor",
             Self::OidcUser => "oidc_user",
+            Self::OidcServiceAccount => "oidc_service_account",
             Self::K8sServiceAccount => "k8s_service_account",
             Self::CommitScoped => "commit_scoped",
         }
@@ -258,10 +261,12 @@ impl CallerIdentity {
     /// whose `TokenReview` endpoint names no cluster identity.
     pub fn principal(&self) -> Option<Principal> {
         match self.kind {
-            CallerKind::OidcActor | CallerKind::OidcUser => Some(Principal {
-                issuer: Arc::clone(self.issuer.as_ref()?),
-                subject: self.subject.clone(),
-            }),
+            CallerKind::OidcActor | CallerKind::OidcUser | CallerKind::OidcServiceAccount => {
+                Some(Principal {
+                    issuer: Arc::clone(self.issuer.as_ref()?),
+                    subject: self.subject.clone(),
+                })
+            }
             CallerKind::StaticToken | CallerKind::CommitScoped | CallerKind::K8sServiceAccount => {
                 None
             }
@@ -465,6 +470,7 @@ pub(crate) enum Admission {
     /// Config-mode Google rules, per token class.
     Google {
         users: Option<super::google::GoogleUserRules>,
+        service_accounts: Option<super::google::GoogleServiceAccountRules>,
     },
     /// Config-mode static tokens: an explicit role for the one shared subject.
     Static {
@@ -496,16 +502,22 @@ impl Admission {
                 identity.stamp_issuer = true;
                 Ok(identity)
             }
-            Self::Google { users } => {
-                let rules = match (authenticated.kind, users) {
-                    (CallerKind::OidcUser, Some(rules)) => rules,
-                    _ => {
-                        return Err(NotAdmitted {
-                            message: super::google::NOT_A_WORKSPACE_USER.to_string(),
-                        });
-                    }
-                };
-                let (authenticated, role, create_projects) = rules.admit(authenticated)?;
+            Self::Google {
+                users,
+                service_accounts,
+            } => {
+                let (authenticated, role, create_projects) =
+                    match (authenticated.kind, users, service_accounts) {
+                        (CallerKind::OidcUser, Some(rules), _) => rules.admit(authenticated)?,
+                        (CallerKind::OidcServiceAccount, _, Some(rules)) => {
+                            rules.admit(authenticated)?
+                        }
+                        _ => {
+                            return Err(NotAdmitted {
+                                message: super::google::NOT_A_WORKSPACE_USER.to_string(),
+                            });
+                        }
+                    };
                 let mut identity = CallerIdentity::from_authenticated(authenticated, role);
                 identity.create_projects = create_projects;
                 identity.stamp_issuer = true;
@@ -582,9 +594,17 @@ impl Admission {
         match self {
             Self::Legacy => "legacy",
             Self::Static { .. } => "static_tokens.role",
-            Self::Google { users } => users
-                .as_ref()
-                .map_or("google", |rules| rules.matched_rule(identity)),
+            Self::Google {
+                users,
+                service_accounts,
+            } => match identity.kind() {
+                CallerKind::OidcServiceAccount => service_accounts
+                    .as_ref()
+                    .map_or("google", |rules| rules.matched_rule(identity)),
+                _ => users
+                    .as_ref()
+                    .map_or("google", |rules| rules.matched_rule(identity)),
+            },
             Self::Rules {
                 admit,
                 admin_subjects,
@@ -728,6 +748,7 @@ pub(in crate::auth) fn compute_stable_caller_key(identity: &CallerIdentity) -> O
         CallerKind::StaticToken | CallerKind::CommitScoped => return None,
         CallerKind::OidcActor => "oidc-actor",
         CallerKind::OidcUser => "oidc-user",
+        CallerKind::OidcServiceAccount => "oidc-sa",
         CallerKind::K8sServiceAccount => "k8s-sa",
     };
     let write_str = |h: &mut Sha256, s: &str| {

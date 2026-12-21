@@ -36,7 +36,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::google::{GoogleClasses, GoogleUserRules, domain_set, email_set};
+use super::google::{
+    GoogleClasses, GoogleServiceAccountRules, GoogleUserRules, domain_set, email_set,
+    service_account_email_set, subject_set as sa_subject_set,
+};
 use super::registry::{AuthenticatorRegistry, JwtAuthenticator};
 use super::{
     Admission, Admit, BearerAuthInterceptor, CommitTokenAuthority, K8sTokenReviewConfig,
@@ -63,6 +66,27 @@ pub struct AuthConfigFile {
 #[serde(deny_unknown_fields)]
 struct GoogleSection {
     users: Option<GoogleUsersSection>,
+    service_accounts: Option<GoogleServiceAccountsSection>,
+}
+
+/// Google service accounts, with their own server-specific audiences and `format=full` tokens.
+/// The audience is not a secret: any service account can mint a token for it, so only the rules
+/// decide who gets in.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleServiceAccountsSection {
+    audiences: Vec<String>,
+    #[serde(default)]
+    emails: Vec<String>,
+    /// Numeric service-account unique IDs (the token's `sub`), never reused by a recreated
+    /// account, unlike emails.
+    #[serde(default)]
+    subjects: Vec<String>,
+    /// Admins by unique ID only: a recreated account reuses its email, never its unique ID.
+    #[serde(default)]
+    admin_subjects: Vec<String>,
+    #[serde(default)]
+    create_projects: bool,
 }
 
 /// Google Workspace users. No `admit` and no `any`: a public issuer admits only by name.
@@ -269,26 +293,77 @@ fn audience_list(field: &str, entries: &[String]) -> Result<Vec<String>, String>
 }
 
 fn google_authenticator(google: &GoogleSection) -> Result<(JwtAuthenticator, Admission), String> {
-    let Some(users) = &google.users else {
-        return Err("[google] needs a [google.users] section".to_string());
-    };
-    let user_audiences = audience_list("[google.users] audiences", &users.audiences)?;
-    let rules = GoogleUserRules {
-        domains: domain_set("[google.users] domains", &users.domains)?,
-        emails: email_set("[google.users] emails", &users.emails)?,
-        admin_emails: email_set("[google.users] admin_emails", &users.admin_emails)?,
-        create_projects: users.create_projects,
-    };
-    if rules.domains.is_empty() && rules.emails.is_empty() && rules.admin_emails.is_empty() {
+    if google.users.is_none() && google.service_accounts.is_none() {
         return Err(
-            "[google.users] admits no one: list domains, emails or admin_emails".to_string(),
+            "[google] needs a [google.users] or [google.service_accounts] section".to_string(),
         );
     }
-    let validator = OidcValidator::google(GoogleClasses { user_audiences })
+    let mut user_audiences = Vec::new();
+    let users = match &google.users {
+        Some(users) => {
+            user_audiences = audience_list("[google.users] audiences", &users.audiences)?;
+            let rules = GoogleUserRules {
+                domains: domain_set("[google.users] domains", &users.domains)?,
+                emails: email_set("[google.users] emails", &users.emails)?,
+                admin_emails: email_set("[google.users] admin_emails", &users.admin_emails)?,
+                create_projects: users.create_projects,
+            };
+            if rules.domains.is_empty() && rules.emails.is_empty() && rules.admin_emails.is_empty()
+            {
+                return Err(
+                    "[google.users] admits no one: list domains, emails or admin_emails"
+                        .to_string(),
+                );
+            }
+            Some(rules)
+        }
+        None => None,
+    };
+    let mut service_account_audiences = Vec::new();
+    let service_accounts = match &google.service_accounts {
+        Some(sas) => {
+            const SECTION: &str = "[google.service_accounts]";
+            service_account_audiences =
+                audience_list(&format!("{SECTION} audiences"), &sas.audiences)?;
+            let rules = GoogleServiceAccountRules {
+                emails: service_account_email_set(&format!("{SECTION} emails"), &sas.emails)?,
+                subjects: sa_subject_set(&format!("{SECTION} subjects"), &sas.subjects)?,
+                admin_subjects: sa_subject_set(
+                    &format!("{SECTION} admin_subjects"),
+                    &sas.admin_subjects,
+                )?,
+                create_projects: sas.create_projects,
+            };
+            if rules.emails.is_empty()
+                && rules.subjects.is_empty()
+                && rules.admin_subjects.is_empty()
+            {
+                return Err(format!(
+                    "{SECTION} admits no one: list emails, subjects or admin_subjects"
+                ));
+            }
+            // A deleted service account's email can be re-created by a new account, so email
+            // rules admit members only. A section-wide creation grant would reach those emails.
+            if rules.create_projects && !rules.emails.is_empty() {
+                return Err(format!(
+                    "{SECTION} create_projects = true is refused beside emails: a deleted service \
+                     account's email can be re-created by a new account, so emails admit members \
+                     only; admit the accounts that may create projects by unique ID in subjects"
+                ));
+            }
+            Some(rules)
+        }
+        None => None,
+    };
+    let classes = GoogleClasses::new(user_audiences, service_account_audiences)
         .map_err(|err| format!("[google]: {err}"))?;
+    let validator = OidcValidator::google(classes).map_err(|err| format!("[google]: {err}"))?;
     Ok((
         JwtAuthenticator::Oidc(validator),
-        Admission::Google { users: Some(rules) },
+        Admission::Google {
+            users,
+            service_accounts,
+        },
     ))
 }
 
@@ -678,6 +753,71 @@ mod tests {
             assert!(build(&raw).is_err(), "{field} = {entry:?}");
         }
         assert!(build("[google]\n").unwrap_err().contains("[google.users]"));
+    }
+
+    #[test]
+    fn service_account_project_creation_never_rests_on_an_email() {
+        let sa = |rules: &str| {
+            format!("[google.service_accounts]\naudiences = [\"https://jj.example.com\"]\n{rules}")
+        };
+        let email = "emails = [\"ci@proj.iam.gserviceaccount.com\"]";
+        let subject = "subjects = [\"109876543210987654321\"]";
+        let err = build(&sa(&format!("{email}\ncreate_projects = true"))).unwrap_err();
+        assert!(
+            err.contains("create_projects = true is refused beside emails"),
+            "{err}"
+        );
+        let err = build(&sa(&format!("{email}\n{subject}\ncreate_projects = true"))).unwrap_err();
+        assert!(err.contains("by unique ID in subjects"), "{err}");
+        assert!(build(&sa(&format!("{subject}\ncreate_projects = true"))).is_ok());
+        assert!(build(&sa(&format!("{email}\ncreate_projects = false"))).is_ok());
+    }
+
+    #[test]
+    fn google_service_account_audiences_are_private_and_never_shared_with_users() {
+        let sa = |aud: &str, rules: &str| {
+            format!("[google.service_accounts]\naudiences = [{aud:?}]\n{rules}")
+        };
+        let ok_rule = "emails = [\"ci@proj.iam.gserviceaccount.com\"]";
+        assert!(build(&sa("https://jj.example.com", ok_rule)).is_ok());
+        // An OAuth client ID is a user audience: anyone's gcloud token carries it.
+        let err = build(&sa("32555940559.apps.googleusercontent.com", ok_rule)).unwrap_err();
+        assert!(err.contains("OAuth client ID"), "{err}");
+        let err = build(&sa("X.Apps.GoogleUserContent.com", ok_rule)).unwrap_err();
+        assert!(err.contains("OAuth client ID"), "{err}");
+        // No audience may name two classes.
+        let both = format!(
+            "{GOOGLE}\n[google.service_accounts]\naudiences = [\"32555940559.apps.googleusercontent.com\", \"https://jj.example.com\"]\n{ok_rule}"
+        );
+        assert!(build(&both).is_err());
+        let overlap = "[google.users]\naudiences = [\"https://jj.example.com\"]\ndomains = [\"example.com\"]\n\
+            [google.service_accounts]\naudiences = [\"https://jj.example.com\"]\nemails = [\"ci@p.iam.gserviceaccount.com\"]";
+        let err = build(overlap).unwrap_err();
+        assert!(err.contains("both users and service accounts"), "{err}");
+        // Rules name service accounts explicitly.
+        assert!(
+            build(&sa("https://jj.example.com", ""))
+                .unwrap_err()
+                .contains("admits no one")
+        );
+        for bad in [
+            "emails = [\"alice@example.com\"]",
+            "admin_emails = [\"ops@p.iam.gserviceaccount.com\"]",
+            "admin_subjects = [\"ops@p.iam.gserviceaccount.com\"]",
+            "subjects = [\"abc\"]",
+            "subjects = [\"\"]",
+            "domains = [\"example.com\"]",
+            "admit = { any = true }",
+        ] {
+            assert!(build(&sa("https://jj.example.com", bad)).is_err(), "{bad}");
+        }
+        assert!(
+            build(&sa(
+                "https://jj.example.com",
+                "subjects = [\"109876543210987654321\"]"
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
