@@ -12,16 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Server origin normalization, credential file parsing and local error reporting.
+//! Client-side credentials for jj-server: which credential may go to which server origin.
 //!
-//! Only user-owned configuration can bind a credential to an origin. Parsing validates
-//! the binding without loading tokens or making network requests.
+//! # Invariants
+//! * Every origin decision and every dial use one [`Origin`] from one normaliser.
+//! * A credential of any kind is attached only for an origin the user bound at user level, in
+//!   the credentials file or (for now, with warnings) through the legacy variables. Nothing in
+//!   a repository can bind an origin or name a program to run.
+//! * A credentials-file entry never sends a credential in clear to a non-loopback host unless
+//!   the entry sets `allow_plaintext`. Through jj-server-daemon the lib marks each request
+//!   with its per-origin decision and the daemon refuses unmarked plaintext.
+//! * Local failures carry [`LOCAL_FAILURE_HEADER`] so callers classify them without reading
+//!   message text.
+//!
+//! # Process boundaries
+//! The crate reads the user's environment and home directory. jj-server-lib, jj-server-thin
+//! and jj-server-daemon use it. The jj-server binary links it only through jj-server-lib and
+//! never calls it.
 
 pub mod credentials;
 pub mod dial;
 pub mod error;
 pub mod origin;
+pub mod resolve;
+mod token_file;
 
 pub use credentials::{CredentialEntry, CredentialsFile, SourceSpec, default_credentials_path};
 pub use error::{AuthError, LOCAL_FAILURE_HEADER, LocalFailure};
 pub use origin::{Origin, OriginError};
+pub use resolve::{
+    AUTH_ORIGINS_VAR, AUTH_TOKEN_FILE_VAR, AUTH_TOKEN_VAR, AUTH_VAR_PREFIX, COMMIT_TOKEN_VAR,
+    ClientAuth, LegacyEnv, OriginCredential, PLAINTEXT_MARKER_HEADER, check_plaintext_upstream,
+    is_credential_env_var,
+};

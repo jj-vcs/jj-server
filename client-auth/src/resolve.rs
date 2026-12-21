@@ -1,0 +1,548 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-origin credential decisions.
+//!
+//! # Invariants
+//! A credential, of any kind, is attached only for an origin the user bound at user level:
+//! an entry in the credentials file, or a legacy `JJ_SERVER_CLIENT_AUTH_TOKEN[_FILE]`
+//! variable. Loopback is not exempt. Decisions are per [`Origin`] and memoised per process,
+//! so two repositories in one process get independent decisions.
+//!
+//! * A credentials-file entry is strict: a non-loopback `http://` origin is refused unless the
+//!   entry sets `allow_plaintext`.
+//! * Legacy variables keep working: with `JJ_SERVER_CLIENT_AUTH_ORIGINS` unset they apply to
+//!   every `https://` and loopback origin, with a warning, and are refused for a non-loopback
+//!   `http://` origin: nobody bound them to it, and a repository naming such an origin would
+//!   otherwise get the token in clear. When `JJ_SERVER_CLIENT_AUTH_ORIGINS` is set they apply
+//!   only to the listed origins, and a listed plaintext non-loopback origin gets a warning.
+//!   A later release makes the remaining warnings errors.
+//! * A legacy variable and a file entry that both apply to one origin is an error, not a
+//!   precedence rule.
+//! * An invalid or untrusted credentials file, or an invalid legacy variable, fails every
+//!   decision closed.
+//! * An origin with no binding gets no credential. When the user configured credentials (a
+//!   credentials file with entries, or a legacy bearer variable) and none applies to the
+//!   origin, the decision is a local failure, so nothing is sent to a server the user never
+//!   bound; with nothing configured, requests go out without a credential.
+//! * An explicit `--token-file` (jj-server-thin) follows the rules of
+//!   `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`, which it replaces: jj-server-thin takes its server from
+//!   the working directory, so the flag alone does not show which server the user meant.
+//! * Warnings go to `tracing` and to stderr, because the `jj` CLI hides tracing warnings by
+//!   default. Only client entry points (jj, jj-server-thin, jj-server-daemon) reach this code.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tonic::metadata::{Ascii, MetadataValue};
+
+use crate::credentials::{CredentialsFile, SourceSpec, default_credentials_path};
+use crate::error::{AuthError, LocalFailure};
+use crate::origin::Origin;
+use crate::token_file::{TokenFileReader, bearer_header};
+
+/// Legacy bearer token variable.
+pub const AUTH_TOKEN_VAR: &str = "JJ_SERVER_CLIENT_AUTH_TOKEN";
+/// Legacy bearer token file variable; it takes precedence over [`AUTH_TOKEN_VAR`].
+pub const AUTH_TOKEN_FILE_VAR: &str = "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE";
+/// Comma-separated origins the legacy variables are bound to.
+pub const AUTH_ORIGINS_VAR: &str = "JJ_SERVER_CLIENT_AUTH_ORIGINS";
+/// Prefix of every client credential variable; stripped from spawned helper processes.
+pub const AUTH_VAR_PREFIX: &str = "JJ_SERVER_CLIENT_AUTH";
+/// Commit-scoped read token variable (jj-server-thin).
+pub const COMMIT_TOKEN_VAR: &str = "JJ_SERVER_COMMIT_TOKEN";
+/// Request marker from the lib to jj-server-daemon: the user allowed this request's credential
+/// to reach its non-loopback `http://` upstream in clear.
+pub const PLAINTEXT_MARKER_HEADER: &str = "x-jj-server-plaintext-credential";
+
+/// Whether an environment variable name holds a client credential and must not be passed to
+/// helper processes.
+pub fn is_credential_env_var(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with(AUTH_VAR_PREFIX) || n == COMMIT_TOKEN_VAR)
+}
+
+/// The legacy credential variables, read once. `Debug` shows whether each is set, never the
+/// token.
+#[derive(Clone, Default)]
+pub struct LegacyEnv {
+    token: Option<Result<String, String>>,
+    token_file: Option<Result<PathBuf, String>>,
+    origins: Option<Result<HashSet<Origin>, String>>,
+    /// The token file came from an explicit command-line flag, not the environment.
+    token_file_flag: bool,
+}
+
+impl std::fmt::Debug for LegacyEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyEnv")
+            .field(
+                "token",
+                &self
+                    .token
+                    .as_ref()
+                    .map(|t| t.as_ref().map(|_| "<redacted>")),
+            )
+            .field("token_file", &self.token_file)
+            .field("origins", &self.origins)
+            .field("token_file_flag", &self.token_file_flag)
+            .finish()
+    }
+}
+
+impl LegacyEnv {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let token = lookup(AUTH_TOKEN_VAR).and_then(|raw| match raw.into_string() {
+            Ok(s) if s.trim().is_empty() => None,
+            Ok(s) => Some(Ok(s.trim().to_string())),
+            Err(_) => Some(Err(format!("{AUTH_TOKEN_VAR} is not valid UTF-8"))),
+        });
+        let token_file = lookup(AUTH_TOKEN_FILE_VAR).map(|raw| {
+            if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+                Err(format!("{AUTH_TOKEN_FILE_VAR} is set but empty"))
+            } else {
+                Ok(PathBuf::from(raw))
+            }
+        });
+        let origins = lookup(AUTH_ORIGINS_VAR).map(|raw| {
+            let text = raw
+                .into_string()
+                .map_err(|_| format!("{AUTH_ORIGINS_VAR} is not valid UTF-8"))?;
+            let mut set = HashSet::new();
+            for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                set.insert(Origin::parse(part).map_err(|e| format!("{AUTH_ORIGINS_VAR}: {e}"))?);
+            }
+            Ok(set)
+        });
+        Self {
+            token,
+            token_file,
+            origins,
+            token_file_flag: false,
+        }
+    }
+
+    /// Replaces the token-file setting with an explicit `--token-file` flag. The flag is bound
+    /// like `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`: to the origins listed in
+    /// `JJ_SERVER_CLIENT_AUTH_ORIGINS`, or, with that unset, to `https://` and loopback origins
+    /// with a warning. jj-server-thin reads its server from the working directory's state, so
+    /// binding the flag to whatever origin an invocation connects to would let a prepared
+    /// directory choose where the token goes. A credentials-file entry for the same origin is
+    /// still a conflict.
+    pub fn with_token_file(mut self, path: PathBuf) -> Self {
+        self.token_file = Some(Ok(path));
+        self.token_file_flag = true;
+        self
+    }
+
+    fn has_bearer(&self) -> bool {
+        self.token.is_some() || self.token_file.is_some()
+    }
+
+    fn bearer_name(&self) -> &'static str {
+        if self.token_file_flag {
+            "--token-file"
+        } else if self.token_file.is_some() {
+            AUTH_TOKEN_FILE_VAR
+        } else {
+            AUTH_TOKEN_VAR
+        }
+    }
+}
+
+enum LegacyBinding {
+    /// Listed in `JJ_SERVER_CLIENT_AUTH_ORIGINS`.
+    Bound,
+    /// `JJ_SERVER_CLIENT_AUTH_ORIGINS` is unset: sent, with a warning.
+    Unbound,
+    /// `JJ_SERVER_CLIENT_AUTH_ORIGINS` is set and does not list the origin: not sent.
+    NotListed,
+}
+
+#[derive(Debug)]
+enum CredentialKind {
+    None,
+    Static {
+        header: MetadataValue<Ascii>,
+        label: &'static str,
+    },
+    File {
+        reader: TokenFileReader,
+        from_credentials_file: bool,
+    },
+}
+
+/// The credential decision for one origin.
+#[derive(Debug)]
+pub struct OriginCredential {
+    origin: Origin,
+    kind: CredentialKind,
+}
+
+impl OriginCredential {
+    /// A decision that attaches nothing.
+    pub fn unauthenticated(origin: Origin) -> Arc<Self> {
+        Arc::new(Self {
+            origin,
+            kind: CredentialKind::None,
+        })
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    pub fn has_credential(&self) -> bool {
+        !matches!(self.kind, CredentialKind::None)
+    }
+
+    /// True when the credential crosses the network in clear; the lib then marks requests
+    /// routed through jj-server-daemon with [`PLAINTEXT_MARKER_HEADER`].
+    pub fn sends_plaintext(&self) -> bool {
+        self.has_credential() && self.origin.is_plaintext_non_loopback()
+    }
+
+    /// A description of the source for messages, such as `JJ_SERVER_CLIENT_AUTH_TOKEN`.
+    pub fn source_description(&self) -> Option<String> {
+        match &self.kind {
+            CredentialKind::None => None,
+            CredentialKind::Static { label, .. } => Some((*label).to_string()),
+            CredentialKind::File {
+                reader,
+                from_credentials_file: true,
+            } => Some(format!(
+                "the token_file source ({})",
+                reader.path().display()
+            )),
+            CredentialKind::File { reader, .. } => Some(reader.label().to_string()),
+        }
+    }
+
+    /// The `authorization` value for one request. Synchronous: it reads only warm state or a
+    /// token file with its 5 s cache.
+    pub fn authorization(&self) -> Result<Option<MetadataValue<Ascii>>, AuthError> {
+        match &self.kind {
+            CredentialKind::None => Ok(None),
+            CredentialKind::Static { header, .. } => Ok(Some(header.clone())),
+            CredentialKind::File { reader, .. } => reader
+                .header()
+                .map(Some)
+                .map_err(|msg| AuthError::new(LocalFailure::TokenUnavailable, msg)),
+        }
+    }
+}
+
+/// The process's credential configuration and its memoised per-origin decisions.
+pub struct ClientAuth {
+    file: Result<Option<CredentialsFile>, AuthError>,
+    legacy: LegacyEnv,
+    decisions: Mutex<HashMap<Origin, Arc<OriginCredential>>>,
+    warned: Mutex<HashSet<String>>,
+}
+
+impl std::fmt::Debug for ClientAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientAuth").finish_non_exhaustive()
+    }
+}
+
+impl ClientAuth {
+    /// The configuration from the user's environment and default credentials file, loaded on
+    /// first use. Changes take effect in the next process.
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<ClientAuth> = OnceLock::new();
+        GLOBAL.get_or_init(Self::from_user_environment)
+    }
+
+    /// Loads the default credentials file and the legacy variables.
+    pub fn from_user_environment() -> Self {
+        let file = match default_credentials_path() {
+            Some(path) => CredentialsFile::load(&path),
+            None => Ok(None),
+        };
+        Self::new(file, LegacyEnv::from_env())
+    }
+
+    pub fn new(file: Result<Option<CredentialsFile>, AuthError>, legacy: LegacyEnv) -> Self {
+        Self {
+            file,
+            legacy,
+            decisions: Mutex::new(HashMap::new()),
+            warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Parses `raw` as an origin and decides for it.
+    pub fn for_url(&self, raw: &str) -> Result<Arc<OriginCredential>, AuthError> {
+        let origin = Origin::parse(raw)
+            .map_err(|e| AuthError::new(LocalFailure::InvalidOrigin, e.to_string()))?;
+        self.decide(&origin)
+    }
+
+    /// The credential decision for `origin`, memoised for the life of `self`.
+    pub fn decide(&self, origin: &Origin) -> Result<Arc<OriginCredential>, AuthError> {
+        if let Some(existing) = self
+            .decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(origin)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let decided = Arc::new(self.decide_uncached(origin)?);
+        let mut map = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::clone(map.entry(origin.clone()).or_insert(decided)))
+    }
+
+    fn decide_uncached(&self, origin: &Origin) -> Result<OriginCredential, AuthError> {
+        let file = self.file.as_ref().map_err(Clone::clone)?;
+        let entry = file.as_ref().and_then(|f| f.get(origin));
+        let legacy = if self.legacy.has_bearer() {
+            Some(self.legacy_binding(origin)?)
+        } else {
+            None
+        };
+        if let (Some(_), Some(LegacyBinding::Bound | LegacyBinding::Unbound)) = (entry, &legacy) {
+            let path = file.as_ref().map(|f| f.path().display().to_string());
+            return Err(AuthError::new(
+                LocalFailure::Conflict,
+                format!(
+                    "{origin} has an entry in {} and {} also applies to it; remove one of them",
+                    path.unwrap_or_default(),
+                    self.legacy.bearer_name(),
+                ),
+            ));
+        }
+        if let Some(entry) = entry {
+            if origin.is_plaintext_non_loopback() && !entry.allow_plaintext {
+                return Err(AuthError::new(
+                    LocalFailure::Plaintext,
+                    format!(
+                        "refusing to send a credential to {origin} in clear; use https://, or \
+                         set `allow_plaintext = true` on its entry in {}",
+                        file.as_ref()
+                            .map(|f| f.path().display().to_string())
+                            .unwrap_or_default()
+                    ),
+                ));
+            }
+            let kind = match &entry.source {
+                SourceSpec::TokenFile { path } => CredentialKind::File {
+                    reader: TokenFileReader::new(path.clone(), "token file"),
+                    from_credentials_file: true,
+                },
+            };
+            return Ok(OriginCredential {
+                origin: origin.clone(),
+                kind,
+            });
+        }
+        // A file with entries is the user's list of servers that get a credential; an empty
+        // one binds nothing and configures nothing.
+        let file_path = file
+            .as_ref()
+            .filter(|f| !f.is_empty())
+            .map(|f| f.path().display().to_string());
+        let Some(binding) = legacy else {
+            if let Some(path) = file_path {
+                return Err(AuthError::new(
+                    LocalFailure::Unbound,
+                    format!(
+                        "no credential is bound to {origin}: {path} has no entry for it, so \
+                         nothing was sent. Add an [[origin]] entry for {origin} to that file to \
+                         use this server"
+                    ),
+                ));
+            }
+            return Ok(OriginCredential {
+                origin: origin.clone(),
+                kind: CredentialKind::None,
+            });
+        };
+        let name = self.legacy.bearer_name();
+        match binding {
+            LegacyBinding::NotListed => {
+                let or_file = file_path
+                    .map(|path| format!(", or add an [[origin]] entry for it to {path}"))
+                    .unwrap_or_default();
+                return Err(AuthError::new(
+                    LocalFailure::Unbound,
+                    format!(
+                        "{name} is not bound to {origin}: {AUTH_ORIGINS_VAR} does not list it, \
+                         so nothing was sent. Add {origin} to {AUTH_ORIGINS_VAR}{or_file} to use \
+                         this server"
+                    ),
+                ));
+            }
+            LegacyBinding::Unbound => {
+                refuse_unbound_plaintext(origin, name)?;
+                self.warn_once(
+                origin,
+                name,
+                format!(
+                    "{name} is sent to {origin} because {AUTH_ORIGINS_VAR} is unset; bind it by \
+                     setting {AUTH_ORIGINS_VAR}={origin}, or move to the credentials file. A \
+                     later release will stop sending it"
+                ),
+            );
+            }
+            LegacyBinding::Bound => {}
+        }
+        self.warn_plaintext(origin, name);
+        let kind = match (&self.legacy.token_file, &self.legacy.token) {
+            (Some(Ok(path)), _) => CredentialKind::File {
+                reader: TokenFileReader::new(path.clone(), self.legacy.bearer_name()),
+                from_credentials_file: false,
+            },
+            (Some(Err(msg)), _) | (None, Some(Err(msg))) => {
+                return Err(AuthError::new(LocalFailure::LegacyVariable, msg.clone()));
+            }
+            (None, Some(Ok(token))) => CredentialKind::Static {
+                header: bearer_header(token).ok_or_else(|| {
+                    AuthError::new(
+                        LocalFailure::LegacyVariable,
+                        format!("{AUTH_TOKEN_VAR} contains invalid Bearer token characters"),
+                    )
+                })?,
+                label: AUTH_TOKEN_VAR,
+            },
+            (None, None) => CredentialKind::None,
+        };
+        Ok(OriginCredential {
+            origin: origin.clone(),
+            kind,
+        })
+    }
+
+    /// Decides whether a legacy credential from `var` (such as [`COMMIT_TOKEN_VAR`]) may be
+    /// sent to `origin`, with the same rules and warnings as the legacy bearer variables.
+    pub fn legacy_credential_allowed(
+        &self,
+        origin: &Origin,
+        var: &'static str,
+    ) -> Result<bool, AuthError> {
+        match self.legacy_binding(origin)? {
+            LegacyBinding::NotListed => {
+                self.warn_once(
+                    origin,
+                    var,
+                    format!(
+                        "{var} is not sent to {origin}: it is not listed in {AUTH_ORIGINS_VAR}"
+                    ),
+                );
+                Ok(false)
+            }
+            LegacyBinding::Unbound => {
+                refuse_unbound_plaintext(origin, var)?;
+                self.warn_once(
+                    origin,
+                    var,
+                    format!(
+                        "{var} is sent to {origin} because {AUTH_ORIGINS_VAR} is unset; bind it \
+                         by setting {AUTH_ORIGINS_VAR}={origin}. A later release will stop \
+                         sending it"
+                    ),
+                );
+                self.warn_plaintext(origin, var);
+                Ok(true)
+            }
+            LegacyBinding::Bound => {
+                self.warn_plaintext(origin, var);
+                Ok(true)
+            }
+        }
+    }
+
+    fn legacy_binding(&self, origin: &Origin) -> Result<LegacyBinding, AuthError> {
+        match &self.legacy.origins {
+            None => Ok(LegacyBinding::Unbound),
+            Some(Err(msg)) => Err(AuthError::new(LocalFailure::LegacyVariable, msg.clone())),
+            Some(Ok(set)) if set.contains(origin) => Ok(LegacyBinding::Bound),
+            Some(Ok(_)) => Ok(LegacyBinding::NotListed),
+        }
+    }
+
+    fn warn_plaintext(&self, origin: &Origin, var: &str) {
+        if origin.is_plaintext_non_loopback() {
+            self.warn_once(
+                origin,
+                "plaintext",
+                format!(
+                    "{var} is sent to {origin} in clear; use https://. A later release will \
+                     refuse this"
+                ),
+            );
+        }
+    }
+
+    fn warn_once(&self, origin: &Origin, what: &str, message: String) {
+        let key = format!("{origin} {what}");
+        if self
+            .warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+        {
+            tracing::warn!("{message}");
+            eprintln!("Warning: {message}");
+        }
+    }
+}
+
+/// Refuses a legacy credential from `var` for a non-loopback `http://` origin when
+/// `JJ_SERVER_CLIENT_AUTH_ORIGINS` is unset. Nothing the user configured names that origin,
+/// so it can only come from a repository's configuration, and sending the token there would
+/// hand it in clear to whoever the repository points at. Binding the origin explicitly, or a
+/// credentials-file entry with `allow_plaintext`, is the user's informed choice.
+fn refuse_unbound_plaintext(origin: &Origin, var: &str) -> Result<(), AuthError> {
+    if origin.is_plaintext_non_loopback() {
+        return Err(AuthError::new(
+            LocalFailure::Plaintext,
+            format!(
+                "refusing to send {var} to {origin} in clear: {AUTH_ORIGINS_VAR} is unset, so \
+                 nothing binds the variable to this origin. Use https://, or set \
+                 {AUTH_ORIGINS_VAR}={origin} to bind it there knowingly"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The check jj-server-daemon applies to every upstream request: a credential header for a
+/// non-loopback `http://` upstream needs the lib's [`PLAINTEXT_MARKER_HEADER`].
+pub fn check_plaintext_upstream(
+    origin: &Origin,
+    carries_credential: bool,
+    marker_present: bool,
+) -> Result<(), AuthError> {
+    if carries_credential && origin.is_plaintext_non_loopback() && !marker_present {
+        return Err(AuthError::new(
+            LocalFailure::Plaintext,
+            format!(
+                "jj-server-daemon refuses to forward a credential to {origin} in clear: the \
+                 client did not allow plaintext for this origin"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
