@@ -48,6 +48,8 @@ pub enum SourceSpec {
         /// An absolute path to gcloud; `None` resolves `gcloud` from `PATH` once.
         gcloud_path: Option<PathBuf>,
     },
+    /// A service-account ID token for `audience` from the GCE metadata server.
+    GceMetadata { audience: String },
     /// A file holding a bearer token, re-read at most every 5 s.
     TokenFile { path: PathBuf },
     /// No credential: a server without authentication, named so that requests to it are sent.
@@ -58,6 +60,7 @@ impl SourceSpec {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Gcloud { .. } => "gcloud",
+            Self::GceMetadata { .. } => "gce_metadata",
             Self::TokenFile { .. } => "token_file",
             Self::None => "none",
         }
@@ -109,17 +112,20 @@ impl CredentialsFile {
             let at = |msg: String| err(format!("entry for {origin}: {msg}"));
             let allowed: &[&str] = match entry.source.as_str() {
                 "gcloud" => &["account", "gcloud_path"],
+                "gce_metadata" => &["audience"],
                 "token_file" => &["token_file"],
                 "none" => &[],
                 _ => {
                     return Err(at(
-                        "unknown source; the sources are \"gcloud\" and \"token_file\"".into(),
+                        "unknown source; the sources are \"gcloud\", \"gce_metadata\", \"token_file\" and \"none\""
+                            .into(),
                     ));
                 }
             };
             for (present, key) in [
                 (entry.account.is_some(), "account"),
                 (entry.gcloud_path.is_some(), "gcloud_path"),
+                (entry.audience.is_some(), "audience"),
                 (entry.token_file.is_some(), "token_file"),
             ] {
                 if present && !allowed.contains(&key) {
@@ -149,6 +155,11 @@ impl CredentialsFile {
                         account,
                         gcloud_path,
                     }
+                }
+                "gce_metadata" => {
+                    let audience = entry.audience.ok_or_else(|| needs("audience"))?;
+                    crate::source::gce_metadata::validate_audience(&audience).map_err(at)?;
+                    SourceSpec::GceMetadata { audience }
                 }
                 "none" => SourceSpec::None,
                 _ => SourceSpec::TokenFile {
@@ -218,6 +229,7 @@ struct RawEntry {
     source: String,
     account: Option<String>,
     gcloud_path: Option<PathBuf>,
+    audience: Option<String>,
     token_file: Option<PathBuf>,
     allow_plaintext: Option<bool>,
 }
@@ -410,6 +422,11 @@ mod tests {
             source = "gcloud"
             account = "alice@example.com"
             gcloud_path = "/usr/bin/gcloud"
+
+            [[origin]]
+            url = "https://m.example"
+            source = "gce_metadata"
+            audience = "https://jj.example.internal"
             "#,
         )
         .unwrap();
@@ -420,6 +437,14 @@ mod tests {
             SourceSpec::Gcloud {
                 account: "alice@example.com".into(),
                 gcloud_path: Some("/usr/bin/gcloud".into()),
+            }
+        );
+        assert_eq!(
+            file.get(&Origin::parse("https://m.example").unwrap())
+                .unwrap()
+                .source,
+            SourceSpec::GceMetadata {
+                audience: "https://jj.example.internal".into()
             }
         );
     }
@@ -450,6 +475,22 @@ mod tests {
             (
                 "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\naccount = \"a@b.example\"\ngcloud_path = \"bin/gcloud\"\n",
                 "absolute",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\naccount = \"a@b.example\"\naudience = \"x\"\n",
+                "does not apply",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gce_metadata\"\n",
+                "needs `audience`",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gce_metadata\"\naudience = \"a b\"\n",
+                "audience",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gce_metadata\"\naudience = \"x\"\naccount = \"a@b.example\"\n",
+                "does not apply",
             ),
             (
                 "[[origin]]\nurl = \"https://a.example\"\nsource = \"token_file\"\ntoken_file = \"/t\"\naccount = \"a@b.example\"\n",

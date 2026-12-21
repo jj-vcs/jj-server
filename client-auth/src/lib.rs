@@ -22,7 +22,7 @@
 //! * A credentials-file entry never sends a credential in clear to a non-loopback host unless
 //!   the entry sets `allow_plaintext`. Through jj-server-daemon the lib marks each request
 //!   with its per-origin decision and the daemon refuses unmarked plaintext.
-//! * Sources are a fixed set (`gcloud` with a pinned account, `token_file`).
+//! * Sources are a fixed set (`gcloud` with a pinned account, `gce_metadata`, `token_file`).
 //!   Tokens are fetched off the request path and kept in memory; client reads of unverified
 //!   claims only schedule refreshes, check the pinned account and choose messages.
 //! * Local failures carry [`LOCAL_FAILURE_HEADER`] so callers classify them without reading
