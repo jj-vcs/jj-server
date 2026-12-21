@@ -1,0 +1,169 @@
+# Caller Authentication and Admission
+
+## Summary
+
+JJ Server is moving from "any verified caller may do anything" to three separate steps: an authenticator verifies a credential, one admission function turns it into a caller identity with a member or admin role, and `AuthorizedStore` authorizes the action. Everything except the "On `main` today" list is planned design, not yet implemented.
+
+* An ordered authenticator registry routes each bearer credential by shape, then by normalized issuer, with no fall-through. One shared OIDC core carries typed claims variants, and Google ID tokens from `gcloud auth login` are one variant.
+* Admission is the only constructor of `CallerIdentity`. A public issuer such as Google, whose audience any account can mint, is accepted only in a strict configuration-file mode with explicit admission rules and roles. Legacy `--auth-*` flags keep today's behavior, with warnings, except that `--auth-oidc-issuer` refuses known public issuers.
+* `DeleteRepository` requires the admin role. Every other member right stays as on `main` until the Repository ACL tables in [Access Control](access-control.md) land.
+* Clients attach a credential only to a server origin the user bound in user-level configuration, never because a repository names a URL, and never in clear to a non-loopback host without a per-origin override. jj-server serves TLS itself from a private, name-constrained CA.
+* Accepted risks: replay through gcloud's shared audience, user refresh tokens on client machines, a domain rule admitting a whole domain, and revocation bounds: a removed rule needs a rolling restart plus up to 30 s of the daemon's verified-caller entry, a caller denied on one Project keeps reading its own daemon-cached objects of that Project while other Projects still answer it, and an account disabled at Google works until its last token expires, about an hour.
+
+## Context and Constraints
+
+A deployment authenticates callers with static tokens, one OIDC issuer, or Kubernetes TokenReview, and then admits every verified caller. Outside the interim actor repo-suffix guard, the read-only worker gate, and the two ServiceAccount allowlists (`--auth-k8s-allowed-service-accounts` and `--project-sa-allowlist`), any verified caller can read, write, and delete every Repository. Several people now need to share one server, each as themselves, with the identity they already have from `gcloud auth login`. Four constraints follow:
+
+* **Shared audience:** A gcloud user ID token always carries gcloud's public OAuth client ID as its audience, so any Google account can mint a token that passes signature, issuer, audience, and expiry checks. The allowlist is the only gate, and pointing today's single OIDC slot at Google admits everyone.
+* **Repository-chosen URL:** The client reads the server URL from the repository's own store configuration, including `http://127.0.0.1:<port>`. A prepared directory on a shared machine could collect a live token on a port an attacker listens on.
+* **Short-lived CLI processes:** Every jj command is a new process, and gcloud mints a new token over the network on every `print-identity-token` call, at about 0.7 s each.
+* **No TLS:** jj-server listens in plaintext HTTP/2, and bearer tokens cross the network in clear.
+
+## Decision
+
+### Authentication, Admission, and Authorization
+
+| Step | Question | Owner |
+| :--- | :--- | :--- |
+| Authentication | Is the credential genuine, and what does it assert? | An ordered authenticator registry |
+| Admission | May this principal use this server, and with which role? | One function, the only constructor of `CallerIdentity` |
+| Authorization | May it do this to this Project or Repository? | `AuthorizedStore` |
+
+<!--
+Diagram styling and update instructions:
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for the request, the commit-token path, and AuthorizedStore, which exist on main, dashed subtle blue (#4C7BD90A / #4C7BD9) for planned steps and outcomes, dashed indigo (#4051B5 / #6C7EE1) for the planned admission gate, and #4C7BD9 arrows. Solid arrows mark the commit-token path on main; dotted arrows mark the planned bearer path through admission.
+- To update: edit node labels or edges below; keep flowchart TD narrow for page readability.
+-->
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 36, "padding": 10}}}%%
+flowchart TD
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef gate fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,stroke-dasharray:5 4,color:#FFFFFF,rx:10,ry:10;
+    classDef planned fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+
+    Req("gRPC Request<br/>Bearer or Commit Token"):::client
+    Commit("Commit-Scoped Token<br/>HMAC Capability, Read-Only"):::client
+    Route("Route by Shape, then<br/>Normalized Issuer<br/>No Fall-Through"):::planned
+    Auth("Authenticator Verdict<br/>Invalid: UNAUTHENTICATED<br/>Backend Down: UNAVAILABLE"):::planned
+    Admit("Admission<br/>Explicit Rules, Role"):::gate
+    Deny("PERMISSION_DENIED<br/>Reason not-admitted<br/>No Caller Key, Not Cached"):::planned
+    Store("AuthorizedStore<br/>Planned: Admin-Only<br/>DeleteRepository"):::client
+
+    Req -.->|"Bearer"| Route -.-> Auth
+    Req -->|"Commit Token"| Commit
+    Auth -.->|"Authenticated"| Admit
+    Admit -.->|"No Rule Matches"| Deny
+    Admit -.->|"CallerIdentity"| Store
+    Commit -->|"Read-Only, One Commit"| Store
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
+```
+
+* **Routing:** A `jjscs1.` commit-scoped token, in the bearer or the `x-jj-server-commit-token` header, goes to the commit-token verifier. Otherwise an exact static token goes to the static authenticator, a compact JWT whose normalized unverified `iss` is in the issuer table goes to that issuer's authenticator, and any other bearer goes to the one catch-all, Kubernetes TokenReview, which then accepts only `system:serviceaccount:` usernames. One normalization function serves all routing, while verification still accepts exact issuer strings, so a variant spelling reaches its authenticator and fails there. A credential an authenticator claims never falls through to another, and a backend outage returns `UNAVAILABLE`, never `UNAUTHENTICATED`.
+* **Identity:** An authenticator returns an `Authenticated` value that grants nothing. Only admission builds a `CallerIdentity`, which carries the canonical issuer, subject, matched audience, verified email, hosted domain, and role. Cache partitions, the caller key, the audit log, and provenance derive from it, so equal subjects from different issuers never share any of them. Email stays in the cache partition because the Git author of server-side workspace actions derives from it.
+* **Google classes:** Google verification is a claims variant of the shared OIDC core, with a pinned JWKS endpoint, RS256 only, and 60 s leeway. The JWKS endpoint is reachable from the VPC through [Private Google Access](https://cloud.google.com/vpc/docs/private-google-access). The matched audience selects the class: a Workspace user (a user audience, `hd` present, verified email) or a service account (a separate audience, a verified `gserviceaccount.com` email, no `hd`). gcloud user tokens carry `azp` equal to `aud`, and service-account tokens carry `azp` equal to `sub`, so `azp` is compared with the audience for users only. A token with a valid signature that fits no class, such as a personal account, builds no identity and gets `PERMISSION_DENIED` with a hint. Domain membership is decided by `hd` alone, never by email suffix.
+* **Admission rules:** Rules exist per authenticator and per class: domains, emails, and admin emails for Google users; emails, subjects, and admin emails for service accounts; `any` or subjects, plus admin subjects, for other authenticators. A denial returns `PERMISSION_DENIED` with `x-jj-server-auth-reason: not-admitted`, emits no caller key, and is never cached. A token is reported as expired only after its signature verifies.
+* **Commit-scoped tokens:** These remain capabilities outside admission. Only a holder of the server's HMAC secret can mint one, and each is read-only, bound to one commit, and valid for at most 24 hours. The admission module builds their identity through a dedicated constructor with the member role.
+
+### Two Configuration Modes
+
+Existing deployments keep working unchanged, except one that points `--auth-oidc-issuer` at a public issuer, while every new capability starts strict. An opt-out such as `private = true` on an authenticator sits one line away from admitting every Google account as admin, so neither mode has one. Setting both modes is a startup error, and configuration changes take effect by rolling restart.
+
+| Concern | Legacy mode (`--auth-*` flags) | Config mode (`--auth-config <file>`) |
+| :--- | :--- | :--- |
+| Admission | Implicit admit-all, as on `main` | Explicit rules for every authenticator, or a startup error |
+| Roles | Implicit admin for every caller, with a startup warning | Only from explicit rules |
+| Public issuers | Refused on `--auth-oidc-issuer` | Google type only, never with the `any` rule |
+| Static tokens | Admin, as on `main` | Refused beside a public issuer unless an override allows them, and then never admin |
+| Plaintext non-loopback listener | Warning | Startup error without TLS or an explicit plaintext flag |
+| `actor-iss` provenance stamp | Off | On |
+
+### Admin Role and Deletion
+
+`DeleteRepository` on both `BackendService` and `jj_server.v1.Admin` requires the admin role, checked in `AuthorizedStore`. With the auth layer disabled there is no identity and deletion stays open, as on `main`; with it enabled, a missing identity is denied. Repository registration into an existing Project stays open to members. Deletion is a permission of its own, separate from write access: until the Repository ACL tables land, only admins delete, and a repository's owner cannot delete it. The ACL work later adds owner deletion, and the non-revocable owner write access it plans (see [Access Control](access-control.md#non-versioned-repository-acls)) never implies it. The admin gate covers deletion only: a member can still make a Repository unusable through operation-head or workspace RPCs, so it does not protect against a hostile member. `Admin` gRPC moves to the main listener only, which removes a plaintext path beside the TLS listener.
+
+### Project Creation
+
+Creating a Project is a server-level capability, `ProjectCreate`, granted per admission rule (`create_projects`, default false); server admins always hold it. All creation paths check it: `RegisterProject` on `BackendService` and `jj_server.v1.Admin`, and the implicit creation in `RegisterRepository` (including an empty `project_id` that defaults to a missing Project) and `OpenWorkspace`. A member without it who names a missing Project gets `PERMISSION_DENIED` with reason `not-authorized`, while existing Projects stay unaffected. Legacy mode is unchanged, since every caller is admin there. Once Project roles exist with the ACL work, the creator becomes the Project's admin.
+
+### Provenance
+
+The server reserves the whole `actor-` prefix: on ingest it strips every client-supplied `actor-*` key. The shared external-ID validator exempts a fixed set of server-stamped names (`actor-sub`, `actor-uid`, and `actor-iss`) from its 16-key limit and applies the actor value rules (1 to 256 bytes of non-blank UTF-8 with no control characters) to them, so older clients still read commits carrying the new key. Other stored keys, including client-written `actor-*` keys on commits ingested before the reservation, keep the generic rules on read, so those commits stay readable. Once clients ship that validator, config mode also stamps `actor-iss`, the issuer that verified the writer, for real issuers only; TokenReview's endpoint URL is the same in every cluster, so it gets none. Before the prefix reservation lands, a client could write `actor-iss` itself, so `actor-iss` on commits ingested earlier is untrusted, and operators check for existing `actor-*` keys before relying on the stamp.
+
+### Client Credentials and Transport
+
+* **Origin binding:** One user-level file, `$XDG_CONFIG_HOME/jj-server/credentials.toml`, binds each credential source to a server origin. Loopback origins need a binding like any other. The file and its directory must belong to the user or root and not be group- or world-writable, checked on the opened descriptors, and the client never reads it from a repository path. The same rule covers every credential header: the bearer and jj-server-thin's commit-token header.
+* **One normalizer:** A single `Origin` type, shared by jj-server-lib, jj-server-thin, and jj-server-daemon, feeds the binding check, the dialled endpoint, the channel-pool key, and the upstream header, so the raw URL is never dialled.
+* **Plaintext:** No credential goes in clear to a non-loopback host without a per-origin user override. Loopback means a literal address in `127.0.0.0/8` or `::1`, or the name `localhost` when it resolves only to such addresses, as the server's own loopback check requires; the `Origin` normalizer enforces this, and loopback is exempt only from this rule.
+* **Fixed sources:** `gcloud` (a pinned account), `gce_metadata` (a service-account ID token for a configured audience, requested with `format=full`, without which the token carries no email), and `token_file`. The account pin matters: on a VM with no user login, unpinned gcloud returns the VM service account's token under the user audience, while a pinned `--account` fails with a clear error. No configuration can name another program. gcloud runs from an absolute path with fixed arguments, no shell, working directory `/`, null stdin, prompts disabled, and a 10 s process-group timeout, off the request path; a refresh task renews five minutes before `exp`.
+* **Token cache:** Follows [Client Credential Stores](access-control.md#client-credential-stores). The cache directory is opened once and checked for owner, mode, and a memory-backed file system on that descriptor; otherwise the cache stays in memory. Entries are keyed by source and pinned account, and a token whose `email` differs from the pin is discarded. `UNAUTHENTICATED` deletes the entry and retries once; `not-admitted` deletes it without a retry.
+* **Daemon hop:** jj-server-daemon stays credential-free. jj-server-lib decides per origin on the upstream it asks the daemon to reach and marks plaintext permission on each request, and the daemon refuses a credentialed non-loopback `http://` upstream without that marker. The lib strips `JJ_SERVER_CLIENT_AUTH*` variables when it spawns the daemon. The daemon's operator-side upstream allowlist stays as an outer limit on where it connects, while the user's origin binding decides where credentials go; both use the shared `Origin` normalizer. Other daemons built on jj-server-lib inherit the same rules.
+* **Legacy variables:** `JJ_SERVER_CLIENT_AUTH_TOKEN`, `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`, jj-server-thin's `JJ_SERVER_COMMIT_TOKEN`, and its `--token-file` stay, bound by `JJ_SERVER_CLIENT_AUTH_ORIGINS`. They first warn when unbound or plaintext, and become strict as the last step of the landing order, once in-repository manifests and harnesses set origins. A variable and a file entry for one origin is an error.
+* **Errors:** One lib function maps a status to a reason and a hint from the reason trailer and a local-failure marker, never from message text.
+* **TLS:** jj-server serves TLS through tonic, end to end with no plaintext hop. A private CA in [Certificate Authority Service](https://cloud.google.com/certificate-authority-service), name-constrained to the server's DNS name and IP, keeps its key out of OpenTofu state, and the server key lives in [Secret Manager](https://cloud.google.com/secret-manager). Clients trust the system store or `SSL_CERT_FILE`. Startup validates the key pair, a metric reports days to expiry, and rotation is a rolling restart. Liveness probes use `tcpSocket`, and `/readyz` reports a periodic local TLS handshake. IAP tunnels stay out of scope until a per-origin server-name setting exists, and mTLS is deferred.
+
+### Accepted Risks
+
+* **Shared-audience replay:** Any service that receives a user's gcloud ID token can replay it to jj-server until it expires, about an hour, and jj-server's operators can replay a received token to other services that accept gcloud's audience. A dedicated OAuth client with its own audience removes both. A private service-account audience stops cross-service replay but is no secret: any service account can mint a token for it, so the exact identity rule is the gate.
+* **User credentials on client machines:** After `gcloud auth login` on a shared client VM, the user's refresh token with `cloud-platform` scope sits in their gcloud configuration, and anyone with instance or OS admin rights there can act as that user across Google Cloud. Deployments run one user per client VM, keep that admin set small and named, rely on Workspace session control for periodic re-authentication, and revoke the login when the user leaves the VM. Users who decline can feed a `token_file` source with only the one-hour ID token. A dedicated OAuth client with `openid email` scope removes this risk.
+* **Legacy-variable window:** Until legacy variables become strict, a repository naming `http://127.0.0.1:<port>` can still collect a token set through them; only a warning marks it.
+* **Loopback squatting:** A bound loopback origin sends its token to whatever local process holds that port, for example while the intended server is down. Bind loopback origins only on single-user machines.
+* **Wide gate:** A domain rule admits everyone in that domain to read and write every Repository, so deployments start with a small domain or an email list.
+* **Revocation bounds:** Admission runs on every request and caches no positive result, so removing a user's rule takes effect after a rolling restart of every replica with the new rules (old replicas keep admitting meanwhile), plus up to the 30 s TTL of the verified-caller entry in the user's own jj-server-daemon, since a de-admitted caller gets no successful response to refresh it. A denial scoped to one Project has no time bound in the daemon: on `main` it keys its verified-caller entry by upstream and auth fingerprint with no namespace, any successful upstream response refreshes it, and only `UNAUTHENTICATED` evicts it. A caller denied on one Project, today by `--project-sa-allowlist` and later by Repository ACLs, keeps reading that Project's objects from its own daemon cache while it stays authenticated for any other request to the same server; token rotation does not end this, nor does a daemon restart with the L2 disk cache enabled. It only ever reaches bytes that caller fetched itself, never a new party. The planned fix keys the entry by namespace and evicts it on `PERMISSION_DENIED` as well. Revocation at the identity provider takes effect when the last token expires: `exp` plus 60 s leeway for Google, about an hour, and up to the 30 s TokenReview positive cache for a deleted ServiceAccount token. An email rule admits whoever holds that address later, so the server logs the subject with each admission decision.
+
+**Concrete scenario (planned):** Alice and Bob each log in with gcloud on their own client VM and bind `https://jj.example.internal:8443` to the `gcloud` source. A server in config mode admits the `example.com` domain and names Alice an admin. Bob's `jj log` reaches the server with his token; admission builds his member identity. Bob's `DeleteRepository` fails with `PERMISSION_DENIED`, and Alice's succeeds. Carol signs in with a personal account and is denied with a hint to use her work account. A repository whose configuration points at `http://127.0.0.1:9000` gets no token from either client.
+
+## Considered Options and Trade-Offs
+
+| Decision | Chosen | Rejected | Why |
+| :--- | :--- | :--- | :--- |
+| Server verification | Registry; one OIDC core with typed claims variants | Configuring today's validator; a second hard-coded slot; a dedicated Google verifier | Configuration alone admits every Google account; a second slot repeats error mapping and gives startup rules no single home; a dedicated verifier duplicates JWKS caching |
+| Allowlist location | Admission step that constructs the identity | Inside the Google claims code; only in `AuthorizedStore` | Enforced by types for every authenticator, before any handler or cache |
+| Identity | Issuer, audience, attributes, and role inside `CallerIdentity` | A side request extension; one `CallerKind` per provider | Everything that affects authorization lands in the cache partition and caller key |
+| Project creation | `ProjectCreate` per admission rule; admins always | Any member creates; admins only | Any member could squat names, and the first agent would become admin; admins-only needs an operator for every Project |
+| Deletion | Admin role in `AuthorizedStore` | Waiting for ACL tables; a URL-path gate | Uses the authorization boundary and covers both services |
+| Client token storage | In-process source with a per-user, memory-backed cache | Memory only; a helper writing a file; a credential agent | Memory only runs gcloud on every command, so users export tokens; a helper is unsupervised; an agent makes the daemon a credential holder |
+| Token destination | Explicit user-level origin binding, loopback included | The repository's URL; implicit loopback | The repository chooses the URL |
+| TLS | Built into jj-server, private CA | Load balancer, sidecar, Cloud Run, public certificate | No plaintext hop and no public DNS zone; proxies add gRPC limits and a 30 s stream timeout |
+| Migration | Legacy mode unchanged, config mode strict | One mode with opt-outs such as `private = true` | An opt-out sits one line from "every Google account is admin" |
+
+Rejected anti-patterns:
+
+* **Public issuers without admission rules:** Every account at the identity provider would pass.
+* **A generic command credential source:** Repository or environment content could make the client run a program.
+* **Google access tokens:** A gcloud access token carries `cloud-platform` scope and would hand the server the user's whole Google Cloud access.
+
+## Current Implementation vs. Planned Evolution
+
+**On `main` today (Milestone 1):**
+
+* **Authentication chain:** Commit-scoped tokens first, then static tokens, then OIDC when the unverified `iss` matches the one configured issuer (authoritative), then TokenReview. Backend failures return `UNAVAILABLE`. One issuer and one audience, with no admission step and no roles. `--auth-k8s-allowed-service-accounts` rejects unlisted ServiceAccounts inside TokenReview as `UNAUTHENTICATED`, cached for 5 s; legacy mode keeps it, and config mode replaces it with TokenReview `subjects` rules.
+* **Daemon upstream allowlist:** jj-server-daemon can restrict the upstreams it reaches to an operator-configured list (`JJ_SERVER_DAEMON_ALLOW_UPSTREAM`), normalized by its own origin parser.
+* **Listeners and clients:** jj-server listens in plaintext, and the metrics listener also serves `Admin` gRPC. Clients send `JJ_SERVER_CLIENT_AUTH_TOKEN` or `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` to the server URL in the repository's configuration, with three separate URL normalizers in jj-server-lib, jj-server-daemon, and jj-server-thin.
+
+**Planned evolution (not yet implemented or validated):** Lands in this order. Each step moves its items into the list above, and its invariants below from Planned to current, in the PR that ships it:
+
+1. Reserve the `actor-` prefix with the validator exemption, and refuse known public issuers on `--auth-oidc-issuer`.
+2. Add `Authenticated` and admission-only `CallerIdentity` construction with issuer, audience, attributes, and role, plus a caller key that includes the role.
+3. Replace the hard-coded chain with the authenticator registry and shape-first routing, and limit TokenReview to `system:serviceaccount:` usernames.
+4. Add admission, roles, admin-only `DeleteRepository`, the `ProjectCreate` capability, config mode, the `not-admitted` reason, and `actor-iss` stamping, and serve `Admin` gRPC on the main listener only.
+5. Serve TLS from jj-server, then add Google Workspace users, then Google service accounts.
+6. On the client, add bound origins, the fixed sources, the token cache, and machine-readable denial reasons, then make legacy token variables strict.
+
+
+## Non-Negotiable Invariants
+
+* **DO** (`main`) return `UNAVAILABLE`, never `UNAUTHENTICATED`, when an authentication backend fails.
+* **DO** (Planned) route credentials by shape, then by issuer through one normalization function, and never let a credential that an authenticator claimed fall through to another.
+* **DO** (Planned) construct `CallerIdentity` only in admission, and in config mode require explicit admission rules and roles for every authenticator. Refuse the `any` rule for public-issuer types, refuse known public issuers on the legacy OIDC flag as a second check, and refuse two authenticators claiming one normalized issuer or overlapping audience classes.
+* **DO** (Planned) decide Google domain membership by `hd` alone, use an email only when `email_verified` is true (requiring `hd` for user rules), classify a token by the audience it matched, and build no identity for a token that fits no class.
+* **DO** (Planned) answer admission denial with `PERMISSION_DENIED` and a stable reason, emitting no caller key and caching nothing, and report a token as expired only after its signature verifies.
+* **DO** (Planned) require the admin role for `DeleteRepository` on `BackendService` and `jj_server.v1.Admin`, repository owners included, until the Repository ACL tables add owner deletion as a separate permission, and deny a missing identity whenever the auth layer is enabled.
+* **DO** (Planned) check `ProjectCreate` on `RegisterProject` and on implicit Project creation in `RegisterRepository` and `OpenWorkspace`, granting it only through `create_projects` rules or the admin role.
+* **DO** (Planned) carry the issuer in every caller identity, cache partition, caller key, and provenance stamp, keep email in the cache partition, and strip every client-supplied `actor-*` external ID.
+* **DO** (Planned) serve TLS on the main gRPC listener in config mode whenever it binds a non-loopback address and the auth layer is enabled (commit tokens included), unless the operator passes the explicit plaintext flag, and serve `Admin` gRPC on the main listener only, so the metrics listener carries no credentials.
+* **DO** (Planned) attach client credentials of any kind, loopback included, only to origins the user bound in user-level configuration, decided per origin from one normalized `Origin` that is also the address dialled, in jj-server-lib, jj-server-thin, and every daemon built on them.
+* **DO** (Planned) keep client tokens in memory or in a per-user file verified to sit on a memory-backed file system, and use a cached token only for the account its origin is pinned to.
+* **DO NOT** (Planned) send a credential in clear to a non-loopback host without a per-origin user override, directly or through a daemon.
+* **DO NOT** (Planned) accept a public issuer without explicit admission rules, add opt-outs that relax admission (such as `private = true`, or an `any` rule for a public issuer) beyond the two named overrides for static tokens and plaintext listeners, or let static tokens sit beside a public-issuer authenticator without an explicit override, or carry the admin role there.
+* **DO NOT** (Planned) let repository content choose where a credential goes or make the client run a program: read the credentials file from user-level configuration with verified ownership, use only the fixed sources, and run gcloud from working directory `/`.

@@ -14,6 +14,7 @@ Core architectural choices in [JJ Server](../../README.md), the alternatives the
 | [Hierarchy](hierarchy.md) | Separate Project, Repository, and Workspace tiers with opaque IDs and one Repository per agent | Collapsing Repository into Workspace, usernames or counters in primary keys, eager *O*(*N*<sup>2</sup>) cross-repo indexing |
 | [Portability and Scale](portability-and-scale.md) | All backends compiled in, native Spanner GoogleSQL, row-locked PostgreSQL 17 (Milestone 1+), gated chunking, mountless container workflows | Cargo feature-gating backends, PGAdapter over Spanner, unmeasured chunking, build or console services in core crates |
 | [Access Control](access-control.md) | Per-Project object isolation, per-request server caches, path fields on RPCs, and planned external ACLs and deterministic gates | ACLs in the op log, caches before auth/audit, caching permission-denied results, floating-head tokens or LLM gates (planned) |
+| [Authentication](authentication.md) | Planned authenticator registry, admission-only caller identities with member and admin roles, strict config mode for public issuers, origin-bound client credentials, and TLS in jj-server | Public issuers without admission rules, opt-out auth flags, repository-chosen credential destinations, credential-holding daemons |
 
 ## When to Update a Decision
 

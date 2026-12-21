@@ -106,6 +106,9 @@ Do not review the diff in a vacuum. Read the surrounding files **at `<commit_sha
      - *On `main`:* Flag storing ACLs inside the jj operation log, or placing any read cache ahead of auth, ownership, or audit checks (or cross-serving principals or tenants from an optional shared cache). Flag caching permission-denied results in any object cache (even for one principal), mixing quota negative caches with auth, or stripping existing tree `path` fields.
      - *Milestone 1+:* Flag bypassing the authorized store boundary with ambient handler DB or blob access, trusting client-supplied `actor-sub`/`actor-uid` claims, or omitting optional `path` fields on new or updated file and symlink RPCs needed for future path-scoped read restrictions.
      - *Planned:* Flag letting proxies bypass user-and-agent scope intersection, authorizing floating heads on scoped agent tokens, or using LLM prompts instead of deterministic server checks for policy enforcement.
+   - **[Authentication Drift](../../../docs/decisions/authentication.md):**
+     - *On `main`:* Flag mapping authentication backend failures to `UNAUTHENTICATED` instead of `UNAVAILABLE`.
+     - *Planned (as each step lands):* Flag letting a claimed credential fall through to another authenticator, building `CallerIdentity` outside admission, accepting a public issuer without explicit admission rules, caching admission denials, letting non-admins delete repositories, attaching client credentials to unbound origins or sending them in clear to non-loopback hosts, and giving jj-server-daemon its own credentials.
 
 2. **JJ Server Protocol, Sync & `jj-lib` Semantics**
    - **Digest & Signature Integrity:**
