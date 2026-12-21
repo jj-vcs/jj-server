@@ -28,11 +28,12 @@
 # import-git reads, and the export must have no local branch that the source lacks. With --ref
 # it checks only the given refs, and other branches in the export are ignored.
 #
-# On a mismatch it names the refs that differ, then compares the commits reachable from the
-# checked source refs with those reachable from their exported counterparts and reports the oldest
-# commits that differ: a commit whose contents changed is paired with the exported commit that
-# has the same parents, author, committer and subject, and the first differing paths are listed;
-# a commit with no such pair is reported as missing.
+# On a mismatch it names the refs that differ, then reports the oldest commits reachable from the
+# checked source refs that the export does not have: a commit whose contents changed is paired
+# with an exported commit that the source lacks and that has the same parents, author, committer
+# and subject, and the first differing paths are listed; a commit with no such pair is reported
+# as missing. It also reports the oldest exported commits that the exported counterparts of the
+# checked refs reach but the checked refs do not.
 #
 # Limitations: a bug that makes import and export wrong in the same way passes. The export has no
 # refs for tags and remote-tracking branches, so only their commits are checked, not their names.
@@ -349,12 +350,15 @@ join_words() {
 # Only the oldest differing commits matter: a descendant of a changed commit gets a new id just
 # because its parent id changed.
 explain_mismatch() {
-  list_compared_commits || return 0
-  comm -23 "$tmp/source_commits.txt" "$tmp/export_commits.txt" >"$tmp/missing.txt"
-  comm -13 "$tmp/source_commits.txt" "$tmp/export_commits.txt" >"$tmp/extra.txt"
+  list_missing_commits
   oldest_commits "$tmp/missing.txt" "$src_git_dir" >"$tmp/missing_oldest.txt"
+  : >"$tmp/export_only.txt"
+  [[ ! -s "$tmp/missing_oldest.txt" ]] || list_export_only_commits
+  oldest_commits "$tmp/export_only.txt" "$export_git" >"$tmp/export_only_oldest.txt"
+  list_unexpected_commits
   oldest_commits "$tmp/extra.txt" "$export_git" >"$tmp/extra_oldest.txt"
   # Let the export repository read source objects, so diff-tree can compare trees across them.
+  # Only now: every lookup in the export above must see the export's own objects alone.
   echo "$src_objects" >>"$export_git/objects/info/alternates" ||
     fail "cannot add the source objects as alternates of the export"
 
@@ -367,15 +371,34 @@ explain_mismatch() {
   fi
 }
 
-# The source side is every commit reachable from the checked refs. The export side starts from
-# their exported counterparts: the branch of the same name for a branch, the same commit for any
-# other ref when the export has it, and without --ref also every exported branch, so that an
-# extra branch is explained too. Returns 1 when the exported history cannot be walked.
-list_compared_commits() {
+# Writes $tmp/source_commits.txt, every commit reachable from the checked refs, and
+# $tmp/missing.txt, those the export's object store lacks. Presence decides, not reachability
+# from exported refs: the export has no refs for tags and remote-tracking branches, and a checked
+# ref with no exported counterpart still shares most of its history with the export.
+list_missing_commits() {
   src_git rev-list --stdin <"$tmp/tips.txt" >"$tmp/source_commits.unsorted" ||
     fail "git rev-list failed on the source"
   sort "$tmp/source_commits.unsorted" >"$tmp/source_commits.txt"
+  exp_git cat-file --batch-check='%(objectname) %(objecttype)' <"$tmp/source_commits.txt" |
+    awk '$2 != "commit" { print $1 }' >"$tmp/missing.txt"
+}
 
+# Writes $tmp/export_only.txt, every commit in the export that the source's object store lacks:
+# the candidates to pair a missing source commit with. A commit the source has is the same commit
+# on both sides, so it cannot be the changed version of another.
+list_export_only_commits() {
+  exp_git cat-file --batch-all-objects --unordered \
+    --batch-check='%(objectname) %(objecttype)' | awk '$2 == "commit" { print $1 }' |
+    src_git cat-file --batch-check='%(objectname) %(objecttype)' |
+    awk '$2 != "commit" { print $1 }' >"$tmp/export_only.txt"
+}
+
+# Writes $tmp/extra.txt, the exported commits that the exported counterparts of the checked refs
+# reach but the checked source refs do not. The counterparts are the branch of the same name for
+# a branch, the same commit for any other ref when the export has it, and without --ref also
+# every exported branch, so that an extra branch is explained too; with --ref, other exported
+# branches stay out of the report.
+list_unexpected_commits() {
   awk -F '\t' '
     FILENAME == ARGV[1] { exported[$2] = $1; next }
     FILENAME == ARGV[2] { present[$1] = 1; next }
@@ -385,13 +408,15 @@ list_compared_commits() {
   if [[ ${#refs[@]} -eq 0 ]]; then
     cut -f 1 "$tmp/export_branches.txt" >>"$tmp/export_tips.txt"
   fi
+  : >"$tmp/extra.txt"
   : >"$tmp/export_commits.unsorted"
   if [[ -s "$tmp/export_tips.txt" ]] &&
     ! exp_git rev-list --stdin <"$tmp/export_tips.txt" >"$tmp/export_commits.unsorted" 2>/dev/null; then
-    echo "  The exported history has gaps, so its commits are not compared one by one." >&2
-    return 1
+    echo "  The exported history has gaps, so unexpected exported commits are not listed." >&2
+    return 0
   fi
   sort "$tmp/export_commits.unsorted" >"$tmp/export_commits.txt"
+  comm -13 "$tmp/source_commits.txt" "$tmp/export_commits.txt" >"$tmp/extra.txt"
 }
 
 # A record per commit: the id, its parents, and a pairing key (parents, author, committer,
@@ -415,14 +440,15 @@ oldest_commits() {
 # Exported commits paired with a source commit; report_unexpected_exports skips them.
 declare -A paired_exports=()
 
-# Each oldest source commit missing from the export side: changed if an exported commit has the
-# same pairing key, missing otherwise.
+# Each oldest source commit missing from the export: changed if an exported commit that the
+# source lacks has the same pairing key, missing otherwise. Such a pair has the same parents, which
+# both sides have, so it is among the oldest of the exported commits that the source lacks.
 report_source_commits() {
   local -A export_by_key=()
   local id _parents key exported
   while IFS="$sep" read -r id _parents key; do
     export_by_key["$key"]="$id"
-  done <"$tmp/extra_oldest.txt"
+  done <"$tmp/export_only_oldest.txt"
 
   while IFS="$sep" read -r id _parents key; do
     exported="${export_by_key[$key]-}"
