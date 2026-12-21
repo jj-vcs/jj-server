@@ -196,6 +196,7 @@ impl ThinClient {
         let (origin, endpoint) = normalize_and_validate_server_url(server_url)?;
         let normalized_url = origin.as_str().to_string();
         let auth = auth.interceptor_for(&origin)?;
+        auth.prepare().await?;
         let mut endpoint = endpoint
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))

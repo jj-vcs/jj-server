@@ -359,7 +359,9 @@ pub(crate) fn is_transport_failure(err: &(dyn std::error::Error + 'static)) -> b
     false
 }
 
-/// Parses `server_url` and makes the credential decision for its origin.
+/// Parses `server_url` and makes the credential decision for its origin. A `gcloud` or
+/// `gce_metadata` credential has no token until [`OriginCredential::prepare`] is awaited;
+/// the `connect_*_client` functions do that, and direct users of [`ClientInterceptor`] must.
 pub fn credential_for_url(
     server_url: &str,
 ) -> Result<Arc<OriginCredential>, Box<dyn std::error::Error + Send + Sync>> {
@@ -391,6 +393,16 @@ fn may_use_daemon_hop(
 pub(crate) async fn connect_routed_channel_for(
     credential: Arc<OriginCredential>,
 ) -> Result<(RoutedChannel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
+    // A `gcloud` source fetches here, off the request path; the interceptor
+    // then reads the warm token. The refresh task lives on the shared runtime, which outlives
+    // any caller's runtime.
+    credential
+        .prepare()
+        .await
+        .map_err(|e| Box::new(e.to_status()))?;
+    if let Some(task) = credential.refresh_task() {
+        spawn_on_shared_runtime(task);
+    }
     let (force_direct, via_daemon) = READ_ROUTE
         .try_with(|(force, flag)| (*force, Some(Arc::clone(flag))))
         .unwrap_or((false, None));
@@ -859,6 +871,54 @@ mod tests {
             !cfg!(unix),
             "a credential must not cross the loopback TCP hop on Unix"
         );
+    }
+
+    /// A `gcloud` source end to end: the lib fetches the token before the first request (the
+    /// interceptor never runs gcloud) and the bound origin receives it; until then the
+    /// interceptor fails closed with a local, marked status.
+    #[cfg(unix)]
+    #[test]
+    fn a_gcloud_credential_is_fetched_before_requests_and_sent_to_its_origin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv, LocalFailure};
+
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.\
+            eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20ifQ.c2ln";
+        let (url, seen, stop) = capturing_server();
+        let dir = tempfile::tempdir().unwrap();
+        let gcloud = dir.path().join("gcloud");
+        fs::write(&gcloud, format!("#!/bin/sh\necho {TOKEN}\n")).unwrap();
+        fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            &format!(
+                "[[origin]]\nurl = \"{url}\"\nsource = \"gcloud\"\naccount = \"alice@example.com\"\n\
+                 gcloud_path = \"{}\"\n",
+                gcloud.display()
+            ),
+        )
+        .map(Some);
+        let auth = ClientAuth::new(file, LegacyEnv::default());
+        let credential = auth.for_url(&url).unwrap();
+        let status = credential.authorization().unwrap_err().to_status();
+        assert_eq!(
+            LocalFailure::from_metadata(status.metadata()),
+            Some(LocalFailure::TokenUnavailable)
+        );
+        let prepared = Arc::clone(&credential);
+        run_async(move || async move {
+            prepared.prepare().await?;
+            Ok(())
+        })
+        .unwrap();
+        health_check(credential);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[(Some(format!("Bearer {TOKEN}")), None)]
+        );
+        evict_cached_channel(&url);
+        let _ = stop.send(());
     }
 
     /// Through the daemon: the lib marks a request only when the user allowed its

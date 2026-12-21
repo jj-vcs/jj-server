@@ -51,7 +51,9 @@ use tonic::metadata::{Ascii, MetadataValue};
 
 use crate::credentials::{CredentialsFile, SourceSpec, default_credentials_path};
 use crate::error::{AuthError, LocalFailure};
+use crate::managed::ManagedToken;
 use crate::origin::Origin;
+use crate::source::gcloud::GcloudSource;
 use crate::token_file::{TokenFileReader, bearer_header};
 
 /// Legacy bearer token variable.
@@ -187,9 +189,11 @@ enum CredentialKind {
         reader: TokenFileReader,
         from_credentials_file: bool,
     },
+    Managed(Arc<ManagedToken>),
 }
 
-/// The credential decision for one origin.
+/// The credential decision for one origin. A `gcloud` source keeps one
+/// refreshing token per origin for the life of the process.
 #[derive(Debug)]
 pub struct OriginCredential {
     origin: Origin,
@@ -232,6 +236,26 @@ impl OriginCredential {
                 reader.path().display()
             )),
             CredentialKind::File { reader, .. } => Some(reader.label().to_string()),
+            CredentialKind::Managed(token) => Some(token.describe()),
+        }
+    }
+
+    /// Makes the credential ready for synchronous use: for a `gcloud`
+    /// source, awaits a token (running the source off the request path, on its own thread).
+    /// Works on any executor, including a current-thread Tokio runtime.
+    pub async fn prepare(&self) -> Result<(), AuthError> {
+        match &self.kind {
+            CredentialKind::Managed(token) => token.ensure().await,
+            _ => Ok(()),
+        }
+    }
+
+    /// The background refresh task for a refreshing source, returned once per origin; the
+    /// caller spawns it on a long-lived Tokio runtime with timers enabled.
+    pub fn refresh_task(&self) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        match &self.kind {
+            CredentialKind::Managed(token) => token.refresh_task(),
+            _ => None,
         }
     }
 
@@ -245,6 +269,7 @@ impl OriginCredential {
                 .header()
                 .map(Some)
                 .map_err(|msg| AuthError::new(LocalFailure::TokenUnavailable, msg)),
+            CredentialKind::Managed(token) => token.current().map(Some),
         }
     }
 }
@@ -348,6 +373,12 @@ impl ClientAuth {
                     reader: TokenFileReader::new(path.clone(), "token file"),
                     from_credentials_file: true,
                 },
+                SourceSpec::Gcloud {
+                    account,
+                    gcloud_path,
+                } => CredentialKind::Managed(Arc::new(ManagedToken::new(Arc::new(
+                    GcloudSource::new(gcloud_path.clone(), account.clone()),
+                )))),
             };
             return Ok(OriginCredential {
                 origin: origin.clone(),

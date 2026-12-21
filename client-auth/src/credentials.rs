@@ -23,8 +23,9 @@
 //! `fstat` on the opened descriptors. Only that directory is checked, not its ancestors;
 //! the directory itself may be reached through a symlink. Parsing is strict: unknown keys, unknown sources, keys
 //! that do not belong to the entry's source, duplicate origins, relative paths and a
-//! meaningless `allow_plaintext` are errors. Sources are a fixed set; nothing in the file can
-//! name a program to run.
+//! meaningless `allow_plaintext` are errors. Sources are a fixed set. `gcloud_path` may name
+//! any absolute program, always run with the fixed gcloud argv; the ownership and mode
+//! checks are what make that acceptable, since only the user or root can write the file.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -41,6 +42,12 @@ const MAX_CREDENTIALS_FILE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceSpec {
+    /// `gcloud auth print-identity-token --account <account>`.
+    Gcloud {
+        account: String,
+        /// An absolute path to gcloud; `None` resolves `gcloud` from `PATH` once.
+        gcloud_path: Option<PathBuf>,
+    },
     /// A file holding a bearer token, re-read at most every 5 s.
     TokenFile { path: PathBuf },
 }
@@ -48,6 +55,7 @@ pub enum SourceSpec {
 impl SourceSpec {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Gcloud { .. } => "gcloud",
             Self::TokenFile { .. } => "token_file",
         }
     }
@@ -96,38 +104,54 @@ impl CredentialsFile {
             let n = index + 1;
             let origin = Origin::parse(&entry.url).map_err(|e| err(format!("entry {n}: {e}")))?;
             let at = |msg: String| err(format!("entry for {origin}: {msg}"));
-            let source = match entry.source.as_str() {
-                "token_file" => {
-                    let path = entry
-                        .token_file
-                        .ok_or_else(|| at("source \"token_file\" needs `token_file`".into()))?;
-                    if !path.is_absolute() {
-                        return Err(at("`token_file` must be an absolute path".into()));
-                    }
-                    for (present, key) in [
-                        (entry.account.is_some(), "account"),
-                        (entry.gcloud_path.is_some(), "gcloud_path"),
-                        (entry.audience.is_some(), "audience"),
-                    ] {
-                        if present {
-                            return Err(at(format!(
-                                "`{key}` does not apply to source \"token_file\""
-                            )));
-                        }
-                    }
-                    SourceSpec::TokenFile { path }
+            let allowed: &[&str] = match entry.source.as_str() {
+                "gcloud" => &["account", "gcloud_path"],
+                "token_file" => &["token_file"],
+                _ => {
+                    return Err(at(
+                        "unknown source; the sources are \"gcloud\" and \"token_file\"".into(),
+                    ));
                 }
-                "gcloud" | "gce_metadata" => {
+            };
+            for (present, key) in [
+                (entry.account.is_some(), "account"),
+                (entry.gcloud_path.is_some(), "gcloud_path"),
+                (entry.token_file.is_some(), "token_file"),
+            ] {
+                if present && !allowed.contains(&key) {
                     return Err(at(format!(
-                        "source \"{}\" is not supported by this version",
+                        "`{key}` does not apply to source \"{}\"",
                         entry.source
                     )));
                 }
-                _ => {
-                    return Err(at(
-                        "unknown source; the supported source is \"token_file\"".into()
-                    ));
+            }
+            let needs = |key: &str| at(format!("source \"{}\" needs `{key}`", entry.source));
+            let absolute = |path: PathBuf, key: &str| {
+                if path.is_absolute() {
+                    Ok(path)
+                } else {
+                    Err(at(format!("`{key}` must be an absolute path")))
                 }
+            };
+            let source = match entry.source.as_str() {
+                "gcloud" => {
+                    let account = entry.account.ok_or_else(|| needs("account"))?;
+                    crate::source::gcloud::validate_account(&account).map_err(at)?;
+                    let gcloud_path = entry
+                        .gcloud_path
+                        .map(|p| absolute(p, "gcloud_path"))
+                        .transpose()?;
+                    SourceSpec::Gcloud {
+                        account,
+                        gcloud_path,
+                    }
+                }
+                _ => SourceSpec::TokenFile {
+                    path: absolute(
+                        entry.token_file.ok_or_else(|| needs("token_file"))?,
+                        "token_file",
+                    )?,
+                },
             };
             let allow_plaintext = entry.allow_plaintext.unwrap_or(false);
             if allow_plaintext && !origin.is_plaintext_non_loopback() {
@@ -183,7 +207,6 @@ struct RawEntry {
     source: String,
     account: Option<String>,
     gcloud_path: Option<PathBuf>,
-    audience: Option<String>,
     token_file: Option<PathBuf>,
     allow_plaintext: Option<bool>,
 }
@@ -362,6 +385,25 @@ mod tests {
                 .allow_plaintext
         );
         assert!(parse("").unwrap().is_empty());
+        let file = parse(
+            r#"
+            [[origin]]
+            url = "https://g.example"
+            source = "gcloud"
+            account = "alice@example.com"
+            gcloud_path = "/usr/bin/gcloud"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.get(&Origin::parse("https://g.example").unwrap())
+                .unwrap()
+                .source,
+            SourceSpec::Gcloud {
+                account: "alice@example.com".into(),
+                gcloud_path: Some("/usr/bin/gcloud".into()),
+            }
+        );
     }
 
     #[test]
@@ -380,8 +422,20 @@ mod tests {
                 "unknown source",
             ),
             (
-                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\naccount = \"a@b.example\"\n",
-                "not supported",
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\n",
+                "needs `account`",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\naccount = \"-x@b.example\"\n",
+                "email",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"gcloud\"\naccount = \"a@b.example\"\ngcloud_path = \"bin/gcloud\"\n",
+                "absolute",
+            ),
+            (
+                "[[origin]]\nurl = \"https://a.example\"\nsource = \"token_file\"\ntoken_file = \"/t\"\naccount = \"a@b.example\"\n",
+                "does not apply",
             ),
             (
                 "[[origin]]\nurl = \"https://a.example\"\nsource = \"token_file\"\ntoken_file = \"/t\"\ncommand = \"sh\"\n",

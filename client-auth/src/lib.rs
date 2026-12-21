@@ -22,6 +22,9 @@
 //! * A credentials-file entry never sends a credential in clear to a non-loopback host unless
 //!   the entry sets `allow_plaintext`. Through jj-server-daemon the lib marks each request
 //!   with its per-origin decision and the daemon refuses unmarked plaintext.
+//! * Sources are a fixed set (`gcloud` with a pinned account, `token_file`).
+//!   Tokens are fetched off the request path and kept in memory; client reads of unverified
+//!   claims only schedule refreshes, check the pinned account and choose messages.
 //! * Local failures carry [`LOCAL_FAILURE_HEADER`] so callers classify them without reading
 //!   message text.
 //!
@@ -33,8 +36,11 @@
 pub mod credentials;
 pub mod dial;
 pub mod error;
+mod jwt;
+mod managed;
 pub mod origin;
 pub mod resolve;
+mod source;
 mod token_file;
 
 pub use credentials::{CredentialEntry, CredentialsFile, SourceSpec, default_credentials_path};

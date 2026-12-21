@@ -172,7 +172,7 @@ The client checks the upstream server even when a local daemon forwards the requ
 #### Running gcloud
 
 * **Arguments:** Fixed argv: `gcloud auth print-identity-token --account <pinned account>`. With a pinned account, a VM with no user login fails rather than returning the VM's service-account token without an error. The client also checks the returned token's `email` against the pin.
-* **Process:** No shell. Working directory `/`. stdin null. `CLOUDSDK_CORE_DISABLE_PROMPTS=1`. Own process group, killed as a group once gcloud exits or on a 10 s timeout, so no helper it started outlives the fetch. stdout and stderr both drained and bounded; stdout never logged.
+* **Process:** No shell. Working directory `/`. stdin null. `CLOUDSDK_CORE_DISABLE_PROMPTS=1`. Own process group, killed as a group once gcloud exits or on a 10 s timeout, so no helper it started outlives the fetch unless the client exits first (Ctrl-C, `SIGTERM`, `SIGKILL`, or a normal exit during a background refresh); the group then runs until it ends by itself. stdout and stderr both drained and bounded; stdout never logged.
 * **Path:** gcloud is the configured absolute path, or resolved once from the absolute entries of `PATH`; relative entries are skipped.
 * **Environment:** No client credential variable reaches gcloud.
 * **Hint:** The hint is the first stderr line starting with `ERROR:`.

@@ -154,7 +154,7 @@ Rejected anti-patterns across these boundaries:
 * **Delegation and governance:** Dual-identity proxy checks, controlling-human links, server-side commit author validation, boundary-checked path-restricted write identities, immutable-revision agent tokens, deterministic approval gates, and decoupled typed review tables.
 * **Client credential store:** Permitted for self-obtained short-lived tokens as [Client Credential Stores](#client-credential-stores) describes, not yet built.
 * **Daemon revocation per Project:** Key the daemon's verified-caller entry by namespace, evict it on `PERMISSION_DENIED` for that namespace, and evict every namespace of the caller on `not-admitted`.
-* **Caller authentication and admission:** The client token sources and token cache, the CA-issued TLS deployment, and strict legacy client variables, in the order listed in [Authentication](authentication.md#current-implementation-vs-planned-evolution).
+* **Caller authentication and admission:** The `gce_metadata` token source, the client token cache, the CA-issued TLS deployment, and strict legacy client variables, in the order listed in [Authentication](authentication.md#current-implementation-vs-planned-evolution).
 * **Path restrictions and shared caching:** Canonical `path` auth markers in both L1 and L2 or full local-cache disablement for path-restricted tenants, `(ProjectId, BlobId/SymlinkId, FilePath)` bindings, logical-to-physical blob obliteration, unproven Merkle-opaque trees, and any shared cross-request server read cache behind auth, ownership, and audit checks.
 
 ## Non-Negotiable Invariants
