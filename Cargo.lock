@@ -4426,6 +4426,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-stream",
+ "toml 0.8.23",
  "tonic 0.12.3",
  "tonic-health",
  "tower 0.4.13",

@@ -815,6 +815,7 @@ impl BackendService for JjServerBackendService {
             .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
         let caller = store.caller_identity();
         let caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str());
+        let caller_issuer = caller.and_then(|c| c.issuer());
         let caller_subject = caller.map(|c| c.subject());
         let caller_uid = caller.and_then(|c| c.actor_uid());
         let caller_principal = caller.and_then(|c| c.principal()).map(|p| p.encode());
@@ -833,7 +834,8 @@ impl BackendService for JjServerBackendService {
             (bool, Option<tokio::sync::OwnedMutexGuard<()>>, Vec<String>),
             tonic::Status,
         > = async {
-            store.ensure_repo_write_authorized(&req.repo_id)?;
+            // Decide deletion before any lookup or lock, so refused calls cost nothing.
+            store.ensure_repo_delete_authorized(&req.repo_id).await?;
             if let Some(pid) = expected_project_id {
                 store.check_project_access(pid)?;
             }
@@ -892,6 +894,7 @@ impl BackendService for JjServerBackendService {
                     project_id = ?expected_project_id,
                     remote_addr = %remote_addr,
                     caller_kind = caller_kind,
+                    caller_issuer = ?caller_issuer,
                     caller_subject = ?caller_subject,
                     caller_principal = ?caller_principal,
                     caller_email = ?caller_email,
@@ -927,6 +930,7 @@ impl BackendService for JjServerBackendService {
             project_id = ?expected_project_id,
             remote_addr = %remote_addr,
             caller_kind = caller_kind,
+            caller_issuer = ?caller_issuer,
             caller_subject = ?caller_subject,
             caller_principal = ?caller_principal,
             caller_email = ?caller_email,
@@ -1462,4 +1466,4 @@ impl BackendService for JjServerBackendService {
 #[cfg(test)]
 mod batch_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

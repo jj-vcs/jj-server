@@ -1,0 +1,967 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Config mode: authenticators and their admission rules from one strict TOML file.
+//!
+//! # Authority and Crash-Safety Ordering
+//! Every authenticator carries an explicit admission rule (`admit = { any = true }` or
+//! `admit = { subjects = [...] }`); a missing rule, an unknown key or an empty list is a startup
+//! error, and no role is implicit. The admin role comes only from `admin_subjects` (or, for
+//! static tokens, an explicit `role`), and the project-creation capability only from
+//! `create_projects = true`, which defaults to `false`; admins always hold it. Static tokens
+//! cannot sit beside a public-issuer authenticator unless `allow_alongside_public_issuers` is
+//! set, and then never as admins. Configured issuers must be stampable as `actor-iss`.
+//!
+//! # Cross-Process and RPC Boundaries
+//! The caller selects either the legacy constructor or `ServerAuthLayer::from_config_file`.
+//! There is no reload. Secrets stay in files the config names, never in the config.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use super::registry::{AuthenticatorRegistry, JwtAuthenticator};
+use super::tokenreview::is_service_account_username;
+use super::{
+    Admission, Admit, BearerAuthInterceptor, CommitTokenAuthority, K8sTokenReviewConfig,
+    K8sTokenReviewValidator, OidcAuthConfig, OidcValidator, ServerAuthLayer, ServerAuthState,
+    ServerRole, is_stampable_issuer, load_tokens_from_file, scrub_tokens,
+};
+
+/// The parsed `--auth-config` file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfigFile {
+    /// Confines OIDC actors' repository mutations to their own repositories. Server-wide, like
+    /// the legacy flag, and only with exactly one `[[oidc]]` section (see `check_suffix_guard`).
+    #[serde(default)]
+    enforce_actor_repo_suffix: bool,
+    static_tokens: Option<StaticTokensSection>,
+    #[serde(default)]
+    oidc: Vec<OidcSection>,
+    tokenreview: Option<TokenReviewSection>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticTokensSection {
+    token_file: PathBuf,
+    role: RoleName,
+    /// Always refused, by name so the error can say what to do instead.
+    create_projects: Option<bool>,
+    #[serde(default)]
+    allow_alongside_public_issuers: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum RoleName {
+    Member,
+    Admin,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ClaimsName {
+    /// Agent Substrate actor claims, as the legacy OIDC flags verify them.
+    Actor,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OidcSection {
+    id: String,
+    issuer: String,
+    audience: String,
+    jwks_uri: Option<String>,
+    ca_cert: Option<PathBuf>,
+    claims: ClaimsName,
+    admit: AdmitSection,
+    #[serde(default)]
+    admin_subjects: Vec<String>,
+    #[serde(default)]
+    create_projects: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenReviewSection {
+    url: String,
+    audience: String,
+    ca_cert: Option<PathBuf>,
+    sa_token_file: Option<PathBuf>,
+    /// The legacy flag's allowlist, refused here: `admit` replaces it (see `from_config_file`).
+    allowed_service_accounts: Option<Vec<String>>,
+    admit: AdmitSection,
+    #[serde(default)]
+    admin_subjects: Vec<String>,
+    #[serde(default)]
+    create_projects: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmitSection {
+    any: Option<bool>,
+    subjects: Option<Vec<String>>,
+}
+
+impl AuthConfigFile {
+    /// Reads and parses `path`, rejecting unknown keys.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("reading --auth-config {}: {err}", path.display()))?;
+        Self::parse(&raw).map_err(|err| format!("--auth-config {}: {err}", path.display()))
+    }
+
+    /// Parses config text, rejecting unknown keys.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(raw).map_err(|err| parse_error(raw, &err))?;
+        if config.static_tokens.is_none() && config.oidc.is_empty() && config.tokenreview.is_none()
+        {
+            return Err("configures no authenticator".to_string());
+        }
+        Ok(config)
+    }
+}
+
+/// Describes a parse error by position and message, without the source line and without any value
+/// from the file. `toml`'s own `Display` quotes the line it failed on, and its messages quote the
+/// offending value; either may be a token pasted in by mistake, and startup errors reach the log.
+fn parse_error(raw: &str, err: &toml::de::Error) -> String {
+    let message = without_values(err.message());
+    let before = err.span().and_then(|span| raw.get(..span.start));
+    match before {
+        Some(before) => {
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |start| start.chars().count())
+                + 1;
+            format!("line {line}, column {column}: {message}")
+        }
+        None => message,
+    }
+}
+
+/// Drops the value from serde's "invalid type", "invalid value" and "unknown variant" messages,
+/// keeping its kind and what was expected. Key names stay: an operator needs them to find a typo.
+fn without_values(message: &str) -> String {
+    const EXPECTED: &str = ", expected ";
+    let quotes_a_value = ["invalid type: ", "invalid value: ", "unknown variant "]
+        .iter()
+        .any(|prefix| message.starts_with(prefix));
+    if !quotes_a_value {
+        return message.to_string();
+    }
+    // The value comes first and may hold anything, so split at the last `, expected `.
+    let (found, expected) = match message.rsplit_once(EXPECTED) {
+        Some((found, expected)) => (found, Some(expected)),
+        None => (message, None),
+    };
+    let kind = found
+        .split(['"', '`'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    match expected {
+        Some(expected) => format!("{kind}{EXPECTED}{expected}"),
+        None => kind.to_string(),
+    }
+}
+
+/// Checks the repository-suffix guard against the issuers it would cover. It compares only
+/// `atespace` and `actorName` with the repository name, not the issuer, so with two issuers an
+/// actor from one could write to the repository of the other's actor with the same claims.
+fn check_suffix_guard(config: &AuthConfigFile) -> Result<(), String> {
+    if !config.enforce_actor_repo_suffix {
+        return Ok(());
+    }
+    match config.oidc.len() {
+        0 => Err(
+            "enforce_actor_repo_suffix = true needs an [[oidc]] section: it confines only OIDC \
+             actors"
+                .to_string(),
+        ),
+        1 => Ok(()),
+        issuers => Err(format!(
+            "enforce_actor_repo_suffix = true allows one [[oidc]] section, and this file has \
+             {issuers}: the guard does not tell issuers apart, so an actor from one could write \
+             to the repository of another issuer's actor"
+        )),
+    }
+}
+
+/// Refuses `[tokenreview]` entries that can never match, such as the `<namespace>/<name>` form
+/// that `--project-sa-allowlist` uses.
+fn check_service_account_subjects(field: &str, entries: &[String]) -> Result<(), String> {
+    match entries
+        .iter()
+        .find(|entry| !is_service_account_username(entry))
+    {
+        None => Ok(()),
+        Some(entry) => Err(format!(
+            "{field} entry {entry:?} can never match: write a Kubernetes ServiceAccount as \
+             system:serviceaccount:<namespace>:<name>"
+        )),
+    }
+}
+
+/// Checks the static-token rule: no static tokens beside a public-issuer authenticator
+/// unless explicitly allowed, and then never with the admin role.
+fn check_static_token_rule(
+    role: RoleName,
+    allow_alongside_public_issuers: bool,
+    public_issuer_configured: bool,
+) -> Result<(), String> {
+    if !public_issuer_configured {
+        return Ok(());
+    }
+    if !allow_alongside_public_issuers {
+        return Err(
+            "[static_tokens] cannot be configured beside a public-issuer authenticator: \
+                    anyone who learns a shared token bypasses per-person admission; set \
+                    allow_alongside_public_issuers = true to accept that"
+                .to_string(),
+        );
+    }
+    if role == RoleName::Admin {
+        return Err(
+            "[static_tokens] beside a public-issuer authenticator cannot have role = \"admin\""
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn subject_set(field: &str, entries: &[String]) -> Result<BTreeSet<String>, String> {
+    let mut set = BTreeSet::new();
+    for entry in entries {
+        if entry.is_empty()
+            || entry.contains('*')
+            || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "{field} entry {entry:?} must be a non-empty subject without whitespace or '*' (there are no wildcards)"
+            ));
+        }
+        if !set.insert(entry.clone()) {
+            return Err(format!("{field} lists {entry:?} twice"));
+        }
+    }
+    Ok(set)
+}
+
+fn rule_admission(
+    section: &str,
+    admit: &AdmitSection,
+    admin_subjects: &[String],
+    create_projects: bool,
+    public_issuer: bool,
+) -> Result<Admission, String> {
+    let admit = match (admit.any, &admit.subjects) {
+        (Some(true), None) => {
+            if public_issuer {
+                return Err(format!(
+                    "{section}: admit = {{ any = true }} is refused for a public issuer"
+                ));
+            }
+            Admit::Any
+        }
+        (None, Some(subjects)) if !subjects.is_empty() => {
+            Admit::Subjects(subject_set(&format!("{section}.admit.subjects"), subjects)?)
+        }
+        _ => {
+            return Err(format!(
+                "{section}: admit must be exactly {{ any = true }} or {{ subjects = [...] }} \
+                 with at least one subject"
+            ));
+        }
+    };
+    Ok(Admission::Rules {
+        admit,
+        admin_subjects: subject_set(&format!("{section}.admin_subjects"), admin_subjects)?,
+        create_projects,
+    })
+}
+
+impl ServerAuthLayer {
+    /// Builds the config-mode layer.
+    pub fn from_config_file(
+        config: AuthConfigFile,
+        commit_tokens: Arc<CommitTokenAuthority>,
+    ) -> Result<Self, String> {
+        check_suffix_guard(&config)?;
+        // No authenticator type in this build verifies a public issuer: the OIDC type refuses
+        // them at construction.
+        let public_issuer_configured = false;
+
+        let (static_tokens, static_admission) = match &config.static_tokens {
+            // No tokens, so nothing matches; the admission is still the least privileged one, so
+            // config mode holds no implicit role anywhere.
+            None => (
+                BearerAuthInterceptor::default(),
+                Admission::Static {
+                    role: ServerRole::Member,
+                },
+            ),
+            Some(section) => {
+                check_static_token_rule(
+                    section.role,
+                    section.allow_alongside_public_issuers,
+                    public_issuer_configured,
+                )?;
+                if section.create_projects.is_some() {
+                    return Err(
+                        "[static_tokens]: create_projects is not supported: a shared token names \
+                         nobody, so the audit log could not say who created a project. An admin \
+                         creates it, or a caller with its own identity does, under a rule with \
+                         create_projects = true"
+                            .to_string(),
+                    );
+                }
+                let mut tokens =
+                    load_tokens_from_file("[static_tokens] token_file", &section.token_file)?;
+                let interceptor = BearerAuthInterceptor::try_from_tokens(&tokens);
+                scrub_tokens(&mut tokens);
+                let interceptor = interceptor?;
+                if !interceptor.is_enabled() {
+                    return Err(format!(
+                        "[static_tokens] token_file {} holds no token",
+                        section.token_file.display()
+                    ));
+                }
+                let role = match section.role {
+                    RoleName::Member => ServerRole::Member,
+                    RoleName::Admin => ServerRole::Admin,
+                };
+                (interceptor, Admission::Static { role })
+            }
+        };
+
+        let mut ids = HashSet::new();
+        let mut jwt = Vec::with_capacity(config.oidc.len());
+        for section in &config.oidc {
+            let label = format!("[[oidc]] id = {:?}", section.id);
+            if section.id.trim().is_empty() || !ids.insert(section.id.clone()) {
+                return Err(format!("{label}: id must be non-empty and unique"));
+            }
+            if !is_stampable_issuer(&section.issuer) {
+                return Err(format!(
+                    "{label}: issuer must be printable ASCII without spaces, at most {} bytes",
+                    jj_server_common::MAX_ACTOR_EXTERNAL_ID_LEN
+                ));
+            }
+            let ClaimsName::Actor = section.claims;
+            let admission = rule_admission(
+                &label,
+                &section.admit,
+                &section.admin_subjects,
+                section.create_projects,
+                false,
+            )?;
+            let validator = OidcValidator::new(OidcAuthConfig {
+                issuer: section.issuer.clone(),
+                audience: section.audience.clone(),
+                jwks_uri: section.jwks_uri.clone(),
+                ca_cert: section.ca_cert.clone(),
+                enforce_actor_repo_suffix: config.enforce_actor_repo_suffix,
+            })
+            .map_err(|err| format!("{label}: {err}"))?;
+            jwt.push((JwtAuthenticator::Oidc(validator), admission));
+        }
+
+        let catch_all = match &config.tokenreview {
+            None => None,
+            Some(section) => {
+                if section.allowed_service_accounts.is_some() {
+                    // A second list beside `admit` would refuse accounts as an invalid credential
+                    // (`UNAUTHENTICATED`, cached) instead of `not-admitted`, and split the policy
+                    // in two. `admit = { subjects = [...] }` names the accounts instead.
+                    return Err(
+                        "[tokenreview]: allowed_service_accounts is not supported in \
+                                --auth-config; list the accounts in admit = { subjects = [...] }, \
+                                which refuses every other account as not admitted"
+                            .to_string(),
+                    );
+                }
+                let admission = rule_admission(
+                    "[tokenreview]",
+                    &section.admit,
+                    &section.admin_subjects,
+                    section.create_projects,
+                    false,
+                )?;
+                for (field, entries) in [
+                    (
+                        "admit.subjects",
+                        section.admit.subjects.as_deref().unwrap_or_default(),
+                    ),
+                    ("admin_subjects", section.admin_subjects.as_slice()),
+                ] {
+                    check_service_account_subjects(&format!("[tokenreview].{field}"), entries)?;
+                }
+                let validator = K8sTokenReviewValidator::new(K8sTokenReviewConfig {
+                    url: section.url.clone(),
+                    audience: section.audience.clone(),
+                    ca_cert: section.ca_cert.clone(),
+                    sa_token_file: section.sa_token_file.clone(),
+                    allowed_service_accounts: Vec::new(),
+                })
+                .map_err(|err| format!("[tokenreview]: {err}"))?;
+                Some((validator, admission))
+            }
+        };
+
+        let registry =
+            AuthenticatorRegistry::new((static_tokens, static_admission), jwt, catch_all)?;
+        Ok(Self {
+            inner: Arc::new(ServerAuthState::new(registry, commit_tokens)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OIDC: &str = r#"
+        [[oidc]]
+        id = "substrate"
+        issuer = "https://idp.example.test"
+        audience = "jj-server"
+        jwks_uri = "https://idp.example.test/jwks"
+        claims = "actor"
+    "#;
+
+    fn build(raw: &str) -> Result<ServerAuthLayer, String> {
+        ServerAuthLayer::from_config_file(
+            AuthConfigFile::parse(raw)?,
+            Arc::new(CommitTokenAuthority::disabled()),
+        )
+    }
+
+    #[test]
+    fn a_token_pasted_as_the_sa_token_file_is_not_printed() {
+        let err = build(
+            "[tokenreview]\nurl = \"https://k8s.example.test\"\naudience = \"jj-server\"\n\
+             sa_token_file = \"eyJpasted-sa-token\"\nadmit = { any = true }\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("ServiceAccount token file"), "{err}");
+        assert!(!err.contains("eyJpasted-sa-token"), "{err}");
+    }
+
+    #[test]
+    fn every_authenticator_needs_an_explicit_admission_rule() {
+        let err = build(OIDC).unwrap_err();
+        assert!(err.contains("missing field `admit`"), "{err}");
+        for admit in [
+            "admit = {}",
+            "admit = { any = false }",
+            "admit = { subjects = [] }",
+            "admit = { any = true, subjects = [\"a\"] }",
+            "admit = { subjects = [\"*\"] }",
+            "admit = { subjects = [\" a\"] }",
+            "admit = { subjects = [\"\"] }",
+            "admit = { subjects = [\"a\", \"a\"] }",
+            "admit = { all = true }",
+        ] {
+            assert!(build(&format!("{OIDC}\n{admit}")).is_err(), "{admit}");
+        }
+        assert!(build(&format!("{OIDC}\nadmit = {{ any = true }}")).is_ok());
+        assert!(build(&format!("{OIDC}\nadmit = {{ subjects = [\"a\"] }}")).is_ok());
+        let tokenreview = r#"
+            [tokenreview]
+            url = "https://k8s.example.test"
+            audience = "jj-server"
+        "#;
+        let err = build(tokenreview).unwrap_err();
+        assert!(err.contains("missing field `admit`"), "{err}");
+        let err = build("[static_tokens]\ntoken_file = \"/nonexistent\"").unwrap_err();
+        assert!(err.contains("missing field `role`"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_name_the_position_and_never_a_value() {
+        const SECRET: &str = "ghp_MADEUPSECRET123";
+        for (raw, position, hint) in [
+            // The token instead of the token file, under a key that does not exist.
+            (
+                format!("[static_tokens]\ntokens = [\"{SECRET}\"]"),
+                "line 2, column 1",
+                "unknown field `tokens`",
+            ),
+            (
+                format!("[static_tokens]\ntoken_file = \"/t\"\nrole = \"{SECRET}\""),
+                "line 3, column 8",
+                "expected `member` or `admin`",
+            ),
+            (
+                format!("static_tokens = \"{SECRET}\""),
+                "line 1, column 17",
+                "invalid type: string, expected struct",
+            ),
+            // A value that itself contains the separator the message is split at.
+            (
+                format!("static_tokens = \"a, expected {SECRET}\""),
+                "line 1, column 17",
+                "invalid type: string, expected struct",
+            ),
+            // Not valid TOML at all: an unquoted value, and a token on its own.
+            (
+                format!("[static_tokens]\ntoken_file = {SECRET}"),
+                "line 2",
+                "",
+            ),
+            (format!("[static_tokens]\n{SECRET}"), "line 2", ""),
+        ] {
+            let err = AuthConfigFile::parse(&raw).unwrap_err();
+            assert!(!err.contains(SECRET), "{raw}: {err}");
+            assert!(err.contains(position), "{raw}: {err}");
+            assert!(err.contains(hint), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_suffix_guard_needs_exactly_one_oidc_issuer() {
+        let guard = "enforce_actor_repo_suffix = true";
+        let first = format!("{OIDC}\nadmit = {{ any = true }}");
+        let second = first
+            .replace("substrate", "other")
+            .replace("idp.example.test", "other-idp.example.test");
+        assert!(build(&format!("{guard}\n{first}")).is_ok());
+        assert!(build(&format!("{first}\n{second}")).is_ok());
+
+        let err = build(&format!("{guard}\n{first}\n{second}")).unwrap_err();
+        assert!(err.contains("one [[oidc]] section"), "{err}");
+        let tokenreview = r#"
+            [tokenreview]
+            url = "https://k8s.example.test"
+            audience = "jj-server"
+            admit = { any = true }
+        "#;
+        let err = build(&format!("{guard}\n{tokenreview}")).unwrap_err();
+        assert!(err.contains("needs an [[oidc]] section"), "{err}");
+    }
+
+    #[test]
+    fn tokenreview_subjects_must_be_service_account_usernames() {
+        let section = |rules: &str| {
+            format!(
+                "[tokenreview]\nurl = \"https://k8s.example.test\"\naudience = \"jj-server\"\n{rules}"
+            )
+        };
+        assert!(
+            build(&section(
+                "admit = { subjects = [\"system:serviceaccount:ci:runner\"] }"
+            ))
+            .is_ok()
+        );
+        for (rules, field) in [
+            ("admit = { subjects = [\"ci/runner\"] }", "admit.subjects"),
+            (
+                "admit = { subjects = [\"system:serviceacount:ci:runner\"] }",
+                "admit.subjects",
+            ),
+            (
+                "admit = { any = true }\nadmin_subjects = [\"ci/runner\"]",
+                "admin_subjects",
+            ),
+        ] {
+            let err = build(&section(rules)).unwrap_err();
+            assert!(err.contains("can never match"), "{rules}: {err}");
+            assert!(err.contains(field), "{rules}: {err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_auth_layer_audits_a_read_only_credential_refused_an_rpc() {
+        use tower::{Layer as _, Service as _};
+
+        let commit_tokens =
+            Arc::new(CommitTokenAuthority::from_secret(vec![7u8; 32], 3600).unwrap());
+        let (token, _) = commit_tokens
+            .mint(
+                "proj-audit",
+                &"01".repeat(20),
+                None,
+                None,
+                None,
+                "refused-commit-token",
+            )
+            .unwrap();
+        let layer = ServerAuthLayer::new_with_commit_tokens(
+            super::super::ServerAuthConfig::default(),
+            commit_tokens,
+        )
+        .unwrap();
+        let mut service = layer.layer(tower::service_fn(|_req: http::Request<()>| async {
+            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::empty_body()))
+        }));
+        let request = || {
+            http::Request::builder()
+                .uri("/jj_server.op_store.OpStoreService/UpdateOpHeads")
+                .header("authorization", format!("Bearer {token}"))
+                .body(())
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let logs = tokio::task::block_in_place(|| {
+            crate::auth::admission::tests::capture_audit(|| {
+                for _ in 0..2 {
+                    let response = runtime.block_on(service.call(request())).unwrap();
+                    assert_eq!(
+                        response.headers()[jj_server_common::AUTH_REASON_HEADER],
+                        jj_server_common::AUTH_REASON_NOT_AUTHORIZED
+                    );
+                }
+            })
+        });
+        let refusals: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("event=\"not_authorized\""))
+            .collect();
+        assert_eq!(refusals.len(), 1, "one line per interval:\n{logs}");
+        for field in [
+            "refused-commit-token",
+            "OpStoreService/UpdateOpHeads",
+            "caller_issuer=None",
+            "caller_role=Some(member)",
+        ] {
+            assert!(refusals[0].contains(field), "{field}: {}", refusals[0]);
+        }
+        assert!(!logs.contains(&token), "the credential is never logged");
+    }
+
+    /// A worker-for-actor token refused a writing RPC is logged like a commit token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_auth_layer_audits_a_worker_credential_refused_an_rpc() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, jwk::Jwk};
+        use tower::{Layer as _, Service as _};
+
+        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key = EncodingKey::from_ec_der(pkcs8.as_ref());
+        let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+        jwk.common.key_id = Some("k1".to_string());
+        let app = axum::Router::new().route(
+            "/jwks.json",
+            axum::routing::get(move || {
+                let keys = vec![jwk.clone()];
+                async move { axum::Json(jsonwebtoken::jwk::JwkSet { keys }) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut oidc = crate::auth::OidcAuthConfig::new(&issuer, "jj-server");
+        oidc.jwks_uri = Some(format!("{issuer}/jwks.json"));
+        let layer = ServerAuthLayer::new(super::super::ServerAuthConfig {
+            oidc: Some(oidc),
+            ..Default::default()
+        })
+        .unwrap();
+        // The memory of logged decisions is process-wide, and the subject is new in each run.
+        let subject = format!("system:actor:ns:{}", uuid::Uuid::new_v4());
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        let claims = serde_json::json!({
+            "iss": issuer, "aud": "jj-server", "sub": subject, "exp": expires,
+            "actor.ate.dev": { "atespace": "ns", "actorName": "agent", "actorUID": "uid" },
+            "worker-for-actor": true,
+        });
+        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let mut service = layer.layer(tower::service_fn(|_req: http::Request<()>| async {
+            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::empty_body()))
+        }));
+        let request = http::Request::builder()
+            .uri("/jj_server.op_store.OpStoreService/UpdateOpHeads")
+            .header("authorization", format!("Bearer {token}"))
+            .body(())
+            .unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let logs = tokio::task::block_in_place(|| {
+            crate::auth::admission::tests::capture_audit(|| {
+                let response = runtime.block_on(service.call(request)).unwrap();
+                assert_eq!(
+                    response.headers()[jj_server_common::AUTH_REASON_HEADER],
+                    jj_server_common::AUTH_REASON_NOT_AUTHORIZED
+                );
+            })
+        });
+        let refusals: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("event=\"not_authorized\""))
+            .collect();
+        assert_eq!(refusals.len(), 1, "{logs}");
+        for field in [
+            subject.as_str(),
+            "OpStoreService/UpdateOpHeads",
+            "worker-for-actor credentials",
+        ] {
+            assert!(refusals[0].contains(field), "{field}: {}", refusals[0]);
+        }
+        assert!(!logs.contains(&token), "the credential is never logged");
+        server.abort();
+    }
+
+    /// The refusal runs before routing, so the caller chooses the path.
+    #[test]
+    fn a_refused_rpc_is_audited_once_per_known_rpc_and_once_for_all_others() {
+        use crate::auth::admission::TestIdentity;
+        let caller = |name: &str| {
+            TestIdentity {
+                kind: crate::auth::CallerKind::CommitScoped,
+                // Unique: the decision memory is process-wide.
+                subject: format!("{name}-{}", uuid::Uuid::new_v4()),
+                ..TestIdentity::default()
+            }
+            .build()
+        };
+        let refuse = |identity, path: &str| {
+            crate::auth::authorize::refuse_rpc(identity, path, "read-only credential");
+        };
+        let caller = caller("made-up-paths");
+        let logs = crate::auth::admission::tests::capture_audit(|| {
+            for i in 0..500 {
+                refuse(&caller, &format!("/no.such.Service/M{i}"));
+                refuse(&caller, &format!("/jj_server.v1.Admin/M{i}"));
+            }
+            for _ in 0..2 {
+                refuse(&caller, "/jj_server.op_store.OpStoreService/UpdateOpHeads");
+            }
+        });
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(lines[0].contains("rpc=\"unknown\""), "{logs}");
+        assert!(lines[1].contains("OpStoreService/UpdateOpHeads"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn the_auth_layer_logs_each_admission_decision() {
+        use std::sync::Mutex;
+
+        use tower::{Layer as _, Service as _};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_env_filter("audit=info")
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = format!("static-{}", uuid::Uuid::new_v4().simple());
+        let token_file = dir.path().join("tokens");
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let layer = build(&format!(
+            "[static_tokens]\ntoken_file = {:?}\nrole = \"member\"\n",
+            token_file.display().to_string()
+        ))
+        .unwrap();
+        let mut service = layer.layer(tower::service_fn(|_req: http::Request<()>| async {
+            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::empty_body()))
+        }));
+        for _ in 0..2 {
+            let request = http::Request::builder()
+                .uri("/jj_server.backend.BackendService/ReadCommit")
+                .header("authorization", format!("Bearer {token}"))
+                .body(())
+                .unwrap();
+            let response = service.call(request).await.unwrap();
+            assert!(response.status().is_success());
+        }
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let admitted: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("event=\"admitted\""))
+            .collect();
+        assert_eq!(admitted.len(), 1, "one line per decision:\n{logs}");
+        for field in [
+            "caller_kind=\"static_token\"",
+            "rule=\"static_tokens.role\"",
+            "caller_role=member",
+            "create_projects=false",
+        ] {
+            assert!(
+                admitted[0].contains(field),
+                "{field} missing: {}",
+                admitted[0]
+            );
+        }
+        assert!(
+            !logs.contains(&token),
+            "the credential is never logged:\n{logs}"
+        );
+    }
+
+    #[test]
+    fn tokenreview_admission_rules_replace_the_legacy_allowlist() {
+        let section = r#"
+            [tokenreview]
+            url = "https://k8s.example.test"
+            audience = "jj-server"
+            sa_token_file = "/nonexistent/jj-server-test-token"
+            admit = { subjects = ["system:serviceaccount:ci:runner"] }
+        "#;
+        let parsed = AuthConfigFile::parse(&format!(
+            "{section}\nallowed_service_accounts = [\"system:serviceaccount:ci:runner\"]"
+        ))
+        .unwrap();
+        let err =
+            ServerAuthLayer::from_config_file(parsed, Arc::new(CommitTokenAuthority::disabled()))
+                .unwrap_err();
+        assert!(
+            err.contains("allowed_service_accounts is not supported")
+                && err.contains("admit = { subjects"),
+            "{err}"
+        );
+        // An empty list is refused too: the key itself belongs to the legacy flags.
+        let parsed =
+            AuthConfigFile::parse(&format!("{section}\nallowed_service_accounts = []")).unwrap();
+        assert!(
+            ServerAuthLayer::from_config_file(parsed, Arc::new(CommitTokenAuthority::disabled()))
+                .unwrap_err()
+                .contains("allowed_service_accounts")
+        );
+    }
+
+    #[test]
+    fn config_is_strict() {
+        assert!(build("").unwrap_err().contains("no authenticator"));
+        let err = build(&format!("{OIDC}\nadmit = {{ any = true }}\nunknown = 1")).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        let err = build(&format!(
+            "{}\nadmit = {{ any = true }}",
+            OIDC.replace("\"actor\"", "\"google\"")
+        ))
+        .unwrap_err();
+        assert!(err.contains("unknown variant"), "{err}");
+        let twice = format!("{OIDC}\nadmit = {{ any = true }}\n{OIDC}\nadmit = {{ any = true }}");
+        assert!(build(&twice).unwrap_err().contains("unique"));
+        let same_issuer = format!(
+            "{OIDC}\nadmit = {{ any = true }}\n{}\nadmit = {{ any = true }}",
+            OIDC.replace("substrate", "other")
+                .replace("https://idp.example.test\"", "HTTPS://IDP.example.test./\"")
+        );
+        let err = build(&same_issuer).unwrap_err();
+        assert!(err.contains("two authenticators claim"), "{err}");
+    }
+
+    #[test]
+    fn static_tokens_cannot_be_given_project_creation() {
+        for value in [true, false] {
+            let err = build(&format!(
+                "[static_tokens]\ntoken_file = \"/unread\"\nrole = \"member\"\n\
+                 create_projects = {value}\n"
+            ))
+            .unwrap_err();
+            assert!(err.contains("under a rule with create_projects"), "{err}");
+        }
+    }
+
+    /// No list of subjects takes a pattern, whether it could match anything or not.
+    #[test]
+    fn subjects_are_never_patterns() {
+        const ANY: &str = "admit = { any = true }";
+        for subject in ["*", "agent-*", "system:serviceaccount:ci:*"] {
+            for rules in [
+                format!("admit = {{ subjects = [{subject:?}] }}"),
+                format!("{ANY}\nadmin_subjects = [{subject:?}]"),
+            ] {
+                let err = build(&format!("{OIDC}{rules}")).unwrap_err();
+                assert!(err.contains("there are no wildcards"), "{rules}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn create_projects_defaults_to_false() {
+        let config = AuthConfigFile::parse(&format!("{OIDC}\nadmit = {{ any = true }}")).unwrap();
+        assert!(!config.oidc[0].create_projects);
+        let Admission::Rules {
+            create_projects, ..
+        } = rule_admission("t", &config.oidc[0].admit, &[], false, false).unwrap()
+        else {
+            panic!("rules");
+        };
+        assert!(!create_projects);
+    }
+
+    #[test]
+    fn static_tokens_beside_a_public_issuer_need_an_override_and_are_never_admin() {
+        assert!(check_static_token_rule(RoleName::Admin, false, false).is_ok());
+        let err = check_static_token_rule(RoleName::Member, false, true).unwrap_err();
+        assert!(err.contains("allow_alongside_public_issuers"), "{err}");
+        let err = check_static_token_rule(RoleName::Admin, true, true).unwrap_err();
+        assert!(err.contains("role = \"admin\""), "{err}");
+        assert!(check_static_token_rule(RoleName::Member, true, true).is_ok());
+    }
+
+    #[test]
+    fn public_issuer_types_cannot_admit_any() {
+        let admit = AdmitSection {
+            any: Some(true),
+            subjects: None,
+        };
+        let err = rule_admission("[google.users]", &admit, &[], false, true).unwrap_err();
+        assert!(err.contains("refused for a public issuer"), "{err}");
+    }
+
+    #[test]
+    fn issuers_must_be_stampable() {
+        let raw = format!(
+            "{}\nadmit = {{ any = true }}",
+            OIDC.replace(
+                "https://idp.example.test\"",
+                &format!("https://idp.example.test/{}\"", "a".repeat(300))
+            )
+        );
+        assert!(
+            build(&raw)
+                .unwrap_err()
+                .contains("issuer must be printable")
+        );
+    }
+}

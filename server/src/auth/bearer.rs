@@ -196,38 +196,43 @@ impl Drop for ScrubbedToken {
     }
 }
 
+/// `path` for an error message. A token pasted where its file's path belongs must not reach the
+/// logs, so only an absolute path is shown.
+pub(super) fn shown_token_path(path: &Path) -> String {
+    if path.is_absolute() {
+        format!("'{}'", path.display())
+    } else {
+        "(value not shown: it is not an absolute path, so it could be the token itself)".to_string()
+    }
+}
+
 /// Reads newline- or comma-separated graphic-ASCII Bearer tokens from `path` (up to 64 KiB),
 /// stripping whitespace-delimited `#` comments and blank entries while rejecting embedded `#`
-/// characters so secrets are never silently truncated.
-pub fn load_tokens_from_file(path: &Path) -> Result<Vec<String>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("failed to read --auth-token-file '{}': {e}", path.display()))?;
+/// characters so secrets are never silently truncated. Errors call the file `setting`, the flag or
+/// configuration key that named it.
+pub fn load_tokens_from_file(setting: &str, path: &Path) -> Result<Vec<String>, String> {
+    let shown = shown_token_path(path);
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("failed to read {setting} {shown}: {e}"))?;
     let mut raw_bytes = Vec::new();
     if let Err(e) = file
         .take(MAX_TOKEN_FILE_BYTES + 1)
         .read_to_end(&mut raw_bytes)
     {
         scrub_bytes(raw_bytes);
-        return Err(format!(
-            "failed to read --auth-token-file '{}': {e}",
-            path.display()
-        ));
+        return Err(format!("failed to read {setting} {shown}: {e}"));
     }
     if raw_bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
         scrub_bytes(raw_bytes);
         return Err(format!(
-            "--auth-token-file '{}' exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes",
-            path.display()
+            "{setting} {shown} exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes"
         ));
     }
     let raw_string = match String::from_utf8(raw_bytes) {
         Ok(s) => s,
         Err(utf8_err) => {
             scrub_bytes(utf8_err.into_bytes());
-            return Err(format!(
-                "--auth-token-file '{}' is not valid UTF-8",
-                path.display()
-            ));
+            return Err(format!("{setting} {shown} is not valid UTF-8"));
         }
     };
     let parse_res = (|| {
@@ -242,19 +247,13 @@ pub fn load_tokens_from_file(path: &Path) -> Result<Vec<String>, String> {
                 }
                 if let Err(e) = validate_token_syntax(trimmed) {
                     scrub_tokens(&mut tokens);
-                    return Err(format!(
-                        "invalid token in --auth-token-file '{}': {e}",
-                        path.display()
-                    ));
+                    return Err(format!("invalid token in {setting} {shown}: {e}"));
                 }
                 tokens.push(trimmed.to_string());
             }
         }
         if tokens.is_empty() {
-            return Err(format!(
-                "--auth-token-file '{}' contains no non-empty tokens",
-                path.display()
-            ));
+            return Err(format!("{setting} {shown} contains no non-empty tokens"));
         }
         Ok(tokens)
     })();

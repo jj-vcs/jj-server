@@ -46,8 +46,9 @@ use tonic::Status;
 use tracing::info;
 
 use super::{
-    CallerIdentity, CallerKind, ProjectAccessPolicy, ServerAuthConfig,
-    apply_commit_actor_attribution, enforce_actor_repo_suffix,
+    AccessRequest, AuthorizationPolicy, Caller, CallerIdentity, CallerKind, Granted, Permission,
+    ProjectAccessPolicy, Resource, ServerAuthConfig, SystemPurpose, apply_commit_actor_attribution,
+    authorize, decide,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::jj_lib_adapters::{CallerCacheKey, ScopedCommitGraphCache, SharedCommitGraphCache};
@@ -102,6 +103,7 @@ impl PreparedCommit {
 #[derive(Clone)]
 pub struct AuthorizedStoreFactory {
     store: Arc<CompositeStore>,
+    auth_enabled: bool,
     enforce_actor_repo_suffix: bool,
     project_access_policy: Option<Arc<ProjectAccessPolicy>>,
 }
@@ -111,6 +113,7 @@ impl AuthorizedStoreFactory {
     pub fn new(store: Arc<CompositeStore>) -> Self {
         Self {
             store,
+            auth_enabled: false,
             enforce_actor_repo_suffix: false,
             project_access_policy: None,
         }
@@ -120,6 +123,7 @@ impl AuthorizedStoreFactory {
     pub fn from_auth_config(store: Arc<CompositeStore>, auth_config: &ServerAuthConfig) -> Self {
         Self {
             store,
+            auth_enabled: false,
             enforce_actor_repo_suffix: auth_config.enforce_actor_repo_suffix(),
             project_access_policy: None,
         }
@@ -144,6 +148,14 @@ impl AuthorizedStoreFactory {
         self
     }
 
+    /// Records whether the auth layer is enabled. With it enabled, a request that reaches
+    /// authorization without a caller identity is denied as an internal error; with it disabled,
+    /// such a request is allowed, as before authentication existed.
+    pub fn with_auth_enabled(mut self, auth_enabled: bool) -> Self {
+        self.auth_enabled = auth_enabled;
+        self
+    }
+
     /// Returns `true` when OIDC actor repository suffix enforcement is enabled.
     pub fn enforce_actor_repo_suffix(&self) -> bool {
         self.enforce_actor_repo_suffix
@@ -165,10 +177,26 @@ impl AuthorizedStoreFactory {
         AuthorizedStore {
             store: &self.store,
             identity: identity.cloned(),
+            auth_enabled: self.auth_enabled,
             enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
             project_access_policy: self.project_access_policy.clone(),
             _mode: PhantomData,
         }
+    }
+
+    /// Mints a read-only handle for a named internal lookup that acts for no caller. The
+    /// [`SystemPurpose`] names why; system callers never receive write handles.
+    pub(crate) fn authorize_system_read(
+        &self,
+        purpose: SystemPurpose,
+    ) -> Result<AuthorizedStore<'_, ReadAccess>, Status> {
+        let store = self.authorize_read_identity(None);
+        let _: Granted = decide(
+            store.authorization_policy(),
+            Caller::System(purpose),
+            AccessRequest::new(Permission::RepoStateRead, Resource::Server),
+        )?;
+        Ok(store)
     }
 
     /// Mints a read-write [`AuthorizedStore`] handle bound to `request`'s verified caller
@@ -188,25 +216,17 @@ impl AuthorizedStoreFactory {
         &self,
         identity: Option<&CallerIdentity>,
     ) -> Result<AuthorizedStore<'_, WriteAccess>, Status> {
-        if let Some(caller) = identity {
-            if caller.kind() == CallerKind::CommitScoped {
-                return Err(Status::permission_denied(
-                    "commit-scoped tokens are restricted to read-only RPCs",
-                ));
-            }
-            if caller.is_worker_for_actor() {
-                return Err(Status::permission_denied(
-                    "worker-for-actor credentials are restricted to read-only RPCs",
-                ));
-            }
-        }
-        Ok(AuthorizedStore {
+        let store = AuthorizedStore {
             store: &self.store,
             identity: identity.cloned(),
+            auth_enabled: self.auth_enabled,
             enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
             project_access_policy: self.project_access_policy.clone(),
             _mode: PhantomData,
-        })
+        };
+        // Read-only credentials are refused before any write handle exists.
+        let _: Granted = store.decide_now(Permission::ObjectWrite, Resource::Server)?;
+        Ok(store)
     }
 
     /// Mints a read-write [`AuthorizedStore`] handle and eagerly verifies repository-scoped write
@@ -246,6 +266,7 @@ impl AuthorizedStoreFactory {
 pub struct AuthorizedStore<'a, M = ReadAccess> {
     store: &'a Arc<CompositeStore>,
     identity: Option<CallerIdentity>,
+    auth_enabled: bool,
     enforce_actor_repo_suffix: bool,
     project_access_policy: Option<Arc<ProjectAccessPolicy>>,
     _mode: PhantomData<M>,
@@ -255,6 +276,71 @@ impl<M> AuthorizedStore<'_, M> {
     /// Returns the verified [`CallerIdentity`] attached to this request, if authenticated.
     pub fn caller_identity(&self) -> Option<&CallerIdentity> {
         self.identity.as_ref()
+    }
+
+    fn authorization_policy(&self) -> AuthorizationPolicy<'_> {
+        AuthorizationPolicy {
+            enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
+            project_access_policy: self.project_access_policy.as_deref(),
+        }
+    }
+
+    /// Runs [`authorize`] for this handle's caller.
+    async fn authorize(
+        &self,
+        permission: Permission,
+        resource: Resource<'_>,
+    ) -> Result<Granted, Status> {
+        let caller = Caller::from_request(self.auth_enabled, self.identity.as_ref(), None)?;
+        authorize(
+            self.authorization_policy(),
+            caller,
+            AccessRequest::new(permission, resource),
+        )
+        .await
+    }
+
+    /// The same decision as [`Self::authorize`], for synchronous handle-minting paths.
+    fn decide_now(
+        &self,
+        permission: Permission,
+        resource: Resource<'_>,
+    ) -> Result<Granted, Status> {
+        let caller = Caller::from_request(self.auth_enabled, self.identity.as_ref(), None)?;
+        decide(
+            self.authorization_policy(),
+            caller,
+            AccessRequest::new(permission, resource),
+        )
+    }
+
+    /// Writes the registration audit line, with the canonical principal, that records who
+    /// created a project or repository until creator columns exist. `created` is `false` for a
+    /// repeat of an existing registration, which names a caller who did not create it. It comes
+    /// from a lookup before the write, so of two concurrent first registrations both may say
+    /// `true`.
+    fn audit_registration(
+        &self,
+        event: &'static str,
+        project_id: &str,
+        repo_id: Option<&str>,
+        created: bool,
+    ) {
+        let caller = self.identity.as_ref();
+        info!(
+            target: "audit",
+            event = event,
+            project_id = %project_id,
+            repo_id = ?repo_id,
+            created,
+            caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str()),
+            caller_principal = ?caller.and_then(|c| c.principal()).map(|p| p.encode()),
+            caller_issuer = ?caller.and_then(|c| c.issuer()),
+            caller_subject = ?caller.map(|c| c.subject()),
+            caller_email = ?caller.and_then(|c| c.email()),
+            caller_role = ?caller.map(|c| c.audit_role()),
+            "Namespace registered"
+        );
     }
 
     fn project_access_check(&self) -> Option<(&ProjectAccessPolicy, &str)> {
@@ -463,6 +549,7 @@ impl<M> AuthorizedStore<'_, M> {
             event = "shared_commit_graph_cache_bind",
             project_id = %project_id,
             caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str()),
+            caller_issuer = ?caller.and_then(|c| c.issuer()),
             caller_subject = ?caller.map(|c| c.subject()),
             caller_uid = ?caller.and_then(|c| c.actor_uid()),
             "Authorized shared commit-graph cache access"
@@ -813,11 +900,37 @@ impl<M> AuthorizedStore<'_, M> {
 impl AuthorizedStore<'_, WriteAccess> {
     /// Checks OIDC actor repository-suffix policy for a write targeting `repo_id`.
     pub fn ensure_repo_write_authorized(&self, repo_id: &str) -> Result<(), Status> {
-        enforce_actor_repo_suffix(
-            self.identity.as_ref(),
-            self.enforce_actor_repo_suffix,
-            repo_id,
-        )
+        self.decide_now(Permission::RepoStateWrite, Resource::Repository(repo_id))
+            .map(drop)
+    }
+
+    /// Authorizes deleting `repo_id` (admin only, plus the suffix guard). Handlers call it before
+    /// resolving or locking; [`Self::delete_repository`] checks again.
+    pub async fn ensure_repo_delete_authorized(&self, repo_id: &str) -> Result<(), Status> {
+        self.authorize(Permission::RepoDelete, Resource::Repository(repo_id))
+            .await
+            .map(drop)
+    }
+
+    /// Authorizes creating `project_id` if it does not exist yet, and returns whether it is
+    /// missing. A project that exists needs no
+    /// creation check. Projects are never deleted, so a project seen here still exists when the
+    /// registration runs and the registration cannot create it; a project created concurrently
+    /// by someone else after this lookup is refused, which matches an order in which this call
+    /// ran first.
+    async fn authorize_project_creation_if_missing(
+        &self,
+        project_id: &str,
+    ) -> Result<bool, Status> {
+        // Look the project up first: a denied check writes a refusal to the audit log, and a
+        // member registering in an existing project is not refused.
+        if self.store.is_project_registered(project_id).await? {
+            return Ok(false);
+        }
+        self.authorize(Permission::ProjectCreate, Resource::Server)
+            .await
+            .map(drop)?;
+        Ok(true)
     }
 
     /// Resolves `repo_id` for `RegisterRepository`: rejects omitted `repo_id` from OIDC actors
@@ -866,8 +979,24 @@ impl AuthorizedStore<'_, WriteAccess> {
         name: Option<&str>,
     ) -> Result<(), Status> {
         self.check_project_access(project_id)?;
+        // Naming a project sets or replaces its alias, so on a project that exists it is a
+        // rename, not the idempotent repeat a member may send, and only admins rename: projects
+        // have no owners yet. A repeat without a name changes nothing and stays open to members.
+        // Of two concurrent first registrations, both may pass as creations, so a creator can
+        // still name a project that another call created after this lookup.
+        let created = self
+            .authorize_project_creation_if_missing(project_id)
+            .await?;
+        if !created && name.is_some_and(|name| !name.trim().is_empty()) {
+            self.authorize(Permission::ProjectRename, Resource::Project(project_id))
+                .await
+                .map(drop)?;
+        }
         match self.store.register_project(project_id, name).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.audit_registration("register_project", project_id, None, created);
+                Ok(())
+            }
             Err(StoreError::ProjectAlreadyExists(msg)) if self.enforces_project_access_policy() => {
                 let mut verified_conflict_project = false;
                 if let Some(bound_proj) = parse_bound_to_project(&msg) {
@@ -903,11 +1032,15 @@ impl AuthorizedStore<'_, WriteAccess> {
             .filter(|s| !s.is_empty())
             .unwrap_or(repo_id);
         self.check_project_access(target_project)?;
+        self.authorize_project_creation_if_missing(target_project)
+            .await?;
+        let existing_project = self.store.get_repo_project_id_uncached(repo_id).await?;
         if self.enforces_project_access_policy()
-            && let Some(existing_project) = self.store.get_repo_project_id_uncached(repo_id).await?
+            && let Some(existing_project) = &existing_project
         {
-            self.check_project_access(&existing_project)?;
+            self.check_project_access(existing_project)?;
         }
+        let created = existing_project.is_none();
         let bound_project = match self
             .store
             .register_repo_in_project(repo_id, Some(target_project), name)
@@ -960,6 +1093,12 @@ impl AuthorizedStore<'_, WriteAccess> {
             Err(err) => return Err(err.into()),
         };
         self.check_project_access(&bound_project)?;
+        self.audit_registration(
+            "register_repository",
+            &bound_project,
+            Some(repo_id),
+            created,
+        );
         Ok(bound_project)
     }
 
@@ -968,7 +1107,10 @@ impl AuthorizedStore<'_, WriteAccess> {
         repo_id: &str,
         expected_project_id: Option<&str>,
     ) -> Result<bool, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
+        // Deletion is a separate permission from writing: admins only.
+        let _: Granted = self
+            .authorize(Permission::RepoDelete, Resource::Repository(repo_id))
+            .await?;
         let pinned_project: Option<String> = if let Some(pid) = expected_project_id {
             self.check_project_access(pid)?;
             Some(pid.to_string())

@@ -1407,7 +1407,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut combined_tokens = std::mem::take(&mut args.auth_tokens);
     if let Some(token_file) = &args.auth_token_file {
-        match load_tokens_from_file(token_file) {
+        match load_tokens_from_file("--auth-token-file", token_file) {
             Ok(file_tokens) => combined_tokens.extend(file_tokens),
             Err(err) => {
                 scrub_tokens(&mut combined_tokens);
