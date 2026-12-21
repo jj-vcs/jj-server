@@ -119,6 +119,14 @@ impl TokenSource for GceMetadataSource {
         FetchedToken::accept(body?, fetched_at, None, "the GCE metadata server")
     }
 
+    fn rejection_hint(&self) -> String {
+        format!(
+            "Check that this VM's service account may use this server, and that its audience \
+             is {}.",
+            self.audience
+        )
+    }
+
     fn describe(&self) -> String {
         format!("the GCE metadata server (audience {})", self.audience)
     }

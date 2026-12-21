@@ -27,6 +27,8 @@
 //!   shared through the per-user, memory-backed cache (`cache`), never on persistent storage.
 //!   Client reads of unverified claims only schedule refreshes, check the pinned account and
 //!   choose messages.
+//! * `status` classifies authentication statuses by code, reason and marker, and
+//!   `AuthStatus` replaces a rejected token and retries once with the fresh one.
 //! * Local failures carry [`LOCAL_FAILURE_HEADER`] so callers classify them without reading
 //!   message text.
 //!
@@ -44,7 +46,9 @@ mod jwt;
 mod managed;
 pub mod origin;
 pub mod resolve;
+mod seal;
 mod source;
+pub mod status;
 mod token_file;
 
 pub use credentials::{CredentialEntry, CredentialsFile, SourceSpec, default_credentials_path};
@@ -54,4 +58,8 @@ pub use resolve::{
     AUTH_ORIGINS_VAR, AUTH_TOKEN_FILE_VAR, AUTH_TOKEN_VAR, AUTH_VAR_PREFIX, COMMIT_TOKEN_VAR,
     ClientAuth, LegacyEnv, OriginCredential, PLAINTEXT_MARKER_HEADER, check_plaintext_upstream,
     is_credential_env_var,
+};
+pub use status::{
+    AuthDiagnosis, AuthProblem, AuthStatus, CLIENT_HINT_HEADER, LOCAL_DAEMON_REASON,
+    daemon_refusal, diagnose_status, find_auth_diagnosis,
 };

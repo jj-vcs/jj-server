@@ -39,6 +39,7 @@ pub(crate) mod gce_metadata;
 pub(crate) mod gcloud;
 
 /// A token a source returned, after the checks in [`FetchedToken::accept`].
+#[derive(Clone)]
 pub(crate) struct FetchedToken {
     raw: String,
     pub(crate) header: MetadataValue<Ascii>,
@@ -133,15 +134,28 @@ pub(crate) trait TokenSource: Send + Sync + fmt::Debug {
     fn fetch(&self) -> Result<FetchedToken, AuthError>;
     /// Drops any stored copy of the token, so the next fetch gets a fresh one.
     fn forget(&self) {}
-    /// Makes sure a stored copy of `token` is not returned again, without dropping a newer
-    /// token stored meanwhile by another process: the store deletes its copy only while it
-    /// still holds `token`. Cheap and non-blocking, so it can run under a state lock. A source
-    /// that stores nothing has nothing to do.
+    /// Makes sure no later [`TokenSource::fetch`] returns a stored copy of `token`, which is no
+    /// longer good for anyone. In memory only, so it can run under a state lock; `purge`
+    /// deletes the copy. A source that stores nothing has nothing to do.
     fn discard(&self, token: &FetchedToken) {
+        let _ = token;
+    }
+    /// Deletes the stored copy of a discarded `token` now, without dropping a newer token that
+    /// another process stored meanwhile. Blocking file I/O: called on a dedicated thread.
+    fn purge(&self, token: &FetchedToken) {
+        let _ = token;
+    }
+    /// [`TokenSource::discard`] for this process only: the stored copy stays, because `token`
+    /// is still good for others. In memory only.
+    fn set_aside(&self, token: &FetchedToken) {
         let _ = token;
     }
     /// The source for messages, such as `gcloud (account alice@example.com)`.
     fn describe(&self) -> String;
+    /// What the user can do when the server rejects this source's token.
+    fn rejection_hint(&self) -> String {
+        format!("Check the credential from {}.", self.describe())
+    }
 }
 
 /// Runs `f` on a new thread and awaits its result without needing any particular executor.

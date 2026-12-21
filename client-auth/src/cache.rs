@@ -66,6 +66,11 @@ pub(crate) struct TokenCache {
 /// live holder finishes within the gcloud timeout; a stopped one must not hang everyone.
 const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long purging a token waits for the entry's lock. Long enough for a lock that is held for
+/// a moment, such as by a child process between fork and exec, which inherits the descriptor;
+/// short, because the refused call waits for it.
+const DISCARD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Why the cache is off; for diagnostics only.
 pub(crate) type CacheOff = String;
 
@@ -158,6 +163,11 @@ impl TokenCache {
     /// Holds the entry's advisory lock until the returned file is dropped. A lock file that
     /// is not private is replaced once. Gives up after the lock timeout.
     pub(crate) fn lock(&self, key: &str) -> Result<File, CacheOff> {
+        self.lock_within(key, self.lock_timeout)
+    }
+
+    /// [`TokenCache::lock`], giving up after `wait`.
+    fn lock_within(&self, key: &str, wait: std::time::Duration) -> Result<File, CacheOff> {
         let name = format!("{key}.lock");
         let open = || {
             self.open_entry(
@@ -183,12 +193,13 @@ impl TokenCache {
                 return Err("the lock file is not private to the user".into());
             }
         }
-        let deadline = std::time::Instant::now() + self.lock_timeout;
+        let deadline = std::time::Instant::now() + wait;
+        let pause = (wait / 5).min(std::time::Duration::from_millis(50));
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(pause);
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return Err("another process held the lock too long".into());
@@ -384,6 +395,9 @@ pub(crate) struct CachedSource<S> {
     key: String,
     pinned: String,
     discarded: Discarded,
+    /// Tokens this process does not take from the cache either, but leaves there for others: a
+    /// server that does not admit the user says nothing about the token.
+    set_aside: Discarded,
     /// How many times [`TokenSource::forget`] ran. Held while `forget` deletes the entry and
     /// while a fetch compares the count and stores its token, so a token whose fetch started
     /// before a `forget` is never stored after it. Only file operations in memory (tmpfs) run
@@ -392,6 +406,11 @@ pub(crate) struct CachedSource<S> {
 }
 
 impl<S: TokenSource> CachedSource<S> {
+    /// Whether this process may use `token` from the cache.
+    fn may_use(&self, token: &FetchedToken) -> bool {
+        !self.discarded.contains(token) && !self.set_aside.contains(token)
+    }
+
     fn forgets(&self) -> std::sync::MutexGuard<'_, u64> {
         self.forgets.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -408,6 +427,7 @@ impl<S: TokenSource> CachedSource<S> {
             key: TokenCache::key(source, &pinned),
             pinned,
             discarded: Discarded::default(),
+            set_aside: Discarded::default(),
             forgets: std::sync::Mutex::new(0),
         }
     }
@@ -422,7 +442,7 @@ impl<S: TokenSource> TokenSource for CachedSource<S> {
         // A good entry needs no lock, so a process that holds the lock and is stuck delays only
         // those that need a new token.
         if let Ok(Some(tok)) = cache.peek(&self.key, &self.pinned)
-            && !self.discarded.contains(&tok)
+            && self.may_use(&tok)
         {
             return Ok(tok);
         }
@@ -434,12 +454,14 @@ impl<S: TokenSource> TokenSource for CachedSource<S> {
             }
         };
         if let Some(tok) = cache.read(&self.key, &self.pinned) {
-            if !self.discarded.contains(&tok) {
+            if self.may_use(&tok) {
                 return Ok(tok);
             }
-            // The entry still holds a discarded token. Writers replace an entry only with
-            // this lock held, so the entry deleted here is the one just read.
-            cache.remove(&self.key);
+            // Writers replace an entry only with this lock held, so an entry deleted here is
+            // the one just read. A token set aside stays until the write below replaces it.
+            if self.discarded.contains(&tok) {
+                cache.remove(&self.key);
+            }
         }
         let tok = self.inner.fetch()?;
         let forgets = self.forgets();
@@ -467,8 +489,36 @@ impl<S: TokenSource> TokenSource for CachedSource<S> {
         self.inner.discard(token);
     }
 
+    fn purge(&self, token: &FetchedToken) {
+        if let Some(cache) = self.cache {
+            // Delete the entry now if it still holds this token, so a command that exits
+            // before its next fetch does not leave it for the next command. Only when the lock
+            // is free within `DISCARD_LOCK_WAIT`: a holder is fetching and replaces the entry
+            // itself, and `discard` covers this process's next fetch either way.
+            if let Ok(_lock) = cache.lock_within(&self.key, DISCARD_LOCK_WAIT)
+                && cache
+                    .read(&self.key, &self.pinned)
+                    .is_some_and(|stored| Discarded::digest(&stored) == Discarded::digest(token))
+            {
+                cache.remove(&self.key);
+            }
+        }
+        self.inner.purge(token);
+    }
+
+    fn set_aside(&self, token: &FetchedToken) {
+        if self.cache.is_some() {
+            self.set_aside.add(token);
+        }
+        self.inner.set_aside(token);
+    }
+
     fn describe(&self) -> String {
         self.inner.describe()
+    }
+
+    fn rejection_hint(&self) -> String {
+        self.inner.rejection_hint()
     }
 }
 

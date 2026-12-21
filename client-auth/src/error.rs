@@ -17,9 +17,9 @@
 //! # Invariants
 //! A failure detected on the client becomes a `tonic::Status` carrying
 //! [`LOCAL_FAILURE_HEADER`], so callers classify it by that marker, never by message text.
-//! The marker is authoritative only on a status produced on this machine (an interceptor
-//! error, or a refusal by the local jj-server-daemon). A remote server can return any header,
-//! so code that acts on the marker must not trust it on a status received from a server.
+//! The marker carries an HMAC tag under a key made fresh in each process (see `seal`), and
+//! [`LocalFailure::from_metadata`] accepts only this process's tags, so a server (or another
+//! process, such as jj-server-daemon) cannot make its status look like a local failure.
 
 use std::fmt;
 
@@ -27,6 +27,9 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 
 /// Metadata key on a locally generated `Status` naming the [`LocalFailure`].
 pub const LOCAL_FAILURE_HEADER: &str = "x-jj-server-client-auth-failure";
+
+/// The [`crate::seal`] label of the local-failure marker.
+const MARKER_LABEL: &str = "local-failure";
 
 /// What went wrong on the client before any credential left the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +79,15 @@ impl LocalFailure {
         .find(|f| f.as_str() == raw)
     }
 
-    /// Reads the marker from a status's metadata.
+    /// Reads the marker from a status's metadata. Only a marker made by this process (its
+    /// HMAC tag verifies under this process's key) counts.
     pub fn from_metadata(meta: &MetadataMap) -> Option<Self> {
-        meta.get(LOCAL_FAILURE_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(Self::from_marker)
+        let value = meta.get(LOCAL_FAILURE_HEADER)?.to_str().ok()?;
+        let (kind, tag) = value.split_once(';')?;
+        if !crate::seal::verify(MARKER_LABEL, kind, tag) {
+            return None;
+        }
+        Self::from_marker(kind)
     }
 }
 
@@ -111,10 +118,12 @@ impl AuthError {
     /// The `UNAUTHENTICATED` status carrying [`LOCAL_FAILURE_HEADER`].
     pub fn to_status(&self) -> tonic::Status {
         let mut meta = MetadataMap::new();
-        meta.insert(
-            LOCAL_FAILURE_HEADER,
-            MetadataValue::from_static(self.kind.as_str()),
-        );
+        let kind = self.kind.as_str();
+        if let Some(tag) = crate::seal::sign(MARKER_LABEL, kind)
+            && let Ok(value) = MetadataValue::try_from(format!("{kind};{tag}"))
+        {
+            meta.insert(LOCAL_FAILURE_HEADER, value);
+        }
         tonic::Status::with_metadata(tonic::Code::Unauthenticated, self.message.clone(), meta)
     }
 }
@@ -153,5 +162,22 @@ mod tests {
             assert_eq!(LocalFailure::from_metadata(status.metadata()), Some(kind));
         }
         assert_eq!(LocalFailure::from_marker("other"), None);
+    }
+
+    #[test]
+    fn a_marker_without_this_processs_secret_is_ignored() {
+        for forged in ["plaintext", "plaintext;0000", "plaintext;", ";"] {
+            let mut meta = MetadataMap::new();
+            meta.insert(LOCAL_FAILURE_HEADER, forged.parse().unwrap());
+            assert_eq!(LocalFailure::from_metadata(&meta), None, "{forged}");
+        }
+        let mut meta = MetadataMap::new();
+        let tag = crate::seal::sign(MARKER_LABEL, "conflict").unwrap();
+        // A valid tag for one kind does not vouch for another.
+        meta.insert(
+            LOCAL_FAILURE_HEADER,
+            format!("plaintext;{tag}").parse().unwrap(),
+        );
+        assert_eq!(LocalFailure::from_metadata(&meta), None);
     }
 }
