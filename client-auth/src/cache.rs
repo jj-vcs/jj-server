@@ -156,6 +156,11 @@ impl TokenCache {
     /// Holds the entry's advisory lock until the returned file is dropped. A lock file that
     /// is not private is replaced once. Gives up after the lock timeout.
     pub(crate) fn lock(&self, key: &str) -> Result<File, CacheOff> {
+        self.lock_within(key, self.lock_timeout)
+    }
+
+    /// [`TokenCache::lock`], giving up after `wait`; with zero, after one attempt.
+    fn lock_within(&self, key: &str, wait: std::time::Duration) -> Result<File, CacheOff> {
         let name = format!("{key}.lock");
         let open = || {
             self.open_entry(
@@ -181,7 +186,7 @@ impl TokenCache {
                 return Err("the lock file is not private to the user".into());
             }
         }
-        let deadline = std::time::Instant::now() + self.lock_timeout;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
@@ -425,14 +430,30 @@ impl<S: TokenSource> TokenSource for CachedSource<S> {
     }
 
     fn discard(&self, token: &FetchedToken) {
-        if self.cache.is_some() {
+        if let Some(cache) = self.cache {
             self.discarded.add(token);
+            // Delete the entry now if it still holds this token, so a command that exits
+            // before its next fetch does not leave it for the next command. Only when the lock
+            // is free at once: a holder is fetching and replaces the entry itself, and the
+            // digest above covers this process's next fetch either way. The entry is a small
+            // file in memory (tmpfs), so this does not block.
+            if let Ok(_lock) = cache.lock_within(&self.key, std::time::Duration::ZERO)
+                && cache
+                    .read(&self.key, &self.pinned)
+                    .is_some_and(|stored| Discarded::digest(&stored) == Discarded::digest(token))
+            {
+                cache.remove(&self.key);
+            }
         }
         self.inner.discard(token);
     }
 
     fn describe(&self) -> String {
         self.inner.describe()
+    }
+
+    fn rejection_hint(&self) -> String {
+        self.inner.rejection_hint()
     }
 }
 

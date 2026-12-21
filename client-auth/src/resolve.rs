@@ -214,6 +214,18 @@ impl OriginCredential {
         &self.origin
     }
 
+    /// A refreshing credential over `source`, for tests of the layers above it.
+    #[cfg(test)]
+    pub(crate) fn managed_for_test(
+        origin: Origin,
+        source: Arc<dyn crate::source::TokenSource>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            origin,
+            kind: CredentialKind::Managed(Arc::new(ManagedToken::new(source))),
+        })
+    }
+
     pub fn has_credential(&self) -> bool {
         !matches!(self.kind, CredentialKind::None)
     }
@@ -222,6 +234,59 @@ impl OriginCredential {
     /// routed through jj-server-daemon with [`PLAINTEXT_MARKER_HEADER`].
     pub fn sends_plaintext(&self) -> bool {
         self.has_credential() && self.origin.is_plaintext_non_loopback()
+    }
+
+    /// Records that the server rejected the token whose `authorization` value is `sent`, if
+    /// it is still the current one: a fresh token is fetched, and the per-user cache entry is
+    /// deleted if it still holds the rejected token, while the rejected one keeps being sent
+    /// until it is replaced.
+    pub fn reject_token_if_current(&self, sent: Option<&[u8]>) {
+        if let CredentialKind::Managed(token) = &self.kind {
+            token.reject_if_current(sent);
+        }
+    }
+
+    /// Records that the server rejected a token fetched for the retry; see
+    /// [`OriginCredential::refetch_blocked`].
+    pub fn block_refetch(&self) {
+        if let CredentialKind::Managed(token) = &self.kind {
+            token.block_refetch();
+        }
+    }
+
+    /// Whether a fresh token was rejected recently (30 s), so a rejection should neither drop
+    /// the token nor fetch another one.
+    pub fn refetch_blocked(&self) -> bool {
+        match &self.kind {
+            CredentialKind::Managed(token) => token.refetch_blocked(),
+            _ => false,
+        }
+    }
+
+    /// Whether a fresh token can be fetched (a `gcloud` or `gce_metadata` source).
+    pub fn is_refreshable(&self) -> bool {
+        matches!(self.kind, CredentialKind::Managed(_))
+    }
+
+    /// What the user can do when the server rejects this credential.
+    pub fn rejection_hint(&self) -> String {
+        match &self.kind {
+            CredentialKind::None => {
+                let file = default_credentials_path()
+                    .map(|p| format!(" ({})", p.display()))
+                    .unwrap_or_default();
+                format!(
+                    "This server needs a credential: add an entry for {} to the credentials \
+                     file{file}.",
+                    self.origin
+                )
+            }
+            CredentialKind::Static { label, .. } => format!("Check the token in {label}."),
+            CredentialKind::File { reader, .. } => {
+                format!("Check the token in {}.", reader.path().display())
+            }
+            CredentialKind::Managed(token) => token.rejection_hint(),
+        }
     }
 
     /// A description of the source for messages, such as `JJ_SERVER_CLIENT_AUTH_TOKEN`.
@@ -247,6 +312,15 @@ impl OriginCredential {
     pub async fn prepare(&self) -> Result<(), AuthError> {
         match &self.kind {
             CredentialKind::Managed(token) => token.ensure().await,
+            _ => Ok(()),
+        }
+    }
+
+    /// [`OriginCredential::prepare`] for a retry after the server rejected the token: fails,
+    /// with the source's message, unless a fetch replaced the rejected token.
+    pub async fn prepare_replacement(&self) -> Result<(), AuthError> {
+        match &self.kind {
+            CredentialKind::Managed(token) => token.ensure_replaced().await,
             _ => Ok(()),
         }
     }

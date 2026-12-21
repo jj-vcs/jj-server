@@ -25,8 +25,15 @@
 //! suspend longer than the token's life is noticed within a minute of resuming. It holds the
 //! token weakly and ends once the token is dropped. [`ManagedToken::forget`] drops the
 //! token and its stored copy; a fetch that started before it is discarded, and the caller
-//! that awaited it fetches once more. The refresh task is not woken by `forget`: the next
-//! `ensure` (every client construction) fetches.
+//! that awaited it fetches once more (the generation guards this process only).
+//! [`ManagedToken::reject_if_current`] makes sure the stored copy of the rejected token is not
+//! served again (the next fetch deletes it if the store still holds that token, keeping a newer
+//! token another process stored), but the rejected token keeps being sent until a fetch
+//! replaces it, so no call fails locally for want of one.
+//! Both wake the refresh task, so a client that is already connected gets a fresh token
+//! without reconnecting, and the fetch starts at once. The status layer's 30 s block
+//! ([`ManagedToken::block_refetch`]) stops further rejections, so it starts at most one fetch per
+//! block.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -44,6 +51,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Longest single sleep of the refresh task. Its timer is monotonic and does not advance while
 /// the machine is suspended, but token expiry is wall-clock time.
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(60);
+/// How long a rejected fresh token stops re-fetching for its origin.
+pub(crate) const REJECTED_TOKEN_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
@@ -51,8 +60,16 @@ struct State {
     last_error: Option<AuthError>,
     retry_at: Option<Instant>,
     backoff: Duration,
-    /// Bumped by [`ManagedToken::forget`]; a fetch that started before is discarded.
+    /// Bumped by [`ManagedToken::forget`] and [`ManagedToken::reject_if_current`]; a fetch
+    /// that started before is discarded.
     generation: u64,
+    /// The server rejected `current`. It keeps being sent until a fetch replaces it, so calls
+    /// made meanwhile reach the server and wait for that one fetch in their retry, instead of
+    /// failing locally for want of a token.
+    rejected: bool,
+    /// Until then, a server rejection does not drop the token or fetch a new one: a fresh
+    /// token was just rejected, so another would be too.
+    refetch_blocked_until: Option<Instant>,
 }
 
 pub(crate) struct ManagedToken {
@@ -60,6 +77,9 @@ pub(crate) struct ManagedToken {
     state: Mutex<State>,
     fetch_lock: tokio::sync::Mutex<()>,
     refresh_started: AtomicBool,
+    /// Wakes the refresh task after a forget or a rejection, so a client that is already
+    /// connected (its interceptor reads only warm state) gets a token without reconnecting.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for ManagedToken {
@@ -77,11 +97,16 @@ impl ManagedToken {
             state: Mutex::new(State::default()),
             fetch_lock: tokio::sync::Mutex::new(()),
             refresh_started: AtomicBool::new(false),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     pub(crate) fn describe(&self) -> String {
         self.source.describe()
+    }
+
+    pub(crate) fn rejection_hint(&self) -> String {
+        self.source.rejection_hint()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -104,11 +129,16 @@ impl ManagedToken {
         }))
     }
 
+    /// A rejected token needs a fetch at once, as does one about to expire. The 30 s block
+    /// ([`ManagedToken::block_refetch`]) stops the status layer from rejecting again, so a
+    /// rejection starts at most one fetch per block.
     fn needs_fetch(&self, margin: Duration) -> bool {
         let st = self.lock();
-        st.current
-            .as_ref()
-            .is_none_or(|tok| tok.usable_until <= SystemTime::now() + margin)
+        st.rejected
+            || st
+                .current
+                .as_ref()
+                .is_none_or(|tok| tok.usable_until <= SystemTime::now() + margin)
     }
 
     /// Makes sure a token usable for at least [`REFRESH_MARGIN`] is warm, fetching if needed.
@@ -154,6 +184,23 @@ impl ManagedToken {
         }
     }
 
+    /// [`ManagedToken::ensure`] for a retry after a rejection: a token still marked rejected
+    /// is not good enough, so a failed fetch is reported (with the source's message) instead
+    /// of the rejected token being served again.
+    pub(crate) async fn ensure_replaced(&self) -> Result<(), AuthError> {
+        self.ensure().await?;
+        let st = self.lock();
+        if !st.rejected {
+            return Ok(());
+        }
+        Err(st.last_error.clone().unwrap_or_else(|| {
+            AuthError::new(
+                LocalFailure::TokenUnavailable,
+                format!("no fresh token from {}", self.source.describe()),
+            )
+        }))
+    }
+
     /// Fetches once; the caller holds `fetch_lock`.
     async fn fetch_now(&self) -> Result<(), AuthError> {
         let started = self.lock().generation;
@@ -175,6 +222,7 @@ impl ManagedToken {
         match result {
             Ok(tok) => {
                 st.current = Some(tok);
+                st.rejected = false;
                 st.last_error = None;
                 st.retry_at = None;
                 st.backoff = Duration::ZERO;
@@ -193,18 +241,57 @@ impl ManagedToken {
         }
     }
 
+    /// Records that a freshly fetched token was rejected: for [`REJECTED_TOKEN_BACKOFF`],
+    /// rejections neither drop the token nor fetch another.
+    pub(crate) fn block_refetch(&self) {
+        self.lock().refetch_blocked_until = Some(Instant::now() + REJECTED_TOKEN_BACKOFF);
+    }
+
+    pub(crate) fn refetch_blocked(&self) -> bool {
+        self.lock()
+            .refetch_blocked_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// Marks the token rejected only if it is still the one whose `authorization` value is
+    /// `sent` (any current token when `sent` is `None`), and not already marked: a concurrent
+    /// call may already have marked or replaced it. The stored copy is discarded (see
+    /// [`TokenSource::discard`]) and the refresh task woken, but the token keeps being sent
+    /// until the fetch replaces it.
+    pub(crate) fn reject_if_current(&self, sent: Option<&[u8]>) {
+        let mut st = self.lock();
+        let Some(current) = &st.current else { return };
+        if st.rejected || sent.is_some_and(|sent| current.header.as_bytes() != sent) {
+            return;
+        }
+        // All under the state lock (discarding only records the token's digest), so a fetch
+        // that completes meanwhile cannot install the rejected token as good: one that
+        // started before is discarded through the generation. Only the rejected token is
+        // discarded: another process may have stored a newer one, which stays usable.
+        self.source.discard(current);
+        st.rejected = true;
+        st.generation += 1;
+        drop(st);
+        self.wake.notify_one();
+    }
+
     /// Drops the token in memory and any stored copy, so the next [`ManagedToken::ensure`]
     /// fetches a fresh one.
+    ///
     /// The stored copy goes first, so no fetch can read it back after the memory is cleared;
     /// a fetch already running is discarded through the generation.
     pub(crate) fn forget(&self) {
         self.source.forget();
         let mut st = self.lock();
         st.current = None;
+        st.rejected = false;
         st.last_error = None;
         st.retry_at = None;
         st.backoff = Duration::ZERO;
+        st.refetch_blocked_until = None;
         st.generation += 1;
+        drop(st);
+        self.wake.notify_one();
     }
 
     /// How long the refresh task sleeps before its next attempt, at most [`MAX_REFRESH_SLEEP`].
@@ -254,10 +341,14 @@ impl ManagedToken {
     /// the sleep.
     async fn refresh_loop(this: Weak<Self>) {
         loop {
-            let Some(wait) = this.upgrade().map(|token| token.next_wait()) else {
+            let Some((wait, wake)) = this
+                .upgrade()
+                .map(|token| (token.next_wait(), Arc::clone(&token.wake)))
+            else {
                 return;
             };
-            tokio::time::sleep(wait).await;
+            // A forget ends the wait early; the checks below decide whether to fetch.
+            let _ = tokio::time::timeout(wait, wake.notified()).await;
             let Some(token) = this.upgrade() else {
                 return;
             };
@@ -445,6 +536,44 @@ mod tests {
         fn describe(&self) -> String {
             self.inner.describe()
         }
+    }
+
+    /// A rejected token is replaced at once, by `ensure` and by the refresh task, even while
+    /// the 30 s block is set: the block only stops further rejections (see `AuthStatus`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rejection_fetches_a_fresh_token_at_once() {
+        let source = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            lifetime_secs: 3600,
+            fail_from: usize::MAX,
+            delay: Duration::ZERO,
+            forgets: AtomicUsize::new(0),
+        });
+        let m = Arc::new(ManagedToken::new(
+            Arc::clone(&source) as Arc<dyn TokenSource>
+        ));
+        m.ensure().await.unwrap();
+        m.block_refetch();
+        m.reject_if_current(None);
+        m.ensure().await.unwrap();
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            2,
+            "ensure did not fetch"
+        );
+        assert!(!m.lock().rejected);
+        // The refresh task, woken by the rejection, fetches without waiting for the block.
+        let task = tokio::spawn(m.refresh_task().expect("the task"));
+        m.reject_if_current(None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh task fetches at once");
+        assert!(m.refetch_blocked(), "the block stays for the status layer");
+        task.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]
