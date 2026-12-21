@@ -72,6 +72,7 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "file",
         "file_killed_mid_read",
         "file_stopped_mid_read",
+        "slice_mid_read",
         "list_commits",
     ];
     for case in cases {
@@ -157,12 +158,16 @@ async fn read_retry_case() {
         return;
     }
 
-    if let Some(sig) = case
-        .strip_prefix("file_")
-        .and_then(|rest| rest.strip_suffix("_mid_read"))
-    {
-        let sig = if sig == "killed" { "-KILL" } else { "-STOP" };
-        read_file_with_daemon_failing_mid_read(sig, &ws, &state_dir, &mut daemons).await;
+    // A slice from 1 MiB in, 8 MiB long, so the resumed read must start at its offset plus
+    // what was delivered and stop at its end.
+    let mid_read = match case.as_str() {
+        "file_killed_mid_read" => Some(("-KILL", None)),
+        "file_stopped_mid_read" => Some(("-STOP", None)),
+        "slice_mid_read" => Some(("-KILL", Some((1 << 20, 8 << 20)))),
+        _ => None,
+    };
+    if let Some((sig, slice)) = mid_read {
+        read_file_with_daemon_failing_mid_read(sig, slice, &ws, &state_dir, &mut daemons).await;
         return;
     }
     if case == "list_commits" {
@@ -378,9 +383,11 @@ async fn kill_daemon_with_route_cached(
 }
 
 /// A file read through the daemon that fails (`-KILL`) or stops answering (`-STOP`) after the
-/// first chunk reached the caller resumes directly and returns the whole, checked file.
+/// first chunk reached the caller resumes directly and returns the whole, checked file, or the
+/// `(offset, length)` slice of it.
 async fn read_file_with_daemon_failing_mid_read(
     sig: &str,
+    slice: Option<(u64, u64)>,
     ws: &Path,
     state_dir: &Path,
     daemons: &mut KillOnDrop,
@@ -395,12 +402,17 @@ async fn read_file_with_daemon_failing_mid_read(
         .write_file(path("f"), &mut futures::io::Cursor::new(big.clone()))
         .await
         .unwrap();
+    let (offset, length) = slice.map_or((0, None), |(offset, length)| (offset, Some(length)));
+    let expected = match slice {
+        Some((offset, length)) => &big[offset as usize..(offset + length) as usize],
+        None => &big[..],
+    };
     let read = async {
         let mut chunks = backend
-            .read_file_range(path("f"), &id, 0, None, Some(big.len() as u64))
+            .read_file_range(path("f"), &id, offset, length, Some(big.len() as u64))
             .await?;
         let mut content = chunks.next().await.expect("a first chunk")?;
-        assert!(content.len() < big.len(), "{} bytes", content.len());
+        assert!(content.len() < expected.len(), "{} bytes", content.len());
         let pid = daemon_pid(state_dir);
         daemons.0.push(pid.clone());
         signal(sig, &pid);
@@ -415,11 +427,16 @@ async fn read_file_with_daemon_failing_mid_read(
         .unwrap_or_else(|_| panic!("{sig}: read hung"))
         .unwrap_or_else(|err| panic!("{sig}: read failed: {err}"));
     assert!(
-        content == big,
-        "{sig}: read {} bytes, not the file",
-        content.len()
+        content == expected,
+        "{sig}: read {} bytes, not the {} bytes at {offset}",
+        content.len(),
+        expected.len()
     );
-    eprintln!("{sig} mid-read: whole file read in {:?}", start.elapsed());
+    eprintln!(
+        "{sig} mid-read: {} bytes at {offset} read in {:?}",
+        expected.len(),
+        start.elapsed()
+    );
 }
 
 /// The project commit sync (`ListCommits`) of an index load retries directly when the daemon
