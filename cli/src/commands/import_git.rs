@@ -66,7 +66,7 @@ pub async fn cmd_import_git(args: &ImportGitArgs) -> Result<(), CommandError> {
 
     let report = run_on_tokio(async move { GitImporter::new(opts).run().await })
         .await
-        .map_err(|e| user_error(format!("Git import failed: {e}")))?;
+        .map_err(|e| super::server_error_display("Git import failed", e))?;
 
     if report.skipped_non_utf8_refs > 0 {
         let noun = if report.skipped_non_utf8_refs == 1 {

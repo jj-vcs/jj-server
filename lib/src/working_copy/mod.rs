@@ -329,7 +329,7 @@ impl LockedWorkingCopy for LockedJjServerWorkingCopy {
                     if let Err(err) = sync_workspace_state(payload).await {
                         emit_warning(&format_remote_sync_warning(
                             "failed to sync working-copy `@` state to JJ Server",
-                            &err,
+                            err.as_ref(),
                             rename_source.as_deref(),
                         ));
                     }
@@ -346,7 +346,7 @@ impl LockedWorkingCopy for LockedJjServerWorkingCopy {
                     )
                     .await
                     {
-                        emit_warning(&format_rename_cleanup_warning(&old_name, &err));
+                        emit_warning(&format_rename_cleanup_warning(&old_name, err.as_ref()));
                     }
                     drop(_sync_lock);
                 }
@@ -425,11 +425,19 @@ fn emit_warning(message: &str) {
     eprintln!("{message}");
 }
 
+/// `err` for a warning: a refusal as its diagnosis, since a status's own `Display` prints its
+/// metadata too. Only the two functions below call it, so no caller can print a raw status.
+fn describe_sync_error(err: &(dyn std::error::Error + 'static)) -> String {
+    crate::util::find_auth_diagnosis_deep(err)
+        .map_or_else(|| err.to_string(), |diagnosis| diagnosis.to_string())
+}
+
 fn format_remote_sync_warning(
     context: &str,
-    err: &dyn std::fmt::Display,
+    err: &(dyn std::error::Error + 'static),
     renamed_from: Option<&str>,
 ) -> String {
+    let err = describe_sync_error(err);
     match renamed_from {
         Some(old_name) => format!(
             "Warning: {context}: {err}\n\
@@ -442,7 +450,11 @@ fn format_remote_sync_warning(
     }
 }
 
-fn format_rename_cleanup_warning(old_name: &str, err: &dyn std::fmt::Display) -> String {
+fn format_rename_cleanup_warning(
+    old_name: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> String {
+    let err = describe_sync_error(err);
     format!(
         "Warning: failed to remove renamed workspace '{old_name}' from JJ Server: {err}\n\
          Hint: Your local workspace rename was saved, and later jj commands will only sync `@` under the new workspace name; the stale '{old_name}' record will remain on JJ Server until removed (for example with `jj server workspace delete {old_name}`)."
@@ -784,7 +796,7 @@ impl WorkingCopyFactory for JjServerWorkingCopyFactory {
                 if let Err(err) = run_async(move || publish_workspace_state(payload)) {
                     emit_warning(&format_remote_sync_warning(
                         "failed to sync initial working-copy `@` state to JJ Server",
-                        &err,
+                        err.as_ref(),
                         None,
                     ));
                 }

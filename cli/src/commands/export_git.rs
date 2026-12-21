@@ -104,7 +104,7 @@ pub async fn cmd_export_git(
 
     let report = run_on_tokio(async move { GitExporter::new(opts).run().await })
         .await
-        .map_err(|e| user_error(format!("Git export failed: {e}")))?;
+        .map_err(|e| super::server_error_display("Git export failed", e))?;
 
     for name in &report.skipped_bookmarks {
         eprintln!(

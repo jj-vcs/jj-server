@@ -670,3 +670,263 @@ async fn test_server_init_authenticates_with_client_auth_token_file_and_fails_cl
         "failed init must not leave destination directory behind"
     );
 }
+
+/// When gcloud needs a new login, every command that calls the server names its step and the
+/// `gcloud auth login` to run, and prints no status dump. The token is fetched before
+/// connecting, so no server is needed.
+#[cfg(unix)]
+#[test]
+fn an_expired_gcloud_login_is_reported_with_its_fix() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const SERVER: &str = "http://127.0.0.1:1";
+    let daemons = testutils::DaemonSandbox::new();
+    let dir = tempfile::tempdir().unwrap();
+
+    let gcloud = dir.path().join("gcloud");
+    fs::write(
+        &gcloud,
+        "#!/bin/sh\necho 'ERROR: Reauthentication failed. cannot prompt.' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.path().join("config/jj-server");
+    fs::create_dir_all(&config).unwrap();
+    let credentials = config.join("credentials.toml");
+    fs::write(
+        &credentials,
+        format!(
+            "[[origin]]\nurl = \"{SERVER}\"\nsource = \"gcloud\"\n\
+             account = \"alice@example.com\"\ngcloud_path = \"{}\"\n",
+            gcloud.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // What the workspace subcommands read to find the server and the repository.
+    let store = dir.path().join("ws/.jj/repo/store");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(
+        store.join("config.toml"),
+        format!("server_url = \"{SERVER}\"\nrepo_id = \"r\"\nproject_id = \"p\"\n"),
+    )
+    .unwrap();
+    let ws = dir.path().join("ws");
+    let ws = ws.to_str().unwrap();
+    let git = dir.path().join("git");
+    let init_git = std::process::Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&git)
+        .status()
+        .unwrap();
+    assert!(init_git.success());
+    let git = git.to_str().unwrap();
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "Failed to initialize workspace: ",
+            &["init", "--server", SERVER, "--create", "new"],
+        ),
+        (
+            "Failed to inspect remote repository 'r' on http://127.0.0.1:1: ",
+            &[
+                "init",
+                "--server",
+                SERVER,
+                "--create",
+                "--repo-id",
+                "r",
+                "named",
+            ],
+        ),
+        (
+            "Failed to inspect remote repository 'r' on http://127.0.0.1:1: ",
+            &[
+                "clone",
+                "--server",
+                SERVER,
+                "--project-id",
+                "p",
+                "r",
+                "cloned",
+            ],
+        ),
+        (
+            "Failed to list remote workspaces: ",
+            &["workspace", "list", "--repo-dir", ws],
+        ),
+        (
+            "Failed to query remote workspace status: ",
+            &[
+                "workspace",
+                "status",
+                "--workspace-name",
+                "w",
+                "--repo-dir",
+                ws,
+            ],
+        ),
+        (
+            "Failed to delete remote workspace: ",
+            &["workspace", "delete", "w", "--repo-dir", ws],
+        ),
+        (
+            "Git import failed: ",
+            &[
+                "import-git",
+                "--server",
+                SERVER,
+                "--create",
+                "--git-dir",
+                git,
+            ],
+        ),
+        (
+            "Git export failed: ",
+            &[
+                "export-git",
+                "--server",
+                SERVER,
+                "--repo-id",
+                "r",
+                "--git-dir",
+                "exported",
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (step, args) in cases {
+        let output = daemons
+            .jj_cmd()
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("JJ_USER", "Alice")
+            .env("JJ_EMAIL", "alice@example.com")
+            .current_dir(dir.path())
+            .arg("server")
+            .args(*args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let ok = !output.status.success()
+            && stderr.contains(step)
+            && stderr.contains("Run `gcloud auth login alice@example.com`.")
+            && !stderr.contains("MetadataMap")
+            && !stderr.contains("x-jj-server-client-auth-failure");
+        if !ok {
+            wrong.push(format!("jj server {}:\n{stderr}", args.join(" ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A Kubernetes TokenReview endpoint that accepts every token as the ServiceAccount
+/// `ci/runner`. It stops with the test process.
+fn spawn_token_review() -> String {
+    use std::io::{Read as _, Write as _};
+
+    const REVIEW: &str = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":{"authenticated":true,"user":{"username":"system:serviceaccount:ci:runner","uid":"u"},"audiences":["jj-server"]}}"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // Read the head and the body it announces, so closing does not reset the client.
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{REVIEW}",
+                REVIEW.len()
+            );
+        }
+    });
+    url
+}
+
+/// The server does not tell a ServiceAccount confined to its projects whether a repository
+/// exists, yet `jj server init --create` still creates one in its own project, and only there.
+#[tokio::test]
+async fn a_confined_service_account_creates_a_named_repository_in_its_own_project() {
+    const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJydW5uZXIifQ.c2lnbmF0dXJl";
+    let dir = tempfile::tempdir().unwrap();
+    let reviewer_token = dir.path().join("reviewer-token");
+    fs::write(&reviewer_token, "reviewer-token\n").unwrap();
+    let config = dir.path().join("auth.toml");
+    fs::write(
+        &config,
+        format!(
+            "[tokenreview]\nurl = {:?}\naudience = \"jj-server\"\nsa_token_file = {:?}\n\
+             admit = {{ subjects = [\"system:serviceaccount:ci:runner\"] }}\n\
+             create_projects = true\n",
+            spawn_token_review(),
+            reviewer_token.display().to_string()
+        ),
+    )
+    .unwrap();
+    let server = testutils::spawn_server_with_args(&[
+        &format!("--auth-config={}", config.display()),
+        "--project-sa-allowlist=proj-allowed=ci/runner",
+    ])
+    .await;
+    let init = |repo: &str, project: &str| {
+        server
+            .jj_cmd()
+            .args(["server", "init", "--server", server.url(), "--create"])
+            .args(["--repo-id", repo, "--project-id", project])
+            .arg(dir.path().join(repo))
+            .env("JJ_SERVER_CLIENT_AUTH_TOKEN", TOKEN)
+            .env("JJ_SERVER_CLIENT_AUTH_ORIGINS", server.url())
+            .output()
+            .unwrap()
+    };
+    let created = init("repo-mine", "proj-allowed");
+    let stderr = String::from_utf8_lossy(&created.stderr);
+    assert!(created.status.success(), "{stderr}");
+
+    let refused = init("repo-elsewhere", "proj-other");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    for part in [
+        "Failed to create repository 'repo-elsewhere' in project 'proj-other': ",
+        "is not authorized for this project",
+        "may already be taken",
+    ] {
+        assert!(stderr.contains(part), "no {part:?} in:\n{stderr}");
+    }
+
+    // A clone registers nothing, so it stops at the lookup.
+    let clone = server
+        .jj_cmd()
+        .args(["server", "clone", "--server", server.url()])
+        .args(["--project-id", "proj-allowed", "repo-absent"])
+        .arg(dir.path().join("cloned"))
+        .env("JJ_SERVER_CLIENT_AUTH_TOKEN", TOKEN)
+        .env("JJ_SERVER_CLIENT_AUTH_ORIGINS", server.url())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&clone.stderr);
+    assert!(!clone.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Failed to inspect remote repository 'repo-absent'"),
+        "{stderr}"
+    );
+}
