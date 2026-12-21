@@ -59,6 +59,7 @@ mod bearer;
 pub mod commit_token;
 mod issuer;
 mod oidc;
+mod registry;
 #[cfg(test)]
 mod tests;
 mod tokenreview;
@@ -83,6 +84,7 @@ pub use commit_token::{
     is_commit_scoped_allowed_path, is_commit_scoped_token,
 };
 pub use oidc::{OidcAuthConfig, OidcValidator};
+use registry::{AuthenticatorRegistry, JwtAuthenticator};
 pub use tokenreview::{K8sTokenReviewConfig, K8sTokenReviewValidator};
 
 /// Upper bound on an incoming Bearer credential (JWT or Kubernetes ServiceAccount token) in
@@ -615,120 +617,52 @@ pub fn apply_commit_actor_attribution(
     }
 }
 
-struct ServerAuthState {
+/// The registry the legacy `--auth-*` flags describe: static tokens, at most one OIDC issuer,
+/// and Kubernetes `TokenReview` as the catch-all.
+fn legacy_registry(
     static_tokens: BearerAuthInterceptor,
     oidc: Option<OidcValidator>,
     k8s_tokenreview: Option<K8sTokenReviewValidator>,
+) -> Result<AuthenticatorRegistry, String> {
+    AuthenticatorRegistry::new(
+        static_tokens,
+        oidc.into_iter().map(JwtAuthenticator::Oidc).collect(),
+        k8s_tokenreview,
+    )
+}
+
+struct ServerAuthState {
+    registry: AuthenticatorRegistry,
     commit_tokens: Arc<CommitTokenAuthority>,
-    oidc_backend_warn_limiter: BackendWarnRateLimiter,
-    k8s_backend_warn_limiter: BackendWarnRateLimiter,
 }
 
 impl std::fmt::Debug for ServerAuthState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerAuthState")
-            .field("static_tokens", &self.static_tokens)
-            .field("oidc", &self.oidc)
-            .field("k8s_tokenreview", &self.k8s_tokenreview)
+            .field("registry", &self.registry)
             .field("commit_tokens", &self.commit_tokens)
             .finish_non_exhaustive()
     }
 }
 
 impl ServerAuthState {
-    fn new(
-        static_tokens: BearerAuthInterceptor,
-        oidc: Option<OidcValidator>,
-        k8s_tokenreview: Option<K8sTokenReviewValidator>,
-        commit_tokens: Arc<CommitTokenAuthority>,
-    ) -> Self {
+    fn new(registry: AuthenticatorRegistry, commit_tokens: Arc<CommitTokenAuthority>) -> Self {
         Self {
-            static_tokens,
-            oidc,
-            k8s_tokenreview,
+            registry,
             commit_tokens,
-            oidc_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
-            k8s_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
         }
     }
 
     fn is_enabled(&self) -> bool {
-        self.static_tokens.is_enabled()
-            || self.oidc.is_some()
-            || self.k8s_tokenreview.is_some()
-            || self.commit_tokens.is_configured()
+        self.registry.is_enabled() || self.commit_tokens.is_configured()
     }
 
     fn enforce_actor_repo_suffix(&self) -> bool {
-        self.oidc
-            .as_ref()
-            .is_some_and(OidcValidator::enforce_actor_repo_suffix)
+        self.registry.enforce_actor_repo_suffix()
     }
 
     async fn authenticate_bearer_token(&self, token: &str) -> Result<VerifiedAuth, Status> {
-        if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
-            return Err(Status::deadline_exceeded("request deadline exceeded"));
-        }
-        if self.static_tokens.verify_token_str(token) {
-            return Ok(VerifiedAuth {
-                authenticated: Authenticated::bare(CallerKind::StaticToken, "static-bearer-token"),
-                valid_until: None,
-            });
-        }
-
-        if let Some(oidc) = &self.oidc
-            && oidc.unverified_issuer_matches(token)
-        {
-            // Tokens claiming the configured OIDC issuer are authoritative for the OIDC
-            // validator and must never fall through to Kubernetes TokenReview (which does
-            // not parse actor or worker-for-actor claims).
-            return match oidc.verify_detailed(token).await {
-                Ok(verified) => Ok(verified),
-                Err(VerifyError::DeadlineExceeded(reason)) => {
-                    debug!("OIDC JWT verification exceeded RPC deadline: {reason}");
-                    Err(Status::deadline_exceeded("request deadline exceeded"))
-                }
-                Err(VerifyError::Backend(reason)) => {
-                    log_backend_failure(
-                        &self.oidc_backend_warn_limiter,
-                        "OIDC JWT verification",
-                        &reason,
-                    );
-                    Err(Status::unavailable(
-                        "authentication backend temporarily unavailable",
-                    ))
-                }
-                Err(VerifyError::InvalidCredential(reason)) => {
-                    debug!("OIDC JWT verification rejected credential: {reason}");
-                    Err(Status::unauthenticated("invalid bearer token"))
-                }
-            };
-        }
-
-        if let Some(k8s) = &self.k8s_tokenreview {
-            match k8s.verify_detailed(token).await {
-                Ok(verified) => return Ok(verified),
-                Err(VerifyError::DeadlineExceeded(reason)) => {
-                    debug!("Kubernetes TokenReview exceeded RPC deadline: {reason}");
-                    return Err(Status::deadline_exceeded("request deadline exceeded"));
-                }
-                Err(VerifyError::Backend(reason)) => {
-                    log_backend_failure(
-                        &self.k8s_backend_warn_limiter,
-                        "Kubernetes TokenReview",
-                        &reason,
-                    );
-                    return Err(Status::unavailable(
-                        "authentication backend temporarily unavailable",
-                    ));
-                }
-                Err(VerifyError::InvalidCredential(reason)) => {
-                    debug!("Kubernetes TokenReview rejected credential: {reason}");
-                }
-            }
-        }
-
-        Err(Status::unauthenticated("invalid bearer token"))
+        self.registry.authenticate(token).await
     }
 }
 
@@ -757,13 +691,9 @@ impl ServerAuthLayer {
             .k8s_tokenreview
             .map(K8sTokenReviewValidator::new)
             .transpose()?;
+        let registry = legacy_registry(config.static_tokens, oidc, k8s_tokenreview)?;
         Ok(Self {
-            inner: Arc::new(ServerAuthState::new(
-                config.static_tokens,
-                oidc,
-                k8s_tokenreview,
-                commit_tokens,
-            )),
+            inner: Arc::new(ServerAuthState::new(registry, commit_tokens)),
         })
     }
 
@@ -774,25 +704,18 @@ impl ServerAuthLayer {
         oidc: Option<OidcValidator>,
         k8s_tokenreview: Option<K8sTokenReviewValidator>,
     ) -> Self {
+        let registry = legacy_registry(static_tokens, oidc, k8s_tokenreview)
+            .expect("one OIDC issuer cannot collide with itself");
         Self {
             inner: Arc::new(ServerAuthState::new(
-                static_tokens,
-                oidc,
-                k8s_tokenreview,
+                registry,
                 Arc::new(CommitTokenAuthority::disabled()),
             )),
         }
     }
 
     pub fn disabled() -> Self {
-        Self {
-            inner: Arc::new(ServerAuthState::new(
-                BearerAuthInterceptor::default(),
-                None,
-                None,
-                Arc::new(CommitTokenAuthority::disabled()),
-            )),
-        }
+        Self::from_validators(BearerAuthInterceptor::default(), None, None)
     }
 
     pub fn is_enabled(&self) -> bool {
