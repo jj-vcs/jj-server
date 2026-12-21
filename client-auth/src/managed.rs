@@ -23,7 +23,10 @@
 //! the current token is still usable keeps that token. The task sleeps at most
 //! [`MAX_REFRESH_SLEEP`] at a time and compares expiry with the wall clock when it wakes, so a
 //! suspend longer than the token's life is noticed within a minute of resuming. It holds the
-//! token weakly and ends once the token is dropped.
+//! token weakly and ends once the token is dropped. [`ManagedToken::forget`] drops the
+//! token and its stored copy; a fetch that started before it is discarded, and the caller
+//! that awaited it fetches once more. The refresh task is not woken by `forget`: the next
+//! `ensure` (every client construction) fetches.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -48,6 +51,8 @@ struct State {
     last_error: Option<AuthError>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Bumped by [`ManagedToken::forget`]; a fetch that started before is discarded.
+    generation: u64,
 }
 
 pub(crate) struct ManagedToken {
@@ -135,7 +140,13 @@ impl ManagedToken {
                 Err(err)
             };
         }
-        match self.fetch_now().await {
+        let generation = self.lock().generation;
+        let mut result = self.fetch_now().await;
+        // A `forget` during the fetch discarded its token; fetch once more for this caller.
+        if result.is_err() && self.lock().generation != generation {
+            result = self.fetch_now().await;
+        }
+        match result {
             Ok(()) => Ok(()),
             // A still-usable token keeps serving while the refresh task retries.
             Err(_) if self.current().is_ok() => Ok(()),
@@ -145,9 +156,22 @@ impl ManagedToken {
 
     /// Fetches once; the caller holds `fetch_lock`.
     async fn fetch_now(&self) -> Result<(), AuthError> {
+        let started = self.lock().generation;
         let source = Arc::clone(&self.source);
         let result = run_blocking(move || source.fetch()).await;
         let mut st = self.lock();
+        if st.generation != started {
+            drop(st);
+            // The fetch may have stored its token after `forget` deleted the stored copy, so
+            // that stored copy must not be served again; another process's newer token is kept.
+            if let Ok(tok) = &result {
+                self.source.discard(tok);
+            }
+            return Err(AuthError::new(
+                LocalFailure::TokenUnavailable,
+                "the token was dropped while it was being fetched; try again",
+            ));
+        }
         match result {
             Ok(tok) => {
                 st.current = Some(tok);
@@ -167,6 +191,20 @@ impl ManagedToken {
                 Err(e)
             }
         }
+    }
+
+    /// Drops the token in memory and any stored copy, so the next [`ManagedToken::ensure`]
+    /// fetches a fresh one.
+    /// The stored copy goes first, so no fetch can read it back after the memory is cleared;
+    /// a fetch already running is discarded through the generation.
+    pub(crate) fn forget(&self) {
+        self.source.forget();
+        let mut st = self.lock();
+        st.current = None;
+        st.last_error = None;
+        st.retry_at = None;
+        st.backoff = Duration::ZERO;
+        st.generation += 1;
     }
 
     /// How long the refresh task sleeps before its next attempt, at most [`MAX_REFRESH_SLEEP`].
@@ -247,6 +285,7 @@ mod tests {
         lifetime_secs: u64,
         fail_from: usize,
         delay: Duration,
+        forgets: AtomicUsize,
     }
 
     impl TokenSource for Scripted {
@@ -266,6 +305,9 @@ mod tests {
             let tok = make_test_jwt(&serde_json::json!({"exp": now + self.lifetime_secs, "n": n}));
             FetchedToken::accept(tok, SystemTime::now(), None, "scripted")
         }
+        fn forget(&self) {
+            self.forgets.fetch_add(1, Ordering::SeqCst);
+        }
         fn describe(&self) -> String {
             "scripted".into()
         }
@@ -277,6 +319,7 @@ mod tests {
             lifetime_secs,
             fail_from,
             delay: Duration::from_millis(delay_ms),
+            forgets: AtomicUsize::new(0),
         })))
     }
 
@@ -287,6 +330,7 @@ mod tests {
             lifetime_secs: 3600,
             fail_from: usize::MAX,
             delay: Duration::from_millis(50),
+            forgets: AtomicUsize::new(0),
         });
         let m = ManagedToken::new(Arc::clone(&source) as Arc<dyn TokenSource>);
         assert!(m.current().is_err());
@@ -322,6 +366,85 @@ mod tests {
         let _guard = m.fetch_lock.lock().await;
         let _ = m.fetch_now().await;
         assert_eq!(m.lock().backoff, MIN_BACKOFF * 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn forget_drops_the_token_and_discards_a_fetch_already_running() {
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let source = Arc::new(Gated {
+            inner: Scripted {
+                calls: AtomicUsize::new(0),
+                lifetime_secs: 3600,
+                fail_from: usize::MAX,
+                delay: Duration::ZERO,
+                forgets: AtomicUsize::new(0),
+            },
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let m = Arc::new(ManagedToken::new(
+            Arc::clone(&source) as Arc<dyn TokenSource>
+        ));
+        release.send(()).unwrap();
+        m.ensure().await.unwrap();
+        entered.recv().await.unwrap();
+        m.forget();
+        assert!(m.current().is_err());
+        assert_eq!(source.inner.forgets.load(Ordering::SeqCst), 1);
+        // A fetch that overlaps `forget` does not install its token. The source waits until
+        // released, so `forget` lands inside the fetch whatever the machine's load.
+        let racing = Arc::clone(&m);
+        let fetch = tokio::spawn(async move {
+            let _guard = racing.fetch_lock.lock().await;
+            racing.fetch_now().await
+        });
+        entered.recv().await.unwrap();
+        m.forget();
+        release.send(()).unwrap();
+        assert!(fetch.await.unwrap().is_err());
+        // `ensure` overlapping `forget` still ends with a token: it fetches once more.
+        let racing = Arc::clone(&m);
+        let ensure = tokio::spawn(async move { racing.ensure().await });
+        entered.recv().await.unwrap();
+        m.forget();
+        release.send(()).unwrap();
+        entered.recv().await.unwrap();
+        release.send(()).unwrap();
+        ensure.await.unwrap().unwrap();
+        assert!(m.current().is_ok());
+        m.forget();
+        assert!(m.current().is_err());
+        release.send(()).unwrap();
+        m.ensure().await.unwrap();
+        assert!(m.current().is_ok());
+    }
+
+    /// A [`Scripted`] source whose fetch reports that it started and then waits to be released,
+    /// so a test can act during a fetch without depending on timing.
+    #[derive(Debug)]
+    struct Gated {
+        inner: Scripted,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl TokenSource for Gated {
+        fn fetch(&self) -> Result<FetchedToken, AuthError> {
+            let _ = self.entered.send(());
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the test releases every fetch");
+            self.inner.fetch()
+        }
+        fn forget(&self) {
+            self.inner.forget();
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -374,6 +497,7 @@ mod tests {
             lifetime_secs: 3600,
             fail_from: 0,
             delay: Duration::ZERO,
+            forgets: AtomicUsize::new(0),
         });
         let m = ManagedToken::new(Arc::clone(&source) as Arc<dyn TokenSource>);
         let err = m.ensure().await.unwrap_err();

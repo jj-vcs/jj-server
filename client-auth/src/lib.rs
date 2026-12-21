@@ -23,8 +23,10 @@
 //!   the entry sets `allow_plaintext`. Through jj-server-daemon the lib marks each request
 //!   with its per-origin decision and the daemon refuses unmarked plaintext.
 //! * Sources are a fixed set (`gcloud` with a pinned account, `gce_metadata`, `token_file`).
-//!   Tokens are fetched off the request path and kept in memory; client reads of unverified
-//!   claims only schedule refreshes, check the pinned account and choose messages.
+//!   Tokens are fetched off the request path and kept in memory; `gcloud` tokens may also be
+//!   shared through the per-user, memory-backed cache (`cache`), never on persistent storage.
+//!   Client reads of unverified claims only schedule refreshes, check the pinned account and
+//!   choose messages.
 //! * Local failures carry [`LOCAL_FAILURE_HEADER`] so callers classify them without reading
 //!   message text.
 //!
@@ -33,6 +35,8 @@
 //! and jj-server-daemon use it. The jj-server binary links it only through jj-server-lib and
 //! never calls it.
 
+#[cfg(unix)]
+mod cache;
 pub mod credentials;
 pub mod dial;
 pub mod error;

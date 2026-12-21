@@ -251,6 +251,14 @@ impl OriginCredential {
         }
     }
 
+    /// Drops the current token of a refreshing source, in memory and in the per-user cache,
+    /// so the next [`OriginCredential::prepare`] fetches a fresh one. A no-op for other kinds.
+    pub fn forget_token(&self) {
+        if let CredentialKind::Managed(token) = &self.kind {
+            token.forget();
+        }
+    }
+
     /// The background refresh task for a refreshing source, returned once per origin; the
     /// caller spawns it on a long-lived Tokio runtime with timers enabled.
     pub fn refresh_task(&self) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
@@ -281,6 +289,9 @@ pub struct ClientAuth {
     legacy: LegacyEnv,
     decisions: Mutex<HashMap<Origin, Arc<OriginCredential>>>,
     warned: Mutex<HashSet<String>>,
+    /// Whether `gcloud` tokens go through the per-user cache in `$XDG_RUNTIME_DIR`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    token_cache: bool,
 }
 
 impl std::fmt::Debug for ClientAuth {
@@ -303,7 +314,7 @@ impl ClientAuth {
             Some(path) => CredentialsFile::load(&path),
             None => Ok(None),
         };
-        Self::new(file, LegacyEnv::from_env())
+        Self::new(file, LegacyEnv::from_env()).with_per_user_token_cache()
     }
 
     pub fn new(file: Result<Option<CredentialsFile>, AuthError>, legacy: LegacyEnv) -> Self {
@@ -312,7 +323,16 @@ impl ClientAuth {
             legacy,
             decisions: Mutex::new(HashMap::new()),
             warned: Mutex::new(HashSet::new()),
+            token_cache: false,
         }
+    }
+
+    /// Shares `gcloud` tokens with the user's other processes through the per-user cache
+    /// (see the `cache` module). Without it, as from [`ClientAuth::new`], tokens stay in this
+    /// process's memory.
+    pub fn with_per_user_token_cache(mut self) -> Self {
+        self.token_cache = true;
+        self
     }
 
     /// Parses `raw` as an origin and decides for it.
@@ -377,9 +397,21 @@ impl ClientAuth {
                 SourceSpec::Gcloud {
                     account,
                     gcloud_path,
-                } => CredentialKind::Managed(Arc::new(ManagedToken::new(Arc::new(
-                    GcloudSource::new(gcloud_path.clone(), account.clone()),
-                )))),
+                } => {
+                    let gcloud = GcloudSource::new(gcloud_path.clone(), account.clone());
+                    #[cfg(unix)]
+                    let source = crate::cache::CachedSource::new(
+                        gcloud,
+                        self.token_cache
+                            .then(crate::cache::TokenCache::per_user)
+                            .flatten(),
+                        "gcloud",
+                        account.clone(),
+                    );
+                    #[cfg(not(unix))]
+                    let source = gcloud;
+                    CredentialKind::Managed(Arc::new(ManagedToken::new(Arc::new(source))))
+                }
                 SourceSpec::GceMetadata { audience } => CredentialKind::Managed(Arc::new(
                     ManagedToken::new(Arc::new(GceMetadataSource::new(audience.clone()))),
                 )),
