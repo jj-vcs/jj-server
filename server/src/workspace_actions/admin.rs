@@ -169,7 +169,8 @@ impl Admin for JjServerAdminService {
             (bool, Vec<String>, tokio::sync::OwnedMutexGuard<()>),
             tonic::Status,
         > = async {
-            store.ensure_repo_write_authorized(repo_id)?;
+            // Decide deletion before any lookup or lock, so refused calls cost nothing.
+            store.ensure_repo_delete_authorized(repo_id).await?;
             if let Some(pid) = expected_project {
                 store.check_project_access(pid)?;
             }

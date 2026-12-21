@@ -20,7 +20,9 @@
 //! of [`CallerIdentity`] are private to this module and it has no public constructor, so no
 //! handler, authenticator or store can build an identity or change its role. Commit-scoped
 //! tokens are capabilities, not principals: [`commit_scoped_identity`] builds their identity here
-//! with the member role and no admission.
+//! with the member role and no admission. Legacy flags admit everyone as an admin; config mode
+//! ([`Admission::Rules`]) admits only listed subjects, or every subject under an explicit `any`,
+//! and grants the admin role and the project-creation capability only by explicit rule.
 //!
 //! # Cross-Process and RPC Boundaries
 //! The derived `Hash` covers every field, email included, so caches partitioned by identity never
@@ -28,7 +30,10 @@
 //! issuer, audience, subject, actor fields, worker flag, role and a reserved delegation slot, but
 //! not email or hosted domain. It is emitted to jj-server-daemon as `x-jj-server-caller-key` and scopes its cache.
 
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::BuildHasher as _;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
@@ -60,8 +65,8 @@ impl CallerKind {
 pub enum ServerRole {
     /// Reads and writes repositories.
     Member,
-    /// Every caller admitted under the legacy `--auth-*` flags. Nothing reads the role yet except
-    /// the daemon caller key; it is reserved to gate repository deletion.
+    /// A member that may also delete repositories and create projects. Legacy `--auth-*` flags
+    /// admit everyone as an admin; config mode only by explicit rule.
     Admin,
 }
 
@@ -225,6 +230,10 @@ pub struct CallerIdentity {
     email: Option<String>,
     hosted_domain: Option<String>,
     role: ServerRole,
+    /// Server capability to create projects; admins always hold it.
+    create_projects: bool,
+    /// Config mode stamps `actor-iss` on commits; legacy mode does not.
+    stamp_issuer: bool,
     actor_uid: Option<String>,
     actor_name: Option<String>,
     atespace: Option<String>,
@@ -296,6 +305,25 @@ impl CallerIdentity {
         self.is_worker_for_actor
     }
 
+    /// The server role. Only [`super::authorize`] reads it.
+    pub(in crate::auth) fn role(&self) -> ServerRole {
+        self.role
+    }
+
+    /// Whether the caller holds the server capability to create projects.
+    pub(in crate::auth) fn may_create_projects(&self) -> bool {
+        self.create_projects
+    }
+
+    /// The issuer to stamp as `actor-iss` on commits this caller writes: config mode only, and
+    /// only for a real token issuer (see [`Self::principal`]).
+    pub(in crate::auth) fn issuer_to_stamp(&self) -> Option<Arc<str>> {
+        if !self.stamp_issuer {
+            return None;
+        }
+        self.principal().map(|p| p.issuer)
+    }
+
     fn from_authenticated(authenticated: Authenticated, role: ServerRole) -> Self {
         let Authenticated {
             kind,
@@ -317,6 +345,8 @@ impl CallerIdentity {
             email,
             hosted_domain,
             role,
+            create_projects: role == ServerRole::Admin,
+            stamp_issuer: false,
             actor_uid,
             actor_name,
             atespace,
@@ -408,6 +438,247 @@ pub(in crate::auth) fn admit_legacy(authenticated: Authenticated) -> CallerIdent
     CallerIdentity::from_authenticated(authenticated, ServerRole::Admin)
 }
 
+/// What an authenticator's admission rule admits, in config mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Admit {
+    /// Every principal this authenticator verifies. Refused for public-issuer types.
+    Any,
+    /// Exactly these subjects, compared verbatim.
+    Subjects(BTreeSet<String>),
+}
+
+/// How an authenticator's verified credentials become identities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Legacy `--auth-*` flags: everyone is admitted as an admin, as before roles existed.
+    Legacy,
+    /// Config mode: explicit rules, and no implicit role.
+    Rules {
+        admit: Admit,
+        /// Admitted as admins; listed subjects need not repeat in `admit`.
+        admin_subjects: BTreeSet<String>,
+        /// Members may create projects; admins always may.
+        create_projects: bool,
+    },
+    /// Config-mode static tokens: an explicit role for the one shared subject.
+    Static {
+        role: ServerRole,
+        create_projects: bool,
+    },
+}
+
+/// A verified credential that no rule admits. Never cached, and no caller key is emitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotAdmitted {
+    pub(crate) message: String,
+}
+
+impl Admission {
+    /// Admits `authenticated`, or says why not.
+    pub(in crate::auth) fn admit(
+        &self,
+        authenticated: Authenticated,
+    ) -> Result<CallerIdentity, NotAdmitted> {
+        match self {
+            Self::Legacy => Ok(admit_legacy(authenticated)),
+            Self::Static {
+                role,
+                create_projects,
+            } => {
+                let mut identity = CallerIdentity::from_authenticated(authenticated, *role);
+                identity.create_projects = *create_projects || *role == ServerRole::Admin;
+                identity.stamp_issuer = true;
+                Ok(identity)
+            }
+            Self::Rules {
+                admit,
+                admin_subjects,
+                create_projects,
+            } => {
+                let subject = authenticated.subject.as_str();
+                let is_admin = admin_subjects.contains(subject);
+                let admitted = is_admin
+                    || match admit {
+                        Admit::Any => true,
+                        Admit::Subjects(subjects) => subjects.contains(subject),
+                    };
+                if !admitted {
+                    return Err(NotAdmitted {
+                        message: format!(
+                            "{subject} is signed in but is not allowed on this server; ask the \
+                             operator."
+                        ),
+                    });
+                }
+                let role = if is_admin {
+                    ServerRole::Admin
+                } else {
+                    ServerRole::Member
+                };
+                let mut identity = CallerIdentity::from_authenticated(authenticated, role);
+                identity.create_projects = *create_projects || is_admin;
+                identity.stamp_issuer = true;
+                Ok(identity)
+            }
+        }
+    }
+}
+
+impl Admission {
+    /// [`Self::admit`], then logs the decision (see [`log_admitted`] and [`log_not_admitted`]).
+    pub(in crate::auth) fn admit_and_log(
+        &self,
+        authenticated: Authenticated,
+    ) -> Result<CallerIdentity, NotAdmitted> {
+        let refused = (
+            authenticated.kind,
+            authenticated.issuer.clone(),
+            authenticated.subject.clone(),
+            authenticated.email.clone(),
+        );
+        match self.admit(authenticated) {
+            Ok(identity) => {
+                log_admitted(&identity, self.matched_rule(&identity));
+                Ok(identity)
+            }
+            Err(not_admitted) => {
+                let (kind, issuer, subject, email) = refused;
+                log_not_admitted(
+                    Some(kind),
+                    issuer.as_deref(),
+                    &subject,
+                    email.as_deref(),
+                    &not_admitted.message,
+                );
+                Err(not_admitted)
+            }
+        }
+    }
+
+    /// Names the rule that admitted `identity`, for the admission log. An admin rule wins over
+    /// a membership rule, as in [`Self::admit`].
+    pub(in crate::auth) fn matched_rule(&self, identity: &CallerIdentity) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Static { .. } => "static_tokens.role",
+            Self::Rules {
+                admit,
+                admin_subjects,
+                ..
+            } => {
+                if admin_subjects.contains(identity.subject()) {
+                    "admin_subjects"
+                } else {
+                    match admit {
+                        Admit::Any => "admit.any",
+                        Admit::Subjects(_) => "admit.subjects",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How long one admission decision is remembered: the same decision for the same principal is
+/// logged again only after this, so a busy caller costs one line per interval, not one per call.
+const ADMISSION_LOG_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Decisions remembered at once; past it, expired entries are dropped, and if none expired the
+/// memory is cleared, so a flood of principals logs more, never less.
+const ADMISSION_LOG_MAX_ENTRIES: usize = 4096;
+
+/// Recently logged decisions, by a keyed hash of what the log line says.
+struct AdmissionLog {
+    hasher: std::collections::hash_map::RandomState,
+    seen: Mutex<HashMap<u64, Instant>>,
+}
+
+static ADMISSION_LOG: LazyLock<AdmissionLog> = LazyLock::new(|| AdmissionLog {
+    hasher: std::collections::hash_map::RandomState::new(),
+    seen: Mutex::new(HashMap::new()),
+});
+
+impl AdmissionLog {
+    /// Whether a decision with this description should be logged at `now`, recording it if so.
+    fn should_log_at(&self, decision: &impl std::hash::Hash, now: Instant) -> bool {
+        let key = self.hasher.hash_one(decision);
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < ADMISSION_LOG_INTERVAL;
+        if seen.get(&key).is_some_and(recent) {
+            return false;
+        }
+        if seen.len() >= ADMISSION_LOG_MAX_ENTRIES {
+            seen.retain(|_, at| recent(at));
+            if seen.len() >= ADMISSION_LOG_MAX_ENTRIES {
+                seen.clear();
+            }
+        }
+        seen.insert(key, now);
+        true
+    }
+}
+
+/// Logs that `identity` was admitted under `rule`, on the `audit` target: kind, issuer, subject,
+/// email, rule, role and the project-creation capability, never the credential. Each distinct
+/// decision is logged at most once per [`ADMISSION_LOG_INTERVAL`], so an operator finds every
+/// admitted principal in the log, and when its rule or role changed, without a line per call.
+pub(in crate::auth) fn log_admitted(identity: &CallerIdentity, rule: &'static str) {
+    let decision = (
+        "admitted",
+        identity.kind,
+        identity.issuer(),
+        identity.subject(),
+        identity.email(),
+        rule,
+        identity.role,
+        identity.create_projects,
+    );
+    if !ADMISSION_LOG.should_log_at(&decision, Instant::now()) {
+        return;
+    }
+    tracing::info!(
+        target: "audit",
+        event = "admitted",
+        caller_kind = identity.kind.as_str(),
+        caller_issuer = ?identity.issuer(),
+        caller_subject = %identity.subject(),
+        caller_email = ?identity.email(),
+        rule = rule,
+        caller_role = %identity.audit_role(),
+        create_projects = identity.create_projects,
+        "Caller admitted"
+    );
+}
+
+/// Logs a validly signed credential that admission refused, on the `audit` target, with the
+/// reason the caller was given; never the credential. `kind` is `None` for a token that fits no
+/// identity class. Rate-limited like [`log_admitted`].
+pub(in crate::auth) fn log_not_admitted(
+    kind: Option<CallerKind>,
+    issuer: Option<&str>,
+    subject: &str,
+    email: Option<&str>,
+    reason: &str,
+) {
+    let decision = ("not_admitted", kind, issuer, subject, email, reason);
+    if !ADMISSION_LOG.should_log_at(&decision, Instant::now()) {
+        return;
+    }
+    tracing::warn!(
+        target: "audit",
+        event = "not_admitted",
+        caller_kind = kind.map_or("unclassified", CallerKind::as_str),
+        caller_issuer = ?issuer,
+        caller_subject = %subject,
+        caller_email = ?email,
+        reason = %reason,
+        "Caller not admitted"
+    );
+}
+
 /// Identity for a verified commit-scoped token: read-only, single-commit, member role.
 pub(in crate::auth) fn commit_scoped_identity(subject: String) -> CallerIdentity {
     let mut authenticated = Authenticated::bare(CallerKind::CommitScoped, subject);
@@ -422,6 +693,12 @@ pub(in crate::auth) fn commit_scoped_identity(subject: String) -> CallerIdentity
 /// `v2` adds the role and a reserved, absent `on_behalf_of` slot to `v1`. Replicas on `v1` and
 /// `v2` during a rollout make the daemon cache alternate between two valid partitions: slower,
 /// not unsafe.
+///
+/// The project-creation capability is not hashed. The key scopes only what jj-server-daemon
+/// caches, which is content and read results; every creation decision is made on the server
+/// for each call (`RegisterProject` and `RegisterRepository` always go upstream, and the daemon
+/// does not serve `Workspaces` or `Admin`), so a changed creation grant is never answered from a
+/// daemon cache. The identity's `Hash`, which partitions server-side caches, does cover it.
 pub(in crate::auth) fn compute_stable_caller_key(identity: &CallerIdentity) -> Option<String> {
     let kind_tag = match identity.kind {
         CallerKind::StaticToken | CallerKind::CommitScoped => return None,
@@ -473,6 +750,9 @@ pub(crate) struct TestIdentity {
     pub(crate) email: Option<String>,
     pub(crate) hosted_domain: Option<String>,
     pub(crate) role: ServerRole,
+    /// `None`: admins may create projects and members may not.
+    pub(crate) create_projects: Option<bool>,
+    pub(crate) stamp_issuer: bool,
 }
 
 #[cfg(test)]
@@ -490,6 +770,8 @@ impl Default for TestIdentity {
             email: None,
             hosted_domain: None,
             role: ServerRole::Admin,
+            create_projects: None,
+            stamp_issuer: false,
         }
     }
 }
@@ -510,6 +792,8 @@ impl CallerIdentity {
             email: self.email.clone(),
             hosted_domain: self.hosted_domain.clone(),
             role: self.role,
+            create_projects: Some(self.create_projects),
+            stamp_issuer: self.stamp_issuer,
         }
     }
 }
@@ -517,7 +801,9 @@ impl CallerIdentity {
 #[cfg(test)]
 impl TestIdentity {
     pub(crate) fn build(self) -> CallerIdentity {
-        CallerIdentity::from_authenticated(
+        let create_projects = self.create_projects;
+        let stamp_issuer = self.stamp_issuer;
+        let mut identity = CallerIdentity::from_authenticated(
             Authenticated {
                 kind: self.kind,
                 issuer: self.issuer.map(Arc::from),
@@ -531,7 +817,12 @@ impl TestIdentity {
                 is_worker_for_actor: self.is_worker_for_actor,
             },
             self.role,
-        )
+        );
+        if let Some(create_projects) = create_projects {
+            identity.create_projects = create_projects;
+        }
+        identity.stamp_issuer = stamp_issuer;
+        identity
     }
 }
 
@@ -776,6 +1067,125 @@ mod tests {
         let admin = admit_legacy(oidc_user("https://idp.example", "1234"));
         assert_eq!(member.audit_role().to_string(), "member");
         assert_eq!(format!("{:?}", Some(admin.audit_role())), "Some(admin)");
+    }
+
+    /// Runs `f` with an `audit=info` subscriber and returns what it logged.
+    fn capture_audit(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_env_filter("audit=info")
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn admission_decisions_are_logged_with_the_principal_rule_and_role_once_per_interval() {
+        // Unique subjects: the decision memory is process-wide.
+        let unique = uuid::Uuid::new_v4().to_string();
+        let member = format!("member-{unique}");
+        let admin = format!("admin-{unique}");
+        let stranger = format!("stranger-{unique}");
+        let rules = Admission::Rules {
+            admit: Admit::Subjects(BTreeSet::from([member.clone()])),
+            admin_subjects: BTreeSet::from([admin.clone()]),
+            create_projects: false,
+        };
+        let token = |subject: &str| {
+            let mut authenticated = oidc_user("https://idp.example", subject);
+            authenticated.email = Some(format!("{subject}@example.com"));
+            authenticated
+        };
+        let logs = capture_audit(|| {
+            for _ in 0..3 {
+                rules.admit_and_log(token(&member)).unwrap();
+            }
+            rules.admit_and_log(token(&admin)).unwrap();
+            for _ in 0..2 {
+                rules.admit_and_log(token(&stranger)).unwrap_err();
+            }
+        });
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 3, "one line per distinct decision:\n{logs}");
+        let member_line = lines[0];
+        for field in [
+            "INFO",
+            "audit:",
+            "event=\"admitted\"",
+            "caller_kind=\"oidc_user\"",
+            "caller_issuer=Some(\"https://idp.example\")",
+            &format!("caller_subject={member}"),
+            &format!("caller_email=Some(\"{member}@example.com\")"),
+            "rule=\"admit.subjects\"",
+            "caller_role=member",
+            "create_projects=false",
+        ] {
+            assert!(
+                member_line.contains(field),
+                "{field} missing: {member_line}"
+            );
+        }
+        assert!(
+            lines[1].contains(&format!("caller_subject={admin}"))
+                && lines[1].contains("rule=\"admin_subjects\"")
+                && lines[1].contains("caller_role=admin")
+                && lines[1].contains("create_projects=true"),
+            "{}",
+            lines[1]
+        );
+        let denied = lines[2];
+        for field in [
+            "WARN",
+            "event=\"not_admitted\"",
+            &format!("caller_subject={stranger}"),
+            &format!("caller_email=Some(\"{stranger}@example.com\")"),
+            "is signed in but is not allowed on this server",
+        ] {
+            assert!(denied.contains(field), "{field} missing: {denied}");
+        }
+        // Other admission kinds name their rule.
+        let any = Admission::Rules {
+            admit: Admit::Any,
+            admin_subjects: BTreeSet::new(),
+            create_projects: false,
+        };
+        let identity = any.admit(token(&member)).unwrap();
+        assert_eq!(any.matched_rule(&identity), "admit.any");
+        assert_eq!(Admission::Legacy.matched_rule(&identity), "legacy");
+    }
+
+    #[test]
+    fn the_admission_log_repeats_a_decision_only_after_the_interval_and_stays_bounded() {
+        let log = AdmissionLog {
+            hasher: std::collections::hash_map::RandomState::new(),
+            seen: Mutex::new(HashMap::new()),
+        };
+        let start = Instant::now();
+        assert!(log.should_log_at(&"a", start));
+        assert!(!log.should_log_at(&"a", start + ADMISSION_LOG_INTERVAL / 2));
+        assert!(log.should_log_at(&"b", start));
+        assert!(log.should_log_at(&"a", start + ADMISSION_LOG_INTERVAL));
+        // Full of fresh entries: the memory is cleared, so new decisions are still logged.
+        for i in 0..ADMISSION_LOG_MAX_ENTRIES {
+            log.should_log_at(&i, start);
+        }
+        assert!(log.seen.lock().unwrap().len() <= ADMISSION_LOG_MAX_ENTRIES);
+        assert!(log.should_log_at(&"new", start));
+        assert!(log.seen.lock().unwrap().len() <= ADMISSION_LOG_MAX_ENTRIES);
     }
 
     #[test]

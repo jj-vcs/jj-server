@@ -4270,8 +4270,8 @@ fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
         ),
     ] {
         let err = super::registry::AuthenticatorRegistry::new(
-            BearerAuthInterceptor::default(),
-            vec![make(a), make(b)],
+            (BearerAuthInterceptor::default(), Admission::Legacy),
+            vec![(make(a), Admission::Legacy), (make(b), Admission::Legacy)],
             None,
         )
         .expect_err("two authenticators must not claim one issuer");
@@ -4283,13 +4283,99 @@ fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
     // Different paths are different issuers.
     assert!(
         super::registry::AuthenticatorRegistry::new(
-            BearerAuthInterceptor::default(),
+            (BearerAuthInterceptor::default(), Admission::Legacy),
             vec![
-                make("https://idp.example.test/a"),
-                make("https://idp.example.test/b"),
+                (make("https://idp.example.test/a"), Admission::Legacy),
+                (make("https://idp.example.test/b"), Admission::Legacy),
             ],
             None,
         )
         .is_ok()
     );
+}
+
+#[test]
+fn actor_iss_is_stamped_in_config_mode_for_real_issuers_only() {
+    let stamp = |identity: &CallerIdentity| {
+        let mut commit = jj_server_common::backend::Commit::default();
+        commit.external_ids.insert(
+            ACTOR_ISS_EXTERNAL_ID_KEY.to_string(),
+            b"client-forged".to_vec(),
+        );
+        apply_commit_actor_attribution(Some(identity), &mut commit);
+        commit.external_ids.get(ACTOR_ISS_EXTERNAL_ID_KEY).cloned()
+    };
+    let config_user = |issuer: &str| {
+        TestIdentity {
+            kind: CallerKind::OidcUser,
+            subject: "1234".into(),
+            issuer: Some(issuer.into()),
+            stamp_issuer: true,
+            ..TestIdentity::default()
+        }
+        .build()
+    };
+    let a = config_user("https://a.example.test");
+    let b = config_user("https://b.example.test");
+    assert_eq!(stamp(&a), Some(b"https://a.example.test".to_vec()));
+    // The same subject from two issuers never shares a provenance stamp.
+    assert_ne!(stamp(&a), stamp(&b));
+    // Legacy mode does not stamp, and the forged client value is still stripped.
+    let legacy = TestIdentity {
+        stamp_issuer: false,
+        ..a.to_test()
+    }
+    .build();
+    assert_eq!(stamp(&legacy), None);
+    // TokenReview's "issuer" is the same endpoint URL in every cluster, so it is never stamped.
+    let k8s = TestIdentity {
+        kind: CallerKind::K8sServiceAccount,
+        subject: "system:serviceaccount:ci:runner".into(),
+        issuer: Some("https://kubernetes.default.svc".into()),
+        stamp_issuer: true,
+        ..TestIdentity::default()
+    }
+    .build();
+    assert_eq!(stamp(&k8s), None);
+}
+
+#[test]
+fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
+    use std::collections::BTreeSet;
+    let subjects = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    let rules = Admission::Rules {
+        admit: Admit::Subjects(subjects(&["member"])),
+        admin_subjects: subjects(&["admin"]),
+        create_projects: false,
+    };
+    let auth = |sub: &str| admission::Authenticated::bare(CallerKind::OidcUser, sub);
+    let member = rules.admit(auth("member")).unwrap();
+    assert_eq!(member.role(), ServerRole::Member);
+    assert!(!member.may_create_projects());
+    let admin = rules.admit(auth("admin")).unwrap();
+    assert_eq!(admin.role(), ServerRole::Admin);
+    assert!(
+        admin.may_create_projects(),
+        "admins always hold project creation"
+    );
+    assert!(rules.admit(auth("stranger")).is_err());
+    let creators = Admission::Rules {
+        admit: Admit::Any,
+        admin_subjects: BTreeSet::new(),
+        create_projects: true,
+    };
+    let creator = creators.admit(auth("anyone")).unwrap();
+    assert_eq!(creator.role(), ServerRole::Member);
+    assert!(creator.may_create_projects());
+    let static_member = Admission::Static {
+        role: ServerRole::Member,
+        create_projects: false,
+    }
+    .admit(auth("static-bearer-token"))
+    .unwrap();
+    assert_eq!(static_member.role(), ServerRole::Member);
+    assert!(!static_member.may_create_projects());
+    let legacy = Admission::Legacy.admit(auth("anyone")).unwrap();
+    assert_eq!(legacy.role(), ServerRole::Admin);
+    assert!(legacy.may_create_projects());
 }

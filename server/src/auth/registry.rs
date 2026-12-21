@@ -36,9 +36,9 @@ use tracing::debug;
 use super::issuer::normalize_issuer;
 use super::oidc::extract_unverified_issuer;
 use super::{
-    Authenticated, BACKEND_WARN_LOG_INTERVAL, BackendWarnRateLimiter, BearerAuthInterceptor,
-    CallerKind, K8sTokenReviewValidator, OidcValidator, VerifiedAuth, VerifyError,
-    log_backend_failure,
+    Admission, Authenticated, BACKEND_WARN_LOG_INTERVAL, BackendWarnRateLimiter,
+    BearerAuthInterceptor, CallerKind, K8sTokenReviewValidator, OidcValidator, VerifiedAuth,
+    VerifyError, log_backend_failure,
 };
 
 /// An authenticator that verifies compact JWTs from the issuers it registers.
@@ -79,13 +79,22 @@ impl JwtAuthenticator {
 struct RegisteredJwt {
     issuers: Vec<String>,
     authenticator: JwtAuthenticator,
+    admission: Admission,
     warn_limiter: BackendWarnRateLimiter,
 }
 
 #[derive(Debug)]
 struct RegisteredCatchAll {
     validator: K8sTokenReviewValidator,
+    admission: Admission,
     warn_limiter: BackendWarnRateLimiter,
+}
+
+/// A verified credential and the admission rules of the authenticator that verified it.
+#[derive(Debug)]
+pub(in crate::auth) struct Verdict<'a> {
+    pub(in crate::auth) verified: VerifiedAuth,
+    pub(in crate::auth) admission: &'a Admission,
 }
 
 enum Route<'a> {
@@ -97,6 +106,7 @@ enum Route<'a> {
 #[derive(Debug)]
 pub(in crate::auth) struct AuthenticatorRegistry {
     static_tokens: BearerAuthInterceptor,
+    static_admission: Admission,
     jwt: Vec<RegisteredJwt>,
     catch_all: Option<RegisteredCatchAll>,
 }
@@ -104,12 +114,13 @@ pub(in crate::auth) struct AuthenticatorRegistry {
 impl AuthenticatorRegistry {
     /// Builds a registry, refusing two authenticators that claim the same normalised issuer.
     pub(in crate::auth) fn new(
-        static_tokens: BearerAuthInterceptor,
-        jwt: Vec<JwtAuthenticator>,
-        catch_all: Option<K8sTokenReviewValidator>,
+        static_tokens: (BearerAuthInterceptor, Admission),
+        jwt: Vec<(JwtAuthenticator, Admission)>,
+        catch_all: Option<(K8sTokenReviewValidator, Admission)>,
     ) -> Result<Self, String> {
+        let (static_tokens, static_admission) = static_tokens;
         let mut registered: Vec<RegisteredJwt> = Vec::with_capacity(jwt.len());
-        for authenticator in jwt {
+        for (authenticator, admission) in jwt {
             let issuers = authenticator.routed_issuers();
             for issuer in &issuers {
                 if registered
@@ -125,14 +136,17 @@ impl AuthenticatorRegistry {
             registered.push(RegisteredJwt {
                 issuers,
                 authenticator,
+                admission,
                 warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
             });
         }
         Ok(Self {
             static_tokens,
+            static_admission,
             jwt: registered,
-            catch_all: catch_all.map(|validator| RegisteredCatchAll {
+            catch_all: catch_all.map(|(validator, admission)| RegisteredCatchAll {
                 validator,
+                admission,
                 warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
             }),
         })
@@ -141,6 +155,10 @@ impl AuthenticatorRegistry {
     /// Returns `true` when any bearer authenticator is configured.
     pub(in crate::auth) fn is_enabled(&self) -> bool {
         self.static_tokens.is_enabled() || !self.jwt.is_empty() || self.catch_all.is_some()
+    }
+
+    pub(in crate::auth) fn has_tokenreview(&self) -> bool {
+        self.catch_all.is_some()
     }
 
     pub(in crate::auth) fn enforce_actor_repo_suffix(&self) -> bool {
@@ -170,14 +188,20 @@ impl AuthenticatorRegistry {
     }
 
     /// Authenticates `token`, returning the claiming authenticator's final verdict.
-    pub(in crate::auth) async fn authenticate(&self, token: &str) -> Result<VerifiedAuth, Status> {
+    pub(in crate::auth) async fn authenticate(&self, token: &str) -> Result<Verdict<'_>, Status> {
         if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
             return Err(Status::deadline_exceeded("request deadline exceeded"));
         }
         if self.static_tokens.verify_token_str(token) {
-            return Ok(VerifiedAuth {
-                authenticated: Authenticated::bare(CallerKind::StaticToken, "static-bearer-token"),
-                valid_until: None,
+            return Ok(Verdict {
+                verified: VerifiedAuth {
+                    authenticated: Authenticated::bare(
+                        CallerKind::StaticToken,
+                        "static-bearer-token",
+                    ),
+                    valid_until: None,
+                },
+                admission: &self.static_admission,
             });
         }
         let route = self.route_jwt(token);
@@ -195,14 +219,22 @@ impl AuthenticatorRegistry {
                 entry.authenticator.verify(token).await,
                 &entry.warn_limiter,
                 label,
-            );
+            )
+            .map(|verified| Verdict {
+                verified,
+                admission: &entry.admission,
+            });
         }
         if let Some(catch_all) = &self.catch_all {
             return map_verdict(
                 catch_all.validator.verify_detailed(token).await,
                 &catch_all.warn_limiter,
                 "Kubernetes TokenReview",
-            );
+            )
+            .map(|verified| Verdict {
+                verified,
+                admission: &catch_all.admission,
+            });
         }
         Err(Status::unauthenticated("invalid bearer token"))
     }
