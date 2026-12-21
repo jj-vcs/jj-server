@@ -830,6 +830,8 @@ fn limiter_admits_up_to_the_cap_and_frees_slots() {
     assert_eq!(counters.dropped.load(Ordering::Relaxed), 2);
     // Every slot in use is pending, the reserved one included; refused connections are not.
     assert_eq!(counters.pending.load(Ordering::Relaxed), 3);
+    // The reserved slot is counted apart, so regular slots in use read `pending - reserved`.
+    assert_eq!(counters.reserved.load(Ordering::Relaxed), 1);
     // A finished handshake frees its slot.
     first.connect_info();
     assert_eq!(limiter.available(), 1);
@@ -838,8 +840,10 @@ fn limiter_admits_up_to_the_cap_and_frees_slots() {
     drop(second);
     assert_eq!(limiter.available(), 2);
     assert_eq!(counters.pending.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.reserved.load(Ordering::Relaxed), 1);
     drop(reserved);
     assert_eq!(counters.pending.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.reserved.load(Ordering::Relaxed), 0);
     // Dropping a connection whose handshake finished does not count it out twice.
     drop(first);
     assert_eq!(counters.pending.load(Ordering::Relaxed), 0);

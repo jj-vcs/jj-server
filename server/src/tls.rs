@@ -25,8 +25,8 @@
 //! * The identity is fixed for the life of the process: rotation is a rolling restart. tonic's
 //!   own accept path performs every handshake; nothing here accepts connections.
 //! * [`check_listener_transport`] decides whether a plaintext listener may carry credentials:
-//!   with [`PlaintextListenerRule::Warn`] (what the binary passes today) it only warns; a stricter
-//!   configuration mode can pass `Refuse` to stop start-up unless `--insecure-plaintext-listener`.
+//!   with [`PlaintextListenerRule::Warn`] (legacy mode) it only warns; with `Refuse` (config
+//!   mode) it stops start-up unless `--insecure-plaintext-listener`.
 //!   [`HandshakeLimiter`] caps concurrent handshakes and closes connections over the cap before
 //!   tonic sees them; one extra slot for local peers keeps the `/readyz` self-check working.
 //!   Full slots are reported (pending count, refusal count, a rate-limited warning), not
@@ -630,8 +630,8 @@ fn pem_encode(label: &str, der: &[u8]) -> String {
 pub enum PlaintextListenerRule {
     /// Legacy `--auth-*` flags: start with a warning, so existing deployments keep working.
     Warn,
-    /// For a stricter configuration mode (not wired in the binary yet): refuse to start unless
-    /// the operator passed `--insecure-plaintext-listener`.
+    /// Config mode (`--auth-config`): refuse to start unless the operator passed
+    /// `--insecure-plaintext-listener`.
     Refuse,
 }
 
@@ -658,7 +658,7 @@ pub fn check_listener_transport(
         PlaintextListenerRule::Warn => Ok(Some(format!(
             "the gRPC listener on non-loopback address(es) {listen_addrs:?} serves plaintext \
              while authentication is enabled, so bearer credentials cross the network in clear; \
-             set --tls-cert and --tls-key, or pass --insecure-plaintext-listener to acknowledge"
+             set --tls-cert and --tls-key"
         ))),
         PlaintextListenerRule::Refuse => Err(format!(
             "refusing to serve plaintext gRPC on non-loopback address(es) {listen_addrs:?} \
@@ -706,6 +706,9 @@ pub struct HandshakeCounters {
     pub timed_out: Arc<std::sync::atomic::AtomicU64>,
     /// Handshakes holding a slot now, the reserved local slot included.
     pub pending: Arc<std::sync::atomic::AtomicU64>,
+    /// Handshakes holding the reserved local slot now: 0 or 1. `pending - reserved` is the
+    /// regular slots in use, which reaching the cap means outside peers are refused.
+    pub reserved: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// At most one warning per this interval when the limiter refuses connections.
@@ -760,11 +763,16 @@ impl DropWarnings {
 struct HandshakeSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
     pending: Arc<std::sync::atomic::AtomicU64>,
+    /// The reserved-slot gauge, when this slot is the reserved one.
+    reserved: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Drop for HandshakeSlot {
     fn drop(&mut self) {
         self.pending.fetch_sub(1, Ordering::Relaxed);
+        if let Some(reserved) = &self.reserved {
+            reserved.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -782,21 +790,31 @@ impl HandshakeLimiter {
     /// Wraps `io` in a [`HandshakeDeadline`] holding a slot, or drops it when none is free.
     /// `local` peers fall back to the reserved slot when the regular ones are taken.
     pub fn admit<IO>(&self, io: IO, local: bool) -> Option<HandshakeDeadline<IO>> {
-        let permit = Arc::clone(&self.permits).try_acquire_owned().or_else(|e| {
-            if local {
-                Arc::clone(&self.local_reserve).try_acquire_owned()
-            } else {
-                Err(e)
-            }
-        });
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map(|permit| (permit, false))
+            .or_else(|e| {
+                if local {
+                    Arc::clone(&self.local_reserve)
+                        .try_acquire_owned()
+                        .map(|permit| (permit, true))
+                } else {
+                    Err(e)
+                }
+            });
         match permit {
-            Ok(permit) => {
+            Ok((permit, is_reserved)) => {
                 let mut guarded = HandshakeDeadline::new(io, self.timeout);
                 guarded.timed_out_counter = Some(Arc::clone(&self.counters.timed_out));
                 self.counters.pending.fetch_add(1, Ordering::Relaxed);
+                let reserved = is_reserved.then(|| {
+                    self.counters.reserved.fetch_add(1, Ordering::Relaxed);
+                    Arc::clone(&self.counters.reserved)
+                });
                 let slot = HandshakeSlot {
                     _permit: permit,
                     pending: Arc::clone(&self.counters.pending),
+                    reserved,
                 };
                 *guarded.permit.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
                 Some(guarded)
