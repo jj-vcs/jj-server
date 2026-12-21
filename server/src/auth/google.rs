@@ -32,7 +32,8 @@
 //! Users and service accounts draw `sub` from Google's one numeric ID space, so the principal
 //! (issuer and `sub`) needs no class.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -272,20 +273,21 @@ pub(crate) struct GoogleServiceAccountRules {
     pub(crate) emails: BTreeSet<String>,
     pub(crate) subjects: BTreeSet<String>,
     pub(crate) admin_subjects: BTreeSet<String>,
+    pub(crate) project_creator_subjects: BTreeSet<String>,
     pub(crate) create_projects: bool,
 }
 
 impl GoogleServiceAccountRules {
     /// Names the rule that admitted `identity`, for the admission log, in the precedence of
     /// [`Self::admit`]: admin subject, then subject, then email.
-    pub(super) fn matched_rule(&self, identity: &CallerIdentity) -> &'static str {
-        if self.admin_subjects.contains(identity.subject()) {
+    pub(super) fn matched_rule(&self, identity: &CallerIdentity) -> Cow<'static, str> {
+        Cow::Borrowed(if self.admin_subjects.contains(identity.subject()) {
             "google.service_accounts.admin_subjects"
         } else if self.subjects.contains(identity.subject()) {
             "google.service_accounts.subjects"
         } else {
             "google.service_accounts.emails"
-        }
+        })
     }
 
     /// Admits a classified service account, or says why not.
@@ -314,7 +316,14 @@ impl GoogleServiceAccountRules {
         } else {
             ServerRole::Member
         };
-        Ok((authenticated, role, self.create_projects || is_admin))
+        // The section-wide grant covers accounts admitted by unique ID only, never one admitted
+        // by an email that a new account may have re-created.
+        let create = is_admin
+            || (self.create_projects && self.subjects.contains(&authenticated.subject))
+            || self
+                .project_creator_subjects
+                .contains(&authenticated.subject);
+        Ok((authenticated, role, create))
     }
 }
 
@@ -365,20 +374,35 @@ pub(crate) struct GoogleUserRules {
     pub(crate) domains: BTreeSet<String>,
     pub(crate) emails: BTreeSet<String>,
     pub(crate) admin_emails: BTreeSet<String>,
-    pub(crate) create_projects: bool,
+    pub(crate) creator_domains: BTreeSet<String>,
+    pub(crate) creator_emails: BTreeSet<String>,
+    /// For selectors from a `rules` entry, the entry's index, so the admission log names the
+    /// rule when rules overlap. A selector belongs to one rule only.
+    pub(crate) domain_rule: BTreeMap<String, usize>,
+    pub(crate) email_rule: BTreeMap<String, usize>,
 }
 
 impl GoogleUserRules {
     /// Names the rule that admitted `identity`, for the admission log, in the precedence of
-    /// [`Self::admit`]: admin email, then email, then domain.
-    pub(super) fn matched_rule(&self, identity: &CallerIdentity) -> &'static str {
+    /// [`Self::admit`]: admin email, then email, then domain; a selector from a `rules` entry
+    /// is named with its index (`google.users.rules[1].emails`).
+    pub(super) fn matched_rule(&self, identity: &CallerIdentity) -> Cow<'static, str> {
         let email = identity.email().unwrap_or_default();
         if self.admin_emails.contains(email) {
-            "google.users.admin_emails"
+            Cow::Borrowed("google.users.admin_emails")
         } else if self.emails.contains(email) {
-            "google.users.emails"
+            match self.email_rule.get(email) {
+                Some(index) => Cow::Owned(format!("google.users.rules[{index}].emails")),
+                None => Cow::Borrowed("google.users.emails"),
+            }
         } else {
-            "google.users.domains"
+            match identity
+                .hosted_domain()
+                .and_then(|domain| self.domain_rule.get(domain))
+            {
+                Some(index) => Cow::Owned(format!("google.users.rules[{index}].domains")),
+                None => Cow::Borrowed("google.users.domains"),
+            }
         }
     }
 
@@ -408,7 +432,9 @@ impl GoogleUserRules {
         } else {
             ServerRole::Member
         };
-        Ok((authenticated, role, self.create_projects || is_admin))
+        let create =
+            is_admin || self.creator_domains.contains(hd) || self.creator_emails.contains(email);
+        Ok((authenticated, role, create))
     }
 }
 
@@ -1231,7 +1257,7 @@ mod tests {
                 .unwrap(),
             subjects: subject_set("s", &["100000000000000000001".into()]).unwrap(),
             admin_subjects: subject_set("as", &["100000000000000000009".into()]).unwrap(),
-            create_projects: false,
+            ..Default::default()
         }
     }
 
@@ -1291,6 +1317,30 @@ mod tests {
     }
 
     #[test]
+    fn a_section_creation_grant_never_reaches_an_account_admitted_by_email() {
+        let rules = GoogleServiceAccountRules {
+            create_projects: true,
+            ..sa_rules()
+        };
+        // Admitted by email only: a re-created account with that email must not create.
+        let (_, role, create) = rules
+            .admit(sa(
+                "ci@proj.iam.gserviceaccount.com",
+                "109876543210987654321",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Member, false));
+        // Admitted by unique ID: the grant applies.
+        let (_, role, create) = rules
+            .admit(sa(
+                "ci@proj.iam.gserviceaccount.com",
+                "100000000000000000001",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Member, true));
+    }
+
+    #[test]
     fn a_service_account_only_configuration_admits_service_accounts_and_no_users() {
         let admission = crate::auth::Admission::Google {
             users: None,
@@ -1315,7 +1365,7 @@ mod tests {
             domains: domain_set("d", &["example.com".to_string()]).unwrap(),
             emails: email_set("e", &["contractor@partner.example".to_string()]).unwrap(),
             admin_emails: email_set("a", &["Lead@Example.com".to_string()]).unwrap(),
-            create_projects: false,
+            ..Default::default()
         }
     }
 
@@ -1370,7 +1420,7 @@ mod tests {
             .unwrap();
         assert_eq!((role, create), (ServerRole::Admin, true));
         let creators = GoogleUserRules {
-            create_projects: true,
+            creator_domains: rules.domains.clone(),
             ..rules
         };
         let (_, role, create) = creators
