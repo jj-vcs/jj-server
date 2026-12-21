@@ -645,6 +645,8 @@ pub struct ServerBackend {
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
+    /// Set for a context authorized for reads only: every write is refused.
+    writes_refused: bool,
 }
 
 impl Debug for ServerBackend {
@@ -672,6 +674,7 @@ impl ServerBackend {
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
+            writes_refused: false,
         }
     }
 
@@ -692,6 +695,7 @@ impl ServerBackend {
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
+            writes_refused: false,
         }
     }
 
@@ -731,6 +735,22 @@ impl ServerBackend {
     pub fn with_actor_identity(mut self, identity: Option<CallerIdentity>) -> Self {
         self.actor_identity = identity;
         self
+    }
+
+    /// Refuses every object write with an access denial, for a context whose grant covers
+    /// reads only.
+    pub fn refusing_writes(mut self, refuse: bool) -> Self {
+        self.writes_refused = refuse;
+        self
+    }
+
+    fn check_writable(&self, what: &str) -> BackendResult<()> {
+        if self.writes_refused {
+            return Err(BackendError::Other(Box::new(StoreError::AccessDenied(
+                format!("{what} needs a write grant"),
+            ))));
+        }
+        Ok(())
     }
 
     /// Detaches `RPC_DEADLINE` from `CachedLoader`-backed reads (`read_commit` and `read_tree`)
@@ -918,6 +938,7 @@ impl Backend for ServerBackend {
         _path: &RepoPath,
         contents: &mut (dyn futures::AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
+        self.check_writable("writing files")?;
         let project_id = self.resolve_project_id("writing files").await?;
         let mut buffer = Vec::new();
         futures::AsyncReadExt::read_to_end(contents, &mut buffer)
@@ -944,6 +965,7 @@ impl Backend for ServerBackend {
     }
 
     async fn write_symlink(&self, _path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
+        self.check_writable("writing symlinks")?;
         let project_id = self.resolve_project_id("writing symlinks").await?;
         let symlink_id_bytes = try_compute_git_blob_hash(target.as_bytes())
             .map_err(|e| BackendError::Other(e.into()))?;
@@ -959,6 +981,7 @@ impl Backend for ServerBackend {
     }
 
     async fn write_copy(&self, _contents: &CopyHistory) -> BackendResult<CopyId> {
+        self.check_writable("writing copies")?;
         Err(BackendError::Unsupported("copies not supported".into()))
     }
 
@@ -1001,6 +1024,7 @@ impl Backend for ServerBackend {
     }
 
     async fn write_tree(&self, _path: &RepoPath, tree: &Tree) -> BackendResult<TreeId> {
+        self.check_writable("writing trees")?;
         if tree.entries().next().is_none() {
             return Ok(self.empty_tree_id.clone());
         }
@@ -1044,6 +1068,7 @@ impl Backend for ServerBackend {
         mut commit: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
+        self.check_writable("writing commits")?;
         if commit.parents.len() > 1
             && commit
                 .parents
