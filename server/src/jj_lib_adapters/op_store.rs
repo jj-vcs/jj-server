@@ -322,6 +322,8 @@ pub struct ServerOpStore {
     detached_read_timeout: Duration,
     operation_cache: Mutex<BoundedCache<OperationId, Operation>>,
     view_cache: Mutex<BoundedCache<ViewId, Arc<View>>>,
+    /// Set for a context authorized for reads only: every write is refused.
+    writes_refused: bool,
 }
 
 impl Debug for ServerOpStore {
@@ -351,6 +353,7 @@ impl ServerOpStore {
             detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
             view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
+            writes_refused: false,
         }
     }
 
@@ -397,6 +400,7 @@ impl ServerOpStore {
             detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(operation_cache_capacity)),
             view_cache: Mutex::new(BoundedCache::with_capacity(view_cache_capacity)),
+            writes_refused: false,
         }
     }
 
@@ -413,6 +417,22 @@ impl ServerOpStore {
             .unwrap_or_else(|e| e.into_inner())
             .capacity();
         (op_cap, view_cap)
+    }
+
+    /// Refuses every operation and view write with an access denial, for a context whose
+    /// grant covers reads only.
+    pub fn refusing_writes(mut self, refuse: bool) -> Self {
+        self.writes_refused = refuse;
+        self
+    }
+
+    fn check_writable(&self, what: &str) -> OpStoreResult<()> {
+        if self.writes_refused {
+            return Err(OpStoreError::Other(Box::new(StoreError::AccessDenied(
+                format!("{what} needs a write grant"),
+            ))));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -446,6 +466,7 @@ impl ServerOpStore {
             detached_read_timeout: Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
             view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
+            writes_refused: false,
         }
     }
 
@@ -592,6 +613,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
+        self.check_writable("writing operations")?;
         Self::check_rpc_deadline()?;
         let op_proto = operation_to_proto(operation);
         let op_id_bytes = hash_operation(&op_proto).map_err(|e| OpStoreError::Other(e.into()))?;
@@ -678,6 +700,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
+        self.check_writable("writing views")?;
         Self::check_rpc_deadline()?;
         let view_proto = view_to_proto(view)?;
         // Canonicalize via view_from_proto so cached reads match uncached reads (which
