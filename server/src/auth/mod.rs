@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use jj_server_common::MAX_ACTOR_EXTERNAL_ID_LEN;
+use jj_server_common::{ACTOR_EXTERNAL_ID_PREFIX, MAX_ACTOR_EXTERNAL_ID_LEN};
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
@@ -57,6 +57,7 @@ pub mod acl;
 mod authorized_store;
 mod bearer;
 pub mod commit_token;
+mod issuer;
 mod oidc;
 #[cfg(test)]
 mod tests;
@@ -644,8 +645,8 @@ pub fn enforce_actor_repo_suffix(
 }
 
 /// Stamps server-verified `actor-sub` and optional `actor-uid` provenance entries into
-/// `commit.external_ids`, unconditionally overwriting or clearing any client-supplied values so
-/// callers cannot spoof actor attribution.
+/// `commit.external_ids` after removing every client-supplied key under the reserved `actor-`
+/// prefix, so callers cannot spoof actor attribution or pre-stamp a key the server adds later.
 ///
 /// Because persisted commits are immutable content-addressed inserts, these entries record the
 /// first uploader (when authenticated via OIDC or Kubernetes `TokenReview`; later duplicate
@@ -655,8 +656,9 @@ pub fn apply_commit_actor_attribution(
     identity: Option<&CallerIdentity>,
     commit: &mut jj_server_common::backend::Commit,
 ) {
-    commit.external_ids.remove(ACTOR_SUB_EXTERNAL_ID_KEY);
-    commit.external_ids.remove(ACTOR_UID_EXTERNAL_ID_KEY);
+    commit
+        .external_ids
+        .retain(|key, _| !key.starts_with(ACTOR_EXTERNAL_ID_PREFIX));
 
     let Some(caller) = identity else {
         return;
