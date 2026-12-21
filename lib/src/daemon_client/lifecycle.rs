@@ -95,6 +95,23 @@ pub(super) fn resolve_spawn_unix_socket_path(
     state_dir.join("daemon.sock")
 }
 
+/// The socket a spawned daemon gets as `--socket`: the explicit override, else a non-empty
+/// `JJ_SERVER_DAEMON_SOCKET`, which [`build_daemon_command`] makes absolute against this process's
+/// cwd as the client does.
+#[cfg(unix)]
+pub(super) fn spawn_socket_override<'a>(
+    socket_override: Option<&'a Path>,
+    env_socket: Option<&'a std::ffi::OsStr>,
+) -> Option<&'a Path> {
+    socket_override
+        .filter(|p| is_non_empty_os_str(p.as_os_str()))
+        .or_else(|| {
+            env_socket
+                .filter(|raw| is_non_empty_os_str(raw))
+                .map(Path::new)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_daemon_command(
     bin: &Path,
@@ -128,6 +145,9 @@ pub(super) fn build_daemon_command(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // The caller passes the socket it resolved as `socket_override`; a relative env value
+        // would resolve against `/` in the child.
+        cmd.env_remove("JJ_SERVER_DAEMON_SOCKET");
     }
 
     if let Some(up) = upstream {
@@ -158,6 +178,34 @@ pub(super) fn spawn_daemon_child(
     idle_timeout_secs: Option<u64>,
     max_disk_cache_mb: Option<u64>,
 ) -> Result<Child, Box<dyn std::error::Error + Send + Sync>> {
+    let mut cmd = daemon_spawn_command(
+        locate_daemon_binary(),
+        state_dir,
+        cache_dir,
+        upstream,
+        socket_override,
+        listen_override,
+        idle_timeout_secs,
+        max_disk_cache_mb,
+        std::env::var_os("JJ_SERVER_DAEMON_SOCKET").as_deref(),
+    )?;
+    Ok(cmd.spawn()?)
+}
+
+/// The command [`spawn_daemon_child`] runs, given the daemon binary it found and the value of
+/// `JJ_SERVER_DAEMON_SOCKET` as `env_socket`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn daemon_spawn_command(
+    bin: Option<PathBuf>,
+    state_dir: &Path,
+    cache_dir: &Path,
+    upstream: Option<&str>,
+    socket_override: Option<&Path>,
+    listen_override: Option<&str>,
+    idle_timeout_secs: Option<u64>,
+    max_disk_cache_mb: Option<u64>,
+    env_socket: Option<&std::ffi::OsStr>,
+) -> Result<Command, Box<dyn std::error::Error + Send + Sync>> {
     ensure_private_state_dir(state_dir)?;
     // RAM-only daemons never touch `cache_dir`, so a read-only cache home must not block them.
     let ram_only = std::env::var("JJ_SERVER_DISABLE_DISK_CACHE")
@@ -169,19 +217,19 @@ pub(super) fn spawn_daemon_child(
     }
     let socket_override = socket_override.filter(|p| is_non_empty_os_str(p.as_os_str()));
     #[cfg(unix)]
-    {
-        let env_socket = std::env::var_os("JJ_SERVER_DAEMON_SOCKET");
-        let target_socket =
-            resolve_spawn_unix_socket_path(state_dir, socket_override, env_socket.as_deref());
+    let socket_override = {
+        let target_socket = resolve_spawn_unix_socket_path(state_dir, socket_override, env_socket);
         jj_server_common::resolve_unix_socket_path_or_ancestors(&target_socket)?;
-    }
-    let bin = locate_daemon_binary()
-        .ok_or("jj-server-daemon binary not found next to the jj executable")?;
+        spawn_socket_override(socket_override, env_socket)
+    };
+    #[cfg(not(unix))]
+    let _ = env_socket;
+    let bin = bin.ok_or("jj-server-daemon binary not found next to the jj executable")?;
 
     let stdout_log = open_daemon_log(state_dir)?;
     let stderr_log = stdout_log.try_clone()?;
 
-    let mut cmd = build_daemon_command(
+    Ok(build_daemon_command(
         &bin,
         state_dir,
         cache_dir,
@@ -192,8 +240,7 @@ pub(super) fn spawn_daemon_child(
         max_disk_cache_mb,
         Stdio::from(stdout_log),
         Stdio::from(stderr_log),
-    );
-    Ok(cmd.spawn()?)
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
