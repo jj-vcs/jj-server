@@ -1522,16 +1522,15 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         .await;
     let op3_bytes = hex::decode(&r3.operation_id).unwrap();
 
-    let ctx = RepoContext {
-        store: h.store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        h.store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
 
     // Load op2 and op3 Operation/Commit snapshots via jj_lib.
     let (op2_bytes_c, op3_bytes_c, ctx_c) = (op2_bytes.clone(), op3_bytes.clone(), ctx.clone());
@@ -1557,17 +1556,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
 
         // 1. Stale replica finishing op2 after op3 already updated Workspaces must NOT overwrite
         // op3 backwards (neither when pre_publish had op1 nor when pre_publish was None).
-        sync_workspace_table_best_effort(
-            &store_c,
-            &project_c,
-            &repo_c,
-            "main",
-            None,
-            &op2,
-            &wc2,
-            Some(&op1_bytes),
-        )
-        .await;
+        sync_workspace_table_best_effort(&ctx_c, "main", &op2, &wc2, Some(&op1_bytes)).await;
         let row = store_c
             .get_workspace(&repo_c, "main")
             .await
@@ -1575,10 +1564,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
             .unwrap();
         assert_eq!(row.operation_id, op3_bytes_c, "must not regress op3 -> op2");
 
-        sync_workspace_table_best_effort(
-            &store_c, &project_c, &repo_c, "main", None, &op2, &wc2, None,
-        )
-        .await;
+        sync_workspace_table_best_effort(&ctx_c, "main", &op2, &wc2, None).await;
         let row = store_c
             .get_workspace(&repo_c, "main")
             .await
@@ -1598,17 +1584,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
             .put_workspace_cas_for_project(&project_c, &stale_row, Some(&op3_bytes_c), None)
             .await
             .unwrap();
-        sync_workspace_table_best_effort(
-            &store_c,
-            &project_c,
-            &repo_c,
-            "main",
-            None,
-            &op3,
-            &wc3,
-            Some(&op1_bytes),
-        )
-        .await;
+        sync_workspace_table_best_effort(&ctx_c, "main", &op3, &wc3, Some(&op1_bytes)).await;
         let row = store_c
             .get_workspace(&repo_c, "main")
             .await
@@ -1622,17 +1598,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         // 3. Concurrent CloseWorkspace deletes the row after pre_publish observed op2 -> stale
         // post-publish sync must NOT resurrect the deleted row.
         assert!(store_c.delete_workspace(&repo_c, "main").await.unwrap());
-        sync_workspace_table_best_effort(
-            &store_c,
-            &project_c,
-            &repo_c,
-            "main",
-            None,
-            &op3,
-            &wc3,
-            Some(&op2_bytes_c),
-        )
-        .await;
+        sync_workspace_table_best_effort(&ctx_c, "main", &op3, &wc3, Some(&op2_bytes_c)).await;
         assert!(
             store_c
                 .get_workspace(&repo_c, "main")
@@ -1665,16 +1631,15 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
 
     // Seed several commits with large file diffs directly through jj_lib so Query("diff", ["-r", ...])
     // has substantial unified diff output to cap.
-    let ctx = RepoContext {
-        store: h.store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        h.store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let seeded_commits = run_jj_blocking(move || async move {
         let mut loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -2015,16 +1980,15 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
 
     // RepoContext::load_at_single_head must also enforce quarantine BEFORE the single-head fast
     // path and record the metric (e.g., if quarantine is toggled on dynamically).
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: "proj-q".into(),
-        repo_id: "app_ns_bob".into(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: ks.clone(),
-        metrics: metrics.clone(),
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        "proj-q".into(),
+        "app_ns_bob".into(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        ks.clone(),
+        metrics.clone(),
+    );
     assert_eq!(ks.mode_for("app_ns_bob"), ReconcileRepoMode::Quarantine);
     let err = ctx.load_at_single_head().await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
@@ -2375,16 +2339,15 @@ async fn conflicted_root_tree_returns_empty_tree_id_in_open_and_checkout() {
     let repo = unique("repo-conflict-tree");
     let opened = h.open(&project, &repo, "").await;
 
-    let ctx = RepoContext {
-        store: h.store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        h.store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (left_id, right_id) = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -2498,16 +2461,15 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
     .await
     .unwrap();
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let commit_id = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -2597,16 +2559,15 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
     let repo = unique("repo-scope-tree");
     h.open(&project, &repo, "").await;
 
-    let ctx = RepoContext {
-        store: h.store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        h.store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (commit_hex, root_tree_hex, sub_tree_hex, unrelated_tree_hex) =
         run_jj_blocking(move || async move {
             let loaded = ctx.load_at_single_head().await?;
@@ -2658,8 +2619,8 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
 
             // Pick a child subtree ID from root_tid.
             let entries = ctx
-                .store
-                .get_tree(&ctx.project_id, root_tid.as_bytes())
+                .raw_store_for_test()
+                .get_tree(ctx.project_id(), root_tid.as_bytes())
                 .await
                 .unwrap();
             let sub_tid = entries
@@ -2683,7 +2644,7 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
 
     // Capped tree walk rejects wide tree BEFORE inserting beyond max_trees.
     let err = collect_reachable_trees_capped(
-        &h.store,
+        &crate::auth::ProjectObjects::for_test(Arc::clone(&h.store), &project),
         &project,
         vec![hex::decode(&root_tree_hex).unwrap()],
         3,
@@ -3002,16 +2963,15 @@ async fn small_hardening_fixes_regressions() {
     assert!(show.contains("empty source desc"), "{show}");
 
     // 5. DiffFormatMode::Stat guards binary blobs with `| Bin`.
-    let ctx = RepoContext {
-        store: h.store.clone(),
-        project_id: project,
-        repo_id: repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        h.store.clone(),
+        project,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let bin_commit = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -3627,16 +3587,15 @@ async fn snapshot_diff_rejects_oversized_file_and_conflict_without_reading_blobs
     let repo = unique("repo-snap-size");
     h.open(&project, &repo, "").await;
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project,
-        repo_id: repo,
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
@@ -3771,16 +3730,15 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
     let repo = unique("repo-qdiff-cap");
     h.open(&project, &repo, "").await;
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project,
-        repo_id: repo,
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
@@ -4271,16 +4229,15 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
         .unwrap()
         .into_inner();
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project,
-        repo_id: repo.clone(),
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project,
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let big_commit_hex = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -5222,21 +5179,31 @@ async fn read_blob_commit_scope_enforces_nested_reachability_and_caps_blobs() {
         .unwrap();
 
     // Unique blob count is 3 (b1 is duplicated across two entries): cap=3 succeeds, cap=2 fails.
-    let ok =
-        collect_reachable_objects_capped(&h.store, &project, vec![root_tree_id.clone()], 16, 3)
-            .await
-            .expect("3 unique blobs fits max_blobs=3");
+    let ok = collect_reachable_objects_capped(
+        &crate::auth::ProjectObjects::for_test(Arc::clone(&h.store), &project),
+        &project,
+        vec![root_tree_id.clone()],
+        16,
+        3,
+    )
+    .await
+    .expect("3 unique blobs fits max_blobs=3");
     assert_eq!(ok.blobs.len(), 3);
     assert!(ok.blobs.contains(&b1));
     assert!(ok.blobs.contains(&b2));
     assert!(ok.blobs.contains(&b3));
     assert!(!ok.blobs.contains(&secret));
 
-    let cap_err =
-        collect_reachable_objects_capped(&h.store, &project, vec![root_tree_id.clone()], 16, 2)
-            .await
-            .err()
-            .expect("3 unique blobs must exceed max_blobs=2");
+    let cap_err = collect_reachable_objects_capped(
+        &crate::auth::ProjectObjects::for_test(Arc::clone(&h.store), &project),
+        &project,
+        vec![root_tree_id.clone()],
+        16,
+        2,
+    )
+    .await
+    .err()
+    .expect("3 unique blobs must exceed max_blobs=2");
     assert_eq!(cap_err.code(), Code::ResourceExhausted);
 
     // Mint a commit-scoped token bound to a commit pointing at root_tree_id (no base_tree_id).
@@ -7593,9 +7560,10 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     };
 
     // Consecutive RunActions by the same caller hit RepoCache, advance CasOpHeadsStore,
-    // and overwrite the single LRU slot without leaking dead operation heads.
+    // and overwrite their LRU slots without leaking dead operation heads.
     let r1 = run_commit(caller_a.clone(), "alice 1").await;
-    assert_eq!(svc.inner.repo_cache.len(), 1);
+    // Each publish caches the write entry and seeds the read entry: two slots per caller.
+    assert_eq!(svc.inner.repo_cache.len(), 2);
     assert_eq!(svc.inner.repo_cache.hits(), 0);
 
     let r2 = run_commit(caller_a.clone(), "alice 2").await;
@@ -7606,8 +7574,8 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     );
     assert_eq!(
         svc.inner.repo_cache.len(),
-        1,
-        "advancing op_id must overwrite the single LRU entry instead of leaking dead heads"
+        2,
+        "advancing op_id must overwrite the LRU entries instead of leaking dead heads"
     );
     assert_ne!(r1.operation_id, r2.operation_id);
 
@@ -7617,7 +7585,7 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
         2,
         "3rd RunActions must hit RepoCache"
     );
-    assert_eq!(svc.inner.repo_cache.len(), 1);
+    assert_eq!(svc.inner.repo_cache.len(), 2);
     assert_ne!(r2.operation_id, r3.operation_id);
 
     let live_heads = store.get_op_heads(&repo).await.unwrap();
@@ -7644,21 +7612,21 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     // Caller differing only in actor_uid must miss caller_a's entry and stamp its own actor_uid.
     let r_uid = run_commit(caller_diff_uid.clone(), "diff uid 1").await;
     assert_eq!(svc.inner.repo_cache.hits(), 2);
-    assert_eq!(svc.inner.repo_cache.len(), 2);
+    assert_eq!(svc.inner.repo_cache.len(), 4);
     let r_uid_2 = run_commit(caller_diff_uid, "diff uid 2").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
-    assert_eq!(svc.inner.repo_cache.len(), 2);
+    assert_eq!(svc.inner.repo_cache.len(), 4);
     assert_ne!(r_uid.operation_id, r_uid_2.operation_id);
 
     // Caller differing only in actor_name must miss and stamp its own author name.
     let r_name = run_commit(caller_diff_name, "diff actor_name").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
-    assert_eq!(svc.inner.repo_cache.len(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 6);
 
     // Caller sharing author_name ("alice") with a different subject must miss and stamp its own actor-sub.
     let r_sub = run_commit(caller_same_author_diff_sub, "same author diff sub").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
-    assert_eq!(svc.inner.repo_cache.len(), 4);
+    assert_eq!(svc.inner.repo_cache.len(), 8);
 
     // Identities that differ only in their verified email (which will feed the Git author) or only
     // in their issuer (the same `sub` from another identity provider) never share a cached
@@ -7670,7 +7638,7 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     .build();
     let _ = run_commit(caller_diff_email, "diff email").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
-    assert_eq!(svc.inner.repo_cache.len(), 5);
+    assert_eq!(svc.inner.repo_cache.len(), 10);
     let caller_diff_issuer = TestIdentity {
         issuer: Some("https://other-idp.example".into()),
         ..caller_a.to_test()
@@ -7678,7 +7646,7 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     .build();
     let _ = run_commit(caller_diff_issuer, "diff issuer").await;
     assert_eq!(svc.inner.repo_cache.hits(), 3);
-    assert_eq!(svc.inner.repo_cache.len(), 6);
+    assert_eq!(svc.inner.repo_cache.len(), 12);
 
     let stored_r1 = store
         .get_commit(&project, &hex::decode(&r1.created_commit_id).unwrap())
@@ -7999,24 +7967,24 @@ async fn repo_cache_respects_epoch_in_cache_repo() {
 
     // Populate RepoCache and verify steady-state hit.
     run_commit("first commit").await.unwrap();
-    assert_eq!(svc.inner.repo_cache.len(), 1);
+    assert_eq!(svc.inner.repo_cache.len(), 2);
     let hits_before = svc.inner.repo_cache.hits();
     run_commit("steady state hit").await.unwrap();
     assert_eq!(svc.inner.repo_cache.hits(), hits_before + 1);
 
     // Verify ctx.cache_repo refuses to re-insert across an invalidation epoch bump.
-    let ctx = svc.read_context(None, &repo, "epoch check").await.unwrap();
+    let ctx = svc.write_context(None, &repo, "epoch check").await.unwrap();
     let stale_epoch = ctx.cache_epoch();
     let loaded = super::engine::run_jj_blocking({
         let ctx = ctx.clone();
         move || async move {
             let r = ctx.load_single_head_readonly().await?;
             // Bump epoch while holding the loaded repo.
-            ctx.repo_cache.invalidate_repo(&ctx.repo_id);
-            assert_eq!(ctx.repo_cache.len(), 0);
+            ctx.repo_cache().invalidate_repo(ctx.repo_id());
+            assert_eq!(ctx.repo_cache().len(), 0);
             ctx.cache_repo(&r, stale_epoch);
             assert_eq!(
-                ctx.repo_cache.len(),
+                ctx.repo_cache().len(),
                 0,
                 "cache_repo must not re-insert after epoch bump"
             );
@@ -8252,16 +8220,15 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
     );
 
     // Same protection when expected_project is None and repo is currently live in proj_b.
-    let stale_ctx_a = super::engine::RepoContext {
-        store: store.clone(),
-        project_id: proj_a.clone(),
-        repo_id: repo_rereg.clone(),
-        identity: None,
-        repo_cache: Arc::clone(&svc.inner.repo_cache),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let stale_ctx_a = super::engine::RepoContext::for_test(
+        store.clone(),
+        proj_a.clone(),
+        repo_rereg.clone(),
+        None,
+        Arc::clone(&svc.inner.repo_cache),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let live_ctx_b = svc
         .read_context(None, &repo_rereg, "grab handle for stale seed")
         .await
@@ -8387,7 +8354,7 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
     .unwrap();
 
     let ctx = svc
-        .read_context(None, &repo, "divergent merge rebind check")
+        .write_context(None, &repo, "divergent merge rebind check")
         .await
         .unwrap();
 
@@ -8414,10 +8381,10 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
             .await
             .unwrap();
         let repo2 = tx2.write("side 2").await.unwrap().leave_unpublished();
-        ctx.store
+        ctx.raw_store_for_test()
             .update_op_heads_for_project(
-                &ctx.repo_id,
-                &ctx.project_id,
+                ctx.repo_id(),
+                ctx.project_id(),
                 &[],
                 repo2.op_id().as_bytes(),
             )
@@ -8425,8 +8392,8 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
             .unwrap();
 
         assert_eq!(
-            ctx.store
-                .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
+            ctx.raw_store_for_test()
+                .get_op_heads_for_project(ctx.repo_id(), ctx.project_id())
                 .await
                 .unwrap()
                 .len(),
@@ -8436,8 +8403,8 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
 
         let merged = ctx.load_at_single_head().await?;
         assert_eq!(
-            ctx.store
-                .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
+            ctx.raw_store_for_test()
+                .get_op_heads_for_project(ctx.repo_id(), ctx.project_id())
                 .await
                 .unwrap()
                 .len(),
@@ -8449,10 +8416,10 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
             "merged repo operation must be rebound to pinned_loader's bounded op_store"
         );
 
-        let hits_before = ctx.repo_cache.hits();
+        let hits_before = ctx.repo_cache().hits();
         let cached = ctx.load_single_head_readonly().await?;
         assert_eq!(
-            ctx.repo_cache.hits(),
+            ctx.repo_cache().hits(),
             hits_before + 1,
             "divergent merge must populate RepoCache for subsequent loads"
         );
@@ -9059,7 +9026,7 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
     .unwrap();
 
     let ctx = svc
-        .read_context(None, &repo, "cached store deadline isolation check")
+        .write_context(None, &repo, "cached store deadline isolation check")
         .await
         .unwrap();
 
@@ -9102,7 +9069,7 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
     let repo_a = ctx.load_single_head_readonly().await.unwrap();
     let repo_b = ctx.load_single_head_readonly().await.unwrap();
     assert!(Arc::ptr_eq(&repo_a, &repo_b));
-    assert!(ctx.repo_cache.hits() >= 1);
+    assert!(ctx.repo_cache().hits() >= 1);
     assert_ne!(tree_id, *repo_a.store().empty_tree_id());
 
     let long_deadline = Instant::now() + Duration::from_secs(30);
@@ -10932,19 +10899,17 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 Arc::new(SqliteMetadataStore::open(&db_b).unwrap()),
                 blobs_b,
             ));
-            let ctx_b = super::engine::RepoContext {
-                store: store_b.clone(),
-                project_id: project_b,
-                repo_id: repo_b,
-                identity: None,
-                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-                shared_commit_graph_cache: None,
-                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-                metrics: ServerMetrics::new(),
-            };
+            let ctx_b = super::engine::RepoContext::for_test(
+                store_b.clone(),
+                project_b,
+                repo_b,
+                None,
+                Arc::new(super::engine::RepoCache::new(0)),
+                crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                ServerMetrics::new(),
+            );
             let prepared_b = super::validate_and_persist_inline_changes(
-                &ctx_b.store,
-                &ctx_b.project_id,
+                &ctx_b,
                 vec![file("b.txt", "from replica b\n", 0)],
             )
             .await
@@ -11065,19 +11030,17 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 Arc::new(SqliteMetadataStore::open(&db_race).unwrap()),
                 blobs_race,
             ));
-            let ctx_b = super::engine::RepoContext {
-                store: store_b,
-                project_id: project_race,
-                repo_id: repo_race,
-                identity: None,
-                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-                shared_commit_graph_cache: None,
-                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-                metrics: ServerMetrics::new(),
-            };
+            let ctx_b = super::engine::RepoContext::for_test(
+                store_b,
+                project_race,
+                repo_race,
+                None,
+                Arc::new(super::engine::RepoCache::new(0)),
+                crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                ServerMetrics::new(),
+            );
             let prepared_b = super::validate_and_persist_inline_changes(
-                &ctx_b.store,
-                &ctx_b.project_id,
+                &ctx_b,
                 vec![file("race.txt", "from winning replica\n", 0)],
             )
             .await
@@ -11187,19 +11150,17 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
                 Arc::new(SqliteMetadataStore::open(&db_qrace).unwrap()),
                 blobs_qrace,
             ));
-            let ctx_b = super::engine::RepoContext {
-                store: store_b,
-                project_id: project_qrace,
-                repo_id: repo_qrace,
-                identity: None,
-                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-                shared_commit_graph_cache: None,
-                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-                metrics: ServerMetrics::new(),
-            };
+            let ctx_b = super::engine::RepoContext::for_test(
+                store_b,
+                project_qrace,
+                repo_qrace,
+                None,
+                Arc::new(super::engine::RepoCache::new(0)),
+                crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                ServerMetrics::new(),
+            );
             let prepared_b = super::validate_and_persist_inline_changes(
-                &ctx_b.store,
-                &ctx_b.project_id,
+                &ctx_b,
                 vec![file("query-race-winner.txt", "from winning replica\n", 0)],
             )
             .await
@@ -12140,16 +12101,15 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
         let repo = unique("repo-wide-diff");
         let ws = h.open(&project, &repo, "").await.workspace_id;
 
-        let ctx = RepoContext {
-            store: store.clone(),
-            project_id: project.clone(),
-            repo_id: repo.clone(),
-            identity: None,
-            kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-            metrics: ServerMetrics::new(),
-            repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-            shared_commit_graph_cache: None,
-        };
+        let ctx = RepoContext::for_test(
+            store.clone(),
+            project.clone(),
+            repo.clone(),
+            None,
+            Arc::new(super::engine::RepoCache::new(0)),
+            crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+            ServerMetrics::new(),
+        );
         let (base_tree_hex, wide_commit_hex) = run_jj_blocking(move || async move {
             let loaded = ctx.load_at_single_head().await?;
             let mut tx = loaded.start_transaction();
@@ -12301,16 +12261,15 @@ async fn wide_tree_diffs_avoid_pool_deadlock_and_batch_file_sizes() {
     }
 
     // 2) Early `max_bytes` fail-fast and multi-chunk (> 256) batching in `diff_trees_to_changes`.
-    let ctx1 = RepoContext {
-        store: store1.clone(),
-        project_id: proj1.clone(),
-        repo_id: repo1.clone(),
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx1 = RepoContext::for_test(
+        store1.clone(),
+        proj1.clone(),
+        repo1.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let meta1_for_chunks = meta1.clone();
     let wide_cid = jj_lib::backend::CommitId::from_bytes(&hex::decode(&wide_commit_hex1).unwrap());
     run_jj_blocking(move || async move {
@@ -12507,16 +12466,15 @@ async fn evolog_patch_and_revset_commits_avoid_pool_deadlock() {
     let repo = unique("repo-evolog-pool");
     let ws = h.open(&project, &repo, "").await.workspace_id;
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
 
     // Build:
     // - a 13-commit evolution history (`evolog -p` drives `walk_predecessors` `.buffered(8)`
@@ -12816,16 +12774,15 @@ async fn diff_trees_to_changes_chunks_conflict_file_sizes_and_fails_fast_before_
     let repo = unique("repo-conflict-batch");
     let _ws = h.open(&project, &repo, "").await.workspace_id;
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project,
-        repo_id: repo,
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
 
     let meta_worker = meta.clone();
     run_jj_blocking(move || async move {
@@ -13737,10 +13694,10 @@ async fn divergent_op_heads_with_concurrent_rewrite_and_descendant_fail_closed()
             .await
             .unwrap()
             .leave_unpublished();
-        ctx.store
+        ctx.raw_store_for_test()
             .update_op_heads_for_project(
-                &ctx.repo_id,
-                &ctx.project_id,
+                ctx.repo_id(),
+                ctx.project_id(),
                 &[],
                 repo_b.op_id().as_bytes(),
             )
@@ -14056,8 +14013,9 @@ async fn cached_full_commit_id_prefix_hits_commit_graph_cache_without_db_prefix_
     //    scans and zero DB commit reads.
     commit_lookups.lock().unwrap().clear();
     prefix_lookups.store(0, Ordering::SeqCst);
+    // The writes cached the repo under a write context's key; read contexts never share it.
     let ctx = svc
-        .read_context(None, &repo, "inspect exact commit prefix cache")
+        .write_context(None, &repo, "inspect exact commit prefix cache")
         .await
         .unwrap();
     let target_id_for_check = target_id.clone();
@@ -14472,10 +14430,10 @@ async fn divergent_rewrite_precheck_charges_and_clamps_outer_budgets_across_retr
                 .unwrap()
                 .leave_unpublished();
             assert!(!repo_b.view().heads().contains(&wc_id));
-            ctx.store
+            ctx.raw_store_for_test()
                 .update_op_heads_for_project(
-                    &ctx.repo_id,
-                    &ctx.project_id,
+                    ctx.repo_id(),
+                    ctx.project_id(),
                     &[],
                     repo_b.op_id().as_bytes(),
                 )
@@ -14556,10 +14514,10 @@ async fn divergent_rewrite_precheck_charges_and_clamps_outer_budgets_across_retr
                 .await
                 .unwrap()
                 .leave_unpublished();
-            ctx.store
+            ctx.raw_store_for_test()
                 .update_op_heads_for_project(
-                    &ctx.repo_id,
-                    &ctx.project_id,
+                    ctx.repo_id(),
+                    ctx.project_id(),
                     &[],
                     repo_b.op_id().as_bytes(),
                 )
@@ -15118,16 +15076,15 @@ where
     let repo = unique(&format!("repo-{name}"));
     h.open(&project, &repo, "").await;
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: project.clone(),
-        repo_id: repo,
-        identity: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        project.clone(),
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let jj_store = loaded.store().clone();
@@ -15258,10 +15215,22 @@ async fn inline_change_partially_resolves_conflict_with_canceled_symlink_terms()
             object_id: Some(edited_id.to_bytes()),
             size_bytes: edited.len() as u64,
         };
-        let new_tree =
-            apply_inline_changes_to_tree(&store, &project, &jj_store, &base_tree, &[change])
-                .await
-                .unwrap();
+        let new_tree = apply_inline_changes_to_tree(
+            &crate::workspace_actions::engine::RepoContext::for_test(
+                Arc::clone(&store),
+                project.clone(),
+                project.clone(),
+                None,
+                Arc::new(super::engine::RepoCache::new(0)),
+                crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                ServerMetrics::new(),
+            ),
+            &jj_store,
+            &base_tree,
+            &[change],
+        )
+        .await
+        .unwrap();
 
         let value = new_tree.path_value(path).await.unwrap();
         assert!(
@@ -15334,10 +15303,22 @@ async fn inline_change_into_side_backed_by_canceled_symlink_falls_back_to_plain_
             object_id: Some(edited_id.to_bytes()),
             size_bytes: edited.len() as u64,
         };
-        let new_tree =
-            apply_inline_changes_to_tree(&store, &project, &jj_store, &base_tree, &[change])
-                .await
-                .unwrap();
+        let new_tree = apply_inline_changes_to_tree(
+            &crate::workspace_actions::engine::RepoContext::for_test(
+                Arc::clone(&store),
+                project.clone(),
+                project.clone(),
+                None,
+                Arc::new(super::engine::RepoCache::new(0)),
+                crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                ServerMetrics::new(),
+            ),
+            &jj_store,
+            &base_tree,
+            &[change],
+        )
+        .await
+        .unwrap();
 
         let value = new_tree.path_value(path).await.unwrap();
         match value.as_resolved() {
@@ -16432,16 +16413,15 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
 
     // `fork_point()` and `merge_point()` input ceilings map to `Code::ResourceExhausted` with
     // unredacted operator messages through `evaluate_commits` / `revset_evaluation_status`.
-    let ceiling_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ceiling_ctx = RepoContext::for_test(
+        store.clone(),
+        proj.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (fork_err, merge_err) = run_jj_blocking(move || async move {
         let loaded = ceiling_ctx.load_at_single_head().await?;
         let ws_name = WorkspaceNameBuf::from("main");
@@ -16495,16 +16475,15 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
     // (`committer_timestamp_millis = -1000`) bookmarked as `neg_ts` (child of `main`), and capture
     // `root_op_hex`, `current_op_hex`, and `main`'s commit/change ID prefixes for end-to-end
     // post-resolution validation tests.
-    let root_bm_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let root_bm_ctx = RepoContext::for_test(
+        store.clone(),
+        proj.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (root_op_hex, current_op_hex, main_commit_prefix, main_change_prefix) =
         run_jj_blocking(move || async move {
             use jj_lib::object_id::ObjectId as _;
@@ -17776,16 +17755,15 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
         .unwrap()
         .into_inner()
         .created_commit_id;
-    let origin_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj.clone(),
-        repo_id: origin_repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let origin_ctx = RepoContext::for_test(
+        store.clone(),
+        proj.clone(),
+        origin_repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (origin_root_op_hex, origin_current_op_hex) = run_jj_blocking(move || async move {
         use jj_lib::object_id::ObjectId as _;
 
@@ -17948,16 +17926,15 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
         .unwrap()
         .into_inner()
         .workspace_id;
-    let pre_epoch_origin_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj.clone(),
-        repo_id: pre_epoch_origin_repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let pre_epoch_origin_ctx = RepoContext::for_test(
+        store.clone(),
+        proj.clone(),
+        pre_epoch_origin_repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let (pre_epoch_root_op_hex, pre_epoch_current_op_hex) = run_jj_blocking(move || async move {
         use jj_lib::object_id::ObjectId as _;
 
@@ -18219,16 +18196,15 @@ async fn test_revset_validation_skips_unrelated_ref_sets_for_trunk() {
         bookmarked_ids.push(created);
     }
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj,
-        repo_id: repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        proj,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
         let mut tx = loaded.start_transaction();
@@ -18366,16 +18342,15 @@ async fn test_revset_validation_fails_closed_for_non_server_index() {
         .unwrap();
     }
 
-    let ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj,
-        repo_id: repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let ctx = RepoContext::for_test(
+        store.clone(),
+        proj,
+        repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let index_dir = tempfile::tempdir().unwrap();
     let index_path = index_dir.path().to_path_buf();
     run_jj_blocking(move || async move {
@@ -18690,16 +18665,15 @@ async fn test_revset_reject_unbounded_scans_differential_on_vs_off() {
             tz_offset: 0,
         },
     };
-    let repo_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj.clone(),
-        repo_id: repo.clone(),
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let repo_ctx = RepoContext::for_test(
+        store.clone(),
+        proj.clone(),
+        repo.clone(),
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     let ctx_mid = repo_ctx.clone();
     let mid_op_hex = run_jj_blocking(move || async move {
         let loaded = ctx_mid.load_at_single_head().await?;
@@ -19066,16 +19040,15 @@ async fn test_revset_reject_unbounded_scans_differential_on_vs_off() {
             .await
             .unwrap();
     }
-    let local_ctx = RepoContext {
-        store: store.clone(),
-        project_id: proj,
-        repo_id: local_repo,
-        identity: None,
-        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
-        shared_commit_graph_cache: None,
-        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
-        metrics: ServerMetrics::new(),
-    };
+    let local_ctx = RepoContext::for_test(
+        store.clone(),
+        proj,
+        local_repo,
+        None,
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
     run_jj_blocking(move || async move {
         let loaded = local_ctx.load_at_single_head().await?;
         let ws_name = WorkspaceNameBuf::from("main");
@@ -19303,4 +19276,496 @@ fn google_service_accounts_author_commits_with_their_email() {
             "ci@proj.iam.gserviceaccount.com".to_string()
         )
     );
+}
+
+#[tokio::test]
+async fn a_read_grant_builds_a_context_whose_adapters_refuse_every_write() {
+    use super::engine::{RepoContext, run_jj_blocking};
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(SqliteMetadataStore::open(&dir.path().join("meta.db")).unwrap()),
+        Arc::new(crate::store::MemoryBlobStore::new()),
+    ));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
+        ServerMetrics::new(),
+        WorkspacesConfig::default(),
+    );
+    let project = unique("proj-read-ctx");
+    let repo = unique("repo-read-ctx");
+    store.register_project(&project, None).await.unwrap();
+    svc.open_workspace(Request::new(OpenWorkspaceRequest {
+        project_id: project.clone(),
+        repo_id: repo.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    let project_only = RepoContext::new(
+        svc.inner
+            .authorizer
+            .authorize_read_identity(None)
+            .project_commit_access(&project, &repo, None)
+            .await
+            .unwrap(),
+        Arc::new(super::engine::RepoCache::new(0)),
+        crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        ServerMetrics::new(),
+    );
+    let read = svc.read_context(None, &repo, "read").await.unwrap();
+    let write = svc.write_context(None, &repo, "write").await.unwrap();
+    let (store_for_check, project_for_check) = (store.clone(), project.clone());
+    run_jj_blocking(move || async move {
+        let err = project_only
+            .load_single_head_readonly()
+            .await
+            .expect_err("project-only context");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        // A project-only context reads commits but writes none; a tree it writes while reading
+        // stays in its memory.
+        let objects = project_only.standalone_store()?;
+        let tree = jj_lib::backend::Tree::from_sorted_entries(vec![(
+            jj_lib::repo_path::RepoPathComponentBuf::new("f".to_string()).unwrap(),
+            jj_lib::backend::TreeValue::Symlink(jj_lib::backend::SymlinkId::from_bytes(&[7; 20])),
+        )]);
+        let tree_id = objects
+            .write_tree(jj_lib::repo_path::RepoPath::root(), tree)
+            .await
+            .map_err(|e| super::engine::backend_status("write tree", e))?;
+        assert!(
+            store_for_check
+                .get_tree(&project_for_check, tree_id.id().as_bytes())
+                .await
+                .is_err(),
+            "a project-only context stored a tree"
+        );
+
+        // A read context's adapters refuse every write: a commit, and publishing an operation.
+        let loaded = read.load_single_head_readonly().await?;
+        let root_id = loaded.store().root_commit_id().clone();
+        let root_tree = loaded.store().get_commit(&root_id).unwrap().tree();
+        let mut tx = loaded.start_transaction();
+        let refused = tx
+            .repo_mut()
+            .new_commit(vec![root_id], root_tree)
+            .set_description("from a read grant")
+            .write()
+            .await;
+        let status = super::engine::backend_status(
+            "write commit",
+            refused.expect_err("a read context wrote a commit"),
+        );
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            status
+                .metadata()
+                .get(jj_server_common::AUTH_REASON_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("not-authorized")
+        );
+        let refused = loaded.start_transaction().commit("from a read grant").await;
+        let err = refused.expect_err("a read context published an operation");
+        assert!(
+            is_access_denied(&err),
+            "publishing an operation must fail as an access denial: {err:?}"
+        );
+        // The op-heads store refuses on its own too; the commit above already fails earlier,
+        // at the view write, so call it directly.
+        let op_id = loaded.op_id().clone();
+        let err = loaded
+            .op_heads_store()
+            .update_op_heads(std::slice::from_ref(&op_id), &op_id)
+            .await
+            .expect_err("a read context moved its operation heads");
+        assert!(
+            is_access_denied(&err),
+            "moving operation heads must fail as an access denial: {err:?}"
+        );
+
+        // `load_at_single_head` and the workspace, file and symlink writes exist only on
+        // `RepoContext<WriteAccess>`, so `read` cannot call them: that is checked by the compiler.
+        // The writable context still writes.
+        write.load_at_single_head().await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Whether `err` or an error it wraps is the store's typed access denial. jj-lib's `Other`
+/// variants are transparent, so their `source()` skips the boxed error; look inside them too.
+fn is_access_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if matches!(
+            e.downcast_ref::<crate::store::StoreError>(),
+            Some(crate::store::StoreError::AccessDenied(_))
+        ) {
+            return true;
+        }
+        let boxed: Option<&(dyn std::error::Error + Send + Sync + 'static)> =
+            match e.downcast_ref::<jj_lib::op_store::OpStoreError>() {
+                Some(jj_lib::op_store::OpStoreError::Other(inner)) => Some(inner.as_ref()),
+                _ => match e.downcast_ref::<jj_lib::op_heads_store::OpHeadsStoreError>() {
+                    Some(jj_lib::op_heads_store::OpHeadsStoreError::Write { source, .. }) => {
+                        Some(source.as_ref())
+                    }
+                    _ => None,
+                },
+            };
+        if boxed.is_some_and(|inner| is_access_denied(inner)) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_repo_context_reads_workspaces_only_in_its_granted_project() {
+    use super::engine::RepoContext;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let project = unique("proj-ws-bound");
+    let repo = unique("repo-ws-bound");
+    store
+        .register_repo_in_project(&repo, Some(&project), None)
+        .await
+        .unwrap();
+    let context = |project_id: &str| {
+        RepoContext::for_test(
+            store.clone(),
+            project_id.to_string(),
+            repo.clone(),
+            None,
+            Arc::new(super::engine::RepoCache::new(0)),
+            crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+            ServerMetrics::new(),
+        )
+    };
+    assert!(
+        context(&project)
+            .workspace("default")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let err = context("another-project")
+        .workspace("default")
+        .await
+        .expect_err("a context bound to another project read the repository's workspace");
+    assert!(
+        matches!(err, crate::store::StoreError::FailedPrecondition(_)),
+        "{err:?}"
+    );
+}
+
+/// Sums `jj_server_storage_duration_seconds_count` over every storage operation that writes.
+fn storage_write_calls(metrics: &ServerMetrics) -> Vec<(String, u64)> {
+    const WRITE_PREFIXES: &[&str] = &[
+        "put_",
+        "register_",
+        "delete_",
+        "update_",
+        "compare_and_swap",
+        "publish_",
+        "add_blob_replica",
+        "notify_blob",
+    ];
+    let text = metrics.render_prometheus();
+    let mut writes = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("jj_server_storage_duration_seconds_count{") else {
+            continue;
+        };
+        let Some(op) = rest.split("op=\"").nth(1).and_then(|r| r.split('"').next()) else {
+            continue;
+        };
+        if WRITE_PREFIXES.iter().any(|p| op.starts_with(p)) {
+            let count = line
+                .rsplit(' ')
+                .next()
+                .and_then(|n| n.parse::<f64>().ok())
+                .unwrap_or_default() as u64;
+            writes.push((op.to_string(), count));
+        }
+    }
+    writes.sort();
+    writes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_worker_driving_every_read_rpc_writes_nothing() {
+    use crate::store::timed::{TimedBlobStore, TimedMetadataStore};
+    use crate::store::{MemoryBlobStore, MemoryMetadataStore};
+
+    let storage_metrics = ServerMetrics::new();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(TimedMetadataStore::new(
+            Arc::new(MemoryMetadataStore::new()),
+            storage_metrics.clone(),
+        )),
+        Arc::new(TimedBlobStore::new(
+            Arc::new(MemoryBlobStore::new()),
+            "memory",
+            storage_metrics.clone(),
+        )),
+    ));
+    let h = harness(store);
+    let project = unique("proj-ro-rpc");
+    let repo = unique("repo-ro-rpc");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+    let mut commit_ids = Vec::new();
+    for (seq, content) in [(1, "first\n"), (2, "second\n")] {
+        let resp = h
+            .run_req(Request::new(RunActionsRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: format!("commit {seq}"),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file("a.txt", content, seq)],
+                expected_wc_commit_id: String::new(),
+            }))
+            .await;
+        commit_ids.push(resp.created_commit_id);
+    }
+    let first_tree = field(
+        &h.query(&ws, 0, "show", &[&commit_ids[0], "--summary"])
+            .await,
+        "Tree ID:",
+    )
+    .to_string();
+    let blob_hex = hex::encode(crate::hash_utils::try_compute_git_blob_hash(b"second\n").unwrap());
+
+    let worker = TestIdentity {
+        subject: "worker/ns/bot".into(),
+        is_worker_for_actor: true,
+        kind: CallerKind::OidcActor,
+        ..TestIdentity::default()
+    }
+    .build();
+    fn as_worker<T>(worker: &CallerIdentity, mut req: Request<T>) -> Request<T> {
+        req.extensions_mut().insert(worker.clone());
+        req
+    }
+    let before = storage_write_calls(&storage_metrics);
+    assert!(
+        before
+            .iter()
+            .any(|(op, n)| op.starts_with("put_commit") && *n > 0),
+        "the setup's writes must be counted: {before:?}"
+    );
+
+    for (command, args) in [
+        ("log", vec!["--no-graph"]),
+        ("status", vec![]),
+        ("show", vec!["@-", "--git"]),
+        ("diff", vec!["-r", "@-", "--summary"]),
+    ] {
+        h.svc
+            .query(as_worker(
+                &worker,
+                Request::new(QueryRequest {
+                    workspace_id: ws.clone(),
+                    min_seq: 0,
+                    command: command.into(),
+                    args: args.into_iter().map(str::to_string).collect(),
+                    max_bytes: 0,
+                    inline_changes: vec![],
+                    expected_wc_commit_id: String::new(),
+                }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("query {command}: {err:?}"));
+    }
+    for (repo_id, to_commit, from_tree) in [
+        (String::new(), commit_ids[1].clone(), String::new()),
+        (String::new(), commit_ids[1].clone(), first_tree.clone()),
+        (
+            repo.clone(),
+            commit_ids[1][..12].to_string(),
+            first_tree.clone(),
+        ),
+    ] {
+        h.svc
+            .checkout(as_worker(
+                &worker,
+                Request::new(CheckoutRequest {
+                    project_id: project.clone(),
+                    repo_id,
+                    from_tree_id: from_tree,
+                    to_commit_id: to_commit.clone(),
+                }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("checkout {to_commit}: {err:?}"));
+    }
+    h.svc
+        .read_tree(as_worker(
+            &worker,
+            Request::new(jj_server_common::v1::ReadTreeRequest {
+                project_id: project.clone(),
+                tree_id: first_tree.clone(),
+                path: Some(String::new()),
+            }),
+        ))
+        .await
+        .unwrap();
+    h.svc
+        .read_blob(as_worker(
+            &worker,
+            Request::new(jj_server_common::v1::ReadBlobRequest {
+                project_id: project.clone(),
+                object_id: blob_hex,
+                offset: 0,
+                length: 0,
+                path: Some("a.txt".into()),
+            }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        storage_write_calls(&storage_metrics),
+        before,
+        "a read-only credential caused storage writes"
+    );
+}
+
+impl Harness {
+    /// Commits `changes` on top of `@` with `message` and returns the new commit's ID.
+    async fn commit_files(&self, ws: &str, changes: Vec<ChangeEntry>, message: &str) -> String {
+        self.run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.into(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: message.into(),
+                paths: vec![],
+            }))],
+            inline_changes: changes,
+            expected_wc_commit_id: String::new(),
+        }))
+        .await
+        .created_commit_id
+    }
+}
+
+/// A read-only `Query` diffs a merge whose parents' trees differ. jj-lib merges the parent trees
+/// (`Commit::parent_tree`) and writes the result; a read context keeps those trees and files in
+/// memory instead of refusing the write, so `show`, `diff` and `log -p` work on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_query_diffs_a_merge_of_differing_trees() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj");
+    let repo = unique("repo");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let base = h
+        .commit_files(&ws, vec![file("base.txt", "1\n2\n3\n4\n5\n", 1)], "base")
+        .await;
+    // Both sides change base.txt on different lines, so the merge also writes a merged file.
+    let left = h
+        .commit_files(
+            &ws,
+            vec![
+                file("a.txt", "a\n", 2),
+                file("base.txt", "one\n2\n3\n4\n5\n", 2),
+            ],
+            "left",
+        )
+        .await;
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let right = h
+        .commit_files(
+            &ws,
+            vec![
+                file("b.txt", "b\n", 3),
+                file("base.txt", "1\n2\n3\n4\nfive\n", 3),
+            ],
+            "right",
+        )
+        .await;
+    let merged = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![left, right],
+                message: "merge".into(),
+                bookmark_name: "main".into(),
+            }))],
+        )
+        .await;
+
+    let show = h.query(&ws, 0, "show", &["main"]).await;
+    assert_eq!(field(&show, "Commit ID:"), merged.created_commit_id);
+    let diff = h.query(&ws, 0, "diff", &["-r", "main"]).await;
+    assert!(!diff.contains("diff --git"), "{diff}");
+    let log = h
+        .query(&ws, 0, "log", &["-p", "--no-graph", "-r", "::main"])
+        .await;
+    for path in ["a.txt", "b.txt", "base.txt"] {
+        assert!(
+            log.contains(&format!("diff --git a/{path} b/{path}")),
+            "{log}"
+        );
+    }
+}
+
+/// With the repository cache on, a read entry never serves a write: `RunActions` after a
+/// `Query` loads its own writable repository, and the published repository also seeds the read
+/// entry, so the next `Query` is a cache hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repo_cache_keeps_read_and_write_entries_apart() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let h = Harness {
+        svc,
+        store,
+        metrics: ServerMetrics::new(),
+    };
+    let project = unique("proj-rw");
+    let repo = unique("repo-rw");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // The read entry is cached first.
+    h.query(&ws, 0, "status", &[]).await;
+    h.query(&ws, 0, "status", &[]).await;
+    let after_reads = h.svc.inner.repo_cache.hits();
+    assert!(after_reads >= 1, "the second Query must hit the read entry");
+
+    // A write after the read: it must not reuse the read entry, whose adapters refuse writes.
+    let committed = h
+        .commit_files(&ws, vec![file("f.txt", "f\n", 1)], "after a read")
+        .await;
+    assert_eq!(committed.len(), 40);
+
+    // The publish seeded the read entry at the new operation.
+    let hits_before = h.svc.inner.repo_cache.hits();
+    let show = h.query(&ws, 0, "show", &["@-", "--summary"]).await;
+    assert_eq!(field(&show, "Commit ID:"), committed);
+    assert_eq!(h.svc.inner.repo_cache.hits(), hits_before + 1);
 }

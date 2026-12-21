@@ -88,7 +88,9 @@ use self::snapshot::{
     InlineChangeKind, MAX_DIFF_CHANGE_ENTRIES, PreparedInlineChange, apply_inline_changes_to_tree,
     collect_conflicted_paths, diff_trees_to_changes,
 };
-use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind, CommitTokenScope};
+use crate::auth::{
+    AccessMode, AuthorizedStoreFactory, CallerIdentity, CallerKind, CommitTokenScope, WriteAccess,
+};
 use crate::backend::validate_identifier;
 use crate::hash_utils::try_compute_git_blob_hash;
 use crate::jj_lib_adapters::SharedCommitGraphCache;
@@ -406,7 +408,7 @@ fn push_reachable_blob(
 }
 
 async fn collect_reachable_objects_capped(
-    composite: &crate::store::CompositeStore,
+    composite: &crate::auth::ProjectObjects,
     project_id: &str,
     seed_trees: Vec<Vec<u8>>,
     max_trees: usize,
@@ -472,7 +474,7 @@ async fn collect_reachable_objects_capped(
 
 #[cfg(test)]
 async fn collect_reachable_trees_capped(
-    composite: &crate::store::CompositeStore,
+    composite: &crate::auth::ProjectObjects,
     project_id: &str,
     seed_trees: Vec<Vec<u8>>,
     max_trees: usize,
@@ -493,7 +495,7 @@ enum SeedTreesOutcome {
 }
 
 async fn resolve_commit_scope_seed_trees(
-    composite: &crate::store::CompositeStore,
+    composite: &crate::auth::ProjectObjects,
     scope: &CommitTokenScope,
     fast_match_tree_id: Option<&[u8]>,
 ) -> Result<SeedTreesOutcome, tonic::Status> {
@@ -583,7 +585,7 @@ impl Inner {
 
     async fn is_tree_authorized_for_commit_scope(
         &self,
-        composite: &crate::store::CompositeStore,
+        composite: &crate::auth::ProjectObjects,
         scope: &CommitTokenScope,
         tree_id: &[u8],
     ) -> Result<bool, tonic::Status> {
@@ -608,7 +610,7 @@ impl Inner {
 
     async fn load_commit_reachable_objects(
         &self,
-        composite: &crate::store::CompositeStore,
+        composite: &crate::auth::ProjectObjects,
         scope: &CommitTokenScope,
     ) -> Result<Arc<CommitReachableObjects>, tonic::Status> {
         self.load_commit_reachable_objects_with_seeds(composite, scope, None)
@@ -617,7 +619,7 @@ impl Inner {
 
     async fn load_commit_reachable_objects_with_seeds(
         &self,
-        composite: &crate::store::CompositeStore,
+        composite: &crate::auth::ProjectObjects,
         scope: &CommitTokenScope,
         mut prefetched_seeds: Option<Vec<Vec<u8>>>,
     ) -> Result<Arc<CommitReachableObjects>, tonic::Status> {
@@ -981,29 +983,22 @@ fn check_expected_wc_commit_id(
 /// persisting `inline_changes`, avoiding orphan blob/symlink writes on obviously stale requests.
 /// Must run after auth and quarantine checks; defers to the authoritative check inside the
 /// transaction loop whenever heads are divergent or root/unopened.
-async fn precheck_expected_wc_commit_id(
-    ctx: &RepoContext,
+async fn precheck_expected_wc_commit_id<A: AccessMode>(
+    ctx: &RepoContext<A>,
     ws_name: &str,
     expected_wc_commit_id: Option<&CommitId>,
 ) -> Result<(), tonic::Status> {
     let Some(expected) = expected_wc_commit_id else {
         return Ok(());
     };
-    let heads = ctx
-        .store
-        .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
-        .await?;
+    let heads = ctx.op_heads().await?;
     if heads.len() != 1
         || heads[0].len() != jj_server_common::OPERATION_ID_LENGTH
         || heads[0].as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES
     {
         return Ok(());
     }
-    let Some(op) = ctx
-        .store
-        .get_operation_for_project(&ctx.repo_id, &ctx.project_id, &heads[0])
-        .await?
-    else {
+    let Some(op) = ctx.operation(&heads[0]).await? else {
         return Ok(());
     };
     if op.view_id.len() != jj_server_common::VIEW_ID_LENGTH
@@ -1011,11 +1006,7 @@ async fn precheck_expected_wc_commit_id(
     {
         return Ok(());
     }
-    let Some(view) = ctx
-        .store
-        .get_view_for_project(&ctx.repo_id, &ctx.project_id, &op.view_id)
-        .await?
-    else {
+    let Some(view) = ctx.view(&op.view_id).await? else {
         return Ok(());
     };
     if let Some(actual_bytes) = view.wc_commit_ids.get(ws_name)
@@ -1124,21 +1115,15 @@ impl JjServerWorkspacesService {
         action: &str,
     ) -> Result<RepoContext, tonic::Status> {
         let store = self.inner.authorizer.authorize_read_identity(identity);
-        let project_id = store.resolve_repo_project(repo_id, action).await?;
-        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
-            &project_id,
-            self.inner.shared_commit_graph_cache.as_ref(),
-        )?;
-        Ok(RepoContext {
-            store: store.composite_store(),
-            project_id,
-            repo_id: repo_id.to_string(),
-            identity: identity.cloned(),
-            repo_cache: Arc::clone(&self.inner.repo_cache),
-            shared_commit_graph_cache,
-            kill_switch: self.inner.kill_switch.clone(),
-            metrics: self.inner.metrics.clone(),
-        })
+        let grant = store
+            .authorize_repo::<crate::auth::perm::RepoStateRead>(repo_id, action)
+            .await?;
+        Ok(RepoContext::new(
+            store.repo_access(grant, self.inner.shared_commit_graph_cache.as_ref())?,
+            Arc::clone(&self.inner.repo_cache),
+            self.inner.kill_switch.clone(),
+            self.inner.metrics.clone(),
+        ))
     }
 
     /// Authorizes a repository write and returns a `jj_lib` context bound to its project.
@@ -1147,26 +1132,20 @@ impl JjServerWorkspacesService {
         identity: Option<&CallerIdentity>,
         repo_id: &str,
         action: &str,
-    ) -> Result<RepoContext, tonic::Status> {
+    ) -> Result<RepoContext<WriteAccess>, tonic::Status> {
         let store = self
             .inner
             .authorizer
             .authorize_repo_write_identity(identity, repo_id)?;
-        let project_id = store.resolve_repo_project(repo_id, action).await?;
-        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
-            &project_id,
-            self.inner.shared_commit_graph_cache.as_ref(),
-        )?;
-        Ok(RepoContext {
-            store: store.composite_store(),
-            project_id,
-            repo_id: repo_id.to_string(),
-            identity: identity.cloned(),
-            repo_cache: Arc::clone(&self.inner.repo_cache),
-            shared_commit_graph_cache,
-            kill_switch: self.inner.kill_switch.clone(),
-            metrics: self.inner.metrics.clone(),
-        })
+        let grant = store
+            .authorize_repo::<crate::auth::perm::RepoStateWrite>(repo_id, action)
+            .await?;
+        Ok(RepoContext::new(
+            store.repo_access(grant, self.inner.shared_commit_graph_cache.as_ref())?,
+            Arc::clone(&self.inner.repo_cache),
+            self.inner.kill_switch.clone(),
+            self.inner.metrics.clone(),
+        ))
     }
 
     fn reject_if_min_seq_unsupported(min_seq: i64) -> Result<(), tonic::Status> {
@@ -1218,7 +1197,7 @@ async fn resolve_base_commit(
 }
 
 async fn open_workspace_once(
-    ctx: &RepoContext,
+    ctx: &RepoContext<WriteAccess>,
     ws_name: &WorkspaceNameBuf,
     base: &str,
     reject_unbounded_scans: bool,
@@ -1277,19 +1256,15 @@ async fn open_workspace_once(
         .rebase_descendants()
         .await
         .map_err(|e| backend_status("rebase descendants", e))?;
-    let pre_publish_ws_op =
-        read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await;
+    let pre_publish_ws_op = read_pre_publish_workspace_op_id(ctx, ws_name.as_str()).await;
     let desc = format!("add workspace {}", ws_name.as_str());
     let Some(published) = publish(tx, desc).await? else {
         return Ok(None);
     };
     if let Ok(expected_op) = pre_publish_ws_op {
         sync_workspace_table_best_effort(
-            &ctx.store,
-            &ctx.project_id,
-            &ctx.repo_id,
+            ctx,
             ws_name.as_str(),
-            ctx.identity.as_ref(),
             published.operation(),
             &new_wc,
             expected_op.as_deref(),
@@ -1315,12 +1290,12 @@ fn normalize_existing_ws_op_id(op_id: Vec<u8>) -> Vec<u8> {
     }
 }
 
-async fn read_pre_publish_workspace_op_id(
-    store: &crate::store::CompositeStore,
-    repo_id: &str,
+async fn read_pre_publish_workspace_op_id<A: AccessMode>(
+    ctx: &RepoContext<A>,
     workspace_name: &str,
 ) -> Result<Option<Vec<u8>>, ()> {
-    match store.get_workspace(repo_id, workspace_name).await {
+    let repo_id = ctx.repo_id().as_str();
+    match ctx.workspace(workspace_name).await {
         Ok(Some(ws)) => Ok(Some(normalize_existing_ws_op_id(ws.operation_id))),
         Ok(None) => Ok(None),
         Err(err) => {
@@ -1363,15 +1338,14 @@ async fn is_strict_op_ancestor(published_op: &Operation, candidate_op_id: &[u8])
 /// closed-workspace resurrection across replicas.
 #[allow(clippy::too_many_arguments)]
 async fn sync_workspace_table_best_effort(
-    store: &crate::store::CompositeStore,
-    project_id: &str,
-    repo_id: &str,
+    ctx: &RepoContext<WriteAccess>,
     workspace_name: &str,
-    identity: Option<&CallerIdentity>,
     published_op: &Operation,
     wc: &Commit,
     pre_publish_op_id: Option<&[u8]>,
 ) {
+    let repo_id = ctx.repo_id().as_str();
+    let identity = ctx.identity().as_ref();
     let user = identity
         .map(|c| c.subject().to_string())
         .unwrap_or_else(|| "jj-server".to_string());
@@ -1412,10 +1386,7 @@ async fn sync_workspace_table_best_effort(
         sparse_patterns_set: true,
     };
     let expected: &[u8] = pre_publish_op_id.unwrap_or(&[]);
-    match store
-        .put_workspace_cas_for_project(project_id, &state, Some(expected), None)
-        .await
-    {
+    match ctx.put_workspace_cas(&state, Some(expected)).await {
         Ok(_) => return,
         Err(crate::store::StoreError::CasConflict(_)) => {}
         Err(err) => {
@@ -1429,7 +1400,7 @@ async fn sync_workspace_table_best_effort(
         }
     }
 
-    let current = match store.get_workspace(repo_id, workspace_name).await {
+    let current = match ctx.workspace(workspace_name).await {
         Ok(Some(ws)) => ws,
         Ok(None) => return,
         Err(err) => {
@@ -1446,8 +1417,8 @@ async fn sync_workspace_table_best_effort(
     if !is_strict_op_ancestor(published_op, &current_op).await {
         return;
     }
-    match store
-        .put_workspace_cas_for_project(project_id, &state, Some(current_op.as_slice()), None)
+    match ctx
+        .put_workspace_cas(&state, Some(current_op.as_slice()))
         .await
     {
         Ok(_) | Err(crate::store::StoreError::CasConflict(_)) => {}
@@ -1465,10 +1436,10 @@ async fn sync_workspace_table_best_effort(
 /// Validates `entries` against count/byte caps, verifies pre-uploaded `file_id` blobs exist in
 /// `project_id`, and persists inline file/symlink content bottom-up before tree/commit writes.
 async fn validate_and_persist_inline_changes(
-    store: &crate::store::CompositeStore,
-    project_id: &str,
+    ctx: &RepoContext<WriteAccess>,
     entries: Vec<ChangeEntry>,
 ) -> Result<Vec<PreparedInlineChange>, tonic::Status> {
+    let project_id = ctx.project_id().as_str();
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -1608,8 +1579,8 @@ async fn validate_and_persist_inline_changes(
     drop(seen_paths);
 
     let found_sizes = if !referenced_file_ids.is_empty() {
-        let found = store
-            .get_blob_sizes_batch(project_id, &referenced_file_ids)
+        let found = ctx
+            .blob_sizes(&referenced_file_ids)
             .await
             .map_err(tonic::Status::from)?;
         for fid in &referenced_file_ids {
@@ -1696,12 +1667,11 @@ async fn validate_and_persist_inline_changes(
         use futures::StreamExt as _;
         futures::stream::iter(writes.into_iter().map(|w| async move {
             match w {
-                PendingWrite::File(id, bytes) => store
-                    .put_file(project_id, &id, bytes)
-                    .await
-                    .map_err(tonic::Status::from),
-                PendingWrite::Symlink(id, target) => store
-                    .put_symlink(project_id, &id, &target)
+                PendingWrite::File(id, bytes) => {
+                    ctx.put_file(&id, bytes).await.map_err(tonic::Status::from)
+                }
+                PendingWrite::Symlink(id, target) => ctx
+                    .put_symlink(&id, &target)
                     .await
                     .map_err(tonic::Status::from),
             }
@@ -1716,7 +1686,7 @@ async fn validate_and_persist_inline_changes(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_actions_once(
-    ctx: &RepoContext,
+    ctx: &RepoContext<WriteAccess>,
     metrics: &ServerMetrics,
     ws_name: &WorkspaceNameBuf,
     req: &RunActionsRequest,
@@ -1739,7 +1709,7 @@ async fn run_actions_once(
             tonic::Status::not_found(format!(
                 "workspace {:?} is not open in repository {:?}; call OpenWorkspace first",
                 ws_name.as_str(),
-                ctx.repo_id
+                ctx.repo_id()
             ))
         })?;
     check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
@@ -1760,14 +1730,7 @@ async fn run_actions_once(
     let snapshotted_tree = if inline_changes.is_empty() {
         view_wc.tree()
     } else {
-        apply_inline_changes_to_tree(
-            &ctx.store,
-            &ctx.project_id,
-            &store,
-            &view_wc.tree(),
-            inline_changes,
-        )
-        .await?
+        apply_inline_changes_to_tree(ctx, &store, &view_wc.tree(), inline_changes).await?
     };
     let pre_action_actor_tree = snapshotted_tree.clone();
     let direct_commit = match req.actions.as_slice() {
@@ -1845,9 +1808,7 @@ async fn run_actions_once(
 
     let mut pre_publish_ws_op: Option<Result<Option<Vec<u8>>, ()>> = None;
     if tx.repo().has_changes() {
-        pre_publish_ws_op = Some(
-            read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await,
-        );
+        pre_publish_ws_op = Some(read_pre_publish_workspace_op_id(ctx, ws_name.as_str()).await);
         let tx_desc = if outcome.tx_descriptions.is_empty() {
             "run actions".to_string()
         } else {
@@ -1869,11 +1830,8 @@ async fn run_actions_once(
 
     if let Some(Ok(expected_op)) = pre_publish_ws_op {
         sync_workspace_table_best_effort(
-            &ctx.store,
-            &ctx.project_id,
-            &ctx.repo_id,
+            ctx,
             ws_name.as_str(),
-            ctx.identity.as_ref(),
             repo.operation(),
             &final_wc,
             expected_op.as_deref(),
@@ -1904,7 +1862,7 @@ async fn run_actions_once(
                     Err(err) => {
                         if !warned_visibility_err {
                             tracing::warn!(
-                                repo_id = %ctx.repo_id,
+                                repo_id = %ctx.repo_id(),
                                 touched_commit_id = %touched.hex(),
                                 head_commit_id = %h.hex(),
                                 error = %err,
@@ -1959,7 +1917,7 @@ async fn run_actions_once(
 /// Loads the repository and `@` commit for `Query`, optionally snapshotting `inline_changes`
 /// into `@` in one CAS-published transaction when the tree changes.
 async fn snapshot_for_query(
-    ctx: &RepoContext,
+    ctx: &RepoContext<WriteAccess>,
     ws_name: &WorkspaceNameBuf,
     inline_changes: &[PreparedInlineChange],
     expected_wc_commit_id: Option<&CommitId>,
@@ -1979,7 +1937,7 @@ async fn snapshot_for_query(
             tonic::Status::not_found(format!(
                 "workspace {:?} is not open in repository {:?}; call OpenWorkspace first",
                 ws_name.as_str(),
-                ctx.repo_id
+                ctx.repo_id()
             ))
         })?;
     check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
@@ -1991,14 +1949,8 @@ async fn snapshot_for_query(
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(ws_name);
     let store = tx.repo().store().clone();
-    let new_tree = apply_inline_changes_to_tree(
-        &ctx.store,
-        &ctx.project_id,
-        &store,
-        &view_wc.tree(),
-        inline_changes,
-    )
-    .await?;
+    let new_tree =
+        apply_inline_changes_to_tree(ctx, &store, &view_wc.tree(), inline_changes).await?;
     let mut wc = view_wc.clone();
     if new_tree.tree_ids_and_labels() != view_wc.tree().tree_ids_and_labels() {
         tx.set_is_snapshot(true);
@@ -2020,19 +1972,15 @@ async fn snapshot_for_query(
     if !tx.repo().has_changes() {
         return Ok(Some((repo, wc)));
     }
-    let pre_publish_ws_op =
-        read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await;
+    let pre_publish_ws_op = read_pre_publish_workspace_op_id(ctx, ws_name.as_str()).await;
     let Some(published) = publish(tx, "snapshot working copy".to_string()).await? else {
         return Ok(None);
     };
     ctx.cache_repo(&published, cache_epoch);
     if let Ok(expected_op) = pre_publish_ws_op {
         sync_workspace_table_best_effort(
-            &ctx.store,
-            &ctx.project_id,
-            &ctx.repo_id,
+            ctx,
             ws_name.as_str(),
-            ctx.identity.as_ref(),
             published.operation(),
             &wc,
             expected_op.as_deref(),
@@ -2043,8 +1991,8 @@ async fn snapshot_for_query(
 }
 
 /// Loads the repository and `@` commit read-only for `Query`.
-async fn load_for_query(
-    ctx: &RepoContext,
+async fn load_for_query<A: AccessMode>(
+    ctx: &RepoContext<A>,
     ws_name: &WorkspaceNameBuf,
     expected_wc_commit_id: Option<&CommitId>,
 ) -> Result<(Arc<ReadonlyRepo>, Commit), tonic::Status> {
@@ -2057,7 +2005,7 @@ async fn load_for_query(
             tonic::Status::not_found(format!(
                 "workspace {:?} is not open in repository {:?}; call OpenWorkspace first",
                 ws_name.as_str(),
-                ctx.repo_id
+                ctx.repo_id()
             ))
         })?;
     check_expected_wc_commit_id(ws_name.as_str(), &wc_id, expected_wc_commit_id)?;
@@ -2070,7 +2018,7 @@ async fn load_for_query(
 }
 
 async fn close_workspace_once(
-    ctx: &RepoContext,
+    ctx: &RepoContext<WriteAccess>,
     ws_name: &WorkspaceNameBuf,
 ) -> Result<Option<bool>, tonic::Status> {
     let repo = ctx.load_at_single_head().await?;
@@ -2156,20 +2104,18 @@ impl Workspaces for JjServerWorkspacesService {
                 "repository {repo_id:?} does not belong to project {project_id:?}"
             )));
         }
-        let shared_commit_graph_cache = store.authorized_commit_graph_cache(
-            &project_id,
-            self.inner.shared_commit_graph_cache.as_ref(),
-        )?;
-        let ctx = RepoContext {
-            store: store.composite_store(),
-            project_id,
-            repo_id: repo_id.clone(),
-            identity,
-            repo_cache: Arc::clone(&self.inner.repo_cache),
-            shared_commit_graph_cache,
-            kill_switch: self.inner.kill_switch.clone(),
-            metrics: self.inner.metrics.clone(),
-        };
+        let grant = store
+            .authorize_repo_in_project::<crate::auth::perm::RepoStateWrite>(
+                &repo_id,
+                &bound_project,
+            )
+            .await?;
+        let ctx = RepoContext::new(
+            store.repo_access(grant, self.inner.shared_commit_graph_cache.as_ref())?,
+            Arc::clone(&self.inner.repo_cache),
+            self.inner.kill_switch.clone(),
+            self.inner.metrics.clone(),
+        );
         drop(store);
 
         let workspace_id = format!("{repo_id}/{name}");
@@ -2178,7 +2124,7 @@ impl Workspaces for JjServerWorkspacesService {
         let guard = self
             .inner
             .repo_write_locks
-            .lock_repo_write(&ctx.repo_id)
+            .lock_repo_write(ctx.repo_id())
             .await?;
         let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let (op_hex, wc) = run_jj_blocking(move || async move {
@@ -2193,7 +2139,7 @@ impl Workspaces for JjServerWorkspacesService {
                     cas_backoff(attempt).await?;
                 }
             }
-            Err(exhausted_retries(&ctx.repo_id))
+            Err(exhausted_retries(ctx.repo_id()))
         })
         .await?;
 
@@ -2249,13 +2195,12 @@ impl Workspaces for JjServerWorkspacesService {
         if !raw_inline.is_empty() {
             precheck_expected_wc_commit_id(&ctx, &name, expected_wc_commit_id.as_ref()).await?;
         }
-        let prepared_inline =
-            validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
+        let prepared_inline = validate_and_persist_inline_changes(&ctx, raw_inline).await?;
 
         let guard = self
             .inner
             .repo_write_locks
-            .lock_repo_write(&ctx.repo_id)
+            .lock_repo_write(ctx.repo_id())
             .await?;
         let metrics = self.inner.metrics.clone();
         let max_diff_bytes = self.inner.max_message_bytes;
@@ -2282,7 +2227,7 @@ impl Workspaces for JjServerWorkspacesService {
                     cas_backoff(attempt).await?;
                 }
             }
-            Err(exhausted_retries(&ctx.repo_id))
+            Err(exhausted_retries(ctx.repo_id()))
         })
         .await?;
 
@@ -2322,9 +2267,12 @@ impl Workspaces for JjServerWorkspacesService {
         let expected_wc_commit_id =
             parse_optional_expected_wc_commit_id(&req.expected_wc_commit_id)?;
         let raw_inline = std::mem::take(&mut req.inline_changes);
+        // A plain query gets a read context; only inline changes, which snapshot the working
+        // copy, need a write context.
         let ctx = if raw_inline.is_empty() {
-            self.read_context(identity.as_ref(), &repo_id, "querying a workspace")
-                .await?
+            Ok(self
+                .read_context(identity.as_ref(), &repo_id, "querying a workspace")
+                .await?)
         } else {
             let ctx = self
                 .write_context(
@@ -2334,7 +2282,7 @@ impl Workspaces for JjServerWorkspacesService {
                 )
                 .await?;
             self.reject_if_quarantined(&repo_id)?;
-            ctx
+            Err(ctx)
         };
         let parsed = ParsedQuery::parse(&req.command, &req.args, req.max_bytes)?;
         // Enforce the per-RPC distinct commit-ID cap on revset-bearing arguments (never
@@ -2351,47 +2299,48 @@ impl Workspaces for JjServerWorkspacesService {
             check_commit_id_refs_budget(&revset_args)?;
         }
 
-        if !raw_inline.is_empty() {
-            precheck_expected_wc_commit_id(&ctx, &name, expected_wc_commit_id.as_ref()).await?;
-        }
-        let prepared_inline =
-            validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
-        let guard = if prepared_inline.is_empty() {
-            None
-        } else {
-            Some(
-                self.inner
+        let snapshot = match ctx {
+            Ok(read) => Err(read),
+            Err(write) => {
+                precheck_expected_wc_commit_id(&write, &name, expected_wc_commit_id.as_ref())
+                    .await?;
+                let prepared_inline =
+                    validate_and_persist_inline_changes(&write, raw_inline).await?;
+                let guard = self
+                    .inner
                     .repo_write_locks
-                    .lock_repo_write(&ctx.repo_id)
-                    .await?,
-            )
+                    .lock_repo_write(write.repo_id())
+                    .await?;
+                Ok((write, prepared_inline, guard))
+            }
         };
 
         let reject_unbounded_scans = self.inner.reject_unbounded_scans;
         let resp = run_jj_blocking(move || async move {
             let ws_name = WorkspaceNameBuf::from(name);
-            let (repo, wc) = if let Some(guard) = guard {
-                let mut loaded = None;
-                for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                    if let Some(pair) = snapshot_for_query(
-                        &ctx,
-                        &ws_name,
-                        &prepared_inline,
-                        expected_wc_commit_id.as_ref(),
-                    )
-                    .await?
-                    {
-                        loaded = Some(pair);
-                        break;
+            let (repo, wc) = match snapshot {
+                Ok((ctx, prepared_inline, guard)) => {
+                    let mut loaded = None;
+                    for attempt in 0..MAX_PUBLISH_ATTEMPTS {
+                        if let Some(pair) = snapshot_for_query(
+                            &ctx,
+                            &ws_name,
+                            &prepared_inline,
+                            expected_wc_commit_id.as_ref(),
+                        )
+                        .await?
+                        {
+                            loaded = Some(pair);
+                            break;
+                        }
+                        if attempt + 1 < MAX_PUBLISH_ATTEMPTS {
+                            cas_backoff(attempt).await?;
+                        }
                     }
-                    if attempt + 1 < MAX_PUBLISH_ATTEMPTS {
-                        cas_backoff(attempt).await?;
-                    }
+                    drop(guard);
+                    loaded.ok_or_else(|| exhausted_retries(ctx.repo_id()))?
                 }
-                drop(guard);
-                loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?
-            } else {
-                load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?
+                Err(ctx) => load_for_query(&ctx, &ws_name, expected_wc_commit_id.as_ref()).await?,
             };
 
             let qres = parsed
@@ -2467,7 +2416,7 @@ impl Workspaces for JjServerWorkspacesService {
                 let authorized = self
                     .inner
                     .is_tree_authorized_for_commit_scope(
-                        &store.composite_store(),
+                        &store.project_objects(&scope.project_id).await?,
                         scope,
                         &from_bytes,
                     )
@@ -2486,24 +2435,24 @@ impl Workspaces for JjServerWorkspacesService {
             let resolved_project = store
                 .resolve_project_namespace(&project_id, "checking out commits")
                 .await?;
-            let shared_commit_graph_cache = store.authorized_commit_graph_cache(
-                &resolved_project,
-                self.inner.shared_commit_graph_cache.as_ref(),
-            )?;
-            RepoContext {
-                store: store.composite_store(),
-                project_id: resolved_project,
-                repo_id: if repo_id.is_empty() {
-                    project_id.clone()
-                } else {
-                    repo_id.clone()
-                },
-                identity,
-                repo_cache: Arc::clone(&self.inner.repo_cache),
-                shared_commit_graph_cache,
-                kill_switch: self.inner.kill_switch.clone(),
-                metrics: self.inner.metrics.clone(),
-            }
+            // Reads commits and trees only; `repo_id` merely labels the backend.
+            let repo_label = if repo_id.is_empty() {
+                project_id.clone()
+            } else {
+                repo_id.clone()
+            };
+            RepoContext::new(
+                store
+                    .project_commit_access(
+                        &resolved_project,
+                        &repo_label,
+                        self.inner.shared_commit_graph_cache.as_ref(),
+                    )
+                    .await?,
+                Arc::clone(&self.inner.repo_cache),
+                self.inner.kill_switch.clone(),
+                self.inner.metrics.clone(),
+            )
         } else {
             if repo_id.is_empty() {
                 return Err(tonic::Status::invalid_argument(format!(
@@ -2512,26 +2461,21 @@ impl Workspaces for JjServerWorkspacesService {
                 )));
             }
             validate_identifier(&repo_id, "repo_id")?;
-            let bound = store.resolve_repo_project(&repo_id, "checking out").await?;
-            if bound != project_id {
+            // One resolution: the grant names the project the repository is bound to.
+            let grant = store
+                .authorize_repo::<crate::auth::perm::RepoStateRead>(&repo_id, "checking out")
+                .await?;
+            if grant.project_id() != Some(project_id.as_str()) {
                 return Err(tonic::Status::failed_precondition(format!(
                     "repository {repo_id:?} does not belong to project {project_id:?}"
                 )));
             }
-            let shared_commit_graph_cache = store.authorized_commit_graph_cache(
-                &bound,
-                self.inner.shared_commit_graph_cache.as_ref(),
-            )?;
-            RepoContext {
-                store: store.composite_store(),
-                project_id: bound,
-                repo_id: repo_id.clone(),
-                identity,
-                repo_cache: Arc::clone(&self.inner.repo_cache),
-                shared_commit_graph_cache,
-                kill_switch: self.inner.kill_switch.clone(),
-                metrics: self.inner.metrics.clone(),
-            }
+            RepoContext::new(
+                store.repo_access(grant, self.inner.shared_commit_graph_cache.as_ref())?,
+                Arc::clone(&self.inner.repo_cache),
+                self.inner.kill_switch.clone(),
+                self.inner.metrics.clone(),
+            )
         };
         drop(store);
 
@@ -2580,17 +2524,14 @@ impl Workspaces for JjServerWorkspacesService {
                     })?;
                 let tree_id = TreeId::from_bytes(&bytes);
                 if tree_id != *jj_store.empty_tree_id() {
-                    ctx.store
-                        .get_tree(&ctx.project_id, &bytes)
-                        .await
-                        .map_err(|e| match e {
-                            crate::store::StoreError::ObjectNotFound { .. } => {
-                                tonic::Status::not_found(format!(
-                                    "from_tree_id {from_tree_hex:?} not found in project {project_id:?}"
-                                ))
-                            }
-                            other => tonic::Status::from(other),
-                        })?;
+                    ctx.tree(&bytes).await.map_err(|e| match e {
+                        crate::store::StoreError::ObjectNotFound { .. } => {
+                            tonic::Status::not_found(format!(
+                                "from_tree_id {from_tree_hex:?} not found in project {project_id:?}"
+                            ))
+                        }
+                        other => tonic::Status::from(other),
+                    })?;
                 }
                 MergedTree::resolved(jj_store.clone(), tree_id)
             };
@@ -2636,25 +2577,15 @@ impl Workspaces for JjServerWorkspacesService {
         let guard = self
             .inner
             .repo_write_locks
-            .lock_repo_write(&ctx.repo_id)
+            .lock_repo_write(ctx.repo_id())
             .await?;
         let closed = run_jj_blocking(move || async move {
             let _guard = guard;
             for attempt in 0..MAX_PUBLISH_ATTEMPTS {
                 if let Some(closed) = close_workspace_once(&ctx, &ws_name).await? {
-                    if closed
-                        && let Err(err) = ctx
-                            .store
-                            .delete_workspace_for_project(
-                                &ctx.repo_id,
-                                &ctx.project_id,
-                                ws_name.as_str(),
-                                None,
-                            )
-                            .await
-                    {
+                    if closed && let Err(err) = ctx.delete_workspace(ws_name.as_str()).await {
                         tracing::warn!(
-                            repo_id = %ctx.repo_id,
+                            repo_id = %ctx.repo_id(),
                             workspace = %ws_name.as_str(),
                             error = %err,
                             "post-close Workspaces table delete failed"
@@ -2666,7 +2597,7 @@ impl Workspaces for JjServerWorkspacesService {
                     cas_backoff(attempt).await?;
                 }
             }
-            Err(exhausted_retries(&ctx.repo_id))
+            Err(exhausted_retries(ctx.repo_id()))
         })
         .await?;
         if closed {
@@ -2718,7 +2649,7 @@ impl Workspaces for JjServerWorkspacesService {
             if !self
                 .inner
                 .is_tree_authorized_for_commit_scope(
-                    &store.composite_store(),
+                    &store.project_objects(&scope.project_id).await?,
                     scope,
                     &tree_id_bytes,
                 )
@@ -2738,8 +2669,8 @@ impl Workspaces for JjServerWorkspacesService {
             }));
         }
 
-        let composite = store.composite_store();
-        let raw_entries = composite
+        let objects = Arc::new(store.project_objects(&resolved_project).await?);
+        let raw_entries = objects
             .get_tree(&resolved_project, &tree_id_bytes)
             .await
             .map_err(tonic::Status::from)?;
@@ -2826,7 +2757,7 @@ impl Workspaces for JjServerWorkspacesService {
         let blob_sizes = if missing_size_ids.is_empty() {
             HashMap::new()
         } else {
-            composite
+            objects
                 .get_blob_sizes_batch(&resolved_project, &missing_size_ids)
                 .await
                 .map_err(tonic::Status::from)?
@@ -2837,10 +2768,10 @@ impl Workspaces for JjServerWorkspacesService {
             let mut prefetched_response_bytes = min_response_bytes;
             let mut symlink_stream =
                 futures::stream::iter(symlink_ref_counts.into_iter().map(|(sym_id, ref_count)| {
-                    let composite = Arc::clone(&composite);
+                    let objects = Arc::clone(&objects);
                     let proj = resolved_project.clone();
                     async move {
-                        let target = composite
+                        let target = objects
                             .get_symlink(&proj, &sym_id)
                             .await
                             .map_err(tonic::Status::from)?;
@@ -3020,7 +2951,10 @@ impl Workspaces for JjServerWorkspacesService {
             }
             let reachable = self
                 .inner
-                .load_commit_reachable_objects(&store.composite_store(), scope)
+                .load_commit_reachable_objects(
+                    &store.project_objects(&scope.project_id).await?,
+                    scope,
+                )
                 .await?;
             if !reachable.blobs.contains(&object_id_bytes) {
                 return Err(tonic::Status::permission_denied(format!(
@@ -3037,7 +2971,8 @@ impl Workspaces for JjServerWorkspacesService {
             Some(req.length)
         };
         let (total_size, maybe_rx) = store
-            .composite_store()
+            .project_objects(&resolved_project)
+            .await?
             .get_file_range_stream_with_size(
                 &resolved_project,
                 &object_id_bytes,
