@@ -42,7 +42,9 @@ use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
 use jj_lib::op_store::OperationId;
 use jj_server_common::op_store::*;
 
-use crate::util::{JjServerConfig, connect_op_store_client, run_on_tokio};
+use crate::util::{
+    JjServerConfig, PUBLISH_TIMEOUT, connect_op_store_client, run_on_tokio, send_publish,
+};
 use crate::write_batcher::WriteBatcher;
 
 #[derive(Debug)]
@@ -245,13 +247,15 @@ impl OpHeadsStore for JjServerOpHeadsStore {
 
         run_on_tokio(async move {
             let mut client = connect_op_store_client(server_url).await?;
-            client
-                .update_op_heads(UpdateOpHeadsRequest {
-                    repo_id,
-                    old_op_head_ids,
-                    new_op_head_id,
-                })
-                .await?;
+            let request = UpdateOpHeadsRequest {
+                repo_id,
+                old_op_head_ids,
+                new_op_head_id,
+            };
+            send_publish(request, PUBLISH_TIMEOUT, |request| {
+                client.update_op_heads(request)
+            })
+            .await?;
             Ok(())
         })
         .await
