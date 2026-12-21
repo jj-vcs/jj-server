@@ -22,12 +22,14 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(unix)]
-use super::lifecycle::resolve_spawn_unix_socket_path;
 use super::lifecycle::{
     build_daemon_command, cmdline_matches_daemon, linux_proc_stat_is_live, open_daemon_log,
     parse_unix_ps_output, parse_windows_tasklist_csv, send_terminate_signal, spawn_daemon_child,
     terminate_daemon_pid_with, wait_for_spawned_daemon,
+};
+#[cfg(unix)]
+use super::lifecycle::{
+    daemon_spawn_command, resolve_spawn_unix_socket_path, spawn_socket_override,
 };
 use super::transport::{
     CachedDaemonState, DAEMON_ROUTE_CACHE, DAEMON_ROUTE_LIVENESS_TTL, check_cached_route_with,
@@ -104,6 +106,58 @@ fn spawned_daemon_gets_absolute_paths() {
     for expected in ["state", "cache", "sock/daemon.sock"] {
         assert!(args.contains(&cwd.join(expected).as_path()), "{args:?}");
     }
+    #[cfg(unix)]
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "JJ_SERVER_DAEMON_SOCKET" && v.is_none()),
+        "the child must not resolve JJ_SERVER_DAEMON_SOCKET against /"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn spawned_daemon_gets_the_env_socket_as_an_argument() {
+    use std::ffi::OsStr;
+    let flag = Path::new("/flag.sock");
+    let env = OsStr::new("rel/daemon.sock");
+    assert_eq!(spawn_socket_override(Some(flag), Some(env)), Some(flag));
+    assert_eq!(
+        spawn_socket_override(None, Some(env)),
+        Some(Path::new("rel/daemon.sock"))
+    );
+    assert_eq!(spawn_socket_override(None, Some(OsStr::new("  "))), None);
+    assert_eq!(spawn_socket_override(None, None), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_command_passes_a_relative_env_socket_as_an_absolute_argument() {
+    let expected = std::env::current_dir().unwrap().join("d.sock");
+    if expected.as_os_str().len() >= jj_server_common::MAX_UNIX_SOCKET_PATH_BYTES {
+        // The spawn command rejects a socket path the kernel can't bind, so this case can only
+        // run from a checkout whose path is short enough.
+        eprintln!("skipped: {expected:?} is longer than a Unix socket path can be");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = daemon_spawn_command(
+        Some(PathBuf::from("jj-server-daemon")),
+        &dir.path().join("state"),
+        &dir.path().join("cache"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(std::ffi::OsStr::new("d.sock")),
+    )
+    .unwrap();
+    let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--socket" && Path::new(w[1]) == expected),
+        "expected --socket {expected:?}: {args:?}"
+    );
 }
 
 #[test]
