@@ -23,6 +23,7 @@ jj-server-lib = { path = "../lib" }
 [dev-dependencies]
 assert_cmd = "2.0"
 futures = "0.3"
+jj-server-client-auth = { path = "../client-auth" }
 predicates = "3.1"
 serde_json = "1"
 tempfile = "3"

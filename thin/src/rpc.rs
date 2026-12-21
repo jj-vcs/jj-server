@@ -38,7 +38,7 @@ use prost::Message as _;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
-use jj_server_client_auth::Origin;
+use jj_server_client_auth::{AuthStatus, Origin};
 
 use crate::auth::{AuthInterceptor, ThinAuth};
 
@@ -166,8 +166,9 @@ fn validate_request_base_lens(
     Ok(())
 }
 
-type AuthedWorkspaces = WorkspacesClient<InterceptedService<Channel, AuthInterceptor>>;
-type AuthedBackend = BackendServiceClient<InterceptedService<Channel, AuthInterceptor>>;
+type AuthedChannel = AuthStatus<Channel>;
+type AuthedWorkspaces = WorkspacesClient<InterceptedService<AuthedChannel, AuthInterceptor>>;
+type AuthedBackend = BackendServiceClient<InterceptedService<AuthedChannel, AuthInterceptor>>;
 
 /// Stateless client for `jj_server.v1.Workspaces` and `BackendService`.
 #[derive(Clone)]
@@ -221,6 +222,7 @@ impl ThinClient {
             .await
             .with_context(|| format!("failed to connect to {normalized_url}"))?;
 
+        let channel = auth.status_layer(channel);
         let (capped, max_request_bytes, max_unary_upload_bytes) =
             compute_client_limits(max_message_bytes);
         let workspaces = WorkspacesClient::with_interceptor(channel.clone(), auth.clone())
@@ -1134,10 +1136,10 @@ mod tests {
             Some("abcd".to_string())
         );
 
-        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
         let auth = ThinAuth::none()
             .interceptor_for(&Origin::parse("http://127.0.0.1:1").unwrap())
             .unwrap();
+        let channel = auth.status_layer(Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
         let (capped, max_request_bytes, max_unary_upload_bytes) =
             compute_client_limits(DEFAULT_MAX_GRPC_MESSAGE_BYTES);
         let mut client = ThinClient {
@@ -1189,6 +1191,232 @@ mod tests {
                     && q_err.to_string().contains("jj-server-thin open"),
                 "Query must fail closed on Some({empty:?}): {q_err}"
             );
+        }
+    }
+
+    /// The thin client reacts to the server refusing its credential as the library does:
+    /// through `AuthStatus` on its channel.
+    // The scripted server's checks return `tonic::Status`, as interceptors do.
+    #[cfg(unix)]
+    #[allow(clippy::result_large_err)]
+    mod refusals {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+
+        use jj_server_client_auth::{AuthProblem, CredentialsFile, find_auth_diagnosis};
+        use tonic::{Code, Request, Status};
+
+        use super::*;
+
+        const T1: &str = "eyJhbGciOiJSUzI1NiJ9.\
+            eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20iLCAibiI6IDF9.c2ln";
+        const T2: &str = "eyJhbGciOiJSUzI1NiJ9.\
+            eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20iLCAibiI6IDJ9.c2ln";
+        /// What an accepting test server answers: authentication passed, nothing is served.
+        const ACCEPTED: &str = "accepted by the test server";
+
+        type Verdict = Arc<dyn Fn(Option<&str>) -> Result<(), Status> + Send + Sync>;
+        type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+        /// A server that records each request's `authorization` and commit token, hands the
+        /// `authorization` to `verdict`, and answers an accepted call with `UNIMPLEMENTED`.
+        async fn scripted_server(verdict: Verdict) -> (String, Seen) {
+            let seen: Seen = Arc::default();
+            let seen_srv = Arc::clone(&seen);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming =
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+            let check = move |req: Request<()>| -> Result<Request<()>, Status> {
+                let get = |name: &str| {
+                    req.metadata()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                };
+                let auth = get("authorization");
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push((auth.clone(), get(crate::auth::COMMIT_TOKEN_HEADER)));
+                verdict(auth.as_deref())?;
+                Err(Status::unimplemented(ACCEPTED))
+            };
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .layer(tonic::service::interceptor(check))
+                    .add_routes(tonic::service::Routes::default())
+                    .serve_with_incoming(incoming),
+            );
+            (format!("http://{addr}"), seen)
+        }
+
+        fn refused(code: Code, reason: Option<&'static str>) -> Status {
+            let mut md = tonic::metadata::MetadataMap::new();
+            if let Some(reason) = reason {
+                md.insert(
+                    jj_server_common::AUTH_REASON_HEADER,
+                    reason.parse().unwrap(),
+                );
+            }
+            Status::with_metadata(code, "refused by the test server", md)
+        }
+
+        /// A `gcloud` credential for `url` whose fake gcloud prints `T1` on its first run and
+        /// `T2` afterwards, with `vars` as the environment; returns it and a counter of runs.
+        fn gcloud_auth(
+            url: &str,
+            dir: &Path,
+            vars: &[(&str, &str)],
+        ) -> (ThinAuth, impl Fn() -> usize + use<>) {
+            let runs = dir.join("runs");
+            let gcloud = dir.join("gcloud");
+            std::fs::write(
+                &gcloud,
+                format!(
+                    "#!/bin/sh\necho run >> '{r}'\nif [ \"$(wc -l < '{r}')\" -le 1 ]; then \
+                     echo {T1}; else echo {T2}; fi\n",
+                    r = runs.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&gcloud, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let file = CredentialsFile::parse(
+                Path::new("/cfg/credentials.toml"),
+                &format!(
+                    "[[origin]]\nurl = \"{url}\"\nsource = \"gcloud\"\n\
+                     account = \"alice@example.com\"\ngcloud_path = \"{}\"\n",
+                    gcloud.display()
+                ),
+            )
+            .map(Some);
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let auth = ThinAuth::resolve_with(file, None, false, move |name| {
+                vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.into())
+            })
+            .unwrap();
+            let count = move || {
+                std::fs::read_to_string(&runs)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0)
+            };
+            (auth, count)
+        }
+
+        async fn close(url: &str, auth: ThinAuth) -> anyhow::Error {
+            let mut client = ThinClient::connect(url, auth, DEFAULT_MAX_GRPC_MESSAGE_BYTES)
+                .await
+                .unwrap();
+            client.close_workspace("w".into()).await.unwrap_err()
+        }
+
+        fn status_of(err: &anyhow::Error) -> &Status {
+            err.chain()
+                .find_map(|e| e.downcast_ref::<Status>())
+                .unwrap_or_else(|| panic!("no status in {err:#}"))
+        }
+
+        fn auth_of(seen: &Seen) -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|(a, _)| a.clone().unwrap_or_default())
+                .collect()
+        }
+
+        /// `UNAUTHENTICATED`: the token is replaced and the call retried once with the fresh
+        /// one.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_rejected_token_is_replaced_and_the_call_retried_once() {
+            let (url, seen) = scripted_server(Arc::new(|auth| match auth {
+                Some(a) if a == format!("Bearer {T2}") => Ok(()),
+                _ => Err(refused(Code::Unauthenticated, None)),
+            }))
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let (auth, runs) = gcloud_auth(&url, dir.path(), &[]);
+            let err = close(&url, auth).await;
+            assert_eq!(status_of(&err).message(), ACCEPTED, "{err:#}");
+            assert_eq!(
+                auth_of(&seen),
+                [format!("Bearer {T1}"), format!("Bearer {T2}")]
+            );
+            assert_eq!(runs(), 2);
+        }
+
+        /// A second rejection is final and carries the source's login hint, as jj-server-thin
+        /// prints it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_second_rejection_reports_the_login_hint() {
+            let (url, seen) =
+                scripted_server(Arc::new(|_| Err(refused(Code::Unauthenticated, None)))).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (auth, _runs) = gcloud_auth(&url, dir.path(), &[]);
+            let err = close(&url, auth).await;
+            assert_eq!(seen.lock().unwrap().len(), 2, "exactly one retry");
+            let diagnosis = find_auth_diagnosis(err.as_ref()).unwrap();
+            assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+            assert_eq!(
+                diagnosis.hint.as_deref(),
+                Some("Run `gcloud auth login alice@example.com`.")
+            );
+        }
+
+        /// `not-admitted`: no retry, and the token is replaced for the next call.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn not_admitted_replaces_the_token_without_a_retry() {
+            let (url, seen) = scripted_server(Arc::new(|auth| match auth {
+                Some(a) if a == format!("Bearer {T2}") => Ok(()),
+                _ => Err(refused(
+                    Code::PermissionDenied,
+                    Some(jj_server_common::AUTH_REASON_NOT_ADMITTED),
+                )),
+            }))
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let (auth, runs) = gcloud_auth(&url, dir.path(), &[]);
+            let mut client = ThinClient::connect(&url, auth, DEFAULT_MAX_GRPC_MESSAGE_BYTES)
+                .await
+                .unwrap();
+            let err = client.close_workspace("w".into()).await.unwrap_err();
+            assert_eq!(status_of(&err).code(), Code::PermissionDenied);
+            assert_eq!(auth_of(&seen), [format!("Bearer {T1}")], "no retry");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let err = client.close_workspace("w".into()).await.unwrap_err();
+                if status_of(&err).message() == ACCEPTED {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "never replaced");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(runs(), 2);
+        }
+
+        /// A rejected commit token is not the bearer: no retry with the bearer, no hint, and
+        /// the bearer's source is never run.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_rejected_commit_token_passes_through() {
+            let (url, seen) =
+                scripted_server(Arc::new(|_| Err(refused(Code::Unauthenticated, None)))).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (auth, runs) = gcloud_auth(
+                &url,
+                dir.path(),
+                &[(jj_server_client_auth::COMMIT_TOKEN_VAR, "jjscs1.p.s")],
+            );
+            let err = close(&url, auth).await;
+            assert_eq!(status_of(&err).code(), Code::Unauthenticated);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                [(None, Some("jjscs1.p.s".to_string()))]
+            );
+            assert_eq!(find_auth_diagnosis(err.as_ref()).unwrap().hint, None);
+            assert_eq!(runs(), 0);
         }
     }
 }

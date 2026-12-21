@@ -385,7 +385,18 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("jj-server-thin: {err:#}");
+            // An authentication failure is shown classified, with the source's hint (such as
+            // `gcloud auth login <account>`), instead of the raw status.
+            match jj_server_client_auth::find_auth_diagnosis(err.as_ref()) {
+                Some(diagnosis)
+                    if err.is::<tonic::Status>()
+                        || err.is::<jj_server_client_auth::AuthError>() =>
+                {
+                    eprintln!("jj-server-thin: {diagnosis}");
+                }
+                Some(diagnosis) => eprintln!("jj-server-thin: {err}: {diagnosis}"),
+                None => eprintln!("jj-server-thin: {err:#}"),
+            }
             ExitCode::FAILURE
         }
     }

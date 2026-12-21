@@ -38,7 +38,9 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use jj_server_client_auth::{Origin, PLAINTEXT_MARKER_HEADER, check_plaintext_upstream};
+use jj_server_client_auth::{
+    Origin, PLAINTEXT_MARKER_HEADER, check_plaintext_upstream, daemon_refusal,
+};
 use lru::LruCache;
 use tokio::sync::watch;
 use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
@@ -143,11 +145,13 @@ fn extract_grpc_timeout(metadata: &MetadataMap) -> Option<MetadataValue<Ascii>> 
 pub fn extract_auth_header(metadata: &MetadataMap) -> Result<Option<String>, Status> {
     let mut values = metadata.get_all("authorization").iter();
     match (values.next(), values.next()) {
-        (Some(_), Some(_)) => Err(Status::unauthenticated(
+        (Some(_), Some(_)) => Err(daemon_refusal(Status::unauthenticated(
             "multiple authorization metadata headers are not allowed",
-        )),
+        ))),
         (Some(val), None) => val.to_str().map(|s| Some(s.to_string())).map_err(|_| {
-            Status::unauthenticated("authorization metadata header must be valid ASCII")
+            daemon_refusal(Status::unauthenticated(
+                "authorization metadata header must be valid ASCII",
+            ))
         }),
         (None, _) => Ok(None),
     }
@@ -276,7 +280,7 @@ impl UpstreamPool {
             carries_credential,
             metadata.contains_key(PLAINTEXT_MARKER_HEADER),
         )
-        .map_err(|e| e.to_status())?;
+        .map_err(|e| daemon_refusal(e.to_status()))?;
         Ok(normalized)
     }
 
@@ -651,6 +655,13 @@ mod tests {
             assert_eq!(
                 jj_server_client_auth::LocalFailure::from_metadata(err.metadata()),
                 Some(jj_server_client_auth::LocalFailure::Plaintext)
+            );
+            // The lib (another process) must not take the daemon's refusal for the server's.
+            assert_eq!(
+                err.metadata()
+                    .get(jj_server_common::AUTH_REASON_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(jj_server_client_auth::LOCAL_DAEMON_REASON)
             );
             assert!(
                 pool.resolve_target_url(&meta_for("http://jj.internal:8080", Some(header), true))

@@ -606,6 +606,7 @@ dependencies = [
  "hex",
  "jj-cli",
  "jj-lib",
+ "jj-server-client-auth",
  "jj-server-common",
  "jj-server-lib",
  "predicates",
