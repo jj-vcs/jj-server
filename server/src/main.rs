@@ -464,7 +464,10 @@ struct Args {
     /// Optional OIDC issuer URL for JWT authentication (e.g. `https://idp.ate-system.svc`).
     /// In Milestone 1, any token passing issuer, signature, and audience checks grants
     /// coarse-grained repository access, so the issuer and audience MUST be private to this
-    /// deployment (do not use a public multi-tenant issuer with a shared audience)
+    /// deployment. Issuers on the hosts of public multi-tenant identity providers (such as
+    /// Google accounts, Microsoft Entra ID, or GitHub Actions) are refused at startup in every
+    /// spelling, tenant-scoped paths included. That refusal is a denylist of known hosts, a second
+    /// check that cannot name every shared issuer: keeping the issuer private is still required
     #[arg(long = "auth-oidc-issuer", env = "JJ_SERVER_AUTH_OIDC_ISSUER")]
     auth_oidc_issuer: Option<String>,
 

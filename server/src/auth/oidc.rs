@@ -19,6 +19,8 @@
 //! HTTPS issuer to a plaintext `jwks_uri`. Routing normalizes issuer scheme/host case and
 //! trailing `/` so OIDC issuer variants stay pinned to OIDC verification (where decoding still
 //! requires exact issuer equality) instead of falling through to other authenticators.
+//! Construction refuses known public multi-tenant issuers in every normalised spelling, because
+//! this validator admits every verified token and has no allowlist.
 //!
 //! # Concurrency and Merge Invariants
 //! Initial JWKS loads and miss-triggered refreshes serialize behind a singleflight mutex with
@@ -36,6 +38,7 @@ use jsonwebtoken::jwk::{
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
+use super::issuer::public_issuer_host;
 use super::{
     CallerIdentity, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
     VerifyError, build_http_client, compute_stable_caller_key, effective_http_timeout,
@@ -305,6 +308,19 @@ impl OidcValidator {
         jwks_ttl: Duration,
         refresh_cooldown: Duration,
     ) -> Result<Self, String> {
+        // This validator has no admission rules: every token that passes signature, issuer,
+        // audience and expiry is admitted. A public multi-tenant issuer would admit anyone who
+        // holds an account there, so it is refused in every spelling.
+        // The message names the normalised host only: the configured spelling may carry user
+        // info (`https://user:secret@host`), which is refused below but must not be printed here.
+        if let Some(host) = public_issuer_host(&config.issuer) {
+            return Err(format!(
+                "refusing public multi-tenant OIDC issuer on host {host:?}: anyone with an \
+                 account there can obtain a token for a shared audience, and this validator \
+                 admits every verified token; every issuer on this host is refused, tenant-scoped \
+                 paths included; configure a deployment-private issuer"
+            ));
+        }
         let (issuer, parsed_issuer) = validate_endpoint_url(&config.issuer, "OIDC issuer", false)?;
         let normalized_issuer = parsed_issuer.as_str().trim_end_matches('/').to_string();
         let audience = config.audience.trim().to_string();
