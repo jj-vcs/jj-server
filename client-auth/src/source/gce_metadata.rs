@@ -19,14 +19,16 @@
 //! DNS, with `Metadata-Flavor: Google`, and asks for `format=full` so the token carries the
 //! service account's `email` (the standard format has none). A response is accepted only with
 //! status 200 and the `Metadata-Flavor: Google` response header. The response is bounded, and
-//! one deadline ([`FETCH_DEADLINE`]) set when the fetch starts bounds the whole exchange:
-//! connecting, sending, and reading the headers and body. Every socket wait is limited to what
-//! is left of it, so a responder that drips bytes cannot hold a fetch (and the origin's fetch
-//! lock, which new connections to the origin wait on) open past the deadline.
+//! one deadline ([`FETCH_DEADLINE`]) bounds the whole request from its start to the last byte
+//! of the body, so a responder that drips bytes cannot hold a fetch (and the origin's fetch
+//! lock, which new connections to the origin wait on) open past it. The client ignores proxy
+//! variables (`HTTP_PROXY` and the like) and follows no redirect, so the service account's
+//! token never passes through, or is fetched from, anything but the metadata address. The
+//! blocking client never runs on a thread inside a Tokio runtime, where it would panic.
 
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant, SystemTime};
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime};
 
 use super::{FetchedToken, TokenSource};
 use crate::error::{AuthError, LocalFailure};
@@ -87,36 +89,81 @@ impl GceMetadataSource {
         )
     }
 
-    fn request(&self) -> String {
-        format!(
-            "GET /computeMetadata/v1/instance/service-accounts/default/identity?audience={}&format=full HTTP/1.0\r\n\
-             Host: metadata.google.internal\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n",
-            percent_encode(&self.audience)
-        )
+    fn request(&self) -> reqwest::Result<reqwest::blocking::RequestBuilder> {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()?;
+        Ok(client
+            .get(format!(
+                "http://{}/computeMetadata/v1/instance/service-accounts/default/identity",
+                self.addr
+            ))
+            .header(reqwest::header::HOST, "metadata.google.internal")
+            .header("Metadata-Flavor", "Google")
+            .query(&[("audience", self.audience.as_str()), ("format", "full")])
+            // A request timeout is a total deadline: reqwest arms it when the request starts
+            // and it also ends a body read in progress, unlike the client builder's timeout,
+            // which the blocking client restarts for each read.
+            .timeout(self.deadline))
+    }
+
+    fn accept_response(
+        &self,
+        response: reqwest::blocking::Response,
+        fetched_at: SystemTime,
+    ) -> Result<FetchedToken, AuthError> {
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(self.failure(format!("HTTP status {}", response.status())));
+        }
+        if !response
+            .headers()
+            .get("Metadata-Flavor")
+            .is_some_and(|v| v == "Google")
+        {
+            return Err(self.failure("missing Google metadata response header"));
+        }
+        let mut raw = zeroize::Zeroizing::new(Vec::new());
+        response
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| self.failure(e))?;
+        if raw.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(self.failure("the response is too large"));
+        }
+        let body = std::str::from_utf8(&raw).map_err(|_| self.failure("the body is not UTF-8"))?;
+        FetchedToken::accept(body.to_owned(), fetched_at, None, "the GCE metadata server")
     }
 }
 
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
+impl GceMetadataSource {
+    fn fetch_on_this_thread(&self) -> Result<FetchedToken, AuthError> {
+        let fetched_at = SystemTime::now();
+        let response = self
+            .request()
+            .and_then(|r| r.send())
+            .map_err(|e| self.failure(e.without_url()))?;
+        self.accept_response(response, fetched_at)
     }
-    out
 }
 
 impl TokenSource for GceMetadataSource {
     fn fetch(&self) -> Result<FetchedToken, AuthError> {
-        let fetched_at = SystemTime::now();
-        let deadline = Instant::now() + self.deadline;
-        let mut raw = Vec::with_capacity(MAX_RESPONSE_BYTES as usize + READ_CHUNK);
-        let exchanged = self.exchange(deadline, &mut raw);
-        let body = exchanged.and_then(|()| parse_response(&raw).map_err(|e| self.failure(e)));
-        crate::token_file::scrub(raw);
-        FetchedToken::accept(body?, fetched_at, None, "the GCE metadata server")
+        // reqwest's blocking client runs a Tokio runtime of its own and panics when it is
+        // built or dropped on a thread inside another runtime. Callers fetch on a dedicated
+        // thread, but a fetch on a runtime thread moves to one rather than panic.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return self.fetch_on_this_thread();
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("jj-server-gce-metadata".into())
+                .spawn_scoped(scope, || self.fetch_on_this_thread())
+                .map_err(|e| self.failure(format!("cannot start a thread: {e}")))?
+                .join()
+                .unwrap_or_else(|_| Err(self.failure("the fetch thread panicked")))
+        })
     }
 
     fn rejection_hint(&self) -> String {
@@ -132,150 +179,12 @@ impl TokenSource for GceMetadataSource {
     }
 }
 
-/// Bytes read per `read` call while collecting the response.
-const READ_CHUNK: usize = 4096;
-
-impl GceMetadataSource {
-    /// What is left of `deadline`, or the failure for a fetch that ran out of time.
-    fn remaining(&self, deadline: Instant) -> Result<Duration, AuthError> {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| {
-                self.failure(format!(
-                    "no complete response within {} s",
-                    self.deadline.as_secs_f32()
-                ))
-            })
-    }
-
-    /// Connects, sends the request and reads the whole response into `raw` (preallocated so it
-    /// never reallocates and leaves a copy of the token behind), each step bounded by what is
-    /// left of `deadline`.
-    fn exchange(&self, deadline: Instant, raw: &mut Vec<u8>) -> Result<(), AuthError> {
-        let connect_timeout = CONNECT_TIMEOUT.min(self.remaining(deadline)?);
-        let mut stream = TcpStream::connect_timeout(&self.addr, connect_timeout)
-            .map_err(|e| self.failure(format!("cannot connect: {e}")))?;
-        let request = self.request();
-        let mut unsent = request.as_bytes();
-        while !unsent.is_empty() {
-            stream
-                .set_write_timeout(Some(self.remaining(deadline)?))
-                .map_err(|e| self.failure(e))?;
-            match stream.write(unsent) {
-                Ok(0) => return Err(self.failure("the connection closed while sending")),
-                Ok(n) => unsent = &unsent[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if is_timeout(&e) => {
-                    return Err(self
-                        .remaining(deadline)
-                        .err()
-                        .unwrap_or_else(|| self.failure(e)));
-                }
-                Err(e) => return Err(self.failure(format!("cannot send the request: {e}"))),
-            }
-        }
-        loop {
-            stream
-                .set_read_timeout(Some(self.remaining(deadline)?))
-                .map_err(|e| self.failure(e))?;
-            let start = raw.len();
-            raw.resize(start + READ_CHUNK, 0);
-            let read = stream.read(&mut raw[start..]);
-            raw.truncate(start + *read.as_ref().unwrap_or(&0));
-            match read {
-                Ok(0) => return Ok(()),
-                Ok(_) if raw.len() as u64 > MAX_RESPONSE_BYTES => {
-                    return Err(self.failure("the response is too large"));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if is_timeout(&e) => {
-                    return Err(self
-                        .remaining(deadline)
-                        .err()
-                        .unwrap_or_else(|| self.failure(e)));
-                }
-                Err(e) => return Err(self.failure(format!("cannot read the response: {e}"))),
-            }
-        }
-    }
-}
-
-/// A socket timeout: `WouldBlock` on Unix, `TimedOut` on Windows.
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
-}
-
-/// Returns the body of a 200 response that carries `Metadata-Flavor: Google`.
-fn parse_response(raw: &[u8]) -> Result<String, String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed HTTP response")?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "malformed HTTP response")?;
-    let body = &raw[split + 4..];
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let mut parts = status_line.split(' ');
-    let (Some(version), Some(code)) = (parts.next(), parts.next()) else {
-        return Err("malformed HTTP status line".into());
-    };
-    if !version.starts_with("HTTP/1.") {
-        return Err("malformed HTTP status line".into());
-    }
-    if code != "200" {
-        return Err(format!("HTTP status {code}"));
-    }
-    let mut flavor = false;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if name.eq_ignore_ascii_case("metadata-flavor") && value == "Google" {
-            flavor = true;
-        }
-        if name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked") {
-            chunked = true;
-        }
-    }
-    if !flavor {
-        return Err("the response is not from the metadata server (no Metadata-Flavor)".into());
-    }
-    let body = if chunked {
-        dechunk(body).ok_or("malformed chunked body")?
-    } else {
-        body.to_vec()
-    };
-    String::from_utf8(body).map_err(|_| "the body is not UTF-8".into())
-}
-
-fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = body.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&body[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_str.split(';').next()?.trim(), 16).ok()?;
-        body = &body[line_end + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        if body.len() < size.checked_add(2)? {
-            return None;
-        }
-        out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::UNIX_EPOCH;
 
     use super::*;
@@ -317,6 +226,29 @@ mod tests {
     }
 
     #[test]
+    fn response_checks_do_not_require_a_live_metadata_server() {
+        let source = GceMetadataSource::new("aud".into());
+        let accept = |status: u16, flavor: &str, body: String| {
+            let response = http::Response::builder()
+                .status(status)
+                .header("metadata-flavor", flavor)
+                .body(body)
+                .unwrap();
+            source.accept_response(response.into(), SystemTime::now())
+        };
+        assert!(accept(200, "Google", sa_token()).is_ok());
+        assert!(accept(200, "Other", sa_token()).is_err());
+        assert!(accept(404, "Google", sa_token()).is_err());
+        let oversized = "a".repeat(MAX_RESPONSE_BYTES as usize + 1);
+        assert!(
+            accept(200, "Google", oversized)
+                .unwrap_err()
+                .message()
+                .contains("too large")
+        );
+    }
+
+    #[test]
     fn requests_a_full_format_token_for_the_audience() {
         let token = sa_token();
         let (addr, server) = serve_once(
@@ -334,11 +266,15 @@ mod tests {
         let req = server.join().unwrap();
         assert!(
             req.starts_with(
-                "GET /computeMetadata/v1/instance/service-accounts/default/identity?audience=https%3A%2F%2Fjj.example.internal%2Fa%20b&format=full HTTP/1.0\r\n"
+                "GET /computeMetadata/v1/instance/service-accounts/default/identity?audience=https%3A%2F%2Fjj.example.internal%2Fa+b&format=full HTTP/1.1\r\n"
             ),
             "{req}"
         );
-        assert!(req.contains("\r\nMetadata-Flavor: Google\r\n"), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("\r\nmetadata-flavor: google\r\n"),
+            "{req}"
+        );
     }
 
     #[test]
@@ -380,6 +316,131 @@ mod tests {
     }
 
     #[test]
+    fn request_binds_the_metadata_endpoint_and_encodes_the_audience() {
+        let source = GceMetadataSource::new("https://example.com/a?b=c&d".into());
+        let request = source.request().unwrap().build().unwrap();
+        assert_eq!(request.url().host_str(), Some("169.254.169.254"));
+        assert_eq!(request.headers()["metadata-flavor"], "Google");
+        assert_eq!(
+            request.url().query(),
+            Some("audience=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc%26d&format=full")
+        );
+    }
+
+    fn ok_response(token: &str) -> Vec<u8> {
+        format!("HTTP/1.0 200 OK\r\nMetadata-Flavor: Google\r\n\r\n{token}").into_bytes()
+    }
+
+    /// A server that records whether anything connected and answers every connection like the
+    /// metadata server, so a request that reaches it succeeds and only the record shows it.
+    fn decoy(token: String) -> (SocketAddr, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let used = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&used);
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                flag.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(&ok_response(&token));
+            }
+        });
+        (addr, used)
+    }
+
+    const PROXY_CHILD_VAR: &str = "JJ_SERVER_GCE_METADATA_TEST_PROXY_CHILD";
+
+    /// Runs in a child process started with proxy variables set, so they never reach other
+    /// tests; a no-op otherwise.
+    #[test]
+    fn proxy_child() {
+        let Some(addr) = std::env::var_os(PROXY_CHILD_VAR) else {
+            return;
+        };
+        let addr: SocketAddr = addr.to_str().unwrap().parse().unwrap();
+        GceMetadataSource::new("aud".into())
+            .with_addr(addr)
+            .fetch()
+            .unwrap();
+    }
+
+    /// The service account's token must never pass through a proxy named in the environment:
+    /// the request goes straight to the metadata address.
+    #[test]
+    fn the_request_ignores_proxy_variables() {
+        let token = sa_token();
+        let (proxy, proxy_used) = decoy(token.clone());
+        let (addr, server) = serve_once(ok_response(&token));
+        let proxy_url = format!("http://{proxy}");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "source::gce_metadata::tests::proxy_child",
+                "--test-threads=1",
+            ])
+            .env(PROXY_CHILD_VAR, addr.to_string())
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(var, &proxy_url);
+        }
+        let out = child.output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !proxy_used.load(Ordering::SeqCst),
+            "the request went through the proxy"
+        );
+        assert!(server.join().unwrap().starts_with("GET /computeMetadata/"));
+    }
+
+    /// A redirect is refused, not followed: the request and its answer stay with the metadata
+    /// address.
+    #[test]
+    fn redirects_are_not_followed() {
+        let token = sa_token();
+        let (target, target_used) = decoy(token.clone());
+        let (addr, _server) = serve_once(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target}/computeMetadata/v1/\r\n\
+                 Metadata-Flavor: Google\r\nContent-Length: 0\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+        let err = GceMetadataSource::new("aud".into())
+            .with_addr(addr)
+            .fetch()
+            .unwrap_err();
+        assert!(err.message().contains("302"), "{err}");
+        assert!(
+            !target_used.load(Ordering::SeqCst),
+            "the redirect was followed"
+        );
+    }
+
+    /// reqwest's blocking client panics when built or dropped on a thread inside a Tokio
+    /// runtime; a fetch called there still works.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fetch_on_a_current_thread_runtime_does_not_panic() {
+        let (addr, _server) = serve_once(ok_response(&sa_token()));
+        let source = GceMetadataSource::new("aud".into()).with_addr(addr);
+        assert!(source.fetch().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_on_a_multi_thread_runtime_does_not_panic() {
+        let (addr, _server) = serve_once(ok_response(&sa_token()));
+        let source = GceMetadataSource::new("aud".into()).with_addr(addr);
+        assert!(source.fetch().is_ok());
+    }
+
+    #[test]
     fn audience_validation() {
         assert!(validate_audience("https://jj.example.internal").is_ok());
         for bad in ["", "a b", "a\nb", &"a".repeat(2049)] {
@@ -397,7 +458,9 @@ mod tests {
             let (mut conn, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
             let _ = conn.read(&mut buf);
-            let _ = conn.write_all(b"HTTP/1.0 200 OK\r\nMetadata-Flavor: Google\r\n\r\n");
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: 64\r\n\r\n",
+            );
             for _ in 0..64 {
                 std::thread::sleep(Duration::from_millis(250));
                 if conn.write_all(b"x").is_err() {
@@ -405,7 +468,7 @@ mod tests {
                 }
             }
         });
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let err = GceMetadataSource::new("aud".into())
             .with_addr(addr)
             .with_deadline(Duration::from_secs(1))
@@ -414,11 +477,5 @@ mod tests {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(3), "fetch took {took:?}");
         assert_eq!(err.kind(), LocalFailure::TokenUnavailable);
-    }
-
-    #[test]
-    fn huge_chunk_length_is_an_error_not_a_panic() {
-        let response = b"HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n";
-        assert!(parse_response(response).is_err());
     }
 }

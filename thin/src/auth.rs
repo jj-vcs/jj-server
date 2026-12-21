@@ -190,8 +190,8 @@ impl AuthInterceptor {
             .prepare()
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if let Some(task) = self.credential.refresh_task()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Some(task) = self.credential.refresh_task()
         {
             handle.spawn(task);
         }

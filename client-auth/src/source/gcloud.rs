@@ -293,15 +293,27 @@ pub(crate) fn run_bounded(
     let mut child = spawn(&mut cmd).map_err(RunError::Spawn)?;
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
-    if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let _ = out_tx.send(drain(stdout, MAX_STDOUT_BYTES));
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let _ = err_tx.send(drain(stderr, MAX_STDERR_BYTES));
-        });
+    let readers = (|| -> std::io::Result<()> {
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::Builder::new()
+                .name("gcloud-stdout".into())
+                .spawn(move || {
+                    let _ = out_tx.send(drain(stdout, MAX_STDOUT_BYTES));
+                })?;
+        }
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::Builder::new()
+                .name("gcloud-stderr".into())
+                .spawn(move || {
+                    let _ = err_tx.send(drain(stderr, MAX_STDERR_BYTES));
+                })?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = readers {
+        kill_group(&mut child);
+        let _ = child.wait();
+        return Err(RunError::Spawn(err));
     }
     let deadline = Instant::now() + timeout;
     let exited = wait_for_exit_without_reaping(&mut child, deadline);
