@@ -61,6 +61,7 @@ RUN cargo chef cook --locked --release --recipe-path recipe.json \
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY common ./common
+COPY client-auth ./client-auth
 COPY lib ./lib
 COPY server ./server
 COPY daemon ./daemon

@@ -1,0 +1,27 @@
+[package]
+name = "jj-server-client-auth"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Client-side credential handling shared by jj-server-lib, jj-server-thin and
+# jj-server-daemon. It reads the user's environment and home directory, so the
+# jj-server binary must never call into it.
+
+[dependencies]
+http = "1"
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1.39", features = ["net"] }
+tonic = "0.12.3"
+tower-service = "0.3"
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.39", features = ["macros", "net", "rt", "time"] }
