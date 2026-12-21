@@ -17,9 +17,10 @@
 //! # Authority and Crash-Safety Ordering
 //! [`normalize_issuer`] maps an issuer spelling to one comparison form. It widens rather than
 //! narrows: scheme-less spellings, case, surrounding whitespace, a trailing `/` or `.`, a
-//! default port, user info, query and fragment all collapse to one form. Today the public-issuer
-//! check uses it; it is meant to become the one normaliser for every issuer comparison. Token
-//! verification always compares the exact configured issuer string, never this form.
+//! default port, user info, query and fragment all collapse to one form. It is the one
+//! normaliser for every issuer comparison: the public-issuer check and the registry's routing of
+//! a JWT to the authenticator that claims its issuer both use it. Token verification always
+//! compares the exact configured issuer string, never this form.
 //!
 //! [`public_issuer_host`] matches hosts of multi-tenant identity providers where anyone can obtain a
 //! token for a shared audience. The legacy OIDC validator has no allowlist, so it refuses every

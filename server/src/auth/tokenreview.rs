@@ -19,7 +19,9 @@
 //! # Authority and Crash-Safety Ordering
 //! Every `TokenReview` configuration requires a non-empty deployment-private audience so default
 //! cluster-wide ServiceAccount tokens cannot authenticate; both the outbound `spec.audiences`
-//! request and the returned `status.audiences` are checked fail-closed. Non-JWT tokens are
+//! request and the returned `status.audiences` are checked fail-closed, and only
+//! `system:serviceaccount:` users are accepted. Positive results are cached before admission,
+//! as the verified credential, never as an identity. Non-JWT tokens are
 //! rejected locally before hashing, cache lookup/insertion, or acquiring in-flight capacity so
 //! arbitrary distinct junk tokens cannot fill in-flight slots or evict negative cache entries.
 //! Positive cache entries cap TTL by the token's JWT `exp` claim (skipping caching once `exp`
@@ -267,6 +269,20 @@ struct CachedTokenReview {
     expires_at: Instant,
 }
 
+/// Usernames Kubernetes gives ServiceAccount tokens: `system:serviceaccount:<namespace>:<name>`.
+const SERVICE_ACCOUNT_USERNAME_PREFIX: &str = "system:serviceaccount:";
+
+/// Returns `true` for exactly `system:serviceaccount:<namespace>:<name>`, with both segments
+/// non-empty and free of `:` and `/`, the shape the allowlist parser enforces.
+fn is_service_account_username(username: &str) -> bool {
+    let Some(rest) = username.strip_prefix(SERVICE_ACCOUNT_USERNAME_PREFIX) else {
+        return false;
+    };
+    let mut parts = rest.split(':');
+    let valid = |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && !s.contains('/'));
+    valid(parts.next()) && valid(parts.next()) && parts.next().is_none()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NegativeReason {
     NotAuthenticated,
@@ -276,6 +292,10 @@ enum NegativeReason {
     /// `docs/decisions/access-control.md` because `allowed_service_accounts` is immutable
     /// startup configuration for the lifetime of this validator (not a dynamic per-repo ACL).
     ServiceAccountNotAllowed,
+    /// The authenticated user is not a ServiceAccount (`system:serviceaccount:` prefix). The
+    /// catch-all exists for in-cluster workloads; a human or node credential that the API server
+    /// accepts must not reach jj-server through it. A fixed rule, so safe to negative-cache.
+    NotServiceAccount,
 }
 
 impl NegativeReason {
@@ -287,6 +307,9 @@ impl NegativeReason {
             }
             Self::ServiceAccountNotAllowed => {
                 "Kubernetes ServiceAccount is not in allowed service accounts"
+            }
+            Self::NotServiceAccount => {
+                "Kubernetes TokenReview user is not a ServiceAccount (system:serviceaccount:)"
             }
         }
     }
@@ -1013,6 +1036,12 @@ impl K8sTokenReviewValidator {
         })?;
         let subject = validate_identity_text(&user.username, "status.user.username")
             .map_err(TokenReviewFailure::Backend)?;
+        if !is_service_account_username(&subject) {
+            return Err(TokenReviewFailure::InvalidCredential {
+                reason: NegativeReason::NotServiceAccount,
+                detail: format!("Kubernetes TokenReview user '{subject}' is not a ServiceAccount"),
+            });
+        }
         if !self.allowed_service_accounts.is_empty()
             && !self.allowed_service_accounts.contains(&subject)
         {
