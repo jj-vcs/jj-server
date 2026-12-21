@@ -2328,6 +2328,75 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
     }
 }
 
+/// A commit-token scope is enforced by the authorization decision itself, not only by the auth
+/// layer's RPC allowlist and the handlers: a handle minted from the request reaches only reads of
+/// the scope's project.
+#[tokio::test]
+async fn a_commit_scoped_handle_is_confined_to_its_project_by_authorize() {
+    use crate::store::{CompositeStore, StoreError};
+
+    let raw_store = Arc::new(CompositeStore::in_memory());
+    for (project, repo) in [("scope-a", "repo-a"), ("scope-b", "repo-b")] {
+        raw_store.register_project(project, None).await.unwrap();
+        raw_store
+            .register_repo_in_project(repo, Some(project), None)
+            .await
+            .unwrap();
+    }
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Enabled);
+    let identity = TestIdentity {
+        kind: CallerKind::CommitScoped,
+        is_worker_for_actor: true,
+        ..TestIdentity::default()
+    }
+    .build();
+    let mut request = Request::new(());
+    request.extensions_mut().insert(identity.clone());
+    request.extensions_mut().insert(CommitTokenScope {
+        project_id: "scope-a".into(),
+        commit_id: "00".repeat(20),
+        base_tree_id: None,
+        base_commit_id: None,
+    });
+
+    let store = factory.authorize_read(&request);
+    store.check_project_access("scope-a").unwrap();
+    assert_eq!(
+        store
+            .get_commits_with_generations_batch_in_project("scope-a", &[vec![0; 20]])
+            .await
+            .unwrap(),
+        std::collections::HashMap::new()
+    );
+    let denied = |err: StoreError| assert!(matches!(err, StoreError::AccessDenied(_)), "{err:?}");
+    assert_eq!(
+        store.check_project_access("scope-b").unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    denied(
+        store
+            .get_commits_with_generations_batch_in_project("scope-b", &[vec![0; 20]])
+            .await
+            .unwrap_err(),
+    );
+    denied(store.get_commit("scope-a", &[0; 20]).await.unwrap_err());
+    denied(store.get_op_heads("repo-a").await.unwrap_err());
+    denied(store.get_op_heads("repo-b").await.unwrap_err());
+
+    // The same identity without its scope reaches nothing.
+    let unscoped = factory.authorize_read_identity(Some(&identity));
+    assert_eq!(
+        unscoped.check_project_access("scope-a").unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    denied(
+        unscoped
+            .get_commits_with_generations_batch_in_project("scope-a", &[vec![0; 20]])
+            .await
+            .unwrap_err(),
+    );
+}
+
 #[tokio::test]
 async fn authorized_store_put_commits_batch_rejects_cross_caller_prepared_commits() {
     use std::collections::HashMap;
@@ -4406,4 +4475,37 @@ fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
     let legacy = Admission::Legacy.admit(auth("anyone")).unwrap();
     assert_eq!(legacy.role(), ServerRole::Admin);
     assert!(legacy.may_create_projects());
+}
+
+#[tokio::test]
+async fn a_system_binding_lookup_handle_reads_bindings_and_no_repository_state() {
+    use crate::store::CompositeStore;
+
+    let raw_store = Arc::new(CompositeStore::in_memory());
+    raw_store
+        .register_project("system-proj", None)
+        .await
+        .unwrap();
+    raw_store
+        .register_repo_in_project("system-repo", Some("system-proj"), None)
+        .await
+        .unwrap();
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Enabled);
+    let system = factory.authorize_system(SystemPurpose::BindingLookup);
+    assert_eq!(
+        system.lookup_repo_binding("system-repo").await.unwrap(),
+        Some("system-proj".to_string())
+    );
+    for denied in [
+        system.get_op_heads("system-repo").await.err(),
+        system.get_operation("system-repo", &[0; 64]).await.err(),
+        system.get_view("system-repo", &[0; 64]).await.err(),
+        system.get_workspace("system-repo", "default").await.err(),
+    ] {
+        let err = denied.expect("a system handle reads no repository state");
+        assert!(
+            matches!(err, crate::store::StoreError::AccessDenied(_)),
+            "{err:?}"
+        );
+    }
 }

@@ -1141,6 +1141,96 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
     assert!(h.svc.checkout(ok_checkout).await.is_ok());
 }
 
+/// Commit-scoped reads as the auth layer delivers them (an enabled layer, the commit-scoped
+/// identity and its verified scope): the scope reaches the authorization decision, so the scoped
+/// commit checks out and its tree reads. The same identity without its scope is refused, but by
+/// the handler's `extract_commit_scope` before authorization runs; the guard in `authorize.rs`
+/// that refuses a commit-scoped caller with no scope is pinned in `auth/tests.rs`, not here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_scoped_checkout_carries_its_scope_into_authorization() {
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope};
+    use jj_server_common::v1::ReadTreeRequest;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-scoped");
+    let repo = unique("repo-scoped");
+    let opened = h.open(&project, &repo, "").await;
+    let committed = h
+        .run(
+            &opened.workspace_id,
+            0,
+            vec![act(action::Action::Commit(CommitAction {
+                message: "scoped commit".into(),
+                paths: vec![],
+            }))],
+        )
+        .await;
+    let commit_id = committed.created_commit_id;
+    let enabled = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Enabled),
+        ServerMetrics::new(),
+        WorkspacesConfig::default(),
+    );
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let (token, _) = authority
+        .mint(&project, &commit_id, None, None, Some(300), "jj-build")
+        .unwrap();
+    let scope = CommitTokenScope::from(&authority.verify(&token).unwrap());
+    let identity = TestIdentity {
+        subject: "jj-build".into(),
+        is_worker_for_actor: true,
+        kind: CallerKind::CommitScoped,
+        ..TestIdentity::default()
+    }
+    .build();
+    let checkout = |with_scope: bool| {
+        let mut request = Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: String::new(),
+            from_tree_id: String::new(),
+            to_commit_id: commit_id.clone(),
+        });
+        request.extensions_mut().insert(identity.clone());
+        if with_scope {
+            request.extensions_mut().insert(scope.clone());
+        }
+        request
+    };
+    let tree_id = enabled
+        .checkout(checkout(true))
+        .await
+        .unwrap()
+        .into_inner()
+        .tree_id;
+    assert_eq!(
+        enabled.checkout(checkout(false)).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let read_tree = |with_scope: bool| {
+        let mut request = Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: tree_id.clone(),
+            path: None,
+        });
+        request.extensions_mut().insert(identity.clone());
+        if with_scope {
+            request.extensions_mut().insert(scope.clone());
+        }
+        request
+    };
+    enabled.read_tree(read_tree(true)).await.unwrap();
+    assert_eq!(
+        enabled
+            .read_tree(read_tree(false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_workspace_and_unseeded_workspace_table_sync_and_backend_status_mapping() {
     use super::engine::backend_status;

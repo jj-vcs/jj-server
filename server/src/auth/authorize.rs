@@ -17,8 +17,10 @@
 //! # Authority and Crash-Safety Ordering
 //! [`authorize`] evaluates every constraint first and then the grant sources, and nothing
 //! bypasses a constraint, the admin role included. Constraints: read-only credentials
-//! (worker-for-actor and commit-scoped) never write; a commit-token scope reaches only object
-//! reads; the actor repository-suffix guard confines repository mutations; and the Kubernetes
+//! (worker-for-actor and commit-scoped) never write; a commit-token scope reaches only reads of
+//! its own project (object reads, and the project lookups that precede them), never repository
+//! state or another project, and a commit-scoped identity without its verified scope is denied;
+//! the actor repository-suffix guard confines repository mutations; and the Kubernetes
 //! ServiceAccount project policy is a ceiling, never a grant. Grants: the admin role holds every
 //! permission; members hold reads, writes and repository creation; creating a project needs the
 //! admin role or the explicit create-projects capability; deleting a repository needs the admin
@@ -29,7 +31,10 @@
 //! A disabled auth layer allows everything, as before. With the layer enabled, a request without
 //! an identity is an internal error and is denied. Denials are `PERMISSION_DENIED` with
 //! `x-jj-server-auth-reason: not-authorized`. [`Granted`] has a private constructor, so only
-//! [`authorize`] produces one.
+//! [`authorize`] produces one; it is typed by permission, so a read grant cannot feed a write,
+//! and it carries the resource it was checked against, which the store then uses.
+
+use std::marker::PhantomData;
 
 use jj_server_common::{AUTH_REASON_HEADER, AUTH_REASON_NOT_AUTHORIZED};
 use tonic::Status;
@@ -38,7 +43,7 @@ use super::{CallerIdentity, CallerKind, CommitTokenScope, ProjectAccessPolicy, S
 
 /// Who is asking.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Caller<'a> {
+pub(in crate::auth) enum Caller<'a> {
     /// The auth layer is disabled: every call is allowed, as before authentication existed.
     AuthDisabled,
     /// An admitted caller, with its commit-token scope when it presented one.
@@ -47,11 +52,24 @@ pub(crate) enum Caller<'a> {
     System(SystemPurpose),
 }
 
-/// The internal lookups that may run without a caller. Each grants reads only.
+/// The internal lookups that may run without a caller. Each allows exactly the permission and
+/// resource kind its purpose needs, and nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SystemPurpose {
-    /// Resolving a workspace's repository binding to evict cached state.
+    /// Resolving a workspace's repository binding to evict cached state: reading one
+    /// repository's project binding.
     BindingLookup,
+}
+
+impl SystemPurpose {
+    fn allows(self, request: AccessRequest<'_>) -> bool {
+        match self {
+            Self::BindingLookup => {
+                request.permission == Permission::RepoStateRead
+                    && matches!(request.resource, Resource::RepositoryBinding(_))
+            }
+        }
+    }
 }
 
 impl<'a> Caller<'a> {
@@ -127,7 +145,6 @@ impl Permission {
 }
 
 /// What the permission applies to.
-#[allow(dead_code, reason = "reserved for the access-control tables")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Resource<'a> {
     Server,
@@ -135,6 +152,106 @@ pub(crate) enum Resource<'a> {
     Namespace(&'a str),
     Project(&'a str),
     Repository(&'a str),
+    /// Only which project a repository is bound to, not its contents.
+    RepositoryBinding(&'a str),
+    /// A repository together with the project it was resolved to.
+    RepositoryInProject {
+        repo_id: &'a str,
+        project_id: &'a str,
+    },
+}
+
+impl<'a> Resource<'a> {
+    fn repository(self) -> Option<&'a str> {
+        match self {
+            Self::Repository(repo_id)
+            | Self::RepositoryBinding(repo_id)
+            | Self::RepositoryInProject { repo_id, .. } => Some(repo_id),
+            Self::Server | Self::Namespace(_) | Self::Project(_) => None,
+        }
+    }
+
+    fn project(self) -> Option<&'a str> {
+        match self {
+            Self::Project(project_id) | Self::RepositoryInProject { project_id, .. } => {
+                Some(project_id)
+            }
+            Self::Server
+            | Self::Namespace(_)
+            | Self::Repository(_)
+            | Self::RepositoryBinding(_) => None,
+        }
+    }
+
+    fn target(self) -> GrantTarget {
+        match self {
+            Self::Server => GrantTarget::Server,
+            Self::Namespace(id) => GrantTarget::Namespace(id.to_string()),
+            Self::Project(id) => GrantTarget::Project(id.to_string()),
+            Self::RepositoryBinding(repo_id) => GrantTarget::RepositoryBinding(repo_id.to_string()),
+            Self::Repository(repo_id) => GrantTarget::Repository {
+                repo_id: repo_id.to_string(),
+                project_id: None,
+            },
+            Self::RepositoryInProject {
+                repo_id,
+                project_id,
+            } => GrantTarget::Repository {
+                repo_id: repo_id.to_string(),
+                project_id: Some(project_id.to_string()),
+            },
+        }
+    }
+}
+
+/// The resource a [`Granted`] was checked against, owned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GrantTarget {
+    Server,
+    Namespace(String),
+    Project(String),
+    Repository {
+        repo_id: String,
+        project_id: Option<String>,
+    },
+    /// Only a repository's project binding; never usable as a repository grant.
+    RepositoryBinding(String),
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A permission at the type level, so grants for different permissions are different types.
+/// Sealed: only the markers in [`perm`] implement it.
+pub(crate) trait PermissionKind: sealed::Sealed {
+    const PERMISSION: Permission;
+}
+
+/// Type-level permission markers for [`Granted`].
+pub(crate) mod perm {
+    use super::{Permission, PermissionKind, sealed};
+
+    macro_rules! markers {
+        ($($name:ident),*) => {$(
+            #[derive(Debug)]
+            pub(crate) enum $name {}
+            impl sealed::Sealed for $name {}
+            impl PermissionKind for $name {
+                const PERMISSION: Permission = Permission::$name;
+            }
+        )*};
+    }
+
+    markers!(
+        ObjectRead,
+        ObjectWrite,
+        RepoStateRead,
+        RepoStateWrite,
+        RepoCreate,
+        RepoDelete,
+        ProjectCreate
+    );
 }
 
 /// One authorization question.
@@ -157,18 +274,52 @@ impl<'a> AccessRequest<'a> {
     }
 }
 
-/// Proof that [`authorize`] allowed one permission. Only this module constructs it.
+/// Proof that [`authorize`] allowed permission `P` on [`Self::target`]. Only this module
+/// constructs it, and a `Granted<perm::ObjectRead>` is not a `Granted<perm::ObjectWrite>`.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Granted {
-    #[allow(dead_code, reason = "read once store methods consume grants")]
-    permission: Permission,
+pub(crate) struct Granted<P: PermissionKind> {
+    target: GrantTarget,
+    _permission: PhantomData<fn() -> P>,
 }
 
-#[allow(dead_code, reason = "read once store methods consume grants")]
-impl Granted {
-    pub(crate) fn permission(&self) -> Permission {
-        self.permission
+impl<P: PermissionKind> Granted<P> {
+    /// The project or namespace ID the grant names, for project-scoped store calls.
+    pub(crate) fn namespace(&self) -> Option<&str> {
+        match &self.target {
+            GrantTarget::Namespace(id) | GrantTarget::Project(id) => Some(id),
+            GrantTarget::Server
+            | GrantTarget::Repository { .. }
+            | GrantTarget::RepositoryBinding(_) => None,
+        }
+    }
+
+    /// The repository the grant names.
+    pub(crate) fn repo_id(&self) -> Option<&str> {
+        match &self.target {
+            GrantTarget::Repository { repo_id, .. } => Some(repo_id),
+            _ => None,
+        }
+    }
+
+    /// The project the grant was checked against: a project grant, or a repository grant
+    /// resolved to its project.
+    pub(crate) fn project_id(&self) -> Option<&str> {
+        match &self.target {
+            GrantTarget::Project(id) => Some(id),
+            GrantTarget::Repository { project_id, .. } => project_id.as_deref(),
+            GrantTarget::Server | GrantTarget::Namespace(_) | GrantTarget::RepositoryBinding(_) => {
+                None
+            }
+        }
+    }
+
+    /// The repository whose project binding (and nothing else) the grant covers.
+    pub(crate) fn binding_repo_id(&self) -> Option<&str> {
+        match &self.target {
+            GrantTarget::RepositoryBinding(repo_id) => Some(repo_id),
+            _ => None,
+        }
     }
 }
 
@@ -183,31 +334,44 @@ pub(crate) struct AuthorizationPolicy<'a> {
 ///
 /// Async so grant sources that need storage (access-control tables) can be added without
 /// changing callers; [`decide`] is its synchronous body.
-pub(crate) async fn authorize(
+pub(in crate::auth) async fn authorize<P: PermissionKind>(
     policy: AuthorizationPolicy<'_>,
     caller: Caller<'_>,
-    request: AccessRequest<'_>,
-) -> Result<Granted, Status> {
-    decide(policy, caller, request)
+    resource: Resource<'_>,
+) -> Result<Granted<P>, Status> {
+    authorize_now(policy, caller, resource)
 }
 
-/// The decision itself. Synchronous handle-minting paths call it directly; it is the same rule.
-pub(crate) fn decide(
+/// The same decision as [`authorize`], for synchronous paths.
+pub(in crate::auth) fn authorize_now<P: PermissionKind>(
+    policy: AuthorizationPolicy<'_>,
+    caller: Caller<'_>,
+    resource: Resource<'_>,
+) -> Result<Granted<P>, Status> {
+    decide(policy, caller, AccessRequest::new(P::PERMISSION, resource))?;
+    Ok(Granted {
+        target: resource.target(),
+        _permission: PhantomData,
+    })
+}
+
+/// The decision itself, untyped; it produces no grant.
+pub(in crate::auth) fn decide(
     policy: AuthorizationPolicy<'_>,
     caller: Caller<'_>,
     request: AccessRequest<'_>,
-) -> Result<Granted, Status> {
+) -> Result<(), Status> {
     let permission = request.permission;
-    let granted = Granted { permission };
     let identity = match caller {
-        Caller::AuthDisabled => return Ok(granted),
-        Caller::System(_) => {
-            return if permission.is_write() {
-                Err(not_authorized(
-                    "internal lookups are restricted to reads".to_string(),
-                ))
+        Caller::AuthDisabled => return Ok(()),
+        Caller::System(purpose) => {
+            return if purpose.allows(request) {
+                Ok(())
             } else {
-                Ok(granted)
+                Err(not_authorized(format!(
+                    "the internal {purpose:?} lookup may not use {permission:?} on {:?}",
+                    request.resource
+                )))
             };
         }
         Caller::Identified(identity, scope) => {
@@ -216,7 +380,7 @@ pub(crate) fn decide(
         }
     };
     if grants(identity, permission) {
-        Ok(granted)
+        Ok(())
     } else {
         // The message names the caller by verified email; the audit line keeps the subject.
         tracing::info!(
@@ -251,18 +415,43 @@ fn check_constraints(
             ));
         }
     }
-    if scope.is_some() && permission != Permission::ObjectRead {
-        return Err(not_authorized(
-            "commit-scoped credentials are restricted to single-commit read RPCs".to_string(),
-        ));
+    // Which objects of the project a scope reaches (those reachable from its commit) is checked
+    // by the handlers' reachability walk; this decision confines it to reads of its project.
+    match scope {
+        Some(scope) => {
+            let own_project = matches!(
+                request.resource,
+                Resource::Project(project_id) if project_id == scope.project_id
+            );
+            let project_read = matches!(
+                permission,
+                Permission::ObjectRead | Permission::RepoStateRead
+            );
+            if !(own_project && project_read) {
+                return Err(not_authorized(format!(
+                    "commit-scoped credentials reach only reads of project {:?}, not \
+                     {permission:?} on {:?}",
+                    scope.project_id, request.resource
+                )));
+            }
+        }
+        // The layer attaches the scope with every commit-scoped identity; without it the scope
+        // cannot be checked, so nothing is allowed.
+        None if identity.kind() == CallerKind::CommitScoped => {
+            return Err(not_authorized(
+                "commit-scoped credential reached authorization without its verified scope"
+                    .to_string(),
+            ));
+        }
+        None => {}
     }
     if permission.is_repository_mutation()
-        && let Resource::Repository(repo_id) = request.resource
+        && let Some(repo_id) = request.resource.repository()
     {
         super::enforce_actor_repo_suffix(Some(identity), policy.enforce_actor_repo_suffix, repo_id)
             .map_err(with_reason)?;
     }
-    if let Resource::Project(project_id) = request.resource
+    if let Some(project_id) = request.resource.project()
         && let Some(project_policy) = policy.project_access_policy
         && identity.kind() == CallerKind::K8sServiceAccount
     {
@@ -357,7 +546,7 @@ mod tests {
         identity: &CallerIdentity,
         permission: Permission,
         resource: Resource<'_>,
-    ) -> Result<Granted, Status> {
+    ) -> Result<(), Status> {
         decide(
             policy,
             Caller::Identified(identity, None),
@@ -607,43 +796,148 @@ mod tests {
     }
 
     #[test]
-    fn system_lookups_are_read_only() {
+    fn system_binding_lookup_reads_one_repository_binding_and_nothing_else() {
         let system = Caller::System(SystemPurpose::BindingLookup);
         for permission in Permission::ALL {
-            let res = decide(
-                AuthorizationPolicy::default(),
-                system,
-                AccessRequest::new(permission, Resource::Server),
-            );
-            assert_eq!(res.is_ok(), !permission.is_write(), "{permission:?}");
+            for resource in [
+                Resource::Server,
+                Resource::Namespace("proj-a"),
+                Resource::Project("proj-a"),
+                Resource::Repository("repo"),
+                Resource::RepositoryBinding("repo"),
+                Resource::RepositoryInProject {
+                    repo_id: "repo",
+                    project_id: "proj-a",
+                },
+            ] {
+                let res = decide(
+                    AuthorizationPolicy::default(),
+                    system,
+                    AccessRequest::new(permission, resource),
+                );
+                let expected = permission == Permission::RepoStateRead
+                    && resource == Resource::RepositoryBinding("repo");
+                assert_eq!(res.is_ok(), expected, "{permission:?} on {resource:?}");
+                if let Err(err) = res {
+                    assert_eq!(reason(&err), Some(AUTH_REASON_NOT_AUTHORIZED));
+                }
+            }
         }
     }
 
     #[test]
-    fn commit_token_scope_reaches_only_object_reads() {
-        let identity = TestIdentity {
-            kind: CallerKind::CommitScoped,
-            role: ServerRole::Member,
+    fn grants_carry_the_resource_they_were_checked_against() {
+        let member = member();
+        let caller = Caller::Identified(&member, None);
+        let policy = AuthorizationPolicy::default();
+        let grant: Granted<perm::RepoStateWrite> = authorize_now(
+            policy,
+            caller,
+            Resource::RepositoryInProject {
+                repo_id: "repo",
+                project_id: "proj-a",
+            },
+        )
+        .unwrap();
+        assert_eq!(grant.repo_id(), Some("repo"));
+        assert_eq!(grant.project_id(), Some("proj-a"));
+        let grant: Granted<perm::ObjectRead> =
+            authorize_now(policy, caller, Resource::Namespace("ns")).unwrap();
+        assert_eq!(grant.namespace(), Some("ns"));
+        assert_eq!(grant.project_id(), None);
+        // A typed request asks for exactly its own permission.
+        assert!(
+            authorize_now::<perm::RepoDelete>(policy, caller, Resource::Repository("repo"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_service_account_ceiling_covers_repositories_resolved_to_a_project() {
+        let policy_store =
+            ProjectAccessPolicy::parse("proj-a=system:serviceaccount:ci:runner").unwrap();
+        let policy = AuthorizationPolicy {
+            enforce_actor_repo_suffix: false,
+            project_access_policy: Some(&policy_store),
+        };
+        let sa = TestIdentity {
+            kind: CallerKind::K8sServiceAccount,
+            subject: "system:serviceaccount:ci:runner".into(),
+            role: ServerRole::Admin,
             ..TestIdentity::default()
         }
         .build();
+        let caller = Caller::Identified(&sa, None);
+        let in_project = |project_id| Resource::RepositoryInProject {
+            repo_id: "repo",
+            project_id,
+        };
+        assert!(authorize_now::<perm::RepoStateRead>(policy, caller, in_project("proj-a")).is_ok());
+        assert!(
+            authorize_now::<perm::RepoStateRead>(policy, caller, in_project("proj-b")).is_err()
+        );
+        assert!(authorize_now::<perm::ObjectRead>(policy, caller, Resource::Project("")).is_err());
+    }
+
+    #[test]
+    fn commit_token_scope_reaches_only_reads_of_its_own_project() {
         let scope = CommitTokenScope {
             project_id: "proj-a".into(),
             commit_id: "00".into(),
             base_tree_id: None,
             base_commit_id: None,
         };
-        for permission in Permission::ALL {
-            let res = decide(
-                AuthorizationPolicy::default(),
-                Caller::Identified(&identity, Some(&scope)),
-                AccessRequest::new(permission, Resource::Project("proj-a")),
-            );
-            assert_eq!(
-                res.is_ok(),
-                permission == Permission::ObjectRead,
-                "{permission:?}"
-            );
+        // The admin role does not lift the constraint.
+        for role in [ServerRole::Member, ServerRole::Admin] {
+            let identity = TestIdentity {
+                kind: CallerKind::CommitScoped,
+                role,
+                ..TestIdentity::default()
+            }
+            .build();
+            for permission in Permission::ALL {
+                let own = decide(
+                    AuthorizationPolicy::default(),
+                    Caller::Identified(&identity, Some(&scope)),
+                    AccessRequest::new(permission, Resource::Project("proj-a")),
+                );
+                assert_eq!(
+                    own.is_ok(),
+                    matches!(
+                        permission,
+                        Permission::ObjectRead | Permission::RepoStateRead
+                    ),
+                    "{role:?} {permission:?}"
+                );
+                for resource in [
+                    Resource::Project("proj-b"),
+                    Resource::Namespace("proj-a"),
+                    Resource::Server,
+                    Resource::Repository("repo-a"),
+                    Resource::RepositoryBinding("repo-a"),
+                    Resource::RepositoryInProject {
+                        repo_id: "repo-a",
+                        project_id: "proj-a",
+                    },
+                ] {
+                    let err = decide(
+                        AuthorizationPolicy::default(),
+                        Caller::Identified(&identity, Some(&scope)),
+                        AccessRequest::new(permission, resource),
+                    )
+                    .unwrap_err();
+                    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+                    assert_eq!(reason(&err), Some(AUTH_REASON_NOT_AUTHORIZED));
+                }
+                // Without its scope, a commit-scoped identity is allowed nothing.
+                let err = decide(
+                    AuthorizationPolicy::default(),
+                    Caller::Identified(&identity, None),
+                    AccessRequest::new(permission, Resource::Project("proj-a")),
+                )
+                .unwrap_err();
+                assert_eq!(reason(&err), Some(AUTH_REASON_NOT_AUTHORIZED));
+            }
         }
     }
 }
