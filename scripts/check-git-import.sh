@@ -40,7 +40,7 @@
 # The importer skips non-UTF-8 ref names and rejects legacy file modes such as 100664, so a
 # source with either differs by design.
 #
-# Requires bash 4 or later and Git 2.31 or later.
+# Requires bash 4.4 or later and Git 2.31 or later.
 #
 # Exit status: 0 when the import matches, 1 on a mismatch or a failed export, 2 on bad usage.
 #
@@ -110,7 +110,10 @@ fail() {
   exit 1
 }
 
-((BASH_VERSINFO[0] >= 4)) || die_usage "bash 4 or later is required (this is $BASH_VERSION)"
+# bash 4 for associative arrays, and 4.4 because older versions treat "${refs[@]}" on an empty
+# array as unbound under `set -u`.
+((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) ||
+  die_usage "bash 4.4 or later is required (this is $BASH_VERSION)"
 
 source_dir=""
 server=""
