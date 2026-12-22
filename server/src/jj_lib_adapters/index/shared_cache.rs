@@ -839,7 +839,7 @@ impl ScopedCommitGraphCache {
     }
 
     fn log_audit_access(&self, requested: usize, hits: u64, coalesced: u64, misses: u64) {
-        tracing::info!(
+        tracing::debug!(
             target: "audit",
             event = "shared_commit_graph_cache_access",
             project_id = %self.project_id,
@@ -2701,5 +2701,62 @@ mod tests {
         assert_eq!(recovered.len(), batch.len());
         assert_eq!(shared.len(), batch.len());
         assert_eq!(shared.inflight_len(), 0);
+    }
+
+    /// Counts `audit` events at INFO or above (the level `DEFAULT_LOG_FILTER` always keeps).
+    struct InfoAuditCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InfoAuditCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if meta.target() == "audit" && *meta.level() <= tracing::Level::INFO {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_cache_logs_one_info_audit_line_per_request_not_per_commit() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let counting = Arc::new(CountingMetadataStore::new());
+        let store = make_store(counting.clone());
+        let ids = seed_linear_chain(&store, "proj-audit", "repo-audit", 1, 32).await;
+        let shared = Arc::new(SharedCommitGraphCache::new(1024));
+        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let alice = test_identity("alice", CallerKind::OidcUser);
+
+        let info_audit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(InfoAuditCounter(info_audit.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // One request: bind the scoped cache (the audit trail), then walk 32 commits through it,
+        // cold and then warm. A walk looks commits up one at a time, so a per-lookup INFO line
+        // would log once per commit.
+        for _ in 0..2 {
+            info_audit.store(0, Ordering::SeqCst);
+            let scoped = authorizer
+                .authorize_read_identity(Some(&alice))
+                .authorized_commit_graph_cache("proj-audit", Some(&shared))
+                .unwrap()
+                .unwrap();
+            let index = ServerIndex::with_project_id_and_cache_capacity(
+                store.clone(),
+                "repo-audit".into(),
+                "proj-audit".into(),
+                0,
+            )
+            .with_shared_commit_graph_cache(scoped);
+            assert!(index.is_ancestor(&ids[0], &ids[31]).await.unwrap());
+            assert_eq!(
+                info_audit.load(Ordering::SeqCst),
+                1,
+                "only the bind line is INFO"
+            );
+        }
     }
 }
