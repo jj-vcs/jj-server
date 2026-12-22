@@ -2339,6 +2339,22 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
             .as_ref(),
         file_bytes
     );
+    // An empty file. (Not one over Cloud Storage's 16 MiB resumable-upload threshold:
+    // google-cloud-storage sends the emulator a `Host` without its port, and fake-gcs-server
+    // builds the resumable upload's URL from it.)
+    let empty_file = dir.path().join("empty.bin");
+    std::fs::write(&empty_file, b"").unwrap();
+    let empty_blob_id = vec![0x84; jj_server_common::FILE_ID_LENGTH];
+    blobs
+        .put_blob_from_file(&empty_blob_id, &empty_file, 0)
+        .await
+        .unwrap();
+    let read = blobs
+        .get_blob_range(&empty_blob_id, 0, None)
+        .await
+        .unwrap()
+        .expect("empty blob must exist");
+    assert!(read.is_empty(), "{read:?}");
 }
 #[tokio::test]
 async fn composite_and_default_get_commits_with_generations_batch_filter_root_dedup_and_propagate_errors()

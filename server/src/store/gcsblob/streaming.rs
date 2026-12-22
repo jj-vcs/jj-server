@@ -27,7 +27,8 @@
 //! Uploads set `if_generation_match(0)` and treat HTTP 412 (`FailedPrecondition`) as
 //! idempotent success so concurrent uploads of identical digests avoid overwrite contention.
 //! File uploads pass a precomputed CRC32C (`with_known_crc32c`), so it travels in the upload
-//! metadata and Cloud Storage refuses a mismatching payload before the object exists.
+//! metadata and Cloud Storage refuses a mismatching payload before the object exists; the store
+//! reports that refusal as `StoreError::Corruption`, as for the client's own `ChecksumMismatch`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -46,12 +47,21 @@ use crate::store::{
     BlobRecord, BlobStore, StoreError, StoreResult, expected_range_len, stream_inline_blob,
 };
 
-/// Reads `file` to its end and returns it rewound, with the CRC32C of its contents.
-async fn file_crc32c(
-    mut file: tokio::fs::File,
+/// Returns `file` rewound, with the CRC32C of all its contents. The read and hash run in one task
+/// on the blocking pool, which stops at its next read once this future is dropped.
+pub(super) async fn file_crc32c(
+    file: tokio::fs::File,
     path: &Path,
 ) -> StoreResult<(tokio::fs::File, u32)> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use std::io::{Read, Seek};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 
     let read_err = |e: std::io::Error| {
         StoreError::Backend(format!(
@@ -59,17 +69,62 @@ async fn file_crc32c(
             path.display()
         ))
     };
-    let mut crc = 0;
-    let mut buf = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut buf).await.map_err(read_err)?;
-        if n == 0 {
-            break;
+    let mut file = file.into_std().await;
+    let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let cancelled = Arc::clone(&cancel.0);
+    let hashed = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        file.rewind()?;
+        let mut crc = 0;
+        let mut buf = vec![0; 1 << 20];
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "the upload was cancelled",
+                ));
+            }
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc = crc32c::crc32c_append(crc, &buf[..n]);
         }
-        crc = crc32c::crc32c_append(crc, &buf[..n]);
+        file.rewind()?;
+        Ok((file, crc))
+    })
+    .await
+    .map_err(|e| StoreError::Backend(format!("CRC32C task of {} failed: {e}", path.display())))?;
+    let (file, crc) = hashed.map_err(read_err)?;
+    Ok((tokio::fs::File::from_std(file), crc))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// XORed into the CRC32C a file upload sends, so a test can make Cloud Storage refuse it.
+    pub(super) static CRC32C_FLIP: u32;
+}
+
+/// Whether `err` is Cloud Storage refusing an upload whose payload does not match the CRC32C sent
+/// with it: an HTTP 400 that names the CRC32C ("Provided CRC32C ... doesn't match calculated
+/// CRC32C ..."). Other 400s, such as a requester-pays bucket without a user project, are not.
+pub(super) fn is_crc32c_refusal(err: &google_cloud_gax::error::Error) -> bool {
+    const NEEDLE: &[u8] = b"CRC32C";
+    err.http_status_code() == Some(400)
+        && (err
+            .status()
+            .is_some_and(|status| status.message.contains("CRC32C"))
+            || err
+                .http_payload()
+                .is_some_and(|payload| payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)))
+}
+
+/// The CRC32C to send with a file upload: `crc32c`, or in a test the one `CRC32C_FLIP` makes.
+fn sent_crc32c(crc32c: u32) -> u32 {
+    #[cfg(test)]
+    if let Ok(flip) = CRC32C_FLIP.try_with(|flip| *flip) {
+        return crc32c ^ flip;
     }
-    file.rewind().await.map_err(read_err)?;
-    Ok((file, crc))
+    crc32c
 }
 
 fn check_reported_object_size(
@@ -429,7 +484,7 @@ where
             let res = self
                 .client
                 .write_object(&self.bucket_resource, key, file)
-                .with_known_crc32c(crc32c)
+                .with_known_crc32c(sent_crc32c(crc32c))
                 .set_if_generation_match(0)
                 .set_cache_control(IMMUTABLE_CACHE_CONTROL)
                 .set_content_type("application/octet-stream")
@@ -440,6 +495,15 @@ where
                 Ok(_) => Ok(()),
                 // Object already exists with identical content-addressed digest.
                 Err(err) if is_precondition_failed(&err) => Ok(()),
+                // With the CRC32C in the upload, Cloud Storage refuses a payload that does not
+                // match it with HTTP 400. Without it, the client found the mismatch itself
+                // (`ChecksumMismatch`), which is `Corruption` too.
+                Err(err) if is_crc32c_refusal(&err) => {
+                    Err(StoreError::Corruption(format!(
+                        "Cloud Storage refused blob {}: its CRC32C 0x{crc32c:08x} does not match the uploaded bytes: {err}",
+                        hex::encode(blob_id)
+                    )))
+                }
                 Err(err) => Err(map_gcs_err(err)),
             }
         })
