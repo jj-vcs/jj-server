@@ -76,6 +76,7 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "list_commits",
         "write_stopped",
         "deadline",
+        "slice_trailers",
     ];
     for case in cases {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -174,6 +175,10 @@ async fn read_retry_case() {
     }
     if case == "list_commits" {
         list_commits_after_daemon_killed(&ws, &state_dir, server.url(), &store, &mut daemons).await;
+        return;
+    }
+    if case == "slice_trailers" {
+        slice_with_daemon_killed_before_trailers(&state_dir, &mut daemons).await;
         return;
     }
     if case == "deadline" {
@@ -551,7 +556,7 @@ async fn write_with_daemon_stopped(
 /// A call whose own deadline expires while a healthy daemon waits on a slow jj-server fails, but
 /// does not mark the daemon unavailable: the next call still goes through it.
 async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
-    let (url, upstream) = fake_upstream::serve().await;
+    let (url, upstream) = fake_upstream::serve(Vec::new()).await;
     // On the shared runtime, as the backend's own calls, where the route to the daemon is cached.
     let read_symlink = |id: u8, timeout: Option<Duration>| {
         let url = url.clone();
@@ -607,14 +612,55 @@ async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
     );
 }
 
-/// A jj-server that misbehaves on purpose. `ReadSymlink` answers [`SLOW_SYMLINK_ID`] only after a
-/// long delay, and records the peer address of every call.
+/// A ranged read through the daemon whose last byte reached the caller succeeds when the daemon
+/// dies before the call's trailers came: the data is complete.
+async fn slice_with_daemon_killed_before_trailers(state_dir: &Path, daemons: &mut KillOnDrop) {
+    let file: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let backend = JjServerBackend::from_config(JjServerConfig {
+        server_url: fake_upstream::serve(file.clone()).await.0,
+        repo_id: "held-trailers".to_owned(),
+        project_id: None,
+    });
+    let (offset, length) = (100, 1000);
+    let id = FileId::new(vec![0x11; 20]);
+    let read = async {
+        let mut chunks = backend
+            .read_file_range(path("f"), &id, offset as u64, Some(length as u64), None)
+            .await?;
+        let mut content = Vec::new();
+        while content.len() < length {
+            content.extend_from_slice(&chunks.next().await.expect("the rest of the range")?);
+        }
+        let pid = daemon_pid(state_dir);
+        daemons.0.push(pid.clone());
+        signal("-KILL", &pid);
+        while let Some(chunk) = chunks.next().await {
+            content.extend_from_slice(&chunk?);
+        }
+        Ok::<_, jj_lib::backend::BackendError>(content)
+    };
+    let content = tokio::time::timeout(Duration::from_secs(15), read)
+        .await
+        .expect("read hung")
+        .unwrap_or_else(|err| panic!("read failed: {err}"));
+    assert!(
+        content == file[offset..offset + length],
+        "read {} bytes",
+        content.len()
+    );
+}
+
+/// A jj-server that misbehaves on purpose. `ReadFile` sends the range and then never ends the
+/// call, so the daemon, which passes a ranged read through, has sent the whole range but not the
+/// call's trailers. `ReadSymlink` answers [`SLOW_SYMLINK_ID`] only after a long delay, and records
+/// the peer address of every call.
 mod fake_upstream {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use futures::StreamExt as _;
     use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
     use jj_server_common::backend::*;
     use tonic::{Request, Response, Status, Streaming};
@@ -623,14 +669,16 @@ mod fake_upstream {
     pub const SLOW_SYMLINK_ID: u8 = 0x5e;
 
     pub struct Upstream {
+        file: Vec<u8>,
         pub symlink_peers: Mutex<Vec<Option<SocketAddr>>>,
     }
 
-    /// Returns the URL and the server.
-    pub async fn serve() -> (String, Arc<Upstream>) {
+    /// Serves `file` for every file id; returns the URL and the server.
+    pub async fn serve(file: Vec<u8>) -> (String, Arc<Upstream>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let upstream = Arc::new(Upstream {
+            file,
             symlink_peers: Mutex::default(),
         });
         let incoming =
@@ -654,9 +702,15 @@ mod fake_upstream {
             Pin<Box<dyn futures::Stream<Item = Result<ReadFileResponse, Status>> + Send>>;
         async fn read_file(
             &self,
-            _: Request<ReadFileRequest>,
+            req: Request<ReadFileRequest>,
         ) -> Result<Response<Self::ReadFileStream>, Status> {
-            unused()
+            let req = req.into_inner();
+            let start = req.offset as usize;
+            let chunk = self.file[start..start + req.max_bytes as usize].to_vec();
+            let data = futures::stream::iter([Ok(ReadFileResponse { chunk })]);
+            Ok(Response::new(
+                data.chain(futures::stream::pending()).boxed(),
+            ))
         }
         async fn register_project(
             &self,
