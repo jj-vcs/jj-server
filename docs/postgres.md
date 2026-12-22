@@ -43,7 +43,7 @@ Create an empty PostgreSQL database and an S3 bucket, then start the server imag
 | `S3_ENDPOINT` | `http://minio:9000` | Only for stores other than Amazon S3. |
 | `S3_PATH_STYLE` | `true` | Only for stores that need path-style addressing, such as MinIO. |
 | `S3_AUTO_CREATE_BUCKET` | `true` | Optional. Create the bucket when it is missing. |
-| `JJ_SERVER_AUTH_TOKEN` | a long random string | Bearer token that clients send by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. |
+| `JJ_SERVER_AUTH_TOKEN` | a long random string | Bearer token that clients send via `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` or `JJ_SERVER_CLIENT_AUTH_TOKEN`. |
 
 Keep the database URL and the secret key out of command-line arguments, so they do not show up in process listings. Set them in your shell, or in a file passed with `--env-file`, and forward them by name:
 
