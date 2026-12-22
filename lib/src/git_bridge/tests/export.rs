@@ -2758,12 +2758,8 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
         .join(real_missing_oid.to_string());
     fs::create_dir_all(replace_ref_path.parent().unwrap()).unwrap();
     fs::write(&replace_ref_path, format!("{decoy_oid}\n")).unwrap();
-    // In gix 0.85.0, `core.useReplaceRefs = false` loads `refs/replace/*` into the ODB's
+    // With the default `core.useReplaceRefs`, gix loads `refs/replace/*` into the ODB's
     // replacement map; verify below that a default handle actually resolves the replacement.
-    let cfg_path = replace_dir.join("config");
-    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
-    cfg.push_str("\n[core]\n\tuseReplaceRefs = false\n");
-    fs::write(&cfg_path, cfg).unwrap();
     drop(replace_init);
 
     let replace_ts_repo =
@@ -5236,13 +5232,10 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
     let rep_ref_path = rep_dir.join("refs/replace").join(t_sub_oid.to_string());
     fs::create_dir_all(rep_ref_path.parent().unwrap()).unwrap();
     fs::write(&rep_ref_path, format!("{decoy_tree_oid}\n")).unwrap();
-    let rep_cfg_path = rep_dir.join("config");
-    let mut rep_cfg = fs::read_to_string(&rep_cfg_path).unwrap();
-    // In gix 0.85.0 (`open/repository.rs`), `core.useReplaceRefs = false` loads `refs/replace/*`
-    // into the ODB replacement map; verify below that a default handle actually sees the
-    // replacement so this test cannot become vacuous across gix upgrades.
-    rep_cfg.push_str("\n[core]\n\tuseReplaceRefs = false\n");
-    fs::write(&rep_cfg_path, rep_cfg).unwrap();
+    // With the default `core.useReplaceRefs`, gix loads `refs/replace/*` into the ODB
+    // replacement map; verify below that a default handle actually sees the replacement so
+    // this test cannot become vacuous across gix upgrades (gix 0.85 loaded it only with
+    // `useReplaceRefs = false`).
     drop(rep_repo);
     let rep_ts =
         gix::ThreadSafeRepository::open_opts(&rep_dir, gix::open::Options::isolated()).unwrap();

@@ -196,7 +196,7 @@ pub(super) async fn discover_git_refs(
                     false
                 } else {
                     let target_path =
-                        gix::path::try_from_bstr(gix::bstr::BStr::new(raw_target)).map_err(
+                        gix::path::from_bstr(gix::bstr::BStr::new(raw_target)).map_err(
                             |e| {
                                 format!(
                                     "Non-UTF-8 symbolic HEAD target {:?} in reftable repository {}: {e}",
