@@ -1175,6 +1175,20 @@ impl JjServerBackend {
                                 None => break,
                                 Some(Ok(extra)) if extra.chunk.is_empty() => {}
                                 Some(Ok(_)) => break,
+                                // The daemon failed after the range's last byte: the
+                                // data is complete, so the read does not fail.
+                                Some(Err(status))
+                                    if via_daemon
+                                        && !resumed
+                                        && crate::util::is_transport_failure(&status) =>
+                                {
+                                    tracing::debug!(
+                                        "ReadFile through jj-server-daemon failed after its last \
+                                         byte ({status}); ending the read"
+                                    );
+                                    crate::daemon_client::mark_daemon_unavailable();
+                                    break;
+                                }
                                 Some(Err(status)) => {
                                     tx.send(Err(status_error(status))).await.ok();
                                     return;
