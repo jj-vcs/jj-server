@@ -52,6 +52,7 @@ use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
+use tower::util::MapErr;
 use tracing::Instrument as _;
 
 use crate::daemon_client::{
@@ -111,10 +112,31 @@ impl Interceptor for ClientInterceptor {
     }
 }
 
-pub type AuthBackendClient = BackendServiceClient<InterceptedService<Channel, ClientInterceptor>>;
-pub type AuthOpStoreClient = OpStoreServiceClient<InterceptedService<Channel, ClientInterceptor>>;
+/// The channel under a client. A call on a jj-server-daemon route that fails before its response
+/// arrives, other than by its own deadline, marks the daemon unavailable for this process, as
+/// [`read_with_direct_retry`] does for a read: a failed write is not retried, but the RPCs after
+/// it go directly instead of waiting on a daemon that stopped. A failure after the response
+/// headers is not seen here.
+pub type RoutedChannel = MapErr<Channel, fn(tonic::transport::Error) -> tonic::transport::Error>;
+
+pub type AuthBackendClient =
+    BackendServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
+pub type AuthOpStoreClient =
+    OpStoreServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
 pub type AuthWorkspaceClient =
-    WorkspaceServiceClient<InterceptedService<Channel, ClientInterceptor>>;
+    WorkspaceServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
+
+fn mark_daemon_unavailable_on_error(err: tonic::transport::Error) -> tonic::transport::Error {
+    // The call's own request budget (`grpc-timeout`) elapsed, which says nothing about the
+    // daemon.
+    let deadline = std::iter::successors(std::error::Error::source(&err), |e| e.source())
+        .any(|e| e.is::<tonic::TimeoutExpired>());
+    if !deadline {
+        tracing::debug!("RPC through jj-server-daemon failed ({err}); routing directly");
+        mark_daemon_unavailable();
+    }
+    err
+}
 
 static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -559,7 +581,7 @@ pub(crate) fn is_transport_failure(err: &(dyn std::error::Error + 'static)) -> b
 
 async fn connect_routed_channel(
     server_url: impl Into<String>,
-) -> Result<(Channel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(RoutedChannel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
     let url_str = server_url.into();
     let (force_direct, via_daemon) = READ_ROUTE
         .try_with(|(force, flag)| (*force, Some(Arc::clone(flag))))
@@ -573,11 +595,17 @@ async fn connect_routed_channel(
         if let Some(flag) = via_daemon {
             flag.store(true, Ordering::Relaxed);
         }
-        return Ok((daemon_ch, interceptor));
+        return Ok((
+            MapErr::new(daemon_ch, mark_daemon_unavailable_on_error),
+            interceptor,
+        ));
     }
 
     let channel = connect_channel(url_str).await?;
-    Ok((channel, ClientInterceptor::direct()))
+    Ok((
+        MapErr::new(channel, std::convert::identity),
+        ClientInterceptor::direct(),
+    ))
 }
 
 pub async fn connect_backend_client(

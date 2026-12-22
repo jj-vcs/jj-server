@@ -74,6 +74,8 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "file_stopped_mid_read",
         "slice_mid_read",
         "list_commits",
+        "write_stopped",
+        "deadline",
     ];
     for case in cases {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -172,6 +174,14 @@ async fn read_retry_case() {
     }
     if case == "list_commits" {
         list_commits_after_daemon_killed(&ws, &state_dir, server.url(), &store, &mut daemons).await;
+        return;
+    }
+    if case == "deadline" {
+        deadline_through_daemon_keeps_it(&mut daemons).await;
+        return;
+    }
+    if case == "write_stopped" {
+        write_with_daemon_stopped(&state_dir, &store, &mut daemons).await;
         return;
     }
     if let Some(object_case) = ObjectCase::parse(&case) {
@@ -496,4 +506,259 @@ async fn list_commits_after_daemon_killed(
         index.as_index().has_id(&later_id).await.unwrap(),
         "the commit written after the first sync is not indexed: ListCommits did not retry"
     );
+}
+
+/// A write through a daemon that stopped answering fails and is not retried, since its outcome is
+/// unknown, but it marks the daemon unavailable: the next RPC goes directly at once instead of
+/// waiting about 6 s on the stopped daemon again.
+async fn write_with_daemon_stopped(
+    state_dir: &Path,
+    store: &JjServerOpHeadsStore,
+    daemons: &mut KillOnDrop,
+) {
+    use jj_lib::op_heads_store::OpHeadsStore as _;
+
+    // Through the daemon, which this read starts.
+    let heads = store.get_op_heads_without_reconciliation().await.unwrap();
+    let pid = daemon_pid(state_dir);
+    daemons.0.push(pid.clone());
+    signal("-STOP", &pid);
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        store.update_op_heads(&heads, &heads[0]),
+    )
+    .await
+    .expect("write hung")
+    .expect_err("a write through the stopped daemon fails");
+
+    let start = Instant::now();
+    let again = tokio::time::timeout(
+        Duration::from_secs(15),
+        store.get_op_heads_without_reconciliation(),
+    )
+    .await
+    .expect("read hung")
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(again, heads);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the read after the failed write took {elapsed:?}: it went through the stopped daemon"
+    );
+}
+
+/// A call whose own deadline expires while a healthy daemon waits on a slow jj-server fails, but
+/// does not mark the daemon unavailable: the next call still goes through it.
+async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
+    let (url, upstream) = fake_upstream::serve().await;
+    // On the shared runtime, as the backend's own calls, where the route to the daemon is cached.
+    let read_symlink = |id: u8, timeout: Option<Duration>| {
+        let url = url.clone();
+        let call = async move {
+            let mut client = jj_server_lib::util::connect_backend_client(url).await?;
+            let mut req = tonic::Request::new(jj_server_common::backend::ReadSymlinkRequest {
+                project_id: "deadline".to_owned(),
+                symlink_id: vec![id; 20],
+                path: String::new(),
+            });
+            if let Some(timeout) = timeout {
+                req.set_timeout(timeout);
+            }
+            Ok(client.read_symlink(req).await)
+        };
+        async { jj_server_lib::util::run_on_tokio(call).await.unwrap() }
+    };
+    // Through the daemon, which this call starts.
+    read_symlink(1, None).await.unwrap();
+    daemons.0.push(daemon_pid(&PathBuf::from(
+        std::env::var("JJ_SERVER_DAEMON_DIR").unwrap(),
+    )));
+
+    let status = read_symlink(
+        fake_upstream::SLOW_SYMLINK_ID,
+        Some(Duration::from_millis(300)),
+    )
+    .await
+    .expect_err("the call outlives its deadline");
+    // The client's own timer fired. tonic turns its `TimeoutExpired` into a bare `Cancelled`
+    // status with no source; one the daemon sent back would carry the response's metadata.
+    assert_eq!(status.code(), tonic::Code::Cancelled, "{status:?}");
+    assert!(
+        status.metadata().is_empty(),
+        "the daemon, not the client's timer, ended the call: {status:?}"
+    );
+    read_symlink(2, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    read_symlink(3, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(false);
+
+    // The daemon forwards every call on its one connection to jj-server; direct calls share
+    // another, the client's pooled one.
+    let peers = upstream.symlink_peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 4, "{peers:?}");
+    assert_ne!(
+        peers[3], peers[0],
+        "the first call went directly: {peers:?}"
+    );
+    assert!(
+        peers[..3].iter().all(|peer| *peer == peers[0]),
+        "the call after the expired deadline went directly: {peers:?}"
+    );
+}
+
+/// A jj-server that misbehaves on purpose. `ReadSymlink` answers [`SLOW_SYMLINK_ID`] only after a
+/// long delay, and records the peer address of every call.
+mod fake_upstream {
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+    use jj_server_common::backend::*;
+    use tonic::{Request, Response, Status, Streaming};
+
+    /// The byte a symlink id is made of to make `ReadSymlink` slow.
+    pub const SLOW_SYMLINK_ID: u8 = 0x5e;
+
+    pub struct Upstream {
+        pub symlink_peers: Mutex<Vec<Option<SocketAddr>>>,
+    }
+
+    /// Returns the URL and the server.
+    pub async fn serve() -> (String, Arc<Upstream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Arc::new(Upstream {
+            symlink_peers: Mutex::default(),
+        });
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(BackendServiceServer::from_arc(Arc::clone(&upstream)))
+                .serve_with_incoming(incoming),
+        );
+        (format!("http://{addr}"), upstream)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn unused<T>() -> Result<Response<T>, Status> {
+        Err(Status::unimplemented("not used by this test"))
+    }
+
+    #[tonic::async_trait]
+    impl BackendService for Upstream {
+        type ReadFileStream =
+            Pin<Box<dyn futures::Stream<Item = Result<ReadFileResponse, Status>> + Send>>;
+        async fn read_file(
+            &self,
+            _: Request<ReadFileRequest>,
+        ) -> Result<Response<Self::ReadFileStream>, Status> {
+            unused()
+        }
+        async fn register_project(
+            &self,
+            _: Request<RegisterProjectRequest>,
+        ) -> Result<Response<RegisterProjectResponse>, Status> {
+            unused()
+        }
+        async fn register_repository(
+            &self,
+            _: Request<RegisterRepositoryRequest>,
+        ) -> Result<Response<RegisterRepositoryResponse>, Status> {
+            unused()
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+            unused()
+        }
+        async fn read_commit(
+            &self,
+            _: Request<ReadCommitRequest>,
+        ) -> Result<Response<ReadCommitResponse>, Status> {
+            unused()
+        }
+        async fn write_commit(
+            &self,
+            _: Request<WriteCommitRequest>,
+        ) -> Result<Response<WriteCommitResponse>, Status> {
+            unused()
+        }
+        async fn list_commits(
+            &self,
+            _: Request<ListCommitsRequest>,
+        ) -> Result<Response<ListCommitsResponse>, Status> {
+            unused()
+        }
+        async fn resolve_commit_prefix(
+            &self,
+            _: Request<ResolveCommitPrefixRequest>,
+        ) -> Result<Response<ResolveCommitPrefixResponse>, Status> {
+            unused()
+        }
+        async fn resolve_change_prefix(
+            &self,
+            _: Request<ResolveChangePrefixRequest>,
+        ) -> Result<Response<ResolveChangePrefixResponse>, Status> {
+            unused()
+        }
+        async fn read_tree(
+            &self,
+            _: Request<ReadTreeRequest>,
+        ) -> Result<Response<ReadTreeResponse>, Status> {
+            unused()
+        }
+        async fn write_tree(
+            &self,
+            _: Request<WriteTreeRequest>,
+        ) -> Result<Response<WriteTreeResponse>, Status> {
+            unused()
+        }
+        async fn write_file(
+            &self,
+            _: Request<WriteFileRequest>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            unused()
+        }
+        async fn read_symlink(
+            &self,
+            req: Request<ReadSymlinkRequest>,
+        ) -> Result<Response<ReadSymlinkResponse>, Status> {
+            self.symlink_peers.lock().unwrap().push(req.remote_addr());
+            if req.get_ref().symlink_id == [SLOW_SYMLINK_ID; 20] {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(Response::new(ReadSymlinkResponse {
+                target: "target".to_owned(),
+            }))
+        }
+        async fn write_symlink(
+            &self,
+            _: Request<WriteSymlinkRequest>,
+        ) -> Result<Response<WriteSymlinkResponse>, Status> {
+            unused()
+        }
+        async fn write_files(
+            &self,
+            _: Request<WriteFilesRequest>,
+        ) -> Result<Response<WriteFilesResponse>, Status> {
+            unused()
+        }
+        async fn batch_write(
+            &self,
+            _: Request<BatchWriteRequest>,
+        ) -> Result<Response<BatchWriteResponse>, Status> {
+            unused()
+        }
+        async fn write_file_stream(
+            &self,
+            _: Request<Streaming<WriteFileChunk>>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            unused()
+        }
+    }
 }
