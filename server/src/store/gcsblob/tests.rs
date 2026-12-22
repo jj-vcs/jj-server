@@ -2937,8 +2937,9 @@ async fn replicated_single_replica_retries_primary_503_once_without_touching_pee
     server.abort();
 }
 
-#[tokio::test]
-async fn gcs_blob_store_contract_suite_emulator() {
+/// A store on a fresh bucket of the emulator at `STORAGE_EMULATOR_HOST`, or `None` without one
+/// (a panic with `JJ_SERVER_REQUIRE_GCS=1`).
+async fn emulator_store(test: &str) -> Option<Arc<GcsBlobStore>> {
     let require_gcs = matches!(
         std::env::var("JJ_SERVER_REQUIRE_GCS").ok().as_deref(),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
@@ -2949,12 +2950,9 @@ async fn gcs_blob_store_contract_suite_emulator() {
         .filter(|s| !s.is_empty());
     let Some(endpoint) = emulator_host else {
         if require_gcs {
-            panic!(
-                "gcs_blob_store_contract_suite_emulator: JJ_SERVER_REQUIRE_GCS=1 but \
-                 STORAGE_EMULATOR_HOST is not set"
-            );
+            panic!("{test}: JJ_SERVER_REQUIRE_GCS=1 but STORAGE_EMULATOR_HOST is not set");
         }
-        return;
+        return None;
     };
     let bucket_suffix = uuid::Uuid::new_v4().simple().to_string();
     let bucket = format!("jj-server-contract-{}", &bucket_suffix[..12]);
@@ -2964,6 +2962,79 @@ async fn gcs_blob_store_contract_suite_emulator() {
         emulator: true,
         disable_read_retries: false,
     };
-    let store = Arc::new(GcsBlobStore::connect(&cfg).await.unwrap());
+    Some(Arc::new(GcsBlobStore::connect(&cfg).await.unwrap()))
+}
+
+#[tokio::test]
+async fn gcs_blob_store_contract_suite_emulator() {
+    let Some(store) = emulator_store("gcs_blob_store_contract_suite_emulator").await else {
+        return;
+    };
     crate::store::tests::run_blob_store_contract_tests(store).await;
+}
+
+/// Cloud Storage refuses a file upload whose CRC32C doesn't match its payload: the store reports
+/// it as corruption, as it did when the client found the mismatch, and stores nothing.
+#[tokio::test]
+async fn gcs_file_upload_with_a_wrong_crc32c_is_corruption_emulator() {
+    use crate::store::BlobStore as _;
+
+    let Some(store) =
+        emulator_store("gcs_file_upload_with_a_wrong_crc32c_is_corruption_emulator").await
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    std::fs::write(&path, b"from-temp-file-payload").unwrap();
+    let blob_id = vec![0x86; jj_server_common::FILE_ID_LENGTH];
+    let err = super::streaming::CRC32C_FLIP
+        .scope(1, store.put_blob_from_file(&blob_id, &path, 22))
+        .await
+        .expect_err("Cloud Storage accepted a wrong CRC32C");
+    assert!(matches!(err, StoreError::Corruption(_)), "{err:?}");
+    assert!(store.get_blob(&blob_id).await.unwrap().is_none());
+}
+
+/// Only an HTTP 400 that names the CRC32C is a checksum refusal; another 400 stays a bad request.
+#[test]
+fn only_a_400_naming_the_crc32c_is_a_crc32c_refusal() {
+    use super::streaming::is_crc32c_refusal;
+    let http = |code: u16, body: &'static str| {
+        google_cloud_gax::error::Error::http(code, Default::default(), body.into())
+    };
+    let refusal = r#"{"error":{"code":400,"message":"Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"5mPZ0g==\"."}}"#;
+    assert!(is_crc32c_refusal(&http(400, refusal)));
+    // fake-gcs-server's wording.
+    assert!(is_crc32c_refusal(&http(
+        400,
+        r#"provided CRC32C "AAAAAA==" doesn't match calculated CRC32C "5mPZ0g==""#
+    )));
+    assert!(!is_crc32c_refusal(&http(
+        400,
+        r#"{"error":{"code":400,"message":"Bucket is a requester pays bucket but no user project provided."}}"#
+    )));
+    assert!(!is_crc32c_refusal(&http(412, refusal)));
+}
+
+/// The CRC32C covers a whole file longer than the 1 MiB read buffer, wherever the file was, and
+/// the file comes back rewound for the upload.
+#[tokio::test]
+async fn file_crc32c_hashes_the_whole_file_and_rewinds_it() {
+    use tokio::io::AsyncReadExt;
+
+    let bytes: Vec<u8> = (0..(2 << 20) + 1).map(|i: u32| (i % 251) as u8).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    for skip in [0, 7] {
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let mut skipped = vec![0; skip];
+        file.read_exact(&mut skipped).await.unwrap();
+        let (mut file, crc) = super::streaming::file_crc32c(file, &path).await.unwrap();
+        assert_eq!(crc, crc32c::crc32c(&bytes), "skip {skip}");
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).await.unwrap();
+        assert!(read == bytes, "skip {skip}: not rewound");
+    }
 }
