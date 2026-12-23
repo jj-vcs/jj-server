@@ -2996,25 +2996,42 @@ async fn gcs_file_upload_with_a_wrong_crc32c_is_corruption_emulator() {
     assert!(store.get_blob(&blob_id).await.unwrap().is_none());
 }
 
-/// Only an HTTP 400 that names the CRC32C is a checksum refusal; another 400 stays a bad request.
+/// Only an HTTP 400 saying that the payload doesn't match the CRC32C is a checksum refusal;
+/// another 400, also one about the CRC32C, stays a bad request.
 #[test]
-fn only_a_400_naming_the_crc32c_is_a_crc32c_refusal() {
+fn only_a_400_saying_the_crc32c_does_not_match_is_a_crc32c_refusal() {
+    use google_cloud_gax::error::Error;
+
     use super::streaming::is_crc32c_refusal;
-    let http = |code: u16, body: &'static str| {
-        google_cloud_gax::error::Error::http(code, Default::default(), body.into())
+    // Cloud Storage's JSON error, as the client parses it: a service error whose status carries
+    // the message, unescaped.
+    let json = |code: u16, body: &'static str| {
+        let status = google_cloud_gax::error::rpc::Status::try_from(&bytes::Bytes::from_static(
+            body.as_bytes(),
+        ))
+        .unwrap();
+        Error::service_with_http_metadata(status, Some(code), None)
     };
-    let refusal = r#"{"error":{"code":400,"message":"Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"5mPZ0g==\"."}}"#;
-    assert!(is_crc32c_refusal(&http(400, refusal)));
-    // fake-gcs-server's wording.
-    assert!(is_crc32c_refusal(&http(
-        400,
-        r#"provided CRC32C "AAAAAA==" doesn't match calculated CRC32C "5mPZ0g==""#
-    )));
-    assert!(!is_crc32c_refusal(&http(
+    let refusal = r#"{"error":{"code":400,"message":"Provided CRC32C \"AAAAAA==\" doesn\u0027t match calculated CRC32C \"5mPZ0g==\"."}}"#;
+    assert!(is_crc32c_refusal(&json(400, refusal)));
+    assert!(!is_crc32c_refusal(&json(412, refusal)));
+    assert!(!is_crc32c_refusal(&json(
         400,
         r#"{"error":{"code":400,"message":"Bucket is a requester pays bucket but no user project provided."}}"#
     )));
-    assert!(!is_crc32c_refusal(&http(412, refusal)));
+    assert!(!is_crc32c_refusal(&json(
+        400,
+        r#"{"error":{"code":400,"message":"Invalid CRC32C metadata encoding."}}"#
+    )));
+    // fake-gcs-server's plain-text error, which the client keeps as the HTTP payload.
+    let text = |code: u16, body: &'static str| Error::http(code, Default::default(), body.into());
+    let refusal = r#"provided CRC32C "AAAAAA==" doesn't match calculated CRC32C "5mPZ0g==""#;
+    assert!(is_crc32c_refusal(&text(400, refusal)));
+    assert!(!is_crc32c_refusal(&text(412, refusal)));
+    assert!(!is_crc32c_refusal(&text(
+        400,
+        "Invalid CRC32C metadata encoding"
+    )));
 }
 
 /// The CRC32C covers a whole file longer than the 1 MiB read buffer, wherever the file was, and
@@ -3031,10 +3048,31 @@ async fn file_crc32c_hashes_the_whole_file_and_rewinds_it() {
         let mut file = tokio::fs::File::open(&path).await.unwrap();
         let mut skipped = vec![0; skip];
         file.read_exact(&mut skipped).await.unwrap();
-        let (mut file, crc) = super::streaming::file_crc32c(file, &path).await.unwrap();
+        let (mut file, crc) = super::streaming::file_crc32c(file, &path, bytes.len() as u64)
+            .await
+            .unwrap();
         assert_eq!(crc, crc32c::crc32c(&bytes), "skip {skip}");
         let mut read = Vec::new();
         file.read_to_end(&mut read).await.unwrap();
         assert!(read == bytes, "skip {skip}: not rewound");
+    }
+}
+
+/// A staged file whose length is not the size the upload was given, as when it changed after its
+/// size was checked, fails before anything is uploaded.
+#[tokio::test]
+async fn file_crc32c_refuses_a_file_of_another_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    std::fs::write(&path, b"from-temp-file-payload").unwrap();
+    for size in [5, 23] {
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let err = super::streaming::file_crc32c(file, &path, size)
+            .await
+            .expect_err("hashed a file of another size");
+        assert!(
+            matches!(&err, StoreError::Backend(msg) if msg.contains(&format!("changed while hashing: read 22 bytes, expected {size}"))),
+            "{err:?}"
+        );
     }
 }
