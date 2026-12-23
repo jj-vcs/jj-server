@@ -4335,6 +4335,26 @@ fn actor_iss_is_stamped_in_config_mode_for_real_issuers_only() {
     }
     .build();
     assert_eq!(stamp(&legacy), None);
+    // A Google service account is stamped with the Google issuer and its numeric unique ID.
+    let google_sa = TestIdentity {
+        kind: CallerKind::OidcServiceAccount,
+        subject: "109876543210987654321".into(),
+        issuer: Some("https://accounts.google.com".into()),
+        email: Some("ci@proj.iam.gserviceaccount.com".into()),
+        stamp_issuer: true,
+        ..TestIdentity::default()
+    }
+    .build();
+    assert_eq!(
+        stamp(&google_sa),
+        Some(b"https://accounts.google.com".to_vec())
+    );
+    let mut commit = jj_server_common::backend::Commit::default();
+    apply_commit_actor_attribution(Some(&google_sa), &mut commit);
+    assert_eq!(
+        commit.external_ids.get(ACTOR_SUB_EXTERNAL_ID_KEY).cloned(),
+        Some(b"109876543210987654321".to_vec())
+    );
     // TokenReview's "issuer" is the same endpoint URL in every cluster, so it is never stamped.
     let k8s = TestIdentity {
         kind: CallerKind::K8sServiceAccount,

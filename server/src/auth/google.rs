@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Google ID tokens: classification by audience, and admission of Workspace users.
+//! Google ID tokens: classification by audience, and admission of users and service accounts.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Google is a public issuer: anyone with a Google account can mint a token for a shared
@@ -20,13 +20,17 @@
 //! and a token that fits no class yields no identity, just a typed "not admissible" result.
 //! A Workspace user needs `email_verified` (boolean `true` or the string `"true"`), an email and
 //! a hosted domain (`hd`); `azp`, when present, must equal `aud`, and `aud` must be one string.
-//! Domain membership is decided by `hd` only, never by the email's suffix. Admission then needs
-//! an explicit domain or email; there is no `any` rule for a public issuer.
+//! Domain membership is decided by `hd` only, never by the email's suffix. A service account
+//! needs its own audiences (never a gcloud client ID, never shared with users), a verified
+//! `*.gserviceaccount.com` email (`format=full`), no `hd`, and `azp` equal to `sub`. Admission
+//! then needs an explicit domain, email or subject; there is no `any` rule for a public issuer.
 //!
 //! # Cross-Process and RPC Boundaries
 //! The JWKS endpoint is pinned and has no production override; tests build the authenticator
 //! in process with a test JWKS. The identity records the canonical `https://` issuer and the
 //! stable numeric `sub`; the email feeds admission and the Git author, never the subject.
+//! Users and service accounts draw `sub` from Google's one numeric ID space, so the principal
+//! (issuer and `sub`) needs no class.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -50,15 +54,62 @@ pub(super) const NOT_A_WORKSPACE_USER: &str = "this Google token is not for a Wo
 /// Hosted domains that can never appear as `hd`, so a rule naming one is a mistake.
 const CONSUMER_DOMAINS: [&str; 2] = ["gmail.com", "googlemail.com"];
 
+/// The message for a validly signed token under a service-account audience that carries no
+/// verified service-account email.
+pub(super) const NOT_A_SERVICE_ACCOUNT: &str = "this Google token is not a service account \
+     token with an email; on a VM request it with format=full, or run `gcloud auth \
+     print-identity-token --audiences=<audience> --include-email` as the service account.";
+
+/// Domain suffix of every Google service-account email.
+const SERVICE_ACCOUNT_EMAIL_SUFFIX: &str = ".gserviceaccount.com";
+
+/// The message for a validly signed token under a service-account audience that is not a
+/// service account's: a user-shaped token, or an unverified or non-service-account email.
+pub(super) const NOT_A_SERVICE_ACCOUNT_TOKEN: &str = "this Google token is not a service \
+     account's; this audience is for service accounts only.";
+
+/// Suffix of OAuth client IDs, which are user audiences and never service-account audiences.
+pub(super) const OAUTH_CLIENT_AUDIENCE_SUFFIX: &str = ".apps.googleusercontent.com";
+
 /// The audiences of each Google token class. Lists never overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct GoogleClasses {
     pub(super) user_audiences: Vec<String>,
+    pub(super) service_account_audiences: Vec<String>,
 }
 
 impl GoogleClasses {
+    /// Refuses overlapping classes, and OAuth client IDs as service-account audiences.
+    pub(super) fn new(
+        user_audiences: Vec<String>,
+        service_account_audiences: Vec<String>,
+    ) -> Result<Self, String> {
+        for aud in &service_account_audiences {
+            if aud
+                .to_ascii_lowercase()
+                .ends_with(OAUTH_CLIENT_AUDIENCE_SUFFIX)
+            {
+                return Err(format!(
+                    "service-account audience {aud:?} is an OAuth client ID; use a private \
+                     audience such as the server's URL"
+                ));
+            }
+            if user_audiences.contains(aud) {
+                return Err(format!(
+                    "audience {aud:?} is listed for both users and service accounts"
+                ));
+            }
+        }
+        Ok(Self {
+            user_audiences,
+            service_account_audiences,
+        })
+    }
+
     pub(super) fn all_audiences(&self) -> Vec<String> {
-        self.user_audiences.clone()
+        let mut all = self.user_audiences.clone();
+        all.extend(self.service_account_audiences.iter().cloned());
+        all
     }
 }
 
@@ -110,11 +161,6 @@ pub(super) fn classify_google(
             "Google token aud must be a single string".to_string(),
         ));
     };
-    if !classes.user_audiences.contains(aud) {
-        return Err(VerifyError::InvalidCredential(
-            "Google token audience matches no configured class".to_string(),
-        ));
-    }
     // Only a verified email is ever used.
     let email = email_verified(claims.email_verified.as_ref())
         .then(|| claim_str(claims.email.as_ref()))
@@ -122,6 +168,14 @@ pub(super) fn classify_google(
         .filter(|email| email.contains('@'))
         .map(|email| checked_text(email, "email"))
         .transpose()?;
+    if classes.service_account_audiences.contains(aud) {
+        return classify_service_account(claims, aud, email, issuer, subject);
+    }
+    if !classes.user_audiences.contains(aud) {
+        return Err(VerifyError::InvalidCredential(
+            "Google token audience matches no configured class".to_string(),
+        ));
+    }
     let hosted_domain = claim_str(claims.hd.as_ref())
         .filter(|hd| !hd.is_empty())
         .map(|hd| checked_text(hd, "hd"))
@@ -153,6 +207,155 @@ pub(super) fn classify_google(
         atespace: None,
         is_worker_for_actor: false,
     })
+}
+
+fn classify_service_account(
+    claims: &OidcClaims,
+    aud: &str,
+    email: Option<String>,
+    issuer: &Arc<str>,
+    subject: String,
+) -> Result<Authenticated, VerifyError> {
+    let email = email.filter(|email| {
+        email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && domain.ends_with(SERVICE_ACCOUNT_EMAIL_SUFFIX)
+        })
+    });
+    let has_hd = claims.hd.as_ref().is_some_and(|hd| !hd.is_null());
+    if claims.email.is_none() && !has_hd {
+        // No `format=full` email: the caller can fix the request.
+        return Err(VerifyError::NotAdmissible(
+            NOT_A_SERVICE_ACCOUNT.to_string(),
+        ));
+    }
+    let (Some(email), false) = (email, has_hd) else {
+        // A user's token, or an email that is unverified or not a service account's.
+        return Err(VerifyError::NotAdmissible(
+            NOT_A_SERVICE_ACCOUNT_TOKEN.to_string(),
+        ));
+    };
+    // A service account's own token names itself, by unique ID, as the authorized party: on
+    // the metadata server and with impersonation, with or without --audiences.
+    if claim_str(claims.azp.as_ref()) != Some(subject.as_str()) {
+        // Validly signed but fits no class: not admissible, as for a user token whose azp is
+        // another client.
+        return Err(VerifyError::NotAdmissible(
+            "this Google service-account token does not name the account itself (azp = its \
+             unique ID) as the authorized party; get it from the metadata server or with \
+             `gcloud auth print-identity-token --impersonate-service-account`."
+                .to_string(),
+        ));
+    }
+    Ok(Authenticated {
+        kind: CallerKind::OidcServiceAccount,
+        issuer: Some(Arc::clone(issuer)),
+        subject,
+        audience: Some(Arc::from(aud)),
+        email: Some(email),
+        hosted_domain: None,
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+    })
+}
+
+/// Admission rules for Google service accounts: members by email or numeric unique ID (`sub`),
+/// admins by unique ID only.
+///
+/// A deleted service account's email can be reused by a new account with a new unique ID, so
+/// email rules trust whoever may create service accounts in that project. That is accepted for
+/// membership, never for the admin role or project creation: unique IDs are never reused. The
+/// config loader refuses `create_projects` beside email rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GoogleServiceAccountRules {
+    pub(crate) emails: BTreeSet<String>,
+    pub(crate) subjects: BTreeSet<String>,
+    pub(crate) admin_subjects: BTreeSet<String>,
+    pub(crate) create_projects: bool,
+}
+
+impl GoogleServiceAccountRules {
+    /// Names the rule that admitted `identity`, for the admission log, in the precedence of
+    /// [`Self::admit`]: admin subject, then subject, then email.
+    pub(super) fn matched_rule(&self, identity: &CallerIdentity) -> &'static str {
+        if self.admin_subjects.contains(identity.subject()) {
+            "google.service_accounts.admin_subjects"
+        } else if self.subjects.contains(identity.subject()) {
+            "google.service_accounts.subjects"
+        } else {
+            "google.service_accounts.emails"
+        }
+    }
+
+    /// Admits a classified service account, or says why not.
+    pub(super) fn admit(
+        &self,
+        authenticated: Authenticated,
+    ) -> Result<(Authenticated, ServerRole, bool), NotAdmitted> {
+        let Some(email) = authenticated.email.as_deref() else {
+            return Err(NotAdmitted {
+                message: NOT_A_SERVICE_ACCOUNT.to_string(),
+            });
+        };
+        let is_admin = self.admin_subjects.contains(&authenticated.subject);
+        if !(is_admin
+            || self.emails.contains(email)
+            || self.subjects.contains(&authenticated.subject))
+        {
+            return Err(NotAdmitted {
+                message: format!(
+                    "{email} is signed in but is not allowed on this server; ask the operator."
+                ),
+            });
+        }
+        let role = if is_admin {
+            ServerRole::Admin
+        } else {
+            ServerRole::Member
+        };
+        Ok((authenticated, role, self.create_projects || is_admin))
+    }
+}
+
+/// Validates service-account emails: lower-cased, ending in `.gserviceaccount.com`.
+pub(super) fn service_account_email_set(
+    field: &str,
+    entries: &[String],
+) -> Result<BTreeSet<String>, String> {
+    let set = email_set(field, entries)?;
+    if let Some(bad) = set.iter().find(|email| {
+        !email
+            .split_once('@')
+            .is_some_and(|(_, domain)| domain.ends_with(SERVICE_ACCOUNT_EMAIL_SUFFIX))
+    }) {
+        return Err(format!(
+            "{field} entry {bad:?} is not a service-account email (*{SERVICE_ACCOUNT_EMAIL_SUFFIX})"
+        ));
+    }
+    Ok(set)
+}
+
+/// Validates service-account unique IDs: the decimal `sub` Google issues.
+pub(super) fn subject_set(field: &str, entries: &[String]) -> Result<BTreeSet<String>, String> {
+    let mut set = BTreeSet::new();
+    for entry in entries {
+        // Google unique IDs are decimal with no leading zero (21 digits today); anything else
+        // could never match and would silently admit no one.
+        if entry.is_empty()
+            || entry.len() > 32
+            || entry.starts_with('0')
+            || !entry.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(format!(
+                "{field} entry {entry:?} must be a numeric service-account unique ID"
+            ));
+        }
+        if !set.insert(entry.clone()) {
+            return Err(format!("{field} lists {entry:?} twice"));
+        }
+    }
+    Ok(set)
 }
 
 /// Admission rules for Google Workspace users.
@@ -289,6 +492,7 @@ mod tests {
     use crate::auth::oidc::OidcValidator;
 
     const USER_AUD: &str = "32555940559.apps.googleusercontent.com";
+    const SA_AUD: &str = "https://jj.example.com";
 
     struct TestKey {
         encoding_key: EncodingKey,
@@ -343,12 +547,11 @@ mod tests {
             keys: vec![key.jwk.clone()],
         })
         .await;
-        OidcValidator::google_for_test(
-            GoogleClasses {
-                user_audiences: vec![USER_AUD.to_string()],
-            },
-            uri,
-        )
+        OidcValidator::google_for_test(classes(), uri)
+    }
+
+    fn classes() -> GoogleClasses {
+        GoogleClasses::new(vec![USER_AUD.to_string()], vec![SA_AUD.to_string()]).unwrap()
     }
 
     fn now() -> u64 {
@@ -555,6 +758,7 @@ mod tests {
                 crate::auth::registry::JwtAuthenticator::Oidc(validator),
                 crate::auth::Admission::Google {
                     users: Some(rules()),
+                    service_accounts: None,
                 },
             )],
             None,
@@ -626,6 +830,7 @@ mod tests {
         let validator = OidcValidator::google_for_test(
             GoogleClasses {
                 user_audiences: vec![USER_AUD.to_string()],
+                service_account_audiences: Vec::new(),
             },
             format!("http://{addr}/oauth2/v3/certs"),
         );
@@ -678,6 +883,7 @@ mod tests {
         let validator = OidcValidator::google_for_test(
             GoogleClasses {
                 user_audiences: vec![USER_AUD.to_string()],
+                service_account_audiences: Vec::new(),
             },
             format!("http://{addr}/oauth2/v3/certs"),
         )
@@ -775,7 +981,28 @@ mod tests {
     fn the_admission_log_names_the_google_rule_that_admitted() {
         let admission = crate::auth::Admission::Google {
             users: Some(rules()),
+            service_accounts: Some(sa_rules()),
         };
+        for (email, sub, rule) in [
+            (
+                "ci@proj.iam.gserviceaccount.com",
+                "100000000000000000009",
+                "google.service_accounts.admin_subjects",
+            ),
+            (
+                "other@proj.iam.gserviceaccount.com",
+                "100000000000000000001",
+                "google.service_accounts.subjects",
+            ),
+            (
+                "ci@proj.iam.gserviceaccount.com",
+                "109876543210987654321",
+                "google.service_accounts.emails",
+            ),
+        ] {
+            let identity = admission.admit(sa(email, sub)).unwrap();
+            assert_eq!(admission.matched_rule(&identity), rule, "{sub}");
+        }
         for (email, hd, rule) in [
             (
                 "lead@example.com",
@@ -840,12 +1067,7 @@ mod tests {
         let mut jwk = Jwk::from_encoding_key(&encoding_key, Algorithm::ES256).unwrap();
         jwk.common.key_id = Some("ec".to_string());
         let uri = serve_jwks(JwkSet { keys: vec![jwk] }).await;
-        let validator = OidcValidator::google_for_test(
-            GoogleClasses {
-                user_audiences: vec![USER_AUD.to_string()],
-            },
-            uri,
-        );
+        let validator = OidcValidator::google_for_test(classes(), uri);
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some("ec".to_string());
         let token = jsonwebtoken::encode(&header, &user_claims(), &encoding_key).unwrap();
@@ -871,6 +1093,7 @@ mod tests {
                 crate::auth::registry::JwtAuthenticator::Oidc(google(&key).await),
                 crate::auth::Admission::Google {
                     users: Some(rules()),
+                    service_accounts: None,
                 },
             )],
             None,
@@ -908,6 +1131,183 @@ mod tests {
         );
         assert!(headers.get(jj_server_common::CALLER_KEY_HEADER).is_none());
         assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A VM service account's token requested with `format=full`, as observed.
+    fn sa_claims() -> serde_json::Value {
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": SA_AUD,
+            "azp": "109876543210987654321",
+            "sub": "109876543210987654321",
+            "email": "CI@proj.iam.gserviceaccount.com",
+            "email_verified": true,
+            "google": { "compute_engine": { "project_id": "proj", "zone": "z" } },
+            "iat": now(),
+            "exp": now() + 3600,
+        })
+    }
+
+    #[tokio::test]
+    async fn service_account_tokens_classify_under_their_own_audience() {
+        let key = TestKey::generate("k1");
+        let validator = google(&key).await;
+        let a = validator
+            .verify_detailed(&key.sign(&sa_claims()))
+            .await
+            .expect("a format=full service-account token verifies")
+            .authenticated;
+        assert_eq!(a.kind, CallerKind::OidcServiceAccount);
+        assert_eq!(a.subject, "109876543210987654321");
+        assert_eq!(a.audience.as_deref(), Some(SA_AUD));
+        assert_eq!(a.email.as_deref(), Some("ci@proj.iam.gserviceaccount.com"));
+        assert_eq!(a.hosted_domain, None);
+        let legacy_domain = with(
+            sa_claims(),
+            "email",
+            json!("p@developer.gserviceaccount.com"),
+        );
+        assert!(
+            validator
+                .verify_detailed(&key.sign(&legacy_domain))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn service_account_audience_needs_a_verified_service_account_email_and_no_hd() {
+        let key = TestKey::generate("k1");
+        let validator = google(&key).await;
+        let not_admissible = |res: Result<_, VerifyError>| match res {
+            Err(VerifyError::NotAdmissible(message)) => message,
+            Err(other) => panic!("expected not admissible, got {:?}", other.into_message()),
+            Ok(_) => panic!("expected not admissible, got an identity"),
+        };
+        // Without format=full there is no email: classification fails, without a crash.
+        let no_email = with(sa_claims(), "email", serde_json::Value::Null);
+        let no_email = with(no_email, "email_verified", serde_json::Value::Null);
+        let message = not_admissible(validator.verify_detailed(&key.sign(&no_email)).await);
+        assert_eq!(message, NOT_A_SERVICE_ACCOUNT);
+        let user_shaped = with(sa_claims(), "hd", json!("example.com"));
+        let message = not_admissible(validator.verify_detailed(&key.sign(&user_shaped)).await);
+        assert_eq!(message, NOT_A_SERVICE_ACCOUNT_TOKEN);
+        for (claim, value) in [
+            ("email_verified", json!(false)),
+            ("email", json!("alice@example.com")),
+            ("email", json!("x@gserviceaccount.com.evil.example")),
+            ("email", json!("@proj.iam.gserviceaccount.com")),
+            ("hd", json!("example.com")),
+        ] {
+            let claims = with(sa_claims(), claim, value.clone());
+            not_admissible(validator.verify_detailed(&key.sign(&claims)).await);
+        }
+        // A service account's token names itself, by unique ID, as the authorized party; its
+        // own email as azp is refused too.
+        for azp in [
+            json!("ci@proj.iam.gserviceaccount.com"),
+            json!(USER_AUD),
+            json!(SA_AUD),
+            json!("100000000000000000001"),
+            serde_json::Value::Null,
+        ] {
+            let claims = with(sa_claims(), "azp", azp);
+            not_admissible(validator.verify_detailed(&key.sign(&claims)).await);
+        }
+    }
+
+    #[test]
+    fn audience_classes_never_overlap_and_oauth_clients_are_user_audiences() {
+        assert!(GoogleClasses::new(vec![USER_AUD.into()], vec![SA_AUD.into()]).is_ok());
+        let err = GoogleClasses::new(vec![], vec![USER_AUD.into()]).unwrap_err();
+        assert!(err.contains("OAuth client ID"), "{err}");
+        let err = GoogleClasses::new(vec![SA_AUD.into()], vec![SA_AUD.into()]).unwrap_err();
+        assert!(err.contains("both users and service accounts"), "{err}");
+    }
+
+    fn sa_rules() -> GoogleServiceAccountRules {
+        GoogleServiceAccountRules {
+            emails: service_account_email_set("e", &["ci@proj.iam.gserviceaccount.com".into()])
+                .unwrap(),
+            subjects: subject_set("s", &["100000000000000000001".into()]).unwrap(),
+            admin_subjects: subject_set("as", &["100000000000000000009".into()]).unwrap(),
+            create_projects: false,
+        }
+    }
+
+    fn sa(email: &str, sub: &str) -> Authenticated {
+        let mut a = Authenticated::bare(CallerKind::OidcServiceAccount, sub);
+        a.email = Some(email.to_string());
+        a
+    }
+
+    #[test]
+    fn service_accounts_are_admitted_by_email_or_unique_id_and_admins_by_unique_id_only() {
+        let rules = sa_rules();
+        let (_, role, create) = rules
+            .admit(sa(
+                "ci@proj.iam.gserviceaccount.com",
+                "109876543210987654321",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Member, false));
+        let (_, role, create) = rules
+            .admit(sa(
+                "recreated-elsewhere@proj.iam.gserviceaccount.com",
+                "100000000000000000001",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Member, false));
+        // The admin is named by unique ID: whatever its email, and a recreated account with
+        // the admin's email and a new unique ID is not an admin.
+        let (_, role, create) = rules
+            .admit(sa(
+                "ops@proj.iam.gserviceaccount.com",
+                "100000000000000000009",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Admin, true));
+        let recreated = GoogleServiceAccountRules {
+            emails: service_account_email_set("e", &["ops@proj.iam.gserviceaccount.com".into()])
+                .unwrap(),
+            ..sa_rules()
+        };
+        let (_, role, create) = recreated
+            .admit(sa(
+                "ops@proj.iam.gserviceaccount.com",
+                "100000000000000000077",
+            ))
+            .unwrap();
+        assert_eq!((role, create), (ServerRole::Member, false));
+        assert!(subject_set("s", &["0109876543210987654321".into()]).is_err());
+        assert!(subject_set("s", &["1".repeat(33)]).is_err());
+        let err = rules
+            .admit(sa("other@proj.iam.gserviceaccount.com", "2"))
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("other@proj.iam.gserviceaccount.com is signed in")
+        );
+    }
+
+    #[test]
+    fn a_service_account_only_configuration_admits_service_accounts_and_no_users() {
+        let admission = crate::auth::Admission::Google {
+            users: None,
+            service_accounts: Some(sa_rules()),
+        };
+        let identity = admission
+            .admit(sa(
+                "ci@proj.iam.gserviceaccount.com",
+                "109876543210987654321",
+            ))
+            .unwrap();
+        assert_eq!(identity.kind(), CallerKind::OidcServiceAccount);
+        assert!(
+            admission
+                .admit(user("alice@example.com", Some("example.com")))
+                .is_err()
+        );
     }
 
     fn rules() -> GoogleUserRules {
@@ -994,6 +1394,7 @@ mod tests {
                 crate::auth::registry::JwtAuthenticator::Oidc(google(&key).await),
                 crate::auth::Admission::Google {
                     users: Some(rules()),
+                    service_accounts: Some(sa_rules()),
                 },
             )],
             None,
@@ -1042,6 +1443,48 @@ mod tests {
             crate::auth::git_author_from_email(&identity),
             Some(("alice".to_string(), "alice@example.com".to_string()))
         );
+
+        let verdict = registry
+            .authenticate(&key.sign(&sa_claims()))
+            .await
+            .unwrap();
+        let identity = verdict
+            .admission
+            .admit(verdict.verified.authenticated)
+            .unwrap();
+        assert_eq!(identity.kind(), CallerKind::OidcServiceAccount);
+        assert_eq!(
+            identity.principal().map(|p| p.encode()),
+            Some("p1:27:https://accounts.google.com109876543210987654321".to_string())
+        );
+        assert_eq!(
+            crate::auth::git_author_from_email(&identity),
+            Some((
+                "ci".to_string(),
+                "ci@proj.iam.gserviceaccount.com".to_string()
+            ))
+        );
+        let other_azp = with(sa_claims(), "azp", json!("100000000000000000001"));
+        let err = registry
+            .authenticate(&key.sign(&other_azp))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            reason(&err).as_deref(),
+            Some(jj_server_common::AUTH_REASON_NOT_ADMITTED)
+        );
+        let no_email = with(sa_claims(), "email", serde_json::Value::Null);
+        let err = registry
+            .authenticate(&key.sign(&no_email))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            reason(&err).as_deref(),
+            Some(jj_server_common::AUTH_REASON_NOT_ADMITTED)
+        );
+        assert_eq!(err.message(), NOT_A_SERVICE_ACCOUNT);
 
         let expired = with(user_claims(), "exp", json!(now() - 3600));
         let err = registry

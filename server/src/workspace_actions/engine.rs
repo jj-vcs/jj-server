@@ -573,9 +573,12 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
     let Some(caller) = identity else {
         return ("jj-server".to_string(), "jj-server@localhost".to_string());
     };
-    // A verified email (Google Workspace users): the local part names the author.
-    if caller.kind() == CallerKind::OidcUser
-        && let Some((raw_name, raw_email)) = crate::auth::git_author_from_email(caller)
+    // A verified Google email (Workspace user or service account): the local part names the
+    // author.
+    if matches!(
+        caller.kind(),
+        CallerKind::OidcUser | CallerKind::OidcServiceAccount
+    ) && let Some((raw_name, raw_email)) = crate::auth::git_author_from_email(caller)
     {
         let name = sanitize_git_ident(&raw_name, "jj-server");
         let email = sanitize_git_ident(&raw_email, "jj-server@localhost");
@@ -609,7 +612,7 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
             let email = format!("{name}@{namespace}.svc.jj-server.local");
             (name, email)
         }
-        CallerKind::OidcUser => {
+        CallerKind::OidcUser | CallerKind::OidcServiceAccount => {
             let name = sanitize_git_ident(caller.subject(), "jj-server");
             let email = if name.contains('@') {
                 name.clone()
