@@ -4441,11 +4441,13 @@ fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
     use std::collections::BTreeSet;
     let subjects = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
     let rules = Admission::Rules {
-        admit: Admit::Subjects(subjects(&["member"])),
+        admit: Admit::Subjects(subjects(&["member", "creator"])),
+        project_creator_subjects: subjects(&["creator", "stranger"]),
         admin_subjects: subjects(&["admin"]),
         create_projects: false,
     };
     let auth = |sub: &str| admission::Authenticated::bare(CallerKind::OidcUser, sub);
+    assert!(rules.admit(auth("creator")).unwrap().may_create_projects());
     let member = rules.admit(auth("member")).unwrap();
     assert_eq!(member.role(), ServerRole::Member);
     assert!(!member.may_create_projects());
@@ -4458,6 +4460,7 @@ fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
     assert!(rules.admit(auth("stranger")).is_err());
     let creators = Admission::Rules {
         admit: Admit::Any,
+        project_creator_subjects: BTreeSet::new(),
         admin_subjects: BTreeSet::new(),
         create_projects: true,
     };

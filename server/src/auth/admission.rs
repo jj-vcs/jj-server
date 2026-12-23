@@ -464,6 +464,7 @@ pub(crate) enum Admission {
         admit: Admit,
         /// Admitted as admins; listed subjects need not repeat in `admit`.
         admin_subjects: BTreeSet<String>,
+        project_creator_subjects: BTreeSet<String>,
         /// Members may create projects; admins always may.
         create_projects: bool,
     },
@@ -526,6 +527,7 @@ impl Admission {
             Self::Rules {
                 admit,
                 admin_subjects,
+                project_creator_subjects,
                 create_projects,
             } => {
                 let subject = authenticated.subject.as_str();
@@ -548,8 +550,10 @@ impl Admission {
                 } else {
                     ServerRole::Member
                 };
+                let may_create =
+                    *create_projects || is_admin || project_creator_subjects.contains(subject);
                 let mut identity = CallerIdentity::from_authenticated(authenticated, role);
-                identity.create_projects = *create_projects || is_admin;
+                identity.create_projects = may_create;
                 identity.stamp_issuer = true;
                 Ok(identity)
             }
@@ -571,7 +575,7 @@ impl Admission {
         );
         match self.admit(authenticated) {
             Ok(identity) => {
-                log_admitted(&identity, self.matched_rule(&identity));
+                log_admitted(&identity, &self.matched_rule(&identity));
                 Ok(identity)
             }
             Err(not_admitted) => {
@@ -590,20 +594,23 @@ impl Admission {
 
     /// Names the rule that admitted `identity`, for the admission log. An admin rule wins over
     /// a membership rule, as in [`Self::admit`].
-    pub(in crate::auth) fn matched_rule(&self, identity: &CallerIdentity) -> &'static str {
+    pub(in crate::auth) fn matched_rule(
+        &self,
+        identity: &CallerIdentity,
+    ) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Legacy => "legacy",
-            Self::Static { .. } => "static_tokens.role",
+            Self::Legacy => "legacy".into(),
+            Self::Static { .. } => "static_tokens.role".into(),
             Self::Google {
                 users,
                 service_accounts,
             } => match identity.kind() {
                 CallerKind::OidcServiceAccount => service_accounts
                     .as_ref()
-                    .map_or("google", |rules| rules.matched_rule(identity)),
+                    .map_or("google".into(), |rules| rules.matched_rule(identity)),
                 _ => users
                     .as_ref()
-                    .map_or("google", |rules| rules.matched_rule(identity)),
+                    .map_or("google".into(), |rules| rules.matched_rule(identity)),
             },
             Self::Rules {
                 admit,
@@ -611,11 +618,11 @@ impl Admission {
                 ..
             } => {
                 if admin_subjects.contains(identity.subject()) {
-                    "admin_subjects"
+                    "admin_subjects".into()
                 } else {
                     match admit {
-                        Admit::Any => "admit.any",
-                        Admit::Subjects(_) => "admit.subjects",
+                        Admit::Any => "admit.any".into(),
+                        Admit::Subjects(_) => "admit.subjects".into(),
                     }
                 }
             }
@@ -669,7 +676,7 @@ impl AdmissionLog {
 /// email, rule, role and the project-creation capability, never the credential. Each distinct
 /// decision is logged at most once per [`ADMISSION_LOG_INTERVAL`], so an operator finds every
 /// admitted principal in the log, and when its rule or role changed, without a line per call.
-pub(in crate::auth) fn log_admitted(identity: &CallerIdentity, rule: &'static str) {
+pub(in crate::auth) fn log_admitted(identity: &CallerIdentity, rule: &str) {
     let decision = (
         "admitted",
         identity.kind,
@@ -1149,6 +1156,7 @@ mod tests {
             admit: Admit::Subjects(BTreeSet::from([member.clone()])),
             admin_subjects: BTreeSet::from([admin.clone()]),
             create_projects: false,
+            project_creator_subjects: BTreeSet::new(),
         };
         let token = |subject: &str| {
             let mut authenticated = oidc_user("https://idp.example", subject);
@@ -1207,6 +1215,7 @@ mod tests {
             admit: Admit::Any,
             admin_subjects: BTreeSet::new(),
             create_projects: false,
+            project_creator_subjects: BTreeSet::new(),
         };
         let identity = any.admit(token(&member)).unwrap();
         assert_eq!(any.matched_rule(&identity), "admit.any");

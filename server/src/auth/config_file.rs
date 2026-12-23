@@ -19,7 +19,12 @@
 //! `admit = { subjects = [...] }`); a missing rule, an unknown key or an empty list is a startup
 //! error, and no role is implicit. The admin role comes only from `admin_subjects` (or, for
 //! static tokens, an explicit `role`), and the project-creation capability only from
-//! `create_projects = true`, which defaults to `false`; admins always hold it. Static tokens
+//! `create_projects = true` (default `false`) or a `project_creator_subjects` entry naming a
+//! subject the section admits; admins always hold it. Entries that could never take effect
+//! (a creator the section does not admit, an admin listed as a creator, a creator list beside
+//! `create_projects = true`, a selector listed in two `[google.users]` rules, a Google
+//! section-wide `create_projects = true` with no selectors of its own to cover) are startup errors,
+//! and a Google service account gets creation only by unique ID, never by email. Static tokens
 //! cannot sit beside a public-issuer authenticator unless `allow_alongside_public_issuers` is
 //! set, and then never as admins. Configured issuers must be stampable as `actor-iss`.
 //! `[google.users]` is the exception to `admit`: Google is a public issuer, so it admits only by
@@ -30,7 +35,7 @@
 //! Config mode excludes the legacy `--auth-*` flags (checked in `main.rs`) and takes effect by
 //! restart; there is no reload. Secrets stay in files the config names, never in the config.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -86,6 +91,20 @@ struct GoogleServiceAccountsSection {
     #[serde(default)]
     admin_subjects: Vec<String>,
     #[serde(default)]
+    project_creator_subjects: Vec<String>,
+    #[serde(default)]
+    create_projects: bool,
+}
+
+/// Additional selectors grant membership and optionally project creation.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserRule {
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    emails: Vec<String>,
+    #[serde(default)]
     create_projects: bool,
 }
 
@@ -93,6 +112,8 @@ struct GoogleServiceAccountsSection {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GoogleUsersSection {
+    #[serde(default)]
+    rules: Vec<UserRule>,
     audiences: Vec<String>,
     #[serde(default)]
     domains: Vec<String>,
@@ -142,6 +163,8 @@ struct OidcSection {
     #[serde(default)]
     admin_subjects: Vec<String>,
     #[serde(default)]
+    project_creator_subjects: Vec<String>,
+    #[serde(default)]
     create_projects: bool,
 }
 
@@ -157,6 +180,8 @@ struct TokenReviewSection {
     admit: AdmitSection,
     #[serde(default)]
     admin_subjects: Vec<String>,
+    #[serde(default)]
+    project_creator_subjects: Vec<String>,
     #[serde(default)]
     create_projects: bool,
 }
@@ -245,6 +270,7 @@ fn rule_admission(
     section: &str,
     admit: &AdmitSection,
     admin_subjects: &[String],
+    project_creator_subjects: &[String],
     create_projects: bool,
     public_issuer: bool,
 ) -> Result<Admission, String> {
@@ -267,11 +293,60 @@ fn rule_admission(
             ));
         }
     };
+    let admin_subjects = subject_set(&format!("{section}.admin_subjects"), admin_subjects)?;
+    let creators_field = format!("{section}.project_creator_subjects");
+    let project_creator_subjects = subject_set(&creators_field, project_creator_subjects)?;
+    let admitted = match &admit {
+        Admit::Any => None,
+        Admit::Subjects(subjects) => Some((subjects, "admit.subjects")),
+    };
+    check_project_creators(
+        &creators_field,
+        &project_creator_subjects,
+        admitted,
+        &admin_subjects,
+        create_projects,
+    )?;
     Ok(Admission::Rules {
         admit,
-        admin_subjects: subject_set(&format!("{section}.admin_subjects"), admin_subjects)?,
+        project_creator_subjects,
+        admin_subjects,
         create_projects,
     })
+}
+
+/// Refuses `project_creator_subjects` entries that can never take effect, as every other list in
+/// this file does: a subject the section does not admit by subject (`admitted`, when the
+/// section names its members; `None` admits every subject), an admin (admins always create),
+/// or any entry beside `create_projects = true`, which already covers every member.
+fn check_project_creators(
+    field: &str,
+    creators: &BTreeSet<String>,
+    admitted: Option<(&BTreeSet<String>, &str)>,
+    admin_subjects: &BTreeSet<String>,
+    create_projects: bool,
+) -> Result<(), String> {
+    if create_projects && !creators.is_empty() {
+        return Err(format!(
+            "{field} is redundant beside create_projects = true, which already lets every \
+             member create projects"
+        ));
+    }
+    for creator in creators {
+        if admin_subjects.contains(creator) {
+            return Err(format!(
+                "{field} lists {creator:?}, which is an admin; admins always create projects"
+            ));
+        }
+        if let Some((members, members_field)) = admitted
+            && !members.contains(creator)
+        {
+            return Err(format!(
+                "{field} lists {creator:?}, which {members_field} does not admit"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn audience_list(field: &str, entries: &[String]) -> Result<Vec<String>, String> {
@@ -302,12 +377,73 @@ fn google_authenticator(google: &GoogleSection) -> Result<(JwtAuthenticator, Adm
     let users = match &google.users {
         Some(users) => {
             user_audiences = audience_list("[google.users] audiences", &users.audiences)?;
-            let rules = GoogleUserRules {
+            let mut rules = GoogleUserRules {
                 domains: domain_set("[google.users] domains", &users.domains)?,
                 emails: email_set("[google.users] emails", &users.emails)?,
                 admin_emails: email_set("[google.users] admin_emails", &users.admin_emails)?,
-                create_projects: users.create_projects,
+                ..Default::default()
             };
+            // Compile the original section as one rule, then union the additional rules.
+            // A broad grant on the original section must not extend to unrelated selectors.
+            // With no selectors of its own it would grant creation to no one, silently.
+            if users.create_projects && rules.domains.is_empty() && rules.emails.is_empty() {
+                return Err(
+                    "[google.users] create_projects = true covers the section's own domains and \
+                     emails, and it lists none; set create_projects on a rules entry instead \
+                     (admins always create projects)"
+                        .to_string(),
+                );
+            }
+            if users.create_projects {
+                rules.creator_emails.clone_from(&rules.emails);
+                rules.creator_domains.clone_from(&rules.domains);
+            }
+            // Each selector belongs to one rule: a second listing could only be a mistake, or
+            // a creation grant hidden in another rule.
+            let mut domain_owner: BTreeMap<String, String> = rules
+                .domains
+                .iter()
+                .map(|domain| (domain.clone(), "[google.users] domains".to_string()))
+                .collect();
+            let mut email_owner: BTreeMap<String, String> = rules
+                .emails
+                .iter()
+                .map(|email| (email.clone(), "[google.users] emails".to_string()))
+                .collect();
+            for (index, rule) in users.rules.iter().enumerate() {
+                let label = format!("[google.users] rules[{index}]");
+                let domains = domain_set(&format!("{label} domains"), &rule.domains)?;
+                let emails = email_set(&format!("{label} emails"), &rule.emails)?;
+                if domains.is_empty() && emails.is_empty() {
+                    return Err(format!("{label} needs at least one domain or email"));
+                }
+                for (selectors, owner, kind) in [
+                    (&domains, &mut domain_owner, "domains"),
+                    (&emails, &mut email_owner, "emails"),
+                ] {
+                    for selector in selectors {
+                        if let Some(first) =
+                            owner.insert(selector.clone(), format!("{label} {kind}"))
+                        {
+                            return Err(format!(
+                                "{label} {kind} lists {selector:?}, which {first} already lists"
+                            ));
+                        }
+                    }
+                }
+                if rule.create_projects {
+                    rules.creator_domains.extend(domains.iter().cloned());
+                    rules.creator_emails.extend(emails.iter().cloned());
+                }
+                rules
+                    .domain_rule
+                    .extend(domains.iter().map(|domain| (domain.clone(), index)));
+                rules
+                    .email_rule
+                    .extend(emails.iter().map(|email| (email.clone(), index)));
+                rules.domains.extend(domains);
+                rules.emails.extend(emails);
+            }
             if rules.domains.is_empty() && rules.emails.is_empty() && rules.admin_emails.is_empty()
             {
                 return Err(
@@ -332,6 +468,10 @@ fn google_authenticator(google: &GoogleSection) -> Result<(JwtAuthenticator, Adm
                     &format!("{SECTION} admin_subjects"),
                     &sas.admin_subjects,
                 )?,
+                project_creator_subjects: sa_subject_set(
+                    &format!("{SECTION} project_creator_subjects"),
+                    &sas.project_creator_subjects,
+                )?,
                 create_projects: sas.create_projects,
             };
             if rules.emails.is_empty()
@@ -348,9 +488,28 @@ fn google_authenticator(google: &GoogleSection) -> Result<(JwtAuthenticator, Adm
                 return Err(format!(
                     "{SECTION} create_projects = true is refused beside emails: a deleted service \
                      account's email can be re-created by a new account, so emails admit members \
-                     only; admit the accounts that may create projects by unique ID in subjects"
+                     only; admit the accounts that may create projects by unique ID in subjects \
+                     (or name them in project_creator_subjects)"
                 ));
             }
+            // The section-wide grant covers accounts admitted by unique ID; with none it would
+            // grant creation to no one, silently.
+            if rules.create_projects && rules.subjects.is_empty() {
+                return Err(format!(
+                    "{SECTION} create_projects = true covers the accounts in subjects, and it \
+                     lists none; admit the accounts that may create projects by unique ID in \
+                     subjects (admins always create projects)"
+                ));
+            }
+            // Creators are named by unique ID among the accounts admitted by unique ID, never
+            // through an email rule, for the same reason.
+            check_project_creators(
+                &format!("{SECTION} project_creator_subjects"),
+                &rules.project_creator_subjects,
+                Some((&rules.subjects, "subjects")),
+                &rules.admin_subjects,
+                rules.create_projects,
+            )?;
             Some(rules)
         }
         None => None,
@@ -434,6 +593,7 @@ impl ServerAuthLayer {
                 &label,
                 &section.admit,
                 &section.admin_subjects,
+                &section.project_creator_subjects,
                 section.create_projects,
                 false,
             )?;
@@ -470,6 +630,7 @@ impl ServerAuthLayer {
                     "[tokenreview]",
                     &section.admit,
                     &section.admin_subjects,
+                    &section.project_creator_subjects,
                     section.create_projects,
                     false,
                 )?;
@@ -678,7 +839,7 @@ mod tests {
         assert!(!config.oidc[0].create_projects);
         let Admission::Rules {
             create_projects, ..
-        } = rule_admission("t", &config.oidc[0].admit, &[], false, false).unwrap()
+        } = rule_admission("t", &config.oidc[0].admit, &[], &[], false, false).unwrap()
         else {
             panic!("rules");
         };
@@ -701,7 +862,7 @@ mod tests {
             any: Some(true),
             subjects: None,
         };
-        let err = rule_admission("[google.users]", &admit, &[], false, true).unwrap_err();
+        let err = rule_admission("[google.users]", &admit, &[], &[], false, true).unwrap_err();
         assert!(err.contains("refused for a public issuer"), "{err}");
     }
 
@@ -771,6 +932,10 @@ mod tests {
         assert!(err.contains("by unique ID in subjects"), "{err}");
         assert!(build(&sa(&format!("{subject}\ncreate_projects = true"))).is_ok());
         assert!(build(&sa(&format!("{email}\ncreate_projects = false"))).is_ok());
+        // With no subjects the section-wide grant would reach no one: refused, not ignored.
+        let admin = "admin_subjects = [\"100000000000000000009\"]";
+        let err = build(&sa(&format!("{admin}\ncreate_projects = true"))).unwrap_err();
+        assert!(err.contains("covers the accounts in subjects"), "{err}");
     }
 
     #[test]
@@ -844,6 +1009,191 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    /// The top-level `create_projects` covers the top-level selectors only: a user admitted
+    /// only through `rules` stays a member without project creation.
+    #[test]
+    fn a_top_level_creation_grant_never_reaches_the_rules_selectors() {
+        use crate::auth::{CallerKind, admission::Authenticated};
+        let config = AuthConfigFile::parse(
+            r#"
+            [google.users]
+            audiences = ["test"]
+            domains = ["a.example"]
+            emails = ["carol@c.example"]
+            create_projects = true
+            rules = [{ domains = ["b.example"] }, { emails = ["dave@d.example"] }]
+        "#,
+        )
+        .unwrap();
+        let (_, admission) = google_authenticator(config.google.as_ref().unwrap()).unwrap();
+        for (name, domain, create, rule) in [
+            ("alice", "a.example", true, "google.users.domains"),
+            ("carol", "c.example", true, "google.users.emails"),
+            ("bob", "b.example", false, "google.users.rules[0].domains"),
+            ("dave", "d.example", false, "google.users.rules[1].emails"),
+        ] {
+            let mut auth = Authenticated::bare(CallerKind::OidcUser, name);
+            auth.email = Some(format!("{name}@{domain}"));
+            auth.hosted_domain = Some(domain.into());
+            let identity = admission.admit(auth).unwrap();
+            assert_eq!(identity.may_create_projects(), create, "{name}");
+            assert_eq!(identity.role(), ServerRole::Member, "{name}");
+            // The admission log names the rule, so an operator can tell overlapping rules apart.
+            assert_eq!(admission.matched_rule(&identity), rule, "{name}");
+        }
+    }
+
+    #[test]
+    fn google_user_selectors_are_listed_once_across_rules() {
+        let users = |body: &str| format!("[google.users]\naudiences = [\"test\"]\n{body}");
+        for (body, needle) in [
+            (
+                "domains = [\"a.example\"]\nrules = [{ domains = [\"A.example\"] }]",
+                "[google.users] rules[0] domains lists \"a.example\", which [google.users] \
+                 domains already lists",
+            ),
+            (
+                "rules = [{ emails = [\"x@a.example\"] }, { emails = [\"X@A.example\"], \
+                 create_projects = true }]",
+                "[google.users] rules[1] emails lists \"x@a.example\", which [google.users] \
+                 rules[0] emails already lists",
+            ),
+            (
+                "emails = [\"x@a.example\"]\nrules = [{ emails = [\"x@a.example\"] }]",
+                "which [google.users] emails already lists",
+            ),
+            (
+                "rules = [{ create_projects = true }]",
+                "[google.users] rules[0] needs",
+            ),
+            // A section-wide grant with no section selectors would grant creation to no one.
+            (
+                "create_projects = true\nadmin_emails = [\"lead@a.example\"]\n\
+                 rules = [{ domains = [\"a.example\"] }]",
+                "[google.users] create_projects = true covers the section's own domains",
+            ),
+            (
+                "rules = [{ domains = [\"gmail.com\"] }]",
+                "[google.users] rules[0] domains",
+            ),
+        ] {
+            let err = build(&users(body)).unwrap_err();
+            assert!(err.contains(needle), "{body}: {err}");
+        }
+        // The same domain as a domain rule and as an email's domain are different selectors.
+        assert!(
+            build(&users(
+                "domains = [\"a.example\"]\nrules = [{ emails = [\"x@a.example\"] }]"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn project_creators_must_be_admitted_members_by_subject() {
+        let oidc = |rules: &str| format!("{OIDC}{rules}");
+        for (rules, needle) in [
+            (
+                "admit = { subjects = [\"a\"] }\nproject_creator_subjects = [\"c\"]",
+                "project_creator_subjects lists \"c\", which admit.subjects does not admit",
+            ),
+            (
+                "admit = { subjects = [\"a\"] }\nadmin_subjects = [\"b\"]\n\
+                 project_creator_subjects = [\"b\"]",
+                "which is an admin",
+            ),
+            (
+                "admit = { any = true }\ncreate_projects = true\nproject_creator_subjects = [\"a\"]",
+                "redundant beside create_projects = true",
+            ),
+        ] {
+            let err = build(&oidc(rules)).unwrap_err();
+            assert!(err.contains(needle), "{rules}: {err}");
+        }
+        assert!(
+            build(&oidc(
+                "admit = { subjects = [\"a\", \"b\"] }\nproject_creator_subjects = [\"b\"]"
+            ))
+            .is_ok()
+        );
+        assert!(
+            build(&oidc(
+                "admit = { any = true }\nproject_creator_subjects = [\"x\"]"
+            ))
+            .is_ok()
+        );
+
+        let sa = |rules: &str| {
+            format!("[google.service_accounts]\naudiences = [\"https://jj.example.com\"]\n{rules}")
+        };
+        let creator = "109876543210987654321";
+        for (rules, needle) in [
+            // An account admitted only by email cannot be named a creator: its unique ID is
+            // not among the admitted subjects.
+            (
+                format!(
+                    "emails = [\"ci@proj.iam.gserviceaccount.com\"]\n\
+                     project_creator_subjects = [\"{creator}\"]"
+                ),
+                "which subjects does not admit",
+            ),
+            (
+                format!(
+                    "admin_subjects = [\"{creator}\"]\nproject_creator_subjects = [\"{creator}\"]"
+                ),
+                "which is an admin",
+            ),
+            (
+                format!(
+                    "subjects = [\"{creator}\"]\ncreate_projects = true\n\
+                     project_creator_subjects = [\"{creator}\"]"
+                ),
+                "redundant",
+            ),
+        ] {
+            let err = build(&sa(&rules)).unwrap_err();
+            assert!(err.contains(needle), "{rules}: {err}");
+        }
+        assert!(
+            build(&sa(&format!(
+                "emails = [\"ci@proj.iam.gserviceaccount.com\"]\nsubjects = [\"{creator}\"]\n\
+                 project_creator_subjects = [\"{creator}\"]"
+            )))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn overlapping_rules_are_additive_in_either_order() {
+        use crate::auth::{CallerKind, admission::Authenticated};
+        let domain = r#"{ domains = ["example.com"] }"#;
+        let person = r#"{ emails = ["Alice@example.com"], create_projects = true }"#;
+        for (first, second) in [(domain, person), (person, domain)] {
+            let config = AuthConfigFile::parse(&format!(
+                r#"
+                [google.users]
+                audiences = ["test"]
+                rules = [{first}, {second}]
+                admin_emails = ["lead@example.com"]
+            "#
+            ))
+            .unwrap();
+            let (_, admission) = google_authenticator(config.google.as_ref().unwrap()).unwrap();
+            for (name, create, admin) in [
+                ("alice", true, false),
+                ("bob", false, false),
+                ("lead", true, true),
+            ] {
+                let mut auth = Authenticated::bare(CallerKind::OidcUser, name);
+                auth.email = Some(format!("{name}@example.com"));
+                auth.hosted_domain = Some("example.com".into());
+                let identity = admission.admit(auth).unwrap();
+                assert_eq!(identity.may_create_projects(), create);
+                assert_eq!(identity.role() == ServerRole::Admin, admin);
+            }
+        }
     }
 
     #[test]
