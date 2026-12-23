@@ -405,12 +405,16 @@ message Commit {
   // per commit) and values are 1 to 64 bytes (20 bytes for `git-sha1`, 32
   // bytes for `git-sha256`). Servers enforce key and digest format validation,
   // while secondary-index cross-commit uniqueness across
-  // `(project_id, key, external_id)` is planned for post-M1. The keys
-  // `actor-sub` and `actor-uid` are server-managed provenance fields (UTF-8,
-  // 1..=256 bytes, no ASCII control characters) stamped from verified OIDC or
-  // Kubernetes `TokenReview` identities on `WriteCommit` and stripped or
-  // overwritten regardless of client input. Because commits are immutable
-  // content-addressed inserts, `actor-sub` and `actor-uid` record the first
+  // `(project_id, key, external_id)` is planned for post-M1. The `actor-`
+  // key prefix is reserved for server-managed provenance: servers strip every
+  // client-supplied `actor-*` key on `WriteCommit`, and `actor-*` keys do not
+  // count toward the 16 entries (at most 19 entries in total). `actor-sub` and
+  // `actor-uid` (UTF-8, 1..=256 bytes, no ASCII control characters) are
+  // stamped from verified OIDC or Kubernetes `TokenReview` identities.
+  // `actor-iss` is 1..=256 bytes; readers accept it before servers stamp it.
+  // Servers before the prefix was reserved stored client-written `actor-*`
+  // values, so `actor-iss` on commits written before then is untrusted.
+  // Because commits are immutable content-addressed inserts, `actor-sub` and `actor-uid` record the first
   // uploader (when authenticated via OIDC or Kubernetes `TokenReview`; later
   // duplicate uploads of identical commit bytes keep the existing stored copy,
   // and static-token or unauthenticated first uploads omit attribution).

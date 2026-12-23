@@ -73,7 +73,7 @@ pub struct WriteAccess;
 /// [`AuthorizedStore::authorized_commit_graph_cache`] after project ACL checks succeed.
 pub(crate) struct CommitGraphCacheAuthProof(());
 
-/// A commit that has already had client-supplied `actor-sub`/`actor-uid` keys stripped,
+/// A commit that has already had every client-supplied `actor-*` key stripped,
 /// server-verified caller attribution stamped, and its canonical Git SHA-1 `commit_id`
 /// verified or computed via [`AuthorizedStore::prepare_commit`].
 ///

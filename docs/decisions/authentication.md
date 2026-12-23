@@ -90,7 +90,7 @@ All creation paths check it: `RegisterProject` on `BackendService` and `jj_serve
 
 ### Provenance
 
-The server reserves the whole `actor-` prefix: on ingest it strips every client-supplied `actor-*` key. The shared external-ID validator leaves every `actor-*` key out of its 16-key client limit, because the server owns the prefix, and caps the whole map at 19 entries (the 16 client keys plus the three server-stamped names `actor-sub`, `actor-uid`, and `actor-iss`). `actor-sub` and `actor-uid` keep the actor value rules (1 to 256 bytes of non-blank UTF-8 with no control characters); `actor-iss` is checked for length only (1 to 256 bytes), because servers before the reservation stored client-written `actor-iss` values under the generic rule. Other `actor-*` keys, including client-written ones on commits ingested before the reservation, keep the generic rules on read, so those commits stay readable. Once clients ship that validator, config mode also stamps `actor-iss`, the issuer that verified the writer, for real issuers only; TokenReview's endpoint URL is the same in every cluster, so it gets none. Before the prefix reservation lands, a client could write `actor-iss` itself, so `actor-iss` on commits ingested earlier is untrusted, and operators check for existing `actor-*` keys before relying on the stamp.
+The server reserves the whole `actor-` prefix: on ingest it strips every client-supplied `actor-*` key, for every caller kind and on both commit write paths. The shared external-ID validator, which clients run when they read commits, leaves every `actor-*` key out of its 16-key client limit, because the server owns the prefix, and caps the whole map at 19 entries, the 16 client keys plus the three server stamps (`actor-sub`, `actor-uid`, and `actor-iss`), so the map stays bounded. `actor-sub` and `actor-uid` keep the actor value rules (1 to 256 bytes of non-blank UTF-8 with no control characters). `actor-iss` is checked for length only (1 to 256 bytes): servers before the reservation stored client-written `actor-iss` values under the generic rule, and readers must keep reading those commits. Other `actor-*` keys keep the generic rules. Once clients ship that validator, config mode also stamps `actor-iss`, the issuer that verified the writer, for real issuers only; TokenReview's endpoint URL is the same in every cluster, so it gets none. Before the prefix was reserved, a client could write `actor-iss` itself, so `actor-iss` on commits ingested earlier is untrusted, and operators check for existing `actor-*` keys before relying on the stamp.
 
 ### Client Credentials and Transport
 
@@ -141,29 +141,30 @@ Rejected anti-patterns:
 **On `main` today (Milestone 1):**
 
 * **Authentication chain:** Commit-scoped tokens first, then static tokens, then OIDC when the unverified `iss` matches the one configured issuer (authoritative), then TokenReview. Backend failures return `UNAVAILABLE`. One issuer and one audience, with no admission step and no roles. `--auth-k8s-allowed-service-accounts` rejects unlisted ServiceAccounts inside TokenReview as `UNAUTHENTICATED`, cached for 5 s; legacy mode keeps it, and config mode replaces it with TokenReview `subjects` rules.
+* **Public issuers and the `actor-` prefix:** `--auth-oidc-issuer` refuses at startup every issuer on the host of a known public multi-tenant provider (Google, Microsoft Entra ID and Microsoft consumer accounts, GitHub Actions, GitLab.com, Sign in with Apple, Facebook), tenant paths and every spelling included, through the one issuer normalizer. The list is a denylist and cannot be complete, so the flag still needs a deployment-private issuer. Commit writes strip every client `actor-*` key, and the external-ID validator follows [Provenance](#provenance).
 * **Daemon upstream allowlist:** jj-server-daemon can restrict the upstreams it reaches to an operator-configured list (`JJ_SERVER_DAEMON_ALLOW_UPSTREAM`), normalized by its own origin parser.
 * **Listeners and clients:** jj-server listens in plaintext, and the metrics listener also serves `Admin` gRPC. Clients send `JJ_SERVER_CLIENT_AUTH_TOKEN` or `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` to the server URL in the repository's configuration, with three separate URL normalizers in jj-server-lib, jj-server-daemon, and jj-server-thin.
 
 **Planned evolution (not yet implemented or validated):** Lands in this order. Each step moves its items into the list above, and its invariants below from Planned to current, in the PR that ships it:
 
-1. Reserve the `actor-` prefix with the validator exemption, and refuse known public issuers on `--auth-oidc-issuer`.
-2. Add `Authenticated` and admission-only `CallerIdentity` construction with issuer, audience, attributes, and role, plus a caller key that includes the role.
-3. Replace the hard-coded chain with the authenticator registry and shape-first routing, and limit TokenReview to `system:serviceaccount:` usernames.
-4. Add admission, roles, admin-only `DeleteRepository`, the `ProjectCreate` capability, config mode, the `not-admitted` reason, and `actor-iss` stamping, and serve `Admin` gRPC on the main listener only.
-5. Serve TLS from jj-server, then add Google Workspace users, then Google service accounts.
-6. On the client, add bound origins, the fixed sources, the token cache, and machine-readable denial reasons, then make legacy token variables strict.
+1. Add `Authenticated` and admission-only `CallerIdentity` construction with issuer, audience, attributes, and role, plus a caller key that includes the role.
+2. Replace the hard-coded chain with the authenticator registry and shape-first routing, and limit TokenReview to `system:serviceaccount:` usernames.
+3. Add admission, roles, admin-only `DeleteRepository`, the `ProjectCreate` capability, config mode, the `not-admitted` reason, and `actor-iss` stamping, and serve `Admin` gRPC on the main listener only.
+4. Serve TLS from jj-server, then add Google Workspace users, then Google service accounts.
+5. On the client, add bound origins, the fixed sources, the token cache, and machine-readable denial reasons, then make legacy token variables strict.
 
 
 ## Non-Negotiable Invariants
 
 * **DO** (`main`) return `UNAVAILABLE`, never `UNAUTHENTICATED`, when an authentication backend fails.
+* **DO** (`main`) strip every client-supplied `actor-*` external ID on commit writes, and refuse known public issuers on the legacy OIDC flag as a second check behind admission rules.
 * **DO** (Planned) route credentials by shape, then by issuer through one normalization function, and never let a credential that an authenticator claimed fall through to another.
-* **DO** (Planned) construct `CallerIdentity` only in admission, and in config mode require explicit admission rules and roles for every authenticator. Refuse the `any` rule for public-issuer types, refuse known public issuers on the legacy OIDC flag as a second check, and refuse two authenticators claiming one normalized issuer or overlapping audience classes.
+* **DO** (Planned) construct `CallerIdentity` only in admission, and in config mode require explicit admission rules and roles for every authenticator. Refuse the `any` rule for public-issuer types, and refuse two authenticators claiming one normalized issuer or overlapping audience classes.
 * **DO** (Planned) decide Google domain membership by `hd` alone, use an email only when `email_verified` is true (requiring `hd` for user rules), classify a token by the audience it matched, and build no identity for a token that fits no class.
 * **DO** (Planned) answer admission denial with `PERMISSION_DENIED` and a stable reason, emitting no caller key and caching nothing, and report a token as expired only after its signature verifies.
 * **DO** (Planned) require the admin role for `DeleteRepository` on `BackendService` and `jj_server.v1.Admin`, repository owners included, or, once the Repository ACL tables land, an explicit `delete` grant that only a server admin issues, and deny a missing identity whenever the auth layer is enabled.
 * **DO** (Planned) check `ProjectCreate` on `RegisterProject` and on implicit Project creation in `RegisterRepository` and `OpenWorkspace`, granting it only through `create_projects` rules or the admin role.
-* **DO** (Planned) carry the issuer in every caller identity, cache partition, caller key, and provenance stamp, keep email in the cache partition, and strip every client-supplied `actor-*` external ID.
+* **DO** (Planned) carry the issuer in every caller identity, cache partition, caller key, and provenance stamp, and keep email in the cache partition.
 * **DO** (Planned) serve TLS on the main gRPC listener in config mode whenever it binds a non-loopback address and the auth layer is enabled (commit tokens included), unless the operator passes `--insecure-plaintext-listener`, and serve `Admin` gRPC on the main listener only, so the metrics listener carries no credentials.
 * **DO** (Planned) attach client credentials of any kind, loopback included, only to origins the user bound in user-level configuration, decided per origin from one normalized `Origin` that is also the address dialled, in jj-server-lib, jj-server-thin, and every daemon built on them.
 * **DO** (Planned) keep client tokens in memory or in a per-user file verified to sit on a memory-backed file system, and use a cached token only for the account its origin is pinned to.

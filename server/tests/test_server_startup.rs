@@ -913,6 +913,39 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
         String::from_utf8_lossy(&no_aud.stderr)
     );
 
+    // The legacy OIDC flag has no allowlist, so it refuses public multi-tenant issuers in every
+    // spelling, through the flag and the environment variable alike.
+    for spelling in [
+        "https://accounts.google.com",
+        "accounts.google.com",
+        "HTTPS://Accounts.Google.COM./",
+        "https://accounts.google.com:443//",
+        " https://accounts.google.com ",
+        "https://login.microsoftonline.com/common/v2.0",
+        "https://token.actions.githubusercontent.com",
+    ] {
+        let flag = format!("--auth-oidc-issuer={spelling}");
+        let via_flag = run_server_cli(&[], &["--port=0", &flag, "--auth-oidc-audience=jj-server"]);
+        let via_env = run_server_cli(
+            &[
+                ("JJ_SERVER_AUTH_OIDC_ISSUER", spelling),
+                ("JJ_SERVER_AUTH_OIDC_AUDIENCE", "jj-server"),
+            ],
+            &["--port=0"],
+        );
+        for out in [via_flag, via_env] {
+            assert!(
+                !out.status.success(),
+                "public issuer {spelling:?} must be refused"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("public multi-tenant OIDC issuer"),
+                "unexpected stderr for {spelling:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     // OIDC sub-flags without issuer fail closed.
     let no_issuer = run_server_cli(&[], &["--port=0", "--auth-enforce-actor-repo-suffix"]);
     assert!(!no_issuer.status.success());

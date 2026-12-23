@@ -16,12 +16,22 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! Enforces the `common/proto/backend.proto` `Commit.external_ids` wire contract: at most
-//! [`MAX_EXTERNAL_IDS`] (16) non-actor entries per commit (plus optional server-stamped
-//! `"actor-sub"` and `"actor-uid"` keys), lowercase ASCII `[a-z0-9._-]` keys of
-//! `1..=MAX_EXTERNAL_ID_KEY_LEN` (64) bytes excluding `"."` and `".."`, and values of
-//! `1..=MAX_EXTERNAL_ID_VALUE_LEN` (64) bytes (exact 20 bytes for `"git-sha1"`, exact
-//! 32 bytes for `"git-sha256"`, and `1..=MAX_ACTOR_EXTERNAL_ID_LEN` (256) valid non-blank
-//! non-control UTF-8 bytes for `"actor-sub"` and `"actor-uid"`).
+//! [`MAX_EXTERNAL_IDS`] (16) entries per commit outside the reserved [`ACTOR_EXTERNAL_ID_PREFIX`]
+//! (`actor-`), lowercase ASCII `[a-z0-9._-]` keys of `1..=MAX_EXTERNAL_ID_KEY_LEN` (64) bytes
+//! excluding `"."` and `".."`, and values of `1..=MAX_EXTERNAL_ID_VALUE_LEN` (64) bytes (exact 20
+//! bytes for `"git-sha1"`, exact 32 bytes for `"git-sha256"`, `1..=MAX_ACTOR_EXTERNAL_ID_LEN`
+//! (256) valid non-blank non-control UTF-8 bytes for `"actor-sub"` and `"actor-uid"`, and
+//! `1..=MAX_ACTOR_EXTERNAL_ID_LEN` bytes for `"actor-iss"`).
+//!
+//! # Authority and Compatibility Ordering
+//! jj-server owns every `actor-*` key: it strips all client-supplied `actor-*` keys before
+//! stamping its own, so `actor-*` keys do not count toward the 16 client entries. Clients run
+//! this validator when they read commits, so it must accept every key a server may stamp before
+//! any server stamps it, and every commit stored by earlier servers. `actor-iss` keeps no content
+//! rule beyond its length because earlier servers did not reserve it and stored client values
+//! under the generic rule, so `actor-iss` on commits written before the reservation is
+//! untrusted. Servers check the stricter `actor-sub` rule on what they stamp. The total entry
+//! count stays bounded by [`MAX_TOTAL_EXTERNAL_IDS`].
 
 use std::collections::HashMap;
 
@@ -29,19 +39,32 @@ pub const MAX_EXTERNAL_IDS: usize = 16;
 pub const MAX_EXTERNAL_ID_KEY_LEN: usize = 64;
 pub const MAX_EXTERNAL_ID_VALUE_LEN: usize = 64;
 pub const MAX_ACTOR_EXTERNAL_ID_LEN: usize = 256;
+/// Key prefix reserved for server-stamped provenance. jj-server strips every client-supplied key
+/// with this prefix on commit writes.
+pub const ACTOR_EXTERNAL_ID_PREFIX: &str = "actor-";
+/// Upper bound on all entries, reserved keys included: 16 client entries plus the three keys a
+/// server stamps (`actor-sub`, `actor-uid`, `actor-iss`). Commits stored before the prefix was
+/// reserved hold at most 16 entries outside `actor-sub` and `actor-uid`, so they stay within it.
+pub const MAX_TOTAL_EXTERNAL_IDS: usize = MAX_EXTERNAL_IDS + 3;
 pub const GIT_SHA1_ID_LENGTH: usize = 20;
 pub const GIT_SHA256_ID_LENGTH: usize = 32;
 
 /// Validates `Commit.external_ids` entries against the `backend.proto` wire contract.
 pub fn validate_external_ids(external_ids: &HashMap<String, Vec<u8>>) -> Result<(), String> {
-    // Server-stamped `actor-sub` and `actor-uid` are added alongside up to 16 client keys.
+    // Server-stamped `actor-*` keys are added alongside up to 16 client keys.
     let non_actor_count = external_ids
         .keys()
-        .filter(|k| !matches!(k.as_str(), "actor-sub" | "actor-uid"))
+        .filter(|k| !k.starts_with(ACTOR_EXTERNAL_ID_PREFIX))
         .count();
     if non_actor_count > MAX_EXTERNAL_IDS {
         return Err(format!(
             "external_ids count ({non_actor_count}) exceeds maximum ({MAX_EXTERNAL_IDS})"
+        ));
+    }
+    if external_ids.len() > MAX_TOTAL_EXTERNAL_IDS {
+        return Err(format!(
+            "external_ids count including server-managed `actor-*` keys ({}) exceeds maximum ({MAX_TOTAL_EXTERNAL_IDS})",
+            external_ids.len()
         ));
     }
     for (key, value) in external_ids {
@@ -93,6 +116,17 @@ pub fn validate_external_ids(external_ids: &HashMap<String, Vec<u8>>) -> Result<
                     ));
                 }
             }
+            // An issuer URL can exceed the generic 64-byte cap. Servers stamp only validated
+            // issuer text, but commits stored before the prefix was reserved may carry a
+            // client-written value that met only the generic rule, so readers check length only.
+            "actor-iss" => {
+                if value.is_empty() || value.len() > MAX_ACTOR_EXTERNAL_ID_LEN {
+                    return Err(format!(
+                        "external_ids[{key:?}] must be 1..={MAX_ACTOR_EXTERNAL_ID_LEN} bytes (got {} bytes)",
+                        value.len()
+                    ));
+                }
+            }
             _ => {
                 if value.is_empty() || value.len() > MAX_EXTERNAL_ID_VALUE_LEN {
                     return Err(format!(
@@ -135,6 +169,53 @@ mod tests {
         );
         assert_eq!(map.len(), MAX_EXTERNAL_IDS + 2);
         assert!(validate_external_ids(&map).is_ok());
+        // A server-stamped issuer may be longer than the generic 64-byte cap.
+        map.insert(
+            "actor-iss".to_string(),
+            vec![b'i'; MAX_ACTOR_EXTERNAL_ID_LEN],
+        );
+        assert_eq!(map.len(), MAX_TOTAL_EXTERNAL_IDS);
+        assert!(validate_external_ids(&map).is_ok());
+    }
+
+    #[test]
+    fn validate_external_ids_exempts_the_actor_prefix_from_the_client_count() {
+        // Sixteen client keys plus every server-stamped key, including `actor-iss`.
+        let mut map = HashMap::new();
+        for i in 0..MAX_EXTERNAL_IDS {
+            map.insert(format!("k{i}"), vec![1]);
+        }
+        map.insert("actor-sub".to_string(), b"sub".to_vec());
+        map.insert("actor-uid".to_string(), b"uid".to_vec());
+        map.insert(
+            "actor-iss".to_string(),
+            b"https://accounts.google.com".to_vec(),
+        );
+        assert!(validate_external_ids(&map).is_ok());
+
+        // A commit stored before the prefix was reserved: a client wrote `actor-iss` with the
+        // generic rule (arbitrary bytes, up to 64) and other `actor-*` keys.
+        let mut legacy = HashMap::new();
+        legacy.insert("actor-iss".to_string(), vec![0x00, 0xff, b'\n']);
+        legacy.insert(
+            "actor-custom".to_string(),
+            vec![0x01; MAX_EXTERNAL_ID_VALUE_LEN],
+        );
+        assert!(validate_external_ids(&legacy).is_ok());
+
+        // The total stays bounded even though `actor-*` keys are exempt from the client count.
+        let mut too_many_actor = HashMap::new();
+        for i in 0..=MAX_TOTAL_EXTERNAL_IDS {
+            too_many_actor.insert(format!("actor-k{i}"), vec![1]);
+        }
+        assert!(validate_external_ids(&too_many_actor).is_err());
+
+        // Seventeen keys outside the prefix still fail.
+        let mut seventeen = HashMap::new();
+        for i in 0..=MAX_EXTERNAL_IDS {
+            seventeen.insert(format!("k{i}"), vec![1]);
+        }
+        assert!(validate_external_ids(&seventeen).is_err());
     }
 
     #[test]
@@ -168,6 +249,9 @@ mod tests {
             ("actor-uid", b"\t".to_vec()),
             ("actor-uid", b"uid\x00x".to_vec()),
             ("actor-uid", vec![0x80]),
+            ("actor-iss", vec![]),
+            ("actor-iss", vec![b'i'; MAX_ACTOR_EXTERNAL_ID_LEN + 1]),
+            ("actor-other", vec![1; MAX_EXTERNAL_ID_VALUE_LEN + 1]),
         ] {
             let mut map = HashMap::new();
             map.insert(bad_key.to_string(), bad_val);
