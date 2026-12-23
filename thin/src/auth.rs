@@ -12,25 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bearer, OIDC, Kubernetes `TokenReview`, and commit-scoped token authentication for
-//! `jj-server-thin`.
+//! Credential selection for `jj-server-thin`, per server origin.
 //!
 //! # Authority and Crash-Safety Ordering
-//! Credentials are resolved from `--token-file` or environment variables into process memory
-//! only and marked sensitive on outbound gRPC metadata. Tokens are never persisted to
-//! `.jj-server-thin/state.json` or included in error messages.
+//! Credentials come from the user-level credentials file (through `jj-server-client-auth`),
+//! `--token-file`, or the legacy environment variables, and live in process memory only. They
+//! are never written to `.jj-server-thin/state.json` or included in error messages.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Attaches `authorization: Bearer <token>` and optional `x-jj-server-commit-token` headers on
-//! every unary and streaming RPC. Explicit `--token-file` / `*_TOKEN_FILE` settings fail closed
-//! on read or empty-file errors instead of falling back to unauthenticated requests.
+//! The server URL comes from `state.json` in the working directory, so a credential is
+//! attached only under the per-origin decision for that URL: a bound origin, no plaintext to a
+//! non-loopback host from a credentials-file entry, and the same rules for the commit-scoped
+//! `x-jj-server-commit-token` header. When a commit token is sent, the bearer is not. When
+//! credentials are configured and none is bound to the URL's origin, the command fails before
+//! anything is sent, so a prepared `state.json` cannot direct traffic to a server of its choice.
+//! Explicit `--token-file` / `*_TOKEN_FILE` settings fail closed on read errors.
 
-use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use jj_server_client_auth::{
+    AUTH_ORIGINS_VAR, COMMIT_TOKEN_VAR, ClientAuth, CredentialsFile, LegacyEnv, LocalFailure,
+    Origin, OriginCredential, default_credentials_path,
+};
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::Interceptor;
 use tonic::{Request, Status};
@@ -38,85 +44,113 @@ use tonic::{Request, Status};
 /// Header carrying an optional commit-scoped read token (`jjscs1.*`).
 pub const COMMIT_TOKEN_HEADER: &str = "x-jj-server-commit-token";
 
-/// Outbound gRPC auth interceptor carrying resolved in-memory credentials.
-#[derive(Clone, Debug, Default)]
-pub struct AuthInterceptor {
-    bearer: Option<MetadataValue<Ascii>>,
+/// The credential configuration of one `jj-server-thin` run, before any origin is known.
+#[derive(Clone, Debug)]
+pub struct ThinAuth {
+    client_auth: Arc<ClientAuth>,
     commit_token: Option<MetadataValue<Ascii>>,
 }
 
-impl AuthInterceptor {
-    /// Resolves bearer and optional commit-scoped tokens from CLI flags and environment.
-    ///
-    /// Precedence for bearer tokens:
-    /// 1. `explicit_token_file` (`--token-file`)
-    /// 2. `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`
-    /// 3. `JJ_SERVER_CLIENT_AUTH_TOKEN`
-    ///
-    /// Commit-scoped read token:
-    /// 1. `JJ_SERVER_COMMIT_TOKEN`
+impl ThinAuth {
+    /// Reads the credentials file and the environment. `explicit_token_file`
+    /// (`--token-file`) replaces `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`.
     pub fn resolve(explicit_token_file: Option<&Path>) -> Result<Self> {
-        Self::resolve_with_env(explicit_token_file, |name| env::var_os(name))
+        let file = match default_credentials_path() {
+            Some(path) => CredentialsFile::load(&path),
+            None => Ok(None),
+        };
+        Self::resolve_with(file, explicit_token_file, |name| std::env::var_os(name))
     }
 
-    fn resolve_with_env<F>(explicit_token_file: Option<&Path>, mut get_env: F) -> Result<Self>
+    /// No credentials at all.
+    pub fn none() -> Self {
+        Self {
+            client_auth: Arc::new(ClientAuth::new(Ok(None), LegacyEnv::default())),
+            commit_token: None,
+        }
+    }
+
+    fn resolve_with<F>(
+        file: Result<Option<CredentialsFile>, jj_server_client_auth::AuthError>,
+        explicit_token_file: Option<&Path>,
+        get_env: F,
+    ) -> Result<Self>
     where
-        F: FnMut(&str) -> Option<OsString>,
+        F: Fn(&str) -> Option<OsString>,
     {
-        let token_file = match explicit_token_file {
-            Some(path) => Some(path.to_path_buf()),
-            None => env_path_strict("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", &mut get_env)?,
-        };
-
-        let bearer_raw = if let Some(path) = token_file {
-            let contents = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read token file {}", path.display()))?;
-            let trimmed = contents.trim();
-            if trimmed.is_empty() {
-                bail!("token file {} is empty", path.display());
-            }
-            Some(trimmed.to_string())
-        } else {
-            env_token_strict("JJ_SERVER_CLIENT_AUTH_TOKEN", &mut get_env)?
-        };
-
-        let commit_raw = env_token_strict("JJ_SERVER_COMMIT_TOKEN", &mut get_env)?;
-
-        Self::from_raw(bearer_raw.as_deref(), commit_raw.as_deref())
-    }
-
-    /// Constructs an interceptor from raw token strings (for tests and callers).
-    pub fn from_raw(bearer_raw: Option<&str>, commit_raw: Option<&str>) -> Result<Self> {
-        let bearer = match bearer_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tok) => {
-                let mut val = MetadataValue::try_from(format!("Bearer {tok}")).map_err(|_| {
-                    anyhow::anyhow!("bearer token contains invalid ASCII metadata bytes")
-                })?;
-                val.set_sensitive(true);
-                Some(val)
-            }
+        let mut legacy = LegacyEnv::from_lookup(&get_env);
+        if let Some(path) = explicit_token_file {
+            legacy = legacy.with_token_file(path.to_path_buf());
+        }
+        let commit_token = match get_env(COMMIT_TOKEN_VAR) {
             None => None,
-        };
-
-        let commit_token = match commit_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tok) => {
-                let mut val = MetadataValue::try_from(tok).map_err(|_| {
+            Some(raw) => {
+                let text = raw.into_string().map_err(|_| {
+                    anyhow::anyhow!("environment variable {COMMIT_TOKEN_VAR} is not valid UTF-8")
+                })?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    bail!("environment variable {COMMIT_TOKEN_VAR} is set but empty");
+                }
+                let mut val = MetadataValue::try_from(trimmed).map_err(|_| {
                     anyhow::anyhow!("commit token contains invalid ASCII metadata bytes")
                 })?;
                 val.set_sensitive(true);
                 Some(val)
             }
-            None => None,
         };
-
         Ok(Self {
-            bearer,
+            client_auth: Arc::new(ClientAuth::new(file, legacy)),
             commit_token,
         })
     }
 
+    /// The interceptor for requests to `origin`, or the local refusal. When credentials are
+    /// configured and none is bound to `origin`, that is a refusal too, so nothing is sent.
+    pub fn interceptor_for(&self, origin: &Origin) -> Result<AuthInterceptor> {
+        let commit_token_allowed = match &self.commit_token {
+            Some(_) => self
+                .client_auth
+                .legacy_credential_allowed(origin, COMMIT_TOKEN_VAR)?,
+            None => false,
+        };
+        let credential = match self.client_auth.decide(origin) {
+            Ok(credential) => credential,
+            // The commit token is bound to this origin and replaces the bearer, so a bearer that
+            // is unbound, or that two settings bind at once, is never sent and blocks nothing.
+            Err(e)
+                if commit_token_allowed
+                    && matches!(e.kind(), LocalFailure::Unbound | LocalFailure::Conflict) =>
+            {
+                OriginCredential::unauthenticated(origin.clone())
+            }
+            // Kept as the error's source, so a caller can match its kind.
+            Err(e) => return Err(e.into()),
+        };
+        if self.commit_token.is_some() && !commit_token_allowed && !credential.has_credential() {
+            bail!(
+                "{COMMIT_TOKEN_VAR} is not bound to {origin}: {AUTH_ORIGINS_VAR} does not list it, \
+                 so nothing was sent. Add {origin} to {AUTH_ORIGINS_VAR} to use this server"
+            );
+        }
+        let commit_token = self.commit_token.clone().filter(|_| commit_token_allowed);
+        Ok(AuthInterceptor {
+            credential,
+            commit_token,
+        })
+    }
+}
+
+/// Outbound gRPC interceptor for one origin's credential decision.
+#[derive(Clone, Debug)]
+pub struct AuthInterceptor {
+    credential: Arc<OriginCredential>,
+    commit_token: Option<MetadataValue<Ascii>>,
+}
+
+impl AuthInterceptor {
     pub fn has_bearer(&self) -> bool {
-        self.bearer.is_some()
+        self.commit_token.is_none() && self.credential.has_credential()
     }
 
     pub fn has_commit_token(&self) -> bool {
@@ -126,159 +160,299 @@ impl AuthInterceptor {
 
 impl Interceptor for AuthInterceptor {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
-        if let Some(val) = &self.bearer
-            && !req.metadata().contains_key("authorization")
-        {
-            req.metadata_mut().insert("authorization", val.clone());
-        }
-        if let Some(val) = &self.commit_token
-            && !req.metadata().contains_key(COMMIT_TOKEN_HEADER)
-        {
+        if let Some(val) = &self.commit_token {
             req.metadata_mut().insert(COMMIT_TOKEN_HEADER, val.clone());
+            return Ok(req);
+        }
+        if let Some(val) = self.credential.authorization().map_err(|e| e.to_status())? {
+            req.metadata_mut().insert("authorization", val);
         }
         Ok(req)
     }
 }
 
-fn env_path_strict<F>(name: &str, get_env: &mut F) -> Result<Option<PathBuf>>
-where
-    F: FnMut(&str) -> Option<OsString>,
-{
-    let Some(raw) = get_env(name) else {
-        return Ok(None);
-    };
-    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
-        bail!("environment variable {name} is set but empty");
-    }
-    Ok(Some(PathBuf::from(raw)))
-}
-
-fn env_token_strict<F>(name: &str, get_env: &mut F) -> Result<Option<String>>
-where
-    F: FnMut(&str) -> Option<OsString>,
-{
-    let Some(raw) = get_env(name) else {
-        return Ok(None);
-    };
-    let text = raw
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("environment variable {name} is not valid UTF-8"))?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        bail!("environment variable {name} is set but empty");
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
 
     use super::*;
 
-    #[test]
-    fn attaches_sensitive_bearer_and_commit_headers() {
-        let mut interceptor =
-            AuthInterceptor::from_raw(Some("secret-token"), Some("jjscs1.payload.sig"))
-                .expect("valid tokens");
-        let req = interceptor.call(Request::new(())).expect("intercept");
-        let auth = req.metadata().get("authorization").expect("auth header");
-        assert!(auth.is_sensitive());
-        assert_eq!(auth.to_str().unwrap(), "Bearer secret-token");
+    fn resolve(
+        file: &str,
+        token_file: Option<&Path>,
+        vars: &[(&str, OsString)],
+    ) -> Result<ThinAuth> {
+        let vars: HashMap<String, OsString> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        let file = CredentialsFile::parse(Path::new("/cfg/credentials.toml"), file).map(Some);
+        ThinAuth::resolve_with(file, token_file, move |k| vars.get(k).cloned())
+    }
 
-        let commit = req
-            .metadata()
-            .get(COMMIT_TOKEN_HEADER)
-            .expect("commit token header");
-        assert!(commit.is_sensitive());
-        assert_eq!(commit.to_str().unwrap(), "jjscs1.payload.sig");
+    fn origin(raw: &str) -> Origin {
+        Origin::parse(raw).unwrap()
+    }
+
+    fn headers(auth: &ThinAuth, url: &str) -> (Option<String>, Option<String>) {
+        let mut ic = auth.interceptor_for(&origin(url)).unwrap();
+        let req = ic.call(Request::new(())).unwrap();
+        let get = |name: &str| {
+            req.metadata().get(name).map(|v| {
+                assert!(v.is_sensitive());
+                v.to_str().unwrap().to_string()
+            })
+        };
+        (get("authorization"), get(COMMIT_TOKEN_HEADER))
     }
 
     #[test]
-    fn rejects_empty_token_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("empty.tok");
-        fs::write(&file, "   \n").unwrap();
-        let err = AuthInterceptor::resolve(Some(&file)).unwrap_err();
-        assert!(err.to_string().contains("empty"));
-    }
-
-    #[test]
-    fn reads_trimmed_token_from_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("oidc.tok");
-        fs::write(&file, "  my-oidc-jwt \n").unwrap();
-        let mut interceptor = AuthInterceptor::resolve(Some(&file)).unwrap();
-        let req = interceptor.call(Request::new(())).unwrap();
+    fn commit_token_replaces_the_bearer() {
+        let auth = resolve(
+            "",
+            None,
+            &[
+                ("JJ_SERVER_CLIENT_AUTH_TOKEN", "secret-token".into()),
+                (COMMIT_TOKEN_VAR, "jjscs1.payload.sig".into()),
+            ],
+        )
+        .unwrap();
         assert_eq!(
-            req.metadata()
-                .get("authorization")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "Bearer my-oidc-jwt"
+            headers(&auth, "http://127.0.0.1:1"),
+            (None, Some("jjscs1.payload.sig".to_string()))
+        );
+        let bearer_only = resolve(
+            "",
+            None,
+            &[("JJ_SERVER_CLIENT_AUTH_TOKEN", "secret-token".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            headers(&bearer_only, "http://127.0.0.1:1"),
+            (Some("Bearer secret-token".to_string()), None)
+        );
+    }
+
+    /// A bearer the commit token replaces is never sent, so a conflict between two bindings of
+    /// that bearer does not block a commit-token read; without the commit token it still does.
+    #[test]
+    fn a_bearer_conflict_does_not_block_a_commit_token_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "file-token\n").unwrap();
+        let file = format!(
+            "[[origin]]\nurl = \"https://jj.example\"\nsource = \"token_file\"\n\
+             token_file = \"{}\"\n",
+            tok.display()
+        );
+        let vars = |commit: bool| {
+            let mut vars = vec![
+                ("JJ_SERVER_CLIENT_AUTH_TOKEN", OsString::from("shell-token")),
+                (AUTH_ORIGINS_VAR, OsString::from("https://jj.example")),
+            ];
+            if commit {
+                vars.push((COMMIT_TOKEN_VAR, OsString::from("jjscs1.payload.sig")));
+            }
+            vars
+        };
+        let with_commit = resolve(&file, None, &vars(true)).unwrap();
+        assert_eq!(
+            headers(&with_commit, "https://jj.example"),
+            (None, Some("jjscs1.payload.sig".to_string()))
+        );
+        let bearer_only = resolve(&file, None, &vars(false)).unwrap();
+        let err = bearer_only
+            .interceptor_for(&origin("https://jj.example"))
+            .unwrap_err();
+        // The typed error stays reachable for callers that match on its kind.
+        let kind = err
+            .downcast_ref::<jj_server_client_auth::AuthError>()
+            .expect("the AuthError is the source")
+            .kind();
+        assert_eq!(kind, LocalFailure::Conflict);
+    }
+
+    /// For the thin client: per-origin binding for both credential headers, and
+    /// no plaintext from a credentials-file entry.
+    #[test]
+    fn credentials_follow_the_origin_binding_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "file-token\n").unwrap();
+        let entry = |url: &str| {
+            format!(
+                "[[origin]]\nurl = \"{url}\"\nsource = \"token_file\"\ntoken_file = \"{}\"\n",
+                tok.display()
+            )
+        };
+        let auth = resolve(
+            &[
+                entry("https://jj.example"),
+                entry("http://jj.internal:8080"),
+            ]
+            .concat(),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            headers(&auth, "https://jj.example"),
+            (Some("Bearer file-token".to_string()), None)
+        );
+        // Origins the file does not bind: refused before anything is sent.
+        for unbound in ["http://127.0.0.1:50051", "https://evil.example"] {
+            let err = auth.interceptor_for(&origin(unbound)).unwrap_err();
+            assert!(err.to_string().contains("no credential is bound"), "{err}");
+            assert!(err.to_string().contains(unbound), "{err}");
+        }
+        let err = auth
+            .interceptor_for(&origin("http://jj.internal:8080"))
+            .unwrap_err();
+        assert!(err.to_string().contains("allow_plaintext"), "{err}");
+
+        let listed = resolve(
+            "",
+            None,
+            &[
+                ("JJ_SERVER_CLIENT_AUTH_ORIGINS", "https://jj.example".into()),
+                (COMMIT_TOKEN_VAR, "jjscs1.x.y".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            headers(&listed, "https://jj.example"),
+            (None, Some("jjscs1.x.y".to_string()))
+        );
+        let err = listed
+            .interceptor_for(&origin("http://127.0.0.1:1"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(COMMIT_TOKEN_VAR), "{err}");
+        assert!(err.contains("JJ_SERVER_CLIENT_AUTH_ORIGINS"), "{err}");
+        assert!(!err.contains("jjscs1"), "{err}");
+
+        // A commit token bound to the origin is sent even where the credentials file has no
+        // entry for it; at an origin bound by neither, the command fails.
+        let both = resolve(
+            &entry("https://jj.example"),
+            None,
+            &[
+                ("JJ_SERVER_CLIENT_AUTH_ORIGINS", "https://ci.example".into()),
+                (COMMIT_TOKEN_VAR, "jjscs1.x.y".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            headers(&both, "https://ci.example"),
+            (None, Some("jjscs1.x.y".to_string()))
+        );
+        assert_eq!(
+            headers(&both, "https://jj.example"),
+            (Some("Bearer file-token".to_string()), None)
+        );
+        assert!(
+            both.interceptor_for(&origin("https://evil.example"))
+                .is_err()
         );
     }
 
     #[test]
-    fn rejects_non_ascii_token_without_leaking_secret() {
-        let err = AuthInterceptor::from_raw(Some("secret\nwith-newline"), None).unwrap_err();
+    fn explicit_token_file_wins_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oidc.tok");
+        fs::write(&file, "  my-oidc-jwt \n").unwrap();
+        let auth = resolve(
+            "",
+            Some(&file),
+            &[("JJ_SERVER_CLIENT_AUTH_TOKEN", "env-token".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            headers(&auth, "http://127.0.0.1:1").0.as_deref(),
+            Some("Bearer my-oidc-jwt")
+        );
+        fs::write(&file, "   \n").unwrap();
+        let empty = resolve("", Some(&file), &[]).unwrap();
+        let mut ic = empty
+            .interceptor_for(&origin("http://127.0.0.1:1"))
+            .unwrap();
+        let err = ic.call(Request::new(())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(err.message().contains("empty"), "{}", err.message());
+    }
+
+    /// `--token-file` is bound through `JJ_SERVER_CLIENT_AUTH_ORIGINS` like the variable it
+    /// replaces: the server comes from `state.json` in the working directory, so a directory
+    /// naming another server must not receive the token. Messages name the flag.
+    #[test]
+    fn explicit_token_file_is_bound_through_the_origin_list_and_named_in_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oidc.tok");
+        fs::write(&file, "flag-token\n").unwrap();
+        let vars = [(
+            "JJ_SERVER_CLIENT_AUTH_ORIGINS",
+            OsString::from("https://other.example"),
+        )];
+        let auth = resolve("", Some(&file), &vars).unwrap();
+        assert_eq!(
+            headers(&auth, "https://other.example").0.as_deref(),
+            Some("Bearer flag-token")
+        );
+        let err = auth
+            .interceptor_for(&origin("https://jj.example"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--token-file") && err.contains("https://jj.example"),
+            "{err}"
+        );
+        assert!(!err.contains("flag-token"), "{err}");
+        // Unbound and in clear to a non-loopback host: refused, naming the fix.
+        let err = resolve("", Some(&file), &[])
+            .unwrap()
+            .interceptor_for(&origin("http://jj.internal:8080"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--token-file") && err.contains("https://"),
+            "{err}"
+        );
+        let entry = format!(
+            "[[origin]]\nurl = \"https://jj.example\"\nsource = \"token_file\"\ntoken_file = \"{}\"\n",
+            file.display()
+        );
+        let conflict = resolve(&entry, Some(&file), &[]).unwrap();
+        let err = conflict
+            .interceptor_for(&origin("https://jj.example"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--token-file"), "{err}");
+        assert!(!err.contains("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE"), "{err}");
+    }
+
+    #[test]
+    fn rejects_explicitly_empty_variables_without_leaking_values() {
+        for var in ["JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", COMMIT_TOKEN_VAR] {
+            for val in ["", "   "] {
+                let result = resolve("", None, &[(var, val.into())])
+                    .and_then(|auth| auth.interceptor_for(&origin("http://127.0.0.1:1")));
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains(var) && err.to_string().contains("empty"),
+                    "{var}={val:?}: {err}"
+                );
+            }
+        }
+        let err = resolve("", None, &[(COMMIT_TOKEN_VAR, "secret\nnl".into())]).unwrap_err();
         assert!(!err.to_string().contains("secret"));
     }
 
     #[test]
-    fn rejects_explicitly_empty_token_and_token_file_env_vars() {
-        for var in [
-            "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
-            "JJ_SERVER_CLIENT_AUTH_TOKEN",
-            "JJ_SERVER_COMMIT_TOKEN",
-        ] {
-            for val in ["", "   "] {
-                let vars = HashMap::from([(var, OsString::from(val))]);
-                let err =
-                    AuthInterceptor::resolve_with_env(None, |k| vars.get(k).cloned()).unwrap_err();
-                assert!(
-                    err.to_string().contains(var) && err.to_string().contains("empty"),
-                    "expected empty-var failure for {var}={val:?}, got: {err}"
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn handles_non_utf8_token_file_path_and_rejects_non_utf8_token_env_vars() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-        // Token env vars set to non-UTF-8 must fail closed without leaking the value.
-        for var in ["JJ_SERVER_CLIENT_AUTH_TOKEN", "JJ_SERVER_COMMIT_TOKEN"] {
-            let vars = HashMap::from([(var, OsString::from_vec(vec![b's', b'e', 0xff, b'c']))]);
-            let err =
-                AuthInterceptor::resolve_with_env(None, |k| vars.get(k).cloned()).unwrap_err();
-            assert!(
-                err.to_string().contains(var) && err.to_string().contains("UTF-8"),
-                "expected non-UTF-8 failure for {var}, got: {err}"
-            );
-        }
-
-        // Token-file env vars use `var_os` so valid non-UTF-8 Unix paths still work.
-        let dir = tempfile::tempdir().unwrap();
-        let raw_name = OsStr::from_bytes(b"tok-\xff.txt");
-        let file = dir.path().join(raw_name);
-        fs::write(&file, "non-utf8-path-token\n").unwrap();
-
-        let vars = HashMap::from([("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE", file.into_os_string())]);
-        let mut interceptor =
-            AuthInterceptor::resolve_with_env(None, |k| vars.get(k).cloned()).unwrap();
-        let req = interceptor.call(Request::new(())).unwrap();
+    fn no_configuration_sends_nothing() {
         assert_eq!(
-            req.metadata()
-                .get("authorization")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "Bearer non-utf8-path-token"
+            headers(&ThinAuth::none(), "https://jj.example"),
+            (None, None)
         );
     }
 }

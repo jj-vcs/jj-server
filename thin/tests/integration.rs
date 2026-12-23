@@ -27,13 +27,20 @@ fn thin_cmd() -> Command {
         "JJ_SERVER_PROJECT",
         "JJ_SERVER_REPO",
         "JJ_SERVER_BASE",
-        "JJ_SERVER_CLIENT_AUTH_TOKEN",
-        "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
-        "JJ_SERVER_COMMIT_TOKEN",
         "JJ_SERVER_MAX_MESSAGE_BYTES",
     ] {
         cmd.env_remove(var);
     }
+    for (name, _) in std::env::vars_os() {
+        if testutils::is_client_credential_env_var(&name) {
+            cmd.env_remove(name);
+        }
+    }
+    // No personal credentials file applies to these tests.
+    cmd.env(
+        "XDG_CONFIG_HOME",
+        std::env::temp_dir().join("jj-server-thin-tests-no-config"),
+    );
     cmd
 }
 
@@ -1806,7 +1813,7 @@ async fn multi_batch_prevalidation_and_incremental_progress_persistence() {
     // 2. Oversize final RunActions / Query request via ThinClient must also fail BEFORE chunk 0.
     let mut client = jj_server_thin::rpc::ThinClient::connect(
         &server_url,
-        jj_server_thin::auth::AuthInterceptor::default(),
+        jj_server_thin::auth::ThinAuth::none(),
         4 * 1024 * 1024,
     )
     .await

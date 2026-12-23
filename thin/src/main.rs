@@ -32,7 +32,7 @@ use jj_server_common::v1::{
     AbandonAction, Action, BookmarkSetAction, CommitAction, DescribeAction, EditAction,
     MergeAction, NewAction, RebaseAction, RestoreAction, SquashAction, action,
 };
-use jj_server_thin::auth::AuthInterceptor;
+use jj_server_thin::auth::ThinAuth;
 use jj_server_thin::rpc::{
     DEFAULT_MAX_GRPC_MESSAGE_BYTES, QueryParams, SnapshotBatchProgress, ThinClient,
     normalize_server_url, validate_query_params,
@@ -58,7 +58,9 @@ struct Cli {
     #[arg(long = "json", global = true, default_value_t = false)]
     json: bool,
 
-    /// Path to a file containing a Bearer, OIDC, or TokenReview token.
+    /// Path to a file containing a Bearer, OIDC, or TokenReview token. It replaces
+    /// JJ_SERVER_CLIENT_AUTH_TOKEN_FILE and is bound the same way, through
+    /// JJ_SERVER_CLIENT_AUTH_ORIGINS.
     #[arg(long = "token-file", global = true)]
     token_file: Option<PathBuf>,
 
@@ -390,7 +392,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
-    let auth = AuthInterceptor::resolve(cli.token_file.as_deref())?;
+    let auth = ThinAuth::resolve(cli.token_file.as_deref())?;
     let max_bytes = cli.max_message_bytes;
     let json_mode = cli.json;
 
@@ -896,7 +898,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 async fn cmd_open(
     args: OpenArgs,
     global_workspace: Option<&Path>,
-    auth: AuthInterceptor,
+    auth: ThinAuth,
     max_bytes: usize,
     json_mode: bool,
 ) -> Result<()> {
@@ -934,7 +936,9 @@ async fn cmd_open(
     // so symlinks, permissions, corrupt state, or mismatched workspaces fail closed upfront.
     let prev_state = WorkspaceState::load_optional(&root)?;
     if let Some(prev) = &prev_state {
-        let prev_server = prev.server_url.trim().trim_end_matches('/');
+        // Older state files hold the URL before canonicalisation.
+        let prev_server = normalize_server_url(&prev.server_url)
+            .unwrap_or_else(|_| prev.server_url.trim().trim_end_matches('/').to_string());
         if prev_server != server
             || prev.project_id != project
             || prev.repo_id != repo
@@ -1254,7 +1258,7 @@ async fn cmd_open(
 
 async fn run_edit_action(
     workspace_override: Option<&Path>,
-    auth: AuthInterceptor,
+    auth: ThinAuth,
     max_bytes: usize,
     json_mode: bool,
     revision: String,
@@ -1447,7 +1451,7 @@ fn build_bookmark_set_action(args: BookmarkSetArgs) -> Result<BookmarkSetAction>
 
 async fn run_single_action(
     workspace_override: Option<&Path>,
-    auth: AuthInterceptor,
+    auth: ThinAuth,
     max_bytes: usize,
     json_mode: bool,
     act: Action,
@@ -1578,7 +1582,7 @@ fn print_action_response(
 
 async fn run_query_cmd(
     workspace_override: Option<&Path>,
-    auth: AuthInterceptor,
+    auth: ThinAuth,
     max_bytes: usize,
     json_mode: bool,
     command: String,

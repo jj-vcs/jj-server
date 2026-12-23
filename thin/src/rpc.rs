@@ -38,7 +38,9 @@ use prost::Message as _;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
-use crate::auth::AuthInterceptor;
+use jj_server_client_auth::Origin;
+
+use crate::auth::{AuthInterceptor, ThinAuth};
 
 /// Default maximum gRPC message size (256 MiB) for large `Checkout` payloads (the server
 /// defaults to 64 MiB and supports raising `--grpc-max-message-bytes` up to 256 MiB).
@@ -74,51 +76,19 @@ fn ensure_rustls_crypto_provider() {
     });
 }
 
-fn normalize_and_validate_server_url(server_url: &str) -> Result<(String, Endpoint)> {
-    let trimmed = server_url.trim();
-    if trimmed.is_empty() {
-        bail!("server URL must not be empty");
-    }
-    if trimmed.contains('@') {
-        bail!(
-            "server URL must not contain embedded userinfo ('@'); pass credentials via \
-             --token-file or auth environment variables"
-        );
-    }
-    if trimmed.contains('#') {
-        bail!("server URL must not contain a fragment ('#')");
-    }
-    let endpoint = Endpoint::from_shared(trimmed.to_string())
-        .with_context(|| format!("invalid server URL {trimmed:?}"))?;
-    let uri = endpoint.uri();
-    let scheme = uri.scheme_str().unwrap_or("");
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        bail!("server URL {trimmed:?} must use http:// or https:// scheme");
-    }
-    if let Some(authority) = uri.authority()
-        && authority.as_str().contains('@')
-    {
-        bail!("server URL must not contain embedded userinfo ('@')");
-    }
-    if uri.host().is_none_or(str::is_empty) {
-        bail!("server URL {trimmed:?} must include a host");
-    }
-    if uri.query().is_some() {
-        bail!("server URL {trimmed:?} must not contain a query string");
-    }
-    if uri.path() != "/" {
-        bail!("server URL {trimmed:?} must not contain a non-root path");
-    }
-    let normalized = trimmed.trim_end_matches('/').to_string();
-    let normalized_endpoint = Endpoint::from_shared(normalized.clone())
-        .with_context(|| format!("invalid server URL {normalized:?}"))?;
-    Ok((normalized, normalized_endpoint))
+fn normalize_and_validate_server_url(server_url: &str) -> Result<(Origin, Endpoint)> {
+    // The client's one origin normaliser: the same canonical origin is used for the credential
+    // decision and the dial.
+    let origin = Origin::parse(server_url).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let endpoint = Endpoint::from_shared(origin.as_str().to_string())
+        .with_context(|| format!("invalid server URL {origin}"))?;
+    Ok((origin, endpoint))
 }
 
 /// Validates and normalizes `server_url` (trimming whitespace and stripping a trailing `/`),
 /// rejecting non-`http`/`https` schemes, embedded userinfo, fragments, and non-root paths/queries.
 pub fn normalize_server_url(server_url: &str) -> Result<String> {
-    normalize_and_validate_server_url(server_url).map(|(normalized, _)| normalized)
+    normalize_and_validate_server_url(server_url).map(|(origin, _)| origin.as_str().to_string())
 }
 
 /// Validates that `server_url` uses `http` or `https`, includes a non-empty host, and has no
@@ -220,21 +190,19 @@ impl ThinClient {
     /// Connects to `server_url` over HTTP/2 gRPC with the given auth interceptor and message cap.
     pub async fn connect(
         server_url: &str,
-        auth: AuthInterceptor,
+        auth: ThinAuth,
         max_message_bytes: usize,
     ) -> Result<Self> {
-        let (normalized_url, endpoint) = normalize_and_validate_server_url(server_url)?;
+        let (origin, endpoint) = normalize_and_validate_server_url(server_url)?;
+        let normalized_url = origin.as_str().to_string();
+        let auth = auth.interceptor_for(&origin)?;
         let mut endpoint = endpoint
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))
             .http2_keep_alive_interval(Duration::from_secs(300))
             .keep_alive_timeout(Duration::from_secs(20));
 
-        if endpoint
-            .uri()
-            .scheme_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
-        {
+        if origin.is_https() {
             ensure_rustls_crypto_provider();
             let mut tls = ClientTlsConfig::new().with_enabled_roots();
             if let Some(host) = endpoint.uri().host()
@@ -247,8 +215,8 @@ impl ThinClient {
                 .with_context(|| format!("failed to configure TLS for {normalized_url}"))?;
         }
 
-        let channel = endpoint
-            .connect()
+        // `localhost` is dialled at a literal loopback address, never through the resolver.
+        let channel = jj_server_client_auth::dial::connect(&endpoint)
             .await
             .with_context(|| format!("failed to connect to {normalized_url}"))?;
 
@@ -793,7 +761,7 @@ mod tests {
         );
         assert_eq!(
             normalize_server_url("  https://jj-server.example.com:443/  ").unwrap(),
-            "https://jj-server.example.com:443"
+            "https://jj-server.example.com"
         );
         assert_eq!(
             normalize_server_url("https://[::1]:8080/").unwrap(),
@@ -1166,7 +1134,9 @@ mod tests {
         );
 
         let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        let auth = AuthInterceptor::default();
+        let auth = ThinAuth::none()
+            .interceptor_for(&Origin::parse("http://127.0.0.1:1").unwrap())
+            .unwrap();
         let (capped, max_request_bytes, max_unary_upload_bytes) =
             compute_client_limits(DEFAULT_MAX_GRPC_MESSAGE_BYTES);
         let mut client = ThinClient {

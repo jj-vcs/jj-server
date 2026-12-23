@@ -4544,6 +4544,7 @@ dependencies = [
  "clap",
  "futures 0.3.32",
  "hex",
+ "jj-server-client-auth",
  "jj-server-common",
  "predicates",
  "prost 0.13.5",
