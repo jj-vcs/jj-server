@@ -76,6 +76,7 @@ fn test_reads_retry_directly_when_daemon_dies_or_stops() {
         "list_commits",
         "write_stopped",
         "deadline",
+        "over_limit",
         "slice_trailers",
     ];
     for case in cases {
@@ -183,6 +184,10 @@ async fn read_retry_case() {
     }
     if case == "deadline" {
         deadline_through_daemon_keeps_it(&mut daemons).await;
+        return;
+    }
+    if case == "over_limit" {
+        over_limit_through_daemon_keeps_it(&mut daemons).await;
         return;
     }
     if case == "write_stopped" {
@@ -624,6 +629,49 @@ async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
     assert!(
         peers[..3].iter().all(|peer| *peer == peers[0]),
         "the call after the expired deadline went directly: {peers:?}"
+    );
+}
+
+/// A request over the client's message size limit fails before it reaches the daemon, so it does
+/// not mark the daemon unavailable: the next call still goes through it.
+async fn over_limit_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
+    let (url, upstream) = fake_upstream::serve(Vec::new()).await;
+    // Through the daemon, which this call starts.
+    read_symlink(&url, 1, None).await.unwrap();
+    daemons.0.push(daemon_pid(&PathBuf::from(
+        std::env::var("JJ_SERVER_DAEMON_DIR").unwrap(),
+    )));
+
+    let write = {
+        let url = url.clone();
+        async move {
+            let mut client = jj_server_lib::util::connect_backend_client(url).await?;
+            let req = jj_server_common::backend::WriteSymlinkRequest {
+                project_id: "read-retry".to_owned(),
+                target: "x".repeat(jj_server_common::MAX_GRPC_MESSAGE_BYTES + 1),
+                ..Default::default()
+            };
+            Ok(client.write_symlink(req).await)
+        }
+    };
+    jj_server_lib::util::run_on_tokio(write)
+        .await
+        .unwrap()
+        .expect_err("the request is over the limit");
+    read_symlink(&url, 2, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    read_symlink(&url, 3, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(false);
+
+    let peers = upstream.symlink_peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 3, "{peers:?}");
+    assert_ne!(
+        peers[2], peers[0],
+        "the first call went directly: {peers:?}"
+    );
+    assert_eq!(
+        peers[1], peers[0],
+        "the call after the request over the limit went directly: {peers:?}"
     );
 }
 

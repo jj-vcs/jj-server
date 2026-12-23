@@ -131,7 +131,12 @@ fn mark_daemon_unavailable_on_error(err: tonic::transport::Error) -> tonic::tran
     // daemon.
     let deadline = std::iter::successors(std::error::Error::source(&err), |e| e.source())
         .any(|e| e.is::<tonic::TimeoutExpired>());
-    if !deadline {
+    // This client reset the stream itself, as when its request body fails to encode (a message
+    // over the size limit), which says nothing about the daemon either.
+    let local_reset = std::iter::successors(std::error::Error::source(&err), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<h2::Error>())
+        .any(|e| e.is_reset() && !e.is_remote() && !e.is_library());
+    if !deadline && !local_reset {
         tracing::debug!("RPC through jj-server-daemon failed ({err}); routing directly");
         mark_daemon_unavailable();
     }
