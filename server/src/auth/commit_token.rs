@@ -567,7 +567,10 @@ mod tests {
         let mut svc = layer.layer(service_fn(|req: http::Request<()>| async move {
             let id = req.extensions().get::<CallerIdentity>().cloned();
             let scope = req.extensions().get::<CommitTokenScope>().cloned();
-            assert_eq!(id.as_ref().map(|i| i.kind), Some(CallerKind::CommitScoped));
+            assert_eq!(
+                id.as_ref().map(|i| i.kind()),
+                Some(CallerKind::CommitScoped)
+            );
             assert_eq!(
                 scope.as_ref().map(|s| s.project_id.as_str()),
                 Some("proj-x")

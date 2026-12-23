@@ -1207,7 +1207,7 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
 
 #[tokio::test]
 async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them() {
-    use crate::auth::{CallerIdentity, CallerKind};
+    use crate::auth::{CallerKind, TestIdentity};
     use crate::reconcile_op_heads::ReconcileRepoMode;
 
     async fn seed_repo_with_commits(
@@ -1499,14 +1499,16 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     let auth_svc = JjServerOpStoreService::with_metrics(store.clone(), auth_metrics.clone())
         .with_actor_repo_suffix_enforcement(true)
         .with_reconcile_kill_switch(auth_ks);
-    let actor = CallerIdentity {
+    let actor = TestIdentity {
         subject: "alice".to_string(),
         actor_uid: Some("uid-alice".to_string()),
         actor_name: Some("alice".to_string()),
         atespace: Some("space-a".to_string()),
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
-    };
+        ..TestIdentity::default()
+    }
+    .build();
 
     let mut foreign_upd = Request::new(UpdateOpHeadsRequest {
         repo_id: foreign_repo.to_string(),

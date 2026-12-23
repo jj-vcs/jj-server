@@ -29,6 +29,7 @@
 //! keys for up to `jwks_max_stale_age` (default 1h) before failing closed with `UNAVAILABLE`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -40,10 +41,12 @@ use serde::Deserialize;
 
 use super::issuer::public_issuer_host;
 use super::{
-    CallerIdentity, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
-    VerifyError, build_http_client, compute_stable_caller_key, effective_http_timeout,
-    read_bounded_json, validate_endpoint_url, validate_identity_text,
+    Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
+    VerifyError, build_http_client, effective_http_timeout, read_bounded_json,
+    validate_endpoint_url, validate_identity_text,
 };
+
+use super::admission::VerifiedCredential;
 
 const DEFAULT_JWKS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(60 * 60);
@@ -271,6 +274,8 @@ impl DecodeFailure {
 /// Async OIDC / Agent Substrate Actor JWT validator backed by cached JWKS discovery.
 pub struct OidcValidator {
     issuer: String,
+    issuer_arc: Arc<str>,
+    audience_arc: Arc<str>,
     normalized_issuer: String,
     audience: String,
     explicit_jwks_uri: Option<String>,
@@ -336,6 +341,8 @@ impl OidcValidator {
         };
         let client = build_http_client(config.ca_cert.as_deref())?;
         Ok(Self {
+            issuer_arc: Arc::from(issuer.as_str()),
+            audience_arc: Arc::from(audience.as_str()),
             issuer,
             normalized_issuer,
             audience,
@@ -809,13 +816,17 @@ impl OidcValidator {
             }
         };
 
-        let identity = CallerIdentity {
+        let authenticated = Authenticated {
+            kind,
+            issuer: Some(Arc::clone(&self.issuer_arc)),
             subject,
+            audience: Some(Arc::clone(&self.audience_arc)),
+            email: None,
+            hosted_domain: None,
             actor_uid,
             actor_name,
             atespace,
             is_worker_for_actor,
-            kind,
         };
         // Bound the monotonic horizon to 24h so `Instant::checked_add` cannot overflow on distant
         // `exp` claims; `ServerAuthService` caps the emitted header TTL to
@@ -831,20 +842,18 @@ impl OidcValidator {
         } else {
             Instant::now().checked_add(remaining)
         };
-        let stable_caller_key =
-            compute_stable_caller_key(&identity, &self.issuer, Some(&self.audience));
         Ok(VerifiedAuth {
-            identity,
-            stable_caller_key,
+            authenticated,
             valid_until,
         })
     }
 
-    /// Cryptographically verifies an OIDC JWT and parses actor claims.
-    pub async fn verify(&self, token: &str) -> Result<CallerIdentity, String> {
+    /// Cryptographically verifies an OIDC JWT and parses actor claims. Returns what the token
+    /// asserts, never a caller identity: only admission, on the request path, builds one.
+    pub async fn verify(&self, token: &str) -> Result<VerifiedCredential, String> {
         self.verify_detailed(token)
             .await
-            .map(|verified| verified.identity)
+            .map(|verified| VerifiedCredential::new(verified.authenticated))
             .map_err(VerifyError::into_message)
     }
 }
