@@ -679,8 +679,9 @@ async fn over_limit_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
 /// dies before the call's trailers came: the data is complete.
 async fn slice_with_daemon_killed_before_trailers(state_dir: &Path, daemons: &mut KillOnDrop) {
     let file: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let (url, upstream) = fake_upstream::serve(file.clone()).await;
     let backend = JjServerBackend::from_config(JjServerConfig {
-        server_url: fake_upstream::serve(file.clone()).await.0,
+        server_url: url.clone(),
         repo_id: "held-trailers".to_owned(),
         project_id: None,
     });
@@ -710,6 +711,20 @@ async fn slice_with_daemon_killed_before_trailers(state_dir: &Path, daemons: &mu
         content == file[offset..offset + length],
         "read {} bytes",
         content.len()
+    );
+
+    // The daemon's failure marked it unavailable: the next call goes directly, neither to the
+    // dead daemon nor to another one.
+    read_symlink(&url, 1, None)
+        .await
+        .unwrap_or_else(|status| panic!("the call after the daemon died went to it: {status:?}"));
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    read_symlink(&url, 2, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(false);
+    let peers = upstream.symlink_peers.lock().unwrap().clone();
+    assert_eq!(
+        peers[0], peers[1],
+        "the call after the daemon died went through a daemon: {peers:?}"
     );
 }
 
