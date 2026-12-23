@@ -4478,6 +4478,35 @@ fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
 }
 
 #[tokio::test]
+async fn project_objects_read_only_the_project_they_were_granted_for() {
+    use crate::store::CompositeStore;
+
+    let raw_store = Arc::new(CompositeStore::in_memory());
+    for project in ["objects-a", "objects-b"] {
+        raw_store.register_project(project, None).await.unwrap();
+    }
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Disabled);
+    let objects = factory
+        .authorize_read_identity(None)
+        .project_objects("objects-a")
+        .await
+        .unwrap();
+    let empty_tree = jj_server_common::EMPTY_TREE_ID_BYTES;
+    objects.get_tree("objects-a", &empty_tree).await.unwrap();
+    for read in [
+        objects.get_tree("objects-b", &empty_tree).await.err(),
+        objects.get_commit("objects-b", &[0; 64]).await.err(),
+        objects.get_symlink("objects-b", &[0; 32]).await.err(),
+    ] {
+        let err = read.expect("a read in another project is refused");
+        assert!(
+            matches!(err, crate::store::StoreError::AccessDenied(_)),
+            "{err:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_system_binding_lookup_handle_reads_bindings_and_no_repository_state() {
     use crate::store::CompositeStore;
 
@@ -4508,4 +4537,40 @@ async fn a_system_binding_lookup_handle_reads_bindings_and_no_repository_state()
             "{err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn repository_grants_in_a_project_must_match_the_live_binding() {
+    use crate::store::CompositeStore;
+
+    let raw_store = Arc::new(CompositeStore::in_memory());
+    for project in ["bound-a", "bound-b"] {
+        raw_store.register_project(project, None).await.unwrap();
+    }
+    raw_store
+        .register_repo_in_project("bound-repo", Some("bound-a"), None)
+        .await
+        .unwrap();
+    let factory = AuthorizedStoreFactory::new(raw_store, crate::auth::AuthLayerMode::Disabled);
+    let store = factory.authorize_read_identity(None);
+    let _: Granted<perm::RepoStateRead> = store
+        .authorize_repo_in_project("bound-repo", "bound-a")
+        .await
+        .unwrap();
+    let err = store
+        .authorize_repo_in_project::<perm::RepoStateRead>("bound-repo", "bound-b")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::store::StoreError::FailedPrecondition(_)),
+        "{err:?}"
+    );
+    let err = store
+        .authorize_repo_in_project::<perm::RepoStateRead>("no-such-repo", "bound-a")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::store::StoreError::RepoNotFound { .. }),
+        "{err:?}"
+    );
 }

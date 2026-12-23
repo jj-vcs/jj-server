@@ -5266,7 +5266,7 @@ fn op_store_inner(err: &OpStoreError) -> Option<&(dyn std::error::Error + Send +
 }
 
 #[tokio::test]
-async fn a_backend_refusing_writes_refuses_every_object_write() {
+async fn a_backend_refusing_writes_refuses_commits_and_keeps_objects_in_memory() {
     use jj_lib::backend::{CopyHistory, CopyId, Tree, TreeValue};
     use jj_lib::repo_path::{RepoPathBuf, RepoPathComponentBuf};
 
@@ -5282,7 +5282,7 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
         .unwrap();
     let backend = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
         .refusing_writes(true);
-    // The same writes on a separate store give the content-addressed IDs a refused write would
+    // The same commit written to a separate store gives the ID a refused commit write would
     // have stored under, so the test can check that nothing reached `store`.
     let probe_store = Arc::new(CompositeStore::in_memory());
     probe_store
@@ -5290,42 +5290,49 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
         .await
         .unwrap();
     let probe = ServerBackend::with_project(probe_store, "ro-repo".into(), "ro-proj".into());
-    probe
-        .write_file(RepoPath::root(), &mut b"seed".as_slice())
-        .await
-        .unwrap();
 
-    let err = backend
-        .write_file(RepoPath::root(), &mut b"new".as_slice())
-        .await
-        .unwrap_err();
-    assert_write_refused("write_file", backend_inner(&err));
-    let refused_file = probe
+    // Files, symlinks and trees that jj-lib writes while reading (merging parent trees) are
+    // served back from memory under their content-addressed IDs and never reach the store.
+    let new_file = backend
         .write_file(RepoPath::root(), &mut b"new".as_slice())
         .await
         .unwrap();
-    assert!(
-        writable
-            .read_file(RepoPath::root(), &refused_file)
+    let mut read_back = Vec::new();
+    futures::AsyncReadExt::read_to_end(
+        &mut backend
+            .read_file(RepoPath::root(), &new_file)
             .await
-            .is_err(),
-        "a refused file write must store nothing"
+            .unwrap(),
+        &mut read_back,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_back, b"new");
+    assert_eq!(
+        new_file,
+        writable
+            .write_file(RepoPath::root(), &mut b"new".as_slice())
+            .await
+            .unwrap(),
+        "the in-memory ID is the store's ID"
     );
-    let err = backend
-        .write_symlink(RepoPath::root(), "target")
-        .await
-        .unwrap_err();
-    assert_write_refused("write_symlink", backend_inner(&err));
-    let refused_symlink = probe
+    let symlink = backend
         .write_symlink(RepoPath::root(), "target")
         .await
         .unwrap();
+    assert_eq!(
+        backend
+            .read_symlink(RepoPath::root(), &symlink)
+            .await
+            .unwrap(),
+        "target"
+    );
     assert!(
-        writable
-            .read_symlink(RepoPath::root(), &refused_symlink)
+        store
+            .get_symlink("ro-proj", symlink.as_bytes())
             .await
             .is_err(),
-        "a refused symlink write must store nothing"
+        "a read-only backend stored a symlink"
     );
     let err = backend
         .write_copy(&CopyHistory {
@@ -5344,19 +5351,19 @@ async fn a_backend_refusing_writes_refuses_every_object_write() {
             copy_id: CopyId::placeholder(),
         },
     )]);
-    let err = backend
-        .write_tree(RepoPath::root(), &tree)
-        .await
-        .unwrap_err();
-    assert_write_refused("write_tree", backend_inner(&err));
-    let refused_tree = probe.write_tree(RepoPath::root(), &tree).await.unwrap();
-    assert!(
-        writable
-            .read_tree(RepoPath::root(), &refused_tree)
-            .await
-            .is_err(),
-        "a refused tree write must store nothing"
+    let tree_id = backend.write_tree(RepoPath::root(), &tree).await.unwrap();
+    assert_eq!(
+        backend.read_tree(RepoPath::root(), &tree_id).await.unwrap(),
+        tree
     );
+    assert!(
+        store.get_tree("ro-proj", tree_id.as_bytes()).await.is_err(),
+        "a read-only backend stored a tree"
+    );
+    // Another backend never sees this one's objects.
+    let other = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    assert!(other.read_tree(RepoPath::root(), &tree_id).await.is_err());
     let signature = Signature {
         name: "Alice".to_string(),
         email: "alice@example.com".to_string(),

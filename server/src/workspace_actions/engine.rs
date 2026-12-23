@@ -34,6 +34,7 @@
 //! `MetadataStore`-backed `ServerIndexStore` with zero replica-local index files on disk.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -50,6 +51,7 @@ use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store as JjStore;
 use lru::LruCache;
 
+use crate::auth::{AccessMode, ReadAccess, RepoAccess, WriteAccess};
 use crate::auth::{CallerIdentity, CallerKind};
 use crate::jj_lib_adapters::{
     IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, MAX_COMMIT_PREFIX_LOOKUPS,
@@ -63,7 +65,7 @@ use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
     ReconcileKillSwitch, ReconcileRepoMode, quarantine_status, requires_client_rewrite_resolution,
 };
-use crate::store::{CompositeStore, StoreError};
+use crate::store::{CompositeStore, StoreError, StoreResult};
 
 /// Upper bound on operation reads per thin-client RPC, sized for interactive `op log`,
 /// `evolog`, and workspace CAS ancestor walks now that `ServerIndexStore` eliminates
@@ -672,6 +674,9 @@ pub(super) struct RepoCacheKey {
     project_id: String,
     repo_id: String,
     identity: Option<CallerIdentity>,
+    /// Read and write contexts never share a cached repo: their adapters differ in whether
+    /// they refuse writes.
+    writable: bool,
 }
 
 struct CachedRepoEntry {
@@ -905,6 +910,7 @@ struct CasOpHeadsStore {
     store: Arc<CompositeStore>,
     repo_id: String,
     project_id: String,
+    writable: bool,
 }
 
 impl std::fmt::Debug for CasOpHeadsStore {
@@ -927,6 +933,14 @@ impl OpHeadsStore for CasOpHeadsStore {
         old_ids: &[OperationId],
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
+        if !self.writable {
+            return Err(OpHeadsStoreError::Write {
+                new_op_id: new_id.clone(),
+                source: Box::new(StoreError::AccessDenied(
+                    "moving operation heads needs a write grant".to_string(),
+                )),
+            });
+        }
         let old_vec: Vec<Vec<u8>> = old_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
         self.store
             .compare_and_swap_op_heads_for_project(
@@ -986,24 +1000,178 @@ fn validate_op_head_lengths(repo_id: &str, heads: &[Vec<u8>]) -> Result<(), toni
 }
 
 /// Everything needed to construct `jj_lib` adapters for one repository and caller.
+///
+/// The fields are private and the one constructor takes a [`RepoAccess`], which only
+/// `AuthorizedStore::repo_access` builds from a repository grant resolved to its project, so
+/// the raw store behind every `jj_lib` adapter was reached through an authorization decision.
+/// `A` is the access level: the mutating loader and every write exist only on
+/// `RepoContext<WriteAccess>`, which only a `RepoStateWrite` grant from a write handle produces.
+/// The `jj_lib` adapters a read context builds refuse every write, and the raw store never
+/// leaves the context. A project-only context refuses to load any repository's operation log.
 #[derive(Clone)]
-pub(crate) struct RepoContext {
-    pub store: Arc<CompositeStore>,
-    pub project_id: String,
-    pub repo_id: String,
-    pub identity: Option<CallerIdentity>,
-    pub repo_cache: Arc<RepoCache>,
-    pub shared_commit_graph_cache: Option<ScopedCommitGraphCache>,
-    pub kill_switch: ReconcileKillSwitch,
-    pub metrics: ServerMetrics,
+pub(crate) struct RepoContext<A: AccessMode = ReadAccess> {
+    store: Arc<CompositeStore>,
+    project_id: String,
+    repo_id: String,
+    identity: Option<CallerIdentity>,
+    repo_bound: bool,
+    access: PhantomData<A>,
+    repo_cache: Arc<RepoCache>,
+    shared_commit_graph_cache: Option<ScopedCommitGraphCache>,
+    kill_switch: ReconcileKillSwitch,
+    metrics: ServerMetrics,
 }
 
-impl RepoContext {
+impl<A: AccessMode> RepoContext<A> {
+    /// Builds a context from an authorized [`RepoAccess`].
+    pub(crate) fn new(
+        access: RepoAccess<A>,
+        repo_cache: Arc<RepoCache>,
+        kill_switch: ReconcileKillSwitch,
+        metrics: ServerMetrics,
+    ) -> Self {
+        let (store, project_id, repo_id, identity, repo_bound, shared_commit_graph_cache) =
+            access.into_parts();
+        Self {
+            store,
+            project_id,
+            repo_id,
+            identity,
+            repo_bound,
+            access: PhantomData,
+            repo_cache,
+            shared_commit_graph_cache,
+            kill_switch,
+            metrics,
+        }
+    }
+
+    fn require_repository(&self) -> Result<(), tonic::Status> {
+        if self.repo_bound {
+            Ok(())
+        } else {
+            Err(crate::auth::not_authorized(
+                "this context was authorized for project objects only".to_string(),
+            ))
+        }
+    }
+
+    fn repository_reads(&self) -> Result<(), StoreError> {
+        if self.repo_bound {
+            Ok(())
+        } else {
+            Err(StoreError::AccessDenied(
+                "this context was authorized for project objects only".to_string(),
+            ))
+        }
+    }
+
+    // The raw store never leaves the context: each method below names one read or write in
+    // this context's repository or project, and every write needs a write grant.
+
+    pub(super) async fn op_heads(&self) -> StoreResult<Vec<crate::store::OpId>> {
+        self.repository_reads()?;
+        self.store
+            .get_op_heads_for_project(&self.repo_id, &self.project_id)
+            .await
+    }
+
+    pub(super) async fn operation(
+        &self,
+        op_id: &[u8],
+    ) -> StoreResult<Option<jj_server_common::op_store::Operation>> {
+        self.repository_reads()?;
+        self.store
+            .get_operation_for_project(&self.repo_id, &self.project_id, op_id)
+            .await
+    }
+
+    pub(super) async fn view(
+        &self,
+        view_id: &[u8],
+    ) -> StoreResult<Option<jj_server_common::op_store::View>> {
+        self.repository_reads()?;
+        self.store
+            .get_view_for_project(&self.repo_id, &self.project_id, view_id)
+            .await
+    }
+
+    pub(super) async fn workspace(
+        &self,
+        workspace_name: &str,
+    ) -> StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
+        self.repository_reads()?;
+        // One read returns the repository's project with the record, so the record is read only
+        // while the repository is still bound to the granted project, as `view` does.
+        let (project_id, workspace) = self
+            .store
+            .get_workspace_with_project(&self.repo_id, workspace_name)
+            .await?;
+        crate::store::verify_optional_repo_project(
+            &self.repo_id,
+            Some(&project_id),
+            Some(&self.project_id),
+            "reading workspaces",
+        )?;
+        Ok(workspace)
+    }
+
+    pub(super) async fn tree(
+        &self,
+        tree_id: &[u8],
+    ) -> StoreResult<Vec<jj_server_common::backend::TreeEntry>> {
+        self.store.get_tree(&self.project_id, tree_id).await
+    }
+
+    pub(super) async fn blob_sizes(
+        &self,
+        file_ids: &[Vec<u8>],
+    ) -> StoreResult<std::collections::HashMap<Vec<u8>, u64>> {
+        self.store
+            .get_blob_sizes_batch(&self.project_id, file_ids)
+            .await
+    }
+
+    pub(super) async fn file_range(
+        &self,
+        file_id: &[u8],
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> StoreResult<bytes::Bytes> {
+        self.store
+            .get_file_range(&self.project_id, file_id, offset, max_bytes)
+            .await
+    }
+
+    /// The raw store, for tests that seed or inspect storage directly.
+    #[cfg(test)]
+    pub(super) fn raw_store_for_test(&self) -> &Arc<CompositeStore> {
+        &self.store
+    }
+
+    pub(crate) fn project_id(&self) -> &String {
+        &self.project_id
+    }
+
+    pub(crate) fn repo_id(&self) -> &String {
+        &self.repo_id
+    }
+
+    pub(crate) fn identity(&self) -> &Option<CallerIdentity> {
+        &self.identity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repo_cache(&self) -> &Arc<RepoCache> {
+        &self.repo_cache
+    }
+
     pub(super) fn cache_key(&self) -> RepoCacheKey {
         RepoCacheKey {
             project_id: self.project_id.clone(),
             repo_id: self.repo_id.clone(),
             identity: self.identity.clone(),
+            writable: A::WRITABLE,
         }
     }
 
@@ -1011,34 +1179,6 @@ impl RepoContext {
     /// [`Self::cache_repo`] will not re-insert a stale repo across a concurrent deletion.
     pub fn cache_epoch(&self) -> u64 {
         self.repo_cache.epoch()
-    }
-
-    /// Caches a freshly published single-head `ReadonlyRepo` so the next request on this
-    /// replica avoids reloading the operation, view, index, and store caches, guarded by
-    /// `expected_epoch`. Flushes any transaction overlay from `ServerIndex` into its bounded
-    /// commit-graph cache before caching so repeated mutations do not accumulate overlays.
-    pub fn cache_repo(&self, repo: &Arc<ReadonlyRepo>, expected_epoch: u64) {
-        if !self.repo_cache.is_enabled() {
-            return;
-        }
-        let cached_repo = match repo.readonly_index().downcast_ref::<ServerIndex>() {
-            Some(server_index) if server_index.has_overlay() => {
-                let clean_index = server_index.flush_persisted_overlay_into_cache();
-                repo.loader().create_from(
-                    repo.operation().clone(),
-                    repo.view().clone(),
-                    Box::new(clean_index),
-                )
-            }
-            _ => Arc::clone(repo),
-        };
-        let key = self.cache_key();
-        self.repo_cache.insert_if_epoch(
-            key,
-            cached_repo.op_id().as_bytes().to_vec(),
-            cached_repo,
-            expected_epoch,
-        );
     }
 
     fn jj_store(
@@ -1057,7 +1197,8 @@ impl RepoContext {
             self.project_id.clone(),
         )
         .with_actor_identity(self.identity.clone())
-        .with_detached_cached_read_deadline(detached_cached_read_deadline);
+        .with_detached_cached_read_deadline(detached_cached_read_deadline)
+        .refusing_writes(!A::WRITABLE);
         Ok(JjStore::new(Box::new(backend), signer, merge_options))
     }
 
@@ -1070,21 +1211,27 @@ impl RepoContext {
 
     fn build_op_store(&self, bounded_op_cache: bool) -> Arc<dyn OpStore> {
         if bounded_op_cache {
-            Arc::new(ServerOpStore::with_project_id_budget_and_cache_capacities(
-                self.store.clone(),
-                self.repo_id.clone(),
-                self.project_id.clone(),
-                OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
-                CACHED_REPO_OP_CACHE_CAPACITY,
-                CACHED_REPO_VIEW_CACHE_CAPACITY,
-            ))
+            Arc::new(
+                ServerOpStore::with_project_id_budget_and_cache_capacities(
+                    self.store.clone(),
+                    self.repo_id.clone(),
+                    self.project_id.clone(),
+                    OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
+                    CACHED_REPO_OP_CACHE_CAPACITY,
+                    CACHED_REPO_VIEW_CACHE_CAPACITY,
+                )
+                .refusing_writes(!A::WRITABLE),
+            )
         } else {
-            Arc::new(ServerOpStore::with_project_id_and_budget(
-                self.store.clone(),
-                self.repo_id.clone(),
-                self.project_id.clone(),
-                OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
-            ))
+            Arc::new(
+                ServerOpStore::with_project_id_and_budget(
+                    self.store.clone(),
+                    self.repo_id.clone(),
+                    self.project_id.clone(),
+                    OpWalkBudget::new(MAX_WORKSPACE_OP_READS),
+                )
+                .refusing_writes(!A::WRITABLE),
+            )
         }
     }
 
@@ -1127,6 +1274,11 @@ impl RepoContext {
         let (name, email) = author_for_identity(self.identity.as_ref());
         let settings = build_user_settings(&name, &email)?;
         let jj_store = self.jj_store(&settings, bounded_op_cache)?;
+        if expected_heads.is_some() && !A::WRITABLE {
+            return Err(crate::auth::not_authorized(
+                "merging operation heads needs a write grant".to_string(),
+            ));
+        }
         let op_heads_store: Arc<dyn OpHeadsStore> = match expected_heads {
             Some(heads) => Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
                 self.store.clone(),
@@ -1138,6 +1290,7 @@ impl RepoContext {
                 store: self.store.clone(),
                 repo_id: self.repo_id.clone(),
                 project_id: self.project_id.clone(),
+                writable: A::WRITABLE,
             }),
         };
         Ok(RepoLoader::new(
@@ -1155,6 +1308,7 @@ impl RepoContext {
     /// divergent heads. Used by read-only RPCs (`Query` and `Checkout`) so unprivileged readers
     /// can never publish merge operations.
     pub async fn load_single_head_readonly(&self) -> Result<Arc<ReadonlyRepo>, tonic::Status> {
+        self.require_repository()?;
         let cache_enabled = self.repo_cache.is_enabled();
         let cache_epoch = if cache_enabled {
             self.repo_cache.epoch()
@@ -1207,6 +1361,142 @@ impl RepoContext {
             ))),
         }
     }
+}
+
+impl RepoContext<WriteAccess> {
+    /// Caches a freshly published single-head `ReadonlyRepo` so the next request on this
+    /// replica avoids reloading the operation, view, index, and store caches, guarded by
+    /// `expected_epoch`. Flushes any transaction overlay from `ServerIndex` into its bounded
+    /// commit-graph cache before caching so repeated mutations do not accumulate overlays.
+    pub fn cache_repo(&self, repo: &Arc<ReadonlyRepo>, expected_epoch: u64) {
+        if !self.repo_cache.is_enabled() {
+            return;
+        }
+        let cached_repo = match repo.readonly_index().downcast_ref::<ServerIndex>() {
+            Some(server_index) if server_index.has_overlay() => {
+                let clean_index = server_index.flush_persisted_overlay_into_cache();
+                repo.loader().create_from(
+                    repo.operation().clone(),
+                    repo.view().clone(),
+                    Box::new(clean_index),
+                )
+            }
+            _ => Arc::clone(repo),
+        };
+        let key = self.cache_key();
+        let op_id = cached_repo.op_id().as_bytes().to_vec();
+        // A read-only `Query` that follows loads through a read context, whose key differs
+        // (`writable: false`, so a write never reuses adapters that refuse writes). Seed that
+        // entry too, from the same operation and view over read-only adapters, so the Query does
+        // not reload the operation, view and index. Each repository so takes two cache slots.
+        let read = self.read_only();
+        match read.loader(None, true) {
+            Ok(loader) => {
+                let operation = jj_lib::operation::Operation::new(
+                    Arc::clone(loader.op_store()),
+                    cached_repo.op_id().clone(),
+                    cached_repo.operation().store_operation().clone(),
+                );
+                let read_repo = loader.create_from(
+                    operation,
+                    cached_repo.view().clone(),
+                    Box::new(read.build_server_index(true)),
+                );
+                self.repo_cache.insert_if_epoch(
+                    read.cache_key(),
+                    op_id.clone(),
+                    read_repo,
+                    expected_epoch,
+                );
+            }
+            Err(status) => tracing::debug!(
+                repo_id = %self.repo_id,
+                error = %status.message(),
+                "not seeding the read-only repository cache entry"
+            ),
+        }
+        self.repo_cache
+            .insert_if_epoch(key, op_id, cached_repo, expected_epoch);
+    }
+
+    /// The same repository, project, caller and cache, with read-only adapters: a write grant
+    /// includes the read.
+    fn read_only(&self) -> RepoContext<ReadAccess> {
+        RepoContext {
+            store: Arc::clone(&self.store),
+            project_id: self.project_id.clone(),
+            repo_id: self.repo_id.clone(),
+            identity: self.identity.clone(),
+            repo_bound: self.repo_bound,
+            access: PhantomData,
+            repo_cache: Arc::clone(&self.repo_cache),
+            shared_commit_graph_cache: self.shared_commit_graph_cache.clone(),
+            kill_switch: self.kill_switch.clone(),
+            metrics: self.metrics.clone(),
+        }
+    }
+
+    /// A writable context over a raw store, for tests that exercise `jj_lib` adapters directly.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        store: Arc<CompositeStore>,
+        project_id: String,
+        repo_id: String,
+        identity: Option<CallerIdentity>,
+        repo_cache: Arc<RepoCache>,
+        kill_switch: ReconcileKillSwitch,
+        metrics: ServerMetrics,
+    ) -> Self {
+        Self {
+            store,
+            project_id,
+            repo_id,
+            identity,
+            repo_bound: true,
+            access: PhantomData,
+            repo_cache,
+            shared_commit_graph_cache: None,
+            kill_switch,
+            metrics,
+        }
+    }
+
+    pub(super) async fn put_workspace_cas(
+        &self,
+        workspace: &jj_server_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+    ) -> StoreResult<()> {
+        if workspace.repo_id != self.repo_id {
+            return Err(StoreError::AccessDenied(format!(
+                "workspace update for repository {:?} outside this context",
+                workspace.repo_id
+            )));
+        }
+        self.store
+            .put_workspace_cas_for_project(&self.project_id, workspace, expected_operation_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn delete_workspace(&self, workspace_name: &str) -> StoreResult<bool> {
+        self.store
+            .delete_workspace_for_project(&self.repo_id, &self.project_id, workspace_name, None)
+            .await
+            .map(|deleted| deleted.answer)
+    }
+
+    pub(super) async fn put_file(&self, file_id: &[u8], content: bytes::Bytes) -> StoreResult<()> {
+        self.store
+            .put_file(&self.project_id, file_id, content)
+            .await
+    }
+
+    pub(super) async fn put_symlink(&self, symlink_id: &[u8], target: &str) -> StoreResult<()> {
+        self.store
+            .put_symlink(&self.project_id, symlink_id, target)
+            .await
+    }
 
     /// Loads the repository at its single operation head, first merging divergent heads with
     /// `jj_lib` under compare-and-swap after verifying no concurrent rewrites require
@@ -1214,6 +1504,7 @@ impl RepoContext {
     /// transaction base head, so committing fails with a CAS conflict if another writer moved
     /// the head.
     pub async fn load_at_single_head(&self) -> Result<Arc<ReadonlyRepo>, tonic::Status> {
+        self.require_repository()?;
         let cache_enabled = self.repo_cache.is_enabled();
         for attempt in 0..MAX_PUBLISH_ATTEMPTS {
             if self.kill_switch.mode_for(&self.repo_id) == ReconcileRepoMode::Quarantine {

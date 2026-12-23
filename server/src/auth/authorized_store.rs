@@ -28,8 +28,11 @@
 //! canonical digest validation.
 //!
 //! # Grants
-//! Store operations use the resource named by a typed grant. The workspace adapters
-//! still receive the underlying store after their existing policy checks.
+//! Every `pub` and `pub(crate)` method on [`AuthorizedStore`] first obtains a typed
+//! [`Granted`] from [`authorize`] and then reads only the repository, project or namespace the
+//! grant names. The raw store leaves this module only inside a
+//! [`RepoAccess`] (built from a repository grant, typed [`WriteAccess`] only for a write handle
+//! and a `RepoStateWrite` grant) or a [`ProjectObjects`] (pinned to one granted project).
 //!
 //! # Cross-Process and RPC Boundaries
 //! Extracts [`CallerIdentity`] exclusively from `tonic::Request` extensions populated by
@@ -76,6 +79,28 @@ pub struct WriteAccess;
 /// guaranteeing that [`ScopedCommitGraphCache`] views are minted exclusively through
 /// [`AuthorizedStore::authorized_commit_graph_cache`] after project ACL checks succeed.
 pub(crate) struct CommitGraphCacheAuthProof(());
+
+mod access_sealed {
+    pub trait Sealed {}
+    impl Sealed for super::ReadAccess {}
+    impl Sealed for super::WriteAccess {}
+}
+
+/// [`ReadAccess`] or [`WriteAccess`], as a type parameter of handles and repository contexts.
+pub(crate) trait AccessMode:
+    access_sealed::Sealed + Clone + Copy + std::fmt::Debug + Send + Sync + 'static
+{
+    /// Whether the mode permits writes.
+    const WRITABLE: bool;
+}
+
+impl AccessMode for ReadAccess {
+    const WRITABLE: bool = false;
+}
+
+impl AccessMode for WriteAccess {
+    const WRITABLE: bool = true;
+}
 
 /// A commit that has already had every client-supplied `actor-*` key stripped,
 /// server-verified caller attribution stamped, and its canonical Git SHA-1 `commit_id`
@@ -282,6 +307,152 @@ impl AuthorizedStoreFactory {
         let store = self.authorize_write_identity(identity)?;
         store.ensure_repo_write_authorized(repo_id)?;
         Ok(store)
+    }
+}
+
+/// A repository the caller was authorized for, with the raw store behind it: the only way to
+/// build a `RepoContext` for in-process `jj_lib` work. Built only by
+/// [`AuthorizedStore::repo_access`] from a [`Granted`] repository grant resolved to its
+/// project. `A` is [`WriteAccess`] only for a `RepoStateWrite` grant from a write handle, so a
+/// read grant can never become a writable context.
+pub(crate) struct RepoAccess<A: AccessMode> {
+    store: Arc<CompositeStore>,
+    project_id: String,
+    repo_id: String,
+    identity: Option<CallerIdentity>,
+    /// False for [`AuthorizedStore::project_commit_access`]: no repository was authorized.
+    repo_bound: bool,
+    /// The opt-in shared commit-graph cache, bound to `project_id` and the caller when the
+    /// grant was exchanged; `None` when the cache is off or the caller bypasses it.
+    commit_graph_cache: Option<ScopedCommitGraphCache>,
+    access: PhantomData<A>,
+}
+
+/// The parts of a [`RepoAccess`]: the store, project, repository, identity, whether a
+/// repository was authorized at all, and the shared commit-graph cache bound to them.
+pub(crate) type RepoAccessParts = (
+    Arc<CompositeStore>,
+    String,
+    String,
+    Option<CallerIdentity>,
+    bool,
+    Option<ScopedCommitGraphCache>,
+);
+
+impl<A: AccessMode> RepoAccess<A> {
+    /// Hands the parts to the `RepoContext` constructor, the one consumer.
+    pub(crate) fn into_parts(self) -> RepoAccessParts {
+        (
+            self.store,
+            self.project_id,
+            self.repo_id,
+            self.identity,
+            self.repo_bound,
+            self.commit_graph_cache,
+        )
+    }
+}
+
+/// Which repository permissions a handle mode may turn into a `RepoContext`: a write handle
+/// any, a read handle only reads, so the read/write handle split still gates publishing.
+pub(crate) trait HandleAllows<P: RepoContextPermission> {}
+
+impl<P: RepoContextPermission> HandleAllows<P> for WriteAccess {}
+
+impl HandleAllows<perm::RepoStateRead> for ReadAccess {}
+
+/// Repository permissions a `RepoContext` can be built from, and the access mode each gives.
+pub(crate) trait RepoContextPermission: PermissionKind {
+    type Access: AccessMode;
+}
+
+impl RepoContextPermission for perm::RepoStateRead {
+    type Access = ReadAccess;
+}
+
+impl RepoContextPermission for perm::RepoStateWrite {
+    type Access = WriteAccess;
+}
+
+/// Object reads in one project the caller was authorized for, for commit-scope reachability
+/// checks and direct tree and blob reads. Built only by [`AuthorizedStore::project_objects`]
+/// from a [`Granted`] object read; every call names the granted project, and any other project
+/// is refused.
+pub(crate) struct ProjectObjects {
+    store: Arc<CompositeStore>,
+    project_id: String,
+}
+
+impl ProjectObjects {
+    /// Object reads in `project_id` over a raw store, for tests of the reachability walks.
+    #[cfg(test)]
+    pub(crate) fn for_test(store: Arc<CompositeStore>, project_id: &str) -> Self {
+        Self {
+            store,
+            project_id: project_id.to_string(),
+        }
+    }
+
+    fn check(&self, project_id: &str) -> StoreResult<()> {
+        if project_id == self.project_id {
+            Ok(())
+        } else {
+            Err(StoreError::AccessDenied(format!(
+                "object reads were authorized for project {:?}, not {project_id:?}",
+                self.project_id
+            )))
+        }
+    }
+
+    pub(crate) async fn get_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+    ) -> StoreResult<Vec<TreeEntry>> {
+        self.check(project_id)?;
+        self.store.get_tree(&self.project_id, tree_id).await
+    }
+
+    pub(crate) async fn get_commit(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> StoreResult<Commit> {
+        self.check(project_id)?;
+        self.store.get_commit(&self.project_id, commit_id).await
+    }
+
+    pub(crate) async fn get_blob_sizes_batch(
+        &self,
+        project_id: &str,
+        file_ids: &[Vec<u8>],
+    ) -> StoreResult<std::collections::HashMap<Vec<u8>, u64>> {
+        self.check(project_id)?;
+        self.store
+            .get_blob_sizes_batch(&self.project_id, file_ids)
+            .await
+    }
+
+    pub(crate) async fn get_symlink(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+    ) -> StoreResult<String> {
+        self.check(project_id)?;
+        self.store.get_symlink(&self.project_id, symlink_id).await
+    }
+
+    pub(crate) async fn get_file_range_stream_with_size(
+        &self,
+        project_id: &str,
+        file_id: &[u8],
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> StoreResult<(u64, Option<mpsc::Receiver<StoreResult<Bytes>>>)> {
+        self.check(project_id)?;
+        self.store
+            .get_file_range_stream_with_size(&self.project_id, file_id, offset, max_bytes)
+            .await
     }
 }
 
@@ -561,11 +732,95 @@ impl<M> AuthorizedStore<'_, M> {
         }
     }
 
-    /// Hands the underlying store to in-process `jj_lib` adapters once this handle's policy
-    /// checks have passed; commits written through it must carry this handle's identity via
-    /// `ServerBackend::with_actor_identity`.
-    pub(crate) fn composite_store(&self) -> Arc<CompositeStore> {
-        Arc::clone(self.store)
+    /// A repository grant resolved to its project, for building a `RepoContext` with
+    /// [`Self::repo_access`].
+    pub(crate) async fn authorize_repo<P: RepoContextPermission>(
+        &self,
+        repo_id: &str,
+        action: &str,
+    ) -> StoreResult<Granted<P>>
+    where
+        M: HandleAllows<P>,
+    {
+        self.grant_resolved_repo(repo_id, action).await
+    }
+
+    /// A repository grant for `repo_id` in `project_id`, decided on that pair and then checked
+    /// against the live binding, so the grant never names a pair the store does not hold.
+    pub(crate) async fn authorize_repo_in_project<P: RepoContextPermission>(
+        &self,
+        repo_id: &str,
+        project_id: &str,
+    ) -> StoreResult<Granted<P>>
+    where
+        M: HandleAllows<P>,
+    {
+        let grant: Granted<P> = self.grant_repo_in_store(repo_id, project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
+        match self.store.get_repo_project_id_uncached(repo_id).await? {
+            Some(bound) if bound == project_id => Ok(grant),
+            Some(_) => Err(StoreError::FailedPrecondition(format!(
+                "repository {repo_id:?} does not belong to project {project_id:?}"
+            ))),
+            None => Err(StoreError::RepoNotFound {
+                repo_id: repo_id.to_string(),
+                action: "authorizing repository access".to_string(),
+            }),
+        }
+    }
+
+    /// Commit and tree reads in `project_id` for `jj_lib`, with no repository: the context
+    /// refuses to load any repository's operation log. `repo_label` only names the backend.
+    pub(crate) async fn project_commit_access(
+        &self,
+        project_id: &str,
+        repo_label: &str,
+        shared_commit_graph_cache: Option<&Arc<SharedCommitGraphCache>>,
+    ) -> StoreResult<RepoAccess<ReadAccess>> {
+        let grant: Granted<perm::ObjectRead> = self.grant_project_store(project_id)?;
+        let project_id = granted_namespace(&grant)?;
+        Ok(RepoAccess {
+            store: Arc::clone(self.store),
+            project_id: project_id.to_string(),
+            repo_id: repo_label.to_string(),
+            identity: self.identity.clone(),
+            repo_bound: false,
+            commit_graph_cache: self
+                .authorized_commit_graph_cache(project_id, shared_commit_graph_cache)?,
+            access: PhantomData,
+        })
+    }
+
+    /// Exchanges a repository grant for the [`RepoAccess`] a `RepoContext` is built from, with
+    /// the shared commit-graph cache (when on) bound to the grant's project.
+    pub(crate) fn repo_access<P: RepoContextPermission>(
+        &self,
+        grant: Granted<P>,
+        shared_commit_graph_cache: Option<&Arc<SharedCommitGraphCache>>,
+    ) -> StoreResult<RepoAccess<P::Access>>
+    where
+        M: HandleAllows<P>,
+    {
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
+        Ok(RepoAccess {
+            store: Arc::clone(self.store),
+            project_id: project_id.to_string(),
+            repo_id: repo_id.to_string(),
+            identity: self.identity.clone(),
+            repo_bound: true,
+            commit_graph_cache: self
+                .authorized_commit_graph_cache(project_id, shared_commit_graph_cache)?,
+            access: PhantomData,
+        })
+    }
+
+    /// Object reads in `project_id`, decided as `ObjectRead` on that project.
+    pub(crate) async fn project_objects(&self, project_id: &str) -> StoreResult<ProjectObjects> {
+        let grant: Granted<perm::ObjectRead> = self.grant_project_store(project_id)?;
+        Ok(ProjectObjects {
+            store: Arc::clone(self.store),
+            project_id: granted_namespace(&grant)?.to_string(),
+        })
     }
 
     /// Mints a `(project_id, caller_key)`-partitioned [`ScopedCommitGraphCache`] handle from an
@@ -614,6 +869,7 @@ impl<M> AuthorizedStore<'_, M> {
         Ok(Some(shared.bind_authorized(
             Arc::<str>::from(project_id),
             caller_key,
+            Arc::clone(self.store),
             CommitGraphCacheAuthProof(()),
         )))
     }

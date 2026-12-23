@@ -631,6 +631,107 @@ pub(super) fn validate_stored_commit(
     Ok(())
 }
 
+/// Largest total size of the objects one read-only backend keeps in memory ([`ReadOverlay`]).
+const READ_OVERLAY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Trees, files and symlinks that `jj_lib` writes while only reading, kept in memory instead of
+/// the store.
+///
+/// Reading can write: `Commit::parent_tree` merges the trees of a merge commit's parents and
+/// writes the merged trees, and file contents merged on the way, before `show`, `diff` or
+/// `log -p` can diff against them. A read grant must not change the store, so a read-only
+/// backend computes the same content-addressed ID the store would give each object, keeps the
+/// object here, and serves it to the reads that follow. Nothing here is persisted or seen by
+/// another backend; commits are still refused. The overlay lives as long as the backend: one
+/// request, or a cached repository of one caller. When adding an object would pass
+/// [`READ_OVERLAY_MAX_BYTES`], the overlay is emptied first: every entry is derived from stored
+/// objects, and the next merge that needs it computes it again. An object larger than the whole
+/// bound is refused with `ResourceExhausted`.
+#[derive(Default)]
+struct ReadOverlay {
+    // A std mutex: held only for map lookups and inserts, never across an await.
+    inner: std::sync::Mutex<ReadOverlayInner>,
+}
+
+#[derive(Default)]
+struct ReadOverlayInner {
+    trees: HashMap<TreeId, Tree>,
+    files: HashMap<FileId, Bytes>,
+    symlinks: HashMap<SymlinkId, String>,
+    bytes: usize,
+}
+
+impl ReadOverlay {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadOverlayInner> {
+        // Every update below leaves the maps consistent, so a poisoned lock is still usable.
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes room for `size` bytes, emptying the overlay if needed (see [`ReadOverlay`]).
+    fn reserve(inner: &mut ReadOverlayInner, size: usize, what: &str) -> BackendResult<()> {
+        if size > READ_OVERLAY_MAX_BYTES {
+            return Err(BackendError::Other(Box::new(
+                StoreError::ResourceExhausted(format!(
+                    "{what} computed while reading is larger than {READ_OVERLAY_MAX_BYTES} bytes"
+                )),
+            )));
+        }
+        if inner.bytes.saturating_add(size) > READ_OVERLAY_MAX_BYTES {
+            *inner = ReadOverlayInner::default();
+        }
+        inner.bytes += size;
+        Ok(())
+    }
+
+    fn put_tree(&self, id: &TreeId, tree: &Tree) -> BackendResult<()> {
+        let size = tree
+            .entries()
+            .map(|e| e.name().as_internal_str().len().saturating_add(64))
+            .fold(64usize, usize::saturating_add);
+        let mut inner = self.lock();
+        if inner.trees.contains_key(id) {
+            return Ok(());
+        }
+        Self::reserve(&mut inner, size, "a merged tree")?;
+        inner.trees.insert(id.clone(), tree.clone());
+        Ok(())
+    }
+
+    fn put_file(&self, id: &FileId, contents: Bytes) -> BackendResult<()> {
+        let mut inner = self.lock();
+        if inner.files.contains_key(id) {
+            return Ok(());
+        }
+        Self::reserve(&mut inner, contents.len(), "a merged file")?;
+        inner.files.insert(id.clone(), contents);
+        Ok(())
+    }
+
+    fn put_symlink(&self, id: &SymlinkId, target: &str) -> BackendResult<()> {
+        let mut inner = self.lock();
+        if inner.symlinks.contains_key(id) {
+            return Ok(());
+        }
+        Self::reserve(&mut inner, target.len(), "a merged symlink")?;
+        inner.symlinks.insert(id.clone(), target.to_owned());
+        Ok(())
+    }
+
+    fn tree(&self, id: &TreeId) -> Option<Tree> {
+        self.lock().trees.get(id).cloned()
+    }
+
+    fn file(&self, id: &FileId) -> Option<Bytes> {
+        self.lock().files.get(id).cloned()
+    }
+
+    fn symlink(&self, id: &SymlinkId) -> Option<String> {
+        self.lock().symlinks.get(id).cloned()
+    }
+}
+
 pub struct ServerBackend {
     store: Arc<CompositeStore>,
     repo_id: String,
@@ -645,8 +746,10 @@ pub struct ServerBackend {
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
-    /// Set for a context authorized for reads only: every write is refused.
+    /// Set for a context authorized for reads only: commits are refused, and the trees, files
+    /// and symlinks `jj_lib` writes while reading go to `read_overlay`, never to the store.
     writes_refused: bool,
+    read_overlay: Arc<ReadOverlay>,
 }
 
 impl Debug for ServerBackend {
@@ -675,6 +778,7 @@ impl ServerBackend {
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
             writes_refused: false,
+            read_overlay: Arc::default(),
         }
     }
 
@@ -696,6 +800,7 @@ impl ServerBackend {
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
             writes_refused: false,
+            read_overlay: Arc::default(),
         }
     }
 
@@ -737,8 +842,9 @@ impl ServerBackend {
         self
     }
 
-    /// Refuses every object write with an access denial, for a context whose grant covers
-    /// reads only.
+    /// For a context whose grant covers reads only: refuses commit writes with an access
+    /// denial, and keeps the trees, files and symlinks `jj_lib` writes while reading (merging a
+    /// merge commit's parent trees) in memory instead of the store (see [`ReadOverlay`]).
     pub fn refusing_writes(mut self, refuse: bool) -> Self {
         self.writes_refused = refuse;
         self
@@ -916,6 +1022,11 @@ impl Backend for ServerBackend {
         _path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn futures::AsyncRead + Send>>> {
+        if self.writes_refused
+            && let Some(contents) = self.read_overlay.file(id)
+        {
+            return Ok(Box::pin(futures::io::Cursor::new(contents)));
+        }
         let store = Arc::clone(&self.store);
         let repo_id = self.repo_id.clone();
         let project_id_cell = Arc::clone(&self.project_id);
@@ -938,7 +1049,20 @@ impl Backend for ServerBackend {
         _path: &RepoPath,
         contents: &mut (dyn futures::AsyncRead + Send + Unpin),
     ) -> BackendResult<FileId> {
-        self.check_writable("writing files")?;
+        if self.writes_refused {
+            let mut buffer = Vec::new();
+            futures::AsyncReadExt::read_to_end(
+                &mut futures::AsyncReadExt::take(contents, READ_OVERLAY_MAX_BYTES as u64 + 1),
+                &mut buffer,
+            )
+            .await
+            .map_err(|e| BackendError::Other(e.into()))?;
+            let id = FileId::from_bytes(
+                &try_compute_git_blob_hash(&buffer).map_err(|e| BackendError::Other(e.into()))?,
+            );
+            self.read_overlay.put_file(&id, Bytes::from(buffer))?;
+            return Ok(id);
+        }
         let project_id = self.resolve_project_id("writing files").await?;
         let mut buffer = Vec::new();
         futures::AsyncReadExt::read_to_end(contents, &mut buffer)
@@ -954,6 +1078,11 @@ impl Backend for ServerBackend {
     }
 
     async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
+        if self.writes_refused
+            && let Some(target) = self.read_overlay.symlink(id)
+        {
+            return Ok(target);
+        }
         let store = Arc::clone(&self.store);
         let repo_id = self.repo_id.clone();
         let project_id_cell = Arc::clone(&self.project_id);
@@ -965,10 +1094,14 @@ impl Backend for ServerBackend {
     }
 
     async fn write_symlink(&self, _path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
-        self.check_writable("writing symlinks")?;
-        let project_id = self.resolve_project_id("writing symlinks").await?;
         let symlink_id_bytes = try_compute_git_blob_hash(target.as_bytes())
             .map_err(|e| BackendError::Other(e.into()))?;
+        if self.writes_refused {
+            let id = SymlinkId::from_bytes(&symlink_id_bytes);
+            self.read_overlay.put_symlink(&id, target)?;
+            return Ok(id);
+        }
+        let project_id = self.resolve_project_id("writing symlinks").await?;
         self.store
             .put_symlink(project_id, &symlink_id_bytes, target)
             .await
@@ -992,6 +1125,11 @@ impl Backend for ServerBackend {
     async fn read_tree(&self, _path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
         if *id == self.empty_tree_id {
             return Ok(Tree::from_sorted_entries(vec![]));
+        }
+        if self.writes_refused
+            && let Some(tree) = self.read_overlay.tree(id)
+        {
+            return Ok(tree);
         }
 
         let store = Arc::clone(&self.store);
@@ -1024,17 +1162,21 @@ impl Backend for ServerBackend {
     }
 
     async fn write_tree(&self, _path: &RepoPath, tree: &Tree) -> BackendResult<TreeId> {
-        self.check_writable("writing trees")?;
         if tree.entries().next().is_none() {
             return Ok(self.empty_tree_id.clone());
         }
 
-        let project_id = self.resolve_project_id("writing trees").await?;
         let proto_entries: Result<Vec<_>, _> =
             tree.entries().map(|e| tree_entry_to_proto(&e)).collect();
         let proto_entries = proto_entries?;
         let tree_id_bytes =
             compute_git_tree_hash(&proto_entries).map_err(|e| BackendError::Other(e.into()))?;
+        if self.writes_refused {
+            let id = TreeId::from_bytes(&tree_id_bytes);
+            self.read_overlay.put_tree(&id, tree)?;
+            return Ok(id);
+        }
+        let project_id = self.resolve_project_id("writing trees").await?;
         self.store
             .put_tree(project_id, &tree_id_bytes, &proto_entries)
             .await
