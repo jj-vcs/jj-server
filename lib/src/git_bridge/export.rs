@@ -127,7 +127,9 @@ impl GitExporter {
             if let Some(target) = existing_target_repo.as_ref() {
                 let local_repo = target.repo.to_thread_local();
                 let partial = is_partial_or_promisor_repo(&local_repo);
-                let shallow = local_repo.is_shallow();
+                // An unreadable shallow-file path counts as shallow: skipping is only an
+                // optimization, so when in doubt don't skip.
+                let shallow = local_repo.is_shallow().unwrap_or(true);
                 let alternates = has_alternate_object_dbs(&local_repo);
                 (
                     Some(&target.repo),
@@ -531,9 +533,11 @@ fn is_partial_or_promisor_repo(repo: &gix::Repository) -> bool {
     if let Some(remotes) = cfg.sections_by_name("remote") {
         for section in remotes {
             if let Some(name) = section.header().subsection_name()
-                && cfg
-                    .boolean_by("remote", Some(name), "promisor")
-                    .is_some_and(|res| res.unwrap_or(true))
+                // Set and true, or set but not a valid boolean: treat as a promisor.
+                && matches!(
+                    cfg.boolean_by("remote", Some(name), "promisor"),
+                    Ok(Some(true)) | Err(_)
+                )
             {
                 return true;
             }

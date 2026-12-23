@@ -211,7 +211,7 @@ fn verify_git_blob_digest(
 
 /// Compares a computed Git blob id (all of it, or as a hasher finished it) with `expected_id`.
 fn check_git_blob_digest(
-    computed: Result<gix::ObjectId, gix::hash::hasher::Error>,
+    computed: Result<gix::ObjectId, gix::Error>,
     expected_id: &[u8],
     operation: &str,
 ) -> BackendResult<()> {

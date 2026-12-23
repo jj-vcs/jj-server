@@ -445,7 +445,7 @@ mod tests {
             &settings,
             temp_dir.path(),
             WorkspaceName::DEFAULT,
-            jj_lib_gix_hash::Kind::Sha1,
+            gix::hash::Kind::Sha1,
         ))
         .unwrap();
         let view = futures::executor::block_on(repo.operation().view()).unwrap();
