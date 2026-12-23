@@ -24,9 +24,8 @@ jj-server exposes its telemetry on the optional `--metrics-listen` (`METRICS_LIS
 | `/statz` | JSON (`StatzSnapshot`) | Unauthenticated | Most counters and gauges from `/metrics` under JSON keys, plus a 10-second commit rate and RPC p50 and p95 |
 | `/perfz` | JSON, phase name to `PhaseSummary` | Unauthenticated | Phase latency of the `RunActions` and `Query` RPCs. `GET` reads without clearing |
 | `POST /perfz/reset` | JSON | Loopback binds only | Returns the phase summaries and clears them |
-| `jj_server.v1.Admin` gRPC | gRPC | Same authentication as the main gRPC port, none under `--allow-unauthenticated` | Administration RPCs on the same listener |
 
-Binding `--metrics-listen` to a non-loopback address requires server authentication or `--allow-unauthenticated`, because the listener also serves `jj_server.v1.Admin`. The observability paths stay open on every bind.
+Binding `--metrics-listen` to a non-loopback address requires server authentication or `--allow-unauthenticated`, as for the main listener. `jj_server.v1.Admin` is served on the main listener only, never on `--metrics-listen`. The observability paths stay open on every bind.
 
 `Admin.GetServerInfo` returns the source commit the binary was built from: the `JJ_SERVER_BUILD_COMMIT` environment variable at compile time, which the container image sets from its `BUILD_COMMIT` build argument, or `unknown` when the build did not set it. A deployment check compares it with the commit it deployed, for example `cargo run -p jj-server --example probe -- <url> --expect-commit <id>` ([server/examples/probe.rs](../server/examples/probe.rs)) with the token in `JJ_SERVER_CLIENT_AUTH_TOKEN`.
 

@@ -148,8 +148,8 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "8080"
-            # /healthz, /readyz, /statz, /perfz and /metrics without the token, and
-            # jj_server.v1.Admin with it (docs/observability.md). No Service exposes this port.
+            # /healthz, /readyz, /statz, /perfz and /metrics without the token
+            # (docs/observability.md). No Service exposes this port.
             - name: METRICS_LISTEN
               value: "0.0.0.0:50052"
             - name: JJ_SERVER_AUTH_TOKEN_FILE
