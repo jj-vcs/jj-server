@@ -142,7 +142,7 @@ pub async fn cmd_server_init(
     let dest_path = Path::new(&args.destination);
     let (user_settings, _) = command_helper.settings_for_new_workspace(ui, dest_path)?;
     let _ = signer_from_settings(&user_settings)
-        .map_err(|e| user_error(format!("Failed to initialize signature signer: {e:?}")))?;
+        .map_err(|e| super::server_error("Failed to initialize signature signer", e))?;
 
     let should_create = args.create || args.repo_id.is_none();
     if let Some(existing_repo_id) = args.repo_id.as_deref()
@@ -210,7 +210,7 @@ pub async fn cmd_server_init(
         // into the initialized workspace and path-conditional settings resolve against `dest_path`.
         let (init_settings, _) = command_helper.settings_for_new_workspace(ui, dest_path)?;
         let signer = signer_from_settings(&init_settings)
-            .map_err(|e| user_error(format!("Failed to initialize signature signer: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to initialize signature signer", e))?;
 
         let jj_dir = dest_path.join(".jj");
         match fs::create_dir(&jj_dir) {
@@ -245,13 +245,13 @@ pub async fn cmd_server_init(
         }
         .init_repo(&init_settings, &repo_dir, signer)
         .await
-        .map_err(|e| user_error(format!("Failed to initialize workspace: {e:?}")))?;
+        .map_err(|e| super::server_error("Failed to initialize workspace", e))?;
 
         let head_repo = init_repo
             .loader()
             .load_at_head(None)
             .await
-            .map_err(|e| user_error(format!("Failed to load remote repository head: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to load remote repository head", e))?;
 
         let repo_id = allocated_ids.lock().unwrap().0.clone();
         let workspace_name = WorkspaceNameBuf::from(args.workspace_name.clone());
@@ -280,7 +280,7 @@ pub async fn cmd_server_init(
             .repo_mut()
             .check_out(workspace_name.clone(), &head_repo.store().root_commit().await)
             .await
-            .map_err(|e| user_error(format!("Failed to initialize workspace: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to initialize workspace", e))?;
         let own_wc_commit_id = wc_commit.id().clone();
         let published_repo = match tx
             .commit(format!("add workspace '{}'", workspace_name.as_symbol()))
@@ -303,7 +303,7 @@ pub async fn cmd_server_init(
                     )
                     .await;
                 }
-                return Err(user_error(format!("Failed to initialize workspace: {e:?}")));
+                return Err(super::server_error("Failed to initialize workspace", e));
             }
         };
         let own_op_id = published_repo.op_id().clone();
@@ -325,7 +325,7 @@ pub async fn cmd_server_init(
                     workspace_name.clone(),
                     published_repo.settings(),
                 )
-                .map_err(|e| user_error(format!("Failed to initialize working copy: {e:?}")))?;
+                .map_err(|e| super::server_error("Failed to initialize working copy", e))?;
             fs::write(working_copy_state_path.join("type"), working_copy.name()).map_err(|e| {
                 user_error(format!("Failed to write working copy type metadata: {e}"))
             })?;
@@ -335,20 +335,18 @@ pub async fn cmd_server_init(
                 working_copy,
                 published_repo.loader().clone(),
             )
-            .map_err(|e| user_error(format!("Failed to open initialized workspace: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to open initialized workspace", e))?;
             published_repo
                 .loader()
                 .workspace_store()
                 .add(workspace.workspace_name(), workspace.workspace_root())
                 .map_err(|e| {
-                    user_error(format!(
-                        "Failed to register initialized workspace locally: {e:?}"
-                    ))
+                    super::server_error("Failed to register initialized workspace locally", e)
                 })?;
             jj_server_lib::index_store::index_commits(&published_repo, &index_commit_ids)
                 .await
                 .map_err(|e| {
-                    user_error(format!("Failed to index --index-commit commits: {e:?}"))
+                    super::server_error("Failed to index --index-commit commits", e)
                 })?;
             Ok(())
         }

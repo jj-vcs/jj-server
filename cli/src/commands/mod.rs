@@ -18,3 +18,121 @@ pub mod export_git;
 pub mod import_git;
 pub mod init;
 pub mod workspace;
+
+use jj_cli::command_error::{CommandError, user_error};
+
+/// A user error for a failed step: an authentication refusal anywhere in `err` is printed
+/// classified (the server's or the local message, and the hint), never as a status `Debug`
+/// dump with its metadata; any other error keeps its `Debug` form.
+pub(crate) fn server_error(
+    context: &str,
+    err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> CommandError {
+    let err = err.into();
+    match jj_server_lib::util::find_auth_diagnosis_deep(err.as_ref()) {
+        Some(diagnosis) => user_error(format!("{context}: {diagnosis}")),
+        None => user_error(format!("{context}: {err:?}")),
+    }
+}
+
+/// `err` as a user error printing only the classified refusal, when it carries one; the jj
+/// commands (`jj log` and the rest) otherwise print a status's `Display`, metadata included.
+pub(crate) fn classify_auth_refusal(err: CommandError) -> CommandError {
+    match jj_server_lib::util::find_auth_diagnosis_deep(&*err.error) {
+        Some(diagnosis) => user_error(diagnosis.to_string()),
+        None => err,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_lib::backend::BackendInitError;
+    use jj_lib::op_heads_store::OpHeadsStoreError;
+    use jj_lib::store_factories::RepoInitError;
+    use jj_server_client_auth::{AuthError, LOCAL_FAILURE_HEADER, LocalFailure};
+    use jj_server_common::{AUTH_REASON_HEADER, AUTH_REASON_NOT_ADMITTED};
+    use tonic::metadata::MetadataMap;
+    use tonic::{Code, Status};
+
+    use super::*;
+
+    /// The text jj prints for `err`: its message and every source's.
+    fn printed(err: &CommandError) -> String {
+        std::iter::successors(
+            Some(&*err.error as &(dyn std::error::Error + 'static)),
+            |e| e.source(),
+        )
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    fn not_admitted() -> Status {
+        let mut metadata = MetadataMap::new();
+        metadata.insert(
+            AUTH_REASON_HEADER,
+            AUTH_REASON_NOT_ADMITTED.parse().unwrap(),
+        );
+        Status::with_metadata(
+            Code::PermissionDenied,
+            "alice@example.com is not admitted to this server",
+            metadata,
+        )
+    }
+
+    fn unbound() -> Status {
+        AuthError::new(
+            LocalFailure::Unbound,
+            "no credential is bound to http://jj.example:8080; add it to credentials.toml",
+        )
+        .to_status()
+    }
+
+    fn assert_classified(text: &str, message: &str) {
+        assert!(text.contains(message), "{text}");
+        assert!(!text.contains("MetadataMap"), "{text}");
+        assert!(!text.contains(LOCAL_FAILURE_HEADER), "{text}");
+        assert!(!text.contains(AUTH_REASON_HEADER), "{text}");
+    }
+
+    /// `jj server init`: a refusal inside the backend's transparent init error is printed as
+    /// its message, not as the `Debug` of the status.
+    #[test]
+    fn init_prints_a_refusal_classified() {
+        for status in [not_admitted(), unbound()] {
+            let message = status.message().to_string();
+            let err = server_error(
+                "Failed to initialize workspace",
+                RepoInitError::Backend(BackendInitError(Box::new(status))),
+            );
+            let text = printed(&err);
+            assert!(
+                text.starts_with("Failed to initialize workspace: "),
+                "{text}"
+            );
+            assert_classified(&text, &message);
+        }
+    }
+
+    /// `jj log` and other jj commands: an op-heads read refused by the server becomes a user
+    /// error with the refusal's message, not an internal error printing the status.
+    #[test]
+    fn jj_commands_print_a_refusal_classified() {
+        for status in [not_admitted(), unbound()] {
+            let message = status.message().to_string();
+            let err = classify_auth_refusal(CommandError::from(OpHeadsStoreError::Read(Box::new(
+                status,
+            ))));
+            assert_classified(&printed(&err), &message);
+        }
+        // Anything else is left as it was.
+        let other = CommandError::from(OpHeadsStoreError::Read(Box::new(Status::unavailable(
+            "down",
+        ))));
+        let text = printed(&classify_auth_refusal(other));
+        assert!(
+            text.contains("Unexpected error from operation heads store"),
+            "{text}"
+        );
+    }
+}

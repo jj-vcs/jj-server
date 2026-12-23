@@ -44,6 +44,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
 use std::time::Duration;
 
+pub use jj_server_client_auth::{
+    AuthDiagnosis, AuthProblem, AuthStatus, diagnose_status, find_auth_diagnosis,
+};
 use jj_server_client_auth::{ClientAuth, Origin, OriginCredential, PLAINTEXT_MARKER_HEADER};
 
 use jj_server_common::backend::backend_service_client::BackendServiceClient;
@@ -140,12 +143,15 @@ impl Interceptor for ClientInterceptor {
 /// headers is not seen here.
 pub type RoutedChannel = MapErr<Channel, fn(tonic::transport::Error) -> tonic::transport::Error>;
 
+/// A channel that reacts to the server's authentication statuses for its origin: it replaces
+/// a rejected token and retries once, and replaces it on `not-admitted` (see [`AuthStatus`]).
+pub type AuthChannel = AuthStatus<RoutedChannel>;
 pub type AuthBackendClient =
-    BackendServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
+    BackendServiceClient<InterceptedService<AuthChannel, ClientInterceptor>>;
 pub type AuthOpStoreClient =
-    OpStoreServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
+    OpStoreServiceClient<InterceptedService<AuthChannel, ClientInterceptor>>;
 pub type AuthWorkspaceClient =
-    WorkspaceServiceClient<InterceptedService<RoutedChannel, ClientInterceptor>>;
+    WorkspaceServiceClient<InterceptedService<AuthChannel, ClientInterceptor>>;
 
 fn mark_daemon_unavailable_on_error(err: tonic::transport::Error) -> tonic::transport::Error {
     // The call's own request budget (`grpc-timeout`) elapsed, which says nothing about the
@@ -269,6 +275,97 @@ pub async fn connect_channel(
         .entry(key.to_string())
         .or_insert_with(|| channel.clone())
         .clone())
+}
+
+/// [`find_auth_diagnosis`], also looking inside jj's transparent error wrappers (such as
+/// `RepoInitError::Backend`, `BackendInitError` or `OpStoreError::Other`), whose `source`
+/// skips the error they wrap. Callers print the diagnosis instead of the error's `Debug` or a
+/// status's `Display`, which show its metadata, the local-failure marker and its seal
+/// included. Only the jj wrappers listed in `transparent_inner` are looked through.
+pub fn find_auth_diagnosis_deep(err: &(dyn std::error::Error + 'static)) -> Option<AuthDiagnosis> {
+    std::iter::successors(Some(err), |e| e.source()).find_map(|e| {
+        find_auth_diagnosis(e).or_else(|| transparent_inner(e).and_then(find_auth_diagnosis_deep))
+    })
+}
+
+/// The error a transparent jj wrapper holds, which its `source` does not return.
+fn transparent_inner<'a>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    use jj_lib::backend::{BackendError, BackendInitError, BackendLoadError};
+    use jj_lib::index::IndexError;
+    use jj_lib::op_store::OpStoreError;
+    use jj_lib::op_walk::OpsetEvaluationError;
+    use jj_lib::repo::{EditCommitError, RepoLoaderError};
+    use jj_lib::store_factories::{RepoInitError, StoreLoadError};
+    use jj_lib::workspace::WorkspaceInitError;
+    use jj_lib::workspace_store::WorkspaceStoreError;
+
+    type Dyn = dyn std::error::Error + 'static;
+    fn boxed<'a>(b: &'a (dyn std::error::Error + Send + Sync + 'static)) -> &'a Dyn {
+        b
+    }
+    if let Some(BackendInitError(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(BackendLoadError(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(BackendError::Other(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(OpStoreError::Other(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(IndexError::Other(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(WorkspaceStoreError::Other(b)) = e.downcast_ref() {
+        return Some(boxed(b.as_ref()));
+    }
+    if let Some(err) = e.downcast_ref::<RepoInitError>() {
+        return match err {
+            RepoInitError::Backend(inner) => Some(inner as &Dyn),
+            RepoInitError::OpHeadsStore(inner) => Some(inner as &Dyn),
+            _ => None,
+        };
+    }
+    if let Some(err) = e.downcast_ref::<RepoLoaderError>() {
+        return match err {
+            RepoLoaderError::Backend(inner) => Some(inner as &Dyn),
+            RepoLoaderError::Index(inner) => Some(inner as &Dyn),
+            RepoLoaderError::OpHeadsStoreError(inner) => Some(inner as &Dyn),
+            RepoLoaderError::OpStore(inner) => Some(inner as &Dyn),
+            RepoLoaderError::TransactionCommit(inner) => Some(inner as &Dyn),
+            _ => None,
+        };
+    }
+    if let Some(err) = e.downcast_ref::<EditCommitError>() {
+        return match err {
+            EditCommitError::BackendError(inner) => Some(inner as &Dyn),
+            EditCommitError::IndexError(inner) => Some(inner as &Dyn),
+            _ => None,
+        };
+    }
+    if let Some(err) = e.downcast_ref::<OpsetEvaluationError>() {
+        return match err {
+            OpsetEvaluationError::OpHeadsStore(inner) => Some(inner as &Dyn),
+            OpsetEvaluationError::OpStore(inner) => Some(inner as &Dyn),
+            _ => None,
+        };
+    }
+    if let Some(err) = e.downcast_ref::<WorkspaceInitError>() {
+        return match err {
+            WorkspaceInitError::CheckOutCommit(inner) => Some(inner as &Dyn),
+            WorkspaceInitError::OpHeadsStore(inner) => Some(inner as &Dyn),
+            WorkspaceInitError::WorkspaceStore(inner) => Some(inner as &Dyn),
+            _ => None,
+        };
+    }
+    if let Some(StoreLoadError::Backend(inner)) = e.downcast_ref() {
+        return Some(inner as &Dyn);
+    }
+    None
 }
 
 /// Removes any cached HTTP/2 channel for `server_url` from the process-wide pool.
@@ -442,6 +539,7 @@ pub async fn connect_backend_client(
     server_url: impl Into<String>,
 ) -> Result<AuthBackendClient, Box<dyn std::error::Error + Send + Sync>> {
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
+    let channel = AuthStatus::new(channel, Arc::clone(&interceptor.credential));
     Ok(BackendServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES))
@@ -451,6 +549,7 @@ pub async fn connect_op_store_client(
     server_url: impl Into<String>,
 ) -> Result<AuthOpStoreClient, Box<dyn std::error::Error + Send + Sync>> {
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
+    let channel = AuthStatus::new(channel, Arc::clone(&interceptor.credential));
     Ok(OpStoreServiceClient::with_interceptor(channel, interceptor)
         .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES))
@@ -460,6 +559,7 @@ pub async fn connect_workspace_client(
     server_url: impl Into<String>,
 ) -> Result<AuthWorkspaceClient, Box<dyn std::error::Error + Send + Sync>> {
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
+    let channel = AuthStatus::new(channel, Arc::clone(&interceptor.credential));
     Ok(
         WorkspaceServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
@@ -919,6 +1019,613 @@ mod tests {
         );
         evict_cached_channel(&url);
         let _ = stop.send(());
+    }
+
+    type Verdict = Arc<dyn Fn(Option<&str>) -> Result<(), Status> + Send + Sync>;
+
+    /// A health server that hands every request's `authorization` to `verdict` and records it.
+    fn scripted_server(
+        verdict: Verdict,
+    ) -> (String, SeenHeaders, tokio::sync::oneshot::Sender<()>) {
+        let seen: SeenHeaders = Arc::default();
+        let seen_srv = Arc::clone(&seen);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let url = run_async(move || async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let incoming =
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                    .map_err(|e| format!("incoming error: {e}"))?;
+            let (reporter, health_service) = tonic_health::server::health_reporter();
+            let check = move |req: Request<()>| {
+                let auth = req
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                seen_srv.lock().unwrap().push((auth.clone(), None));
+                verdict(auth.as_deref()).map(|()| req)
+            };
+            tokio::spawn(async move {
+                let _reporter = reporter;
+                let _ = tonic::transport::Server::builder()
+                    .layer(tonic::service::interceptor(check))
+                    .add_service(health_service)
+                    .serve_with_incoming_shutdown(incoming, async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+            Ok(format!("http://{addr}"))
+        })
+        .unwrap();
+        (url, seen, shutdown_tx)
+    }
+
+    fn refused(code: tonic::Code, reason: Option<&'static str>) -> Status {
+        let mut md = tonic::metadata::MetadataMap::new();
+        if let Some(reason) = reason {
+            md.insert(
+                jj_server_common::AUTH_REASON_HEADER,
+                reason.parse().unwrap(),
+            );
+        }
+        Status::with_metadata(code, "refused by the test server", md)
+    }
+
+    const T1: &str = "eyJhbGciOiJSUzI1NiJ9.\
+        eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20iLCAibiI6IDF9.c2ln";
+    const T2: &str = "eyJhbGciOiJSUzI1NiJ9.\
+        eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20iLCAibiI6IDJ9.c2ln";
+
+    /// A `gcloud` credential for `url` whose fake gcloud prints `T1` on its first run and
+    /// `T2` afterwards; returns it and a counter of gcloud runs.
+    #[cfg(unix)]
+    fn gcloud_credential(
+        url: &str,
+        dir: &Path,
+    ) -> (Arc<OriginCredential>, impl Fn() -> usize + use<>) {
+        gcloud_credential_then(url, dir, T2, false)
+    }
+
+    /// Like [`gcloud_credential`], printing `later` on every run after the first. With
+    /// `gated`, a later run waits for a file `go` in `dir` first (and removes it), so a test
+    /// can act while a fetch is running without depending on timing.
+    #[cfg(unix)]
+    fn gcloud_credential_then(
+        url: &str,
+        dir: &Path,
+        later: &str,
+        gated: bool,
+    ) -> (Arc<OriginCredential>, impl Fn() -> usize + use<>) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv};
+
+        let runs = dir.join("runs");
+        let gcloud = dir.join("gcloud");
+        fs::write(
+            &gcloud,
+            format!(
+                "#!/bin/sh\necho run >> '{r}'\nif [ \"$(wc -l < '{r}')\" -le 1 ]; then echo {T1}; \
+                 else {wait} echo {later}; fi\n",
+                r = runs.display(),
+                wait = if gated {
+                    format!(
+                        "while [ ! -e '{go}' ]; do sleep 0.01; done; rm -f '{go}';",
+                        go = dir.join("go").display()
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            &format!(
+                "[[origin]]\nurl = \"{url}\"\nsource = \"gcloud\"\naccount = \"alice@example.com\"\n\
+                 gcloud_path = \"{}\"\n",
+                gcloud.display()
+            ),
+        )
+        .map(Some);
+        let credential = ClientAuth::new(file, LegacyEnv::default())
+            .for_url(url)
+            .unwrap();
+        let count = move || {
+            fs::read_to_string(&runs)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        (credential, count)
+    }
+
+    /// One health check through [`AuthStatus`] and the interceptor, as the lib's clients do.
+    fn checked_call(credential: Arc<OriginCredential>) -> Result<(), Status> {
+        use tonic_health::pb::HealthCheckRequest;
+        use tonic_health::pb::health_client::HealthClient;
+        run_async(move || async move {
+            credential.prepare().await?;
+            let channel = AuthStatus::new(
+                connect_channel(credential.origin()).await?,
+                Arc::clone(&credential),
+            );
+            let outcome =
+                HealthClient::with_interceptor(channel, ClientInterceptor::direct(credential))
+                    .check(HealthCheckRequest {
+                        service: String::new(),
+                    })
+                    .await
+                    .map(|_| ());
+            Ok(outcome)
+        })
+        .unwrap()
+    }
+
+    /// Health checks on one client connected once, with the refresh task running, as a
+    /// long-lived caller holds it; `between` runs after each call. Returns each outcome.
+    fn calls_on_one_client(
+        credential: Arc<OriginCredential>,
+        calls: usize,
+        between: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Vec<Result<(), Status>> {
+        use tonic_health::pb::HealthCheckRequest;
+        use tonic_health::pb::health_client::HealthClient;
+        run_async(move || async move {
+            credential.prepare().await?;
+            let refresh = tokio::spawn(credential.refresh_task().unwrap());
+            let channel = AuthStatus::new(
+                connect_channel(credential.origin()).await?,
+                Arc::clone(&credential),
+            );
+            let mut client =
+                HealthClient::with_interceptor(channel, ClientInterceptor::direct(credential));
+            let mut outcomes = Vec::new();
+            for i in 0..calls {
+                let request = HealthCheckRequest {
+                    service: String::new(),
+                };
+                outcomes.push(client.check(request).await.map(|_| ()));
+                tokio::task::block_in_place(|| between(i));
+            }
+            refresh.abort();
+            Ok(outcomes)
+        })
+        .unwrap()
+    }
+
+    /// Polls `done` until it holds; fails the test after 10 s.
+    async fn wait_until(done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn auth_of(seen: &SeenHeaders) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(a, _)| a.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// Error table, `UNAUTHENTICATED`: the token is dropped and the call retried once with a
+    /// fresh one; a second rejection is final and carries the source's login hint. An unknown
+    /// reason on `UNAUTHENTICATED` is handled the same way.
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_token_is_replaced_and_the_call_retried_once() {
+        let (url, seen, stop) = scripted_server(Arc::new(|auth| match auth {
+            Some(a) if a == format!("Bearer {T2}") => Ok(()),
+            _ => Err(refused(tonic::Code::Unauthenticated, None)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential(&url, dir.path());
+        checked_call(credential).unwrap();
+        assert_eq!(
+            auth_of(&seen),
+            [format!("Bearer {T1}"), format!("Bearer {T2}")]
+        );
+        assert_eq!(runs(), 2);
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(
+                tonic::Code::Unauthenticated,
+                Some("some-future-reason"),
+            ))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, _runs) = gcloud_credential(&url, dir.path());
+        let status = checked_call(credential).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2, "exactly one retry");
+        let diagnosis = diagnose_status(&status).unwrap();
+        assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+        assert_eq!(
+            diagnosis.hint.as_deref(),
+            Some("Run `gcloud auth login alice@example.com`.")
+        );
+        assert!(
+            diagnosis
+                .to_string()
+                .starts_with("jj-server rejected the credential")
+        );
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// Concurrent calls rejected together: each drops only the token it was sent with, so
+    /// one fresh fetch serves them all and every call succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_rejections_share_one_fresh_token() {
+        let (url, seen, stop) = scripted_server(Arc::new(|auth| match auth {
+            Some(a) if a == format!("Bearer {T2}") => Ok(()),
+            _ => Err(refused(tonic::Code::Unauthenticated, None)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential(&url, dir.path());
+        let calls: Vec<_> = (0..6)
+            .map(|_| {
+                let credential = Arc::clone(&credential);
+                std::thread::spawn(move || checked_call(credential))
+            })
+            .collect();
+        for call in calls {
+            call.join().unwrap().unwrap();
+        }
+        assert_eq!(runs(), 2, "one fresh fetch for all rejected calls");
+        assert!(seen.lock().unwrap().len() <= 12);
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// A server that rejects every token: after the fresh token is rejected too, later calls
+    /// within the backoff report the hint at once and run gcloud no more.
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_fresh_token_stops_refetching_for_a_while() {
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(tonic::Code::Unauthenticated, None))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential(&url, dir.path());
+        for _ in 0..5 {
+            let status = checked_call(Arc::clone(&credential)).unwrap_err();
+            let diagnosis = diagnose_status(&status).unwrap();
+            assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+            assert_eq!(
+                diagnosis.hint.as_deref(),
+                Some("Run `gcloud auth login alice@example.com`.")
+            );
+        }
+        assert_eq!(runs(), 2, "the first token and one fresh token");
+        assert_eq!(seen.lock().unwrap().len(), 6, "one retry, then no more");
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// gcloud hands back the rejected token (it reuses a token until near expiry): that
+    /// counts as a rejected fresh token, so later calls do not run gcloud again.
+    #[cfg(unix)]
+    #[test]
+    fn the_same_token_back_from_the_source_stops_refetching_too() {
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(tonic::Code::Unauthenticated, None))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential_then(&url, dir.path(), T1, false);
+        for _ in 0..5 {
+            let status = checked_call(Arc::clone(&credential)).unwrap_err();
+            let diagnosis = diagnose_status(&status).unwrap();
+            assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+            assert!(diagnosis.hint.is_some());
+        }
+        assert_eq!(
+            runs(),
+            2,
+            "the first token and one fetch that returned it again"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            5,
+            "no retry with the same token"
+        );
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// A connected client keeps calling the server after `not-admitted`: the token is not
+    /// cleared, so no call fails locally for want of one. The woken refresh task fetches a
+    /// fresh token at once, and later calls carry it; their own `not-admitted` refusals within
+    /// 30 s start no further fetch.
+    #[cfg(unix)]
+    #[test]
+    fn a_connected_client_keeps_reaching_the_server_after_not_admitted() {
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(
+                tonic::Code::PermissionDenied,
+                Some(jj_server_common::AUTH_REASON_NOT_ADMITTED),
+            ))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential_then(&url, dir.path(), T2, false);
+        let waiting = Arc::clone(&credential);
+        let outcomes = calls_on_one_client(Arc::clone(&credential), 4, move |i| {
+            if i == 0 {
+                // The refresh task replaces the rejected token without waiting for the block.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !waiting
+                    .authorization()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.to_str().is_ok_and(|v| v.ends_with(T2)))
+                {
+                    assert!(std::time::Instant::now() < deadline, "never replaced");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        for outcome in outcomes {
+            let status = outcome.unwrap_err();
+            assert_eq!(
+                diagnose_status(&status).unwrap().problem,
+                AuthProblem::NotAdmitted
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "every call reached the server"
+        );
+        assert_eq!(runs(), 2, "one fresh token, fetched at once, per block");
+        let auth = auth_of(&seen);
+        assert!(auth[0].ends_with(T1), "{auth:?}");
+        assert!(auth[1..].iter().all(|a| a.ends_with(T2)), "{auth:?}");
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// Calls made on one connected client while the fresh token is being fetched still go
+    /// out (with the rejected token), then wait for that one fetch and succeed on retry.
+    #[cfg(unix)]
+    #[test]
+    fn calls_during_the_fresh_fetch_join_it_and_succeed() {
+        use tonic_health::pb::HealthCheckRequest;
+        use tonic_health::pb::health_client::HealthClient;
+        let (url, seen, stop) = scripted_server(Arc::new(|auth| {
+            if auth == Some(&format!("Bearer {T2}")) {
+                Ok(())
+            } else {
+                Err(refused(tonic::Code::Unauthenticated, None))
+            }
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential_then(&url, dir.path(), T2, true);
+        let runs = Arc::new(runs);
+        let runs_in_call = Arc::clone(&runs);
+        let go = dir.path().join("go");
+        let seen_by_server = Arc::clone(&seen);
+        let outcomes = run_async(move || async move {
+            credential.prepare().await?;
+            let refresh = tokio::spawn(credential.refresh_task().unwrap());
+            let channel = AuthStatus::new(
+                connect_channel(credential.origin()).await?,
+                Arc::clone(&credential),
+            );
+            let client =
+                HealthClient::with_interceptor(channel, ClientInterceptor::direct(credential));
+            let mut calls = tokio::task::JoinSet::new();
+            for wave in 0..2 {
+                if wave == 1 {
+                    // The fresh fetch is running and held: the second wave goes out now.
+                    wait_until(|| runs_in_call() == 2).await;
+                }
+                for _ in 0..3 {
+                    let mut client = client.clone();
+                    calls.spawn(async move {
+                        let request = HealthCheckRequest {
+                            service: String::new(),
+                        };
+                        client.check(request).await.map(|_| ())
+                    });
+                }
+            }
+            // Both waves reached the server with the rejected token before the fetch ends.
+            wait_until(|| seen_by_server.lock().unwrap().len() == 6).await;
+            fs::write(&go, "")?;
+            let outcomes = calls.join_all().await;
+            refresh.abort();
+            Ok(outcomes)
+        })
+        .unwrap();
+        for outcome in outcomes {
+            outcome.unwrap();
+        }
+        assert_eq!(runs(), 2, "one fresh fetch for every rejected call");
+        let auth = auth_of(&seen);
+        assert_eq!(auth.iter().filter(|a| a.ends_with(T1)).count(), 6);
+        assert_eq!(auth.iter().filter(|a| a.ends_with(T2)).count(), 6);
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// The fetch after a rejection fails: gcloud's `ERROR:` line is the hint, and refetching
+    /// is not blocked (the source's own backoff applies).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_fresh_fetch_reports_the_sources_error() {
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(tonic::Code::Unauthenticated, None))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential_then(
+            &url,
+            dir.path(),
+            "x; echo 'ERROR: (gcloud.auth.print-identity-token) Reauthentication failed.' >&2; \
+             exit 1",
+            false,
+        );
+        let status = checked_call(Arc::clone(&credential)).unwrap_err();
+        let diagnosis = diagnose_status(&status).unwrap();
+        assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+        assert!(
+            diagnosis
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("Reauthentication failed")),
+            "{diagnosis:?}"
+        );
+        assert_eq!(runs(), 2);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "no retry without a fresh token"
+        );
+        assert!(!credential.refetch_blocked());
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// Error table, `not-admitted`: the server's message, no login hint, no retry, and the
+    /// token is marked rejected (its cached copy deleted, so the next command fetches a fresh
+    /// one). Within this process the next call fetches a fresh token at once.
+    #[cfg(unix)]
+    #[test]
+    fn not_admitted_drops_the_token_without_a_retry_or_hint() {
+        let (url, seen, stop) = scripted_server(Arc::new(|_| {
+            Err(refused(
+                tonic::Code::PermissionDenied,
+                Some(jj_server_common::AUTH_REASON_NOT_ADMITTED),
+            ))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, runs) = gcloud_credential(&url, dir.path());
+        let status = checked_call(Arc::clone(&credential)).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let diagnosis = diagnose_status(&status).unwrap();
+        assert_eq!(diagnosis.problem, AuthProblem::NotAdmitted);
+        assert_eq!(diagnosis.hint, None);
+        assert_eq!(diagnosis.message, "refused by the test server");
+        assert_eq!(runs(), 1);
+        assert!(credential.refetch_blocked());
+        checked_call(credential).unwrap_err();
+        assert_eq!(runs(), 2, "the next call fetched a fresh token");
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// Error table, `not-authorized` and unknown or missing `PERMISSION_DENIED` reasons: no
+    /// hint, no retry, no eviction.
+    #[cfg(unix)]
+    #[test]
+    fn not_authorized_and_unknown_denials_change_nothing() {
+        for (reason, problem) in [
+            (
+                Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED),
+                AuthProblem::NotAuthorized,
+            ),
+            (Some("brand-new-reason"), AuthProblem::Denied),
+            (None, AuthProblem::Denied),
+        ] {
+            let (url, seen, stop) = scripted_server(Arc::new(move |_| {
+                Err(refused(tonic::Code::PermissionDenied, reason))
+            }));
+            let dir = tempfile::tempdir().unwrap();
+            let (credential, runs) = gcloud_credential(&url, dir.path());
+            let status = checked_call(Arc::clone(&credential)).unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{reason:?}");
+            let diagnosis = diagnose_status(&status).unwrap();
+            assert_eq!(diagnosis.problem, problem);
+            assert_eq!(diagnosis.hint, None);
+            assert_eq!(
+                credential
+                    .authorization()
+                    .unwrap()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("Bearer {T1}"),
+                "{reason:?}: the token was kept"
+            );
+            assert_eq!(runs(), 1);
+            evict_cached_channel(&url);
+            let _ = stop.send(());
+        }
+    }
+
+    /// A server cannot dress its status up as a local failure or supply the client's hint.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_cannot_forge_the_local_marker_or_the_hint() {
+        let (url, _seen, stop) = scripted_server(Arc::new(|_| {
+            let mut md = tonic::metadata::MetadataMap::new();
+            md.insert(
+                jj_server_client_auth::LOCAL_FAILURE_HEADER,
+                "plaintext".parse().unwrap(),
+            );
+            md.insert(
+                jj_server_client_auth::CLIENT_HINT_HEADER,
+                "guess;Run evil".parse().unwrap(),
+            );
+            Err(Status::with_metadata(
+                tonic::Code::Unauthenticated,
+                "forged",
+                md,
+            ))
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (credential, _runs) = gcloud_credential(&url, dir.path());
+        let status = checked_call(credential).unwrap_err();
+        let diagnosis = diagnose_status(&status).unwrap();
+        assert_eq!(diagnosis.problem, AuthProblem::CredentialRejected);
+        assert_eq!(
+            diagnosis.hint.as_deref(),
+            Some("Run `gcloud auth login alice@example.com`.")
+        );
+        evict_cached_channel(&url);
+        let _ = stop.send(());
+    }
+
+    /// Error table, local rows: a plaintext refusal is classified by its marker, also when
+    /// wrapped in another error.
+    #[test]
+    fn local_failures_are_classified_by_marker_through_error_chains() {
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv, LocalFailure};
+
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            "[[origin]]\nurl = \"http://jj.internal\"\nsource = \"token_file\"\ntoken_file = \"/t\"\n",
+        )
+        .map(Some);
+        let status = ClientAuth::new(file, LegacyEnv::default())
+            .for_url("http://jj.internal")
+            .unwrap_err()
+            .to_status();
+        #[derive(Debug)]
+        struct Wrapped(Status);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("store failed")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let diagnosis = find_auth_diagnosis(&Wrapped(status)).unwrap();
+        assert_eq!(
+            diagnosis.problem,
+            AuthProblem::Local(LocalFailure::Plaintext)
+        );
+        assert!(diagnosis.message.contains("allow_plaintext"), "{diagnosis}");
+        assert_eq!(find_auth_diagnosis(&Wrapped(Status::internal("x"))), None);
     }
 
     /// Through the daemon: the lib marks a request only when the user allowed its

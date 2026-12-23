@@ -399,7 +399,7 @@ pub async fn cmd_server_clone(
     // local directories or mutating remote state.
     let (init_settings, _) = command_helper.settings_for_new_workspace(ui, dest_path)?;
     let _ = signer_from_settings(&init_settings)
-        .map_err(|e| user_error(format!("Failed to initialize signature signer: {e:?}")))?;
+        .map_err(|e| super::server_error("Failed to initialize signature signer", e))?;
 
     if remote_workspace_exists(&args.server, &args.repo_id, &ws_name, false).await? {
         return Err(user_error(format!(
@@ -471,7 +471,7 @@ pub async fn cmd_server_clone(
         // into the clone and path-conditional settings resolve against the destination.
         let (clone_settings, _) = command_helper.settings_for_new_workspace(ui, dest_path)?;
         let signer = signer_from_settings(&clone_settings)
-            .map_err(|e| user_error(format!("Failed to initialize signature signer: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to initialize signature signer", e))?;
 
         let jj_dir = dest_path.join(".jj");
         match fs::create_dir(&jj_dir) {
@@ -506,13 +506,13 @@ pub async fn cmd_server_clone(
         }
         .init_repo(&clone_settings, &repo_dir, signer)
         .await
-        .map_err(|e| user_error(format!("Failed to initialize cloned workspace: {e:?}")))?;
+        .map_err(|e| super::server_error("Failed to initialize cloned workspace", e))?;
 
         let head_repo = init_repo
             .loader()
             .load_at_head(None)
             .await
-            .map_err(|e| user_error(format!("Failed to load remote repository head: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to load remote repository head", e))?;
 
         let workspace_name = WorkspaceNameBuf::from(ws_name.clone());
         if head_repo.view().get_wc_commit_id(&workspace_name).is_some() {
@@ -554,9 +554,7 @@ pub async fn cmd_server_clone(
                     &clone_settings,
                 )
                 .map_err(|e| {
-                    user_error(format!(
-                        "Failed to prepare revset evaluation context: {e:?}"
-                    ))
+                    super::server_error("Failed to prepare revset evaluation context", e)
                 })?;
             let probe_ws = Workspace::new(
                 &canonical_dest_path,
@@ -564,7 +562,7 @@ pub async fn cmd_server_clone(
                 probe_wc,
                 head_repo.loader().clone(),
             )
-            .map_err(|e| user_error(format!("Failed to open revset workspace: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to open revset workspace", e))?;
             let workspace_command =
                 command_helper.for_workable_repo(ui, probe_ws, head_repo.clone())?;
             let rev_arg = RevisionArg::from(rev_str.clone());
@@ -584,7 +582,7 @@ pub async fn cmd_server_clone(
             .repo_mut()
             .check_out(workspace_name.clone(), &checkout_parent)
             .await
-            .map_err(|e| user_error(format!("Failed to check out cloned commit: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to check out cloned commit", e))?;
         let own_wc_commit_id = wc_commit.id().clone();
         let op_desc = if let Some(target) = &target_commit {
             format!(
@@ -611,9 +609,7 @@ pub async fn cmd_server_clone(
                     )
                     .await;
                 }
-                return Err(user_error(format!(
-                    "Failed to publish cloned workspace: {e:?}"
-                )));
+                return Err(super::server_error("Failed to publish cloned workspace", e));
             }
         };
         let own_op_id = published_repo.op_id().clone();
@@ -640,7 +636,7 @@ pub async fn cmd_server_clone(
                         published_repo.settings(),
                     )
                     .map_err(|e| {
-                        user_error(format!("Failed to initialize local working copy: {e:?}"))
+                        super::server_error("Failed to initialize local working copy", e)
                     })?;
                 working_copy_factory
                     .load_working_copy(
@@ -649,7 +645,7 @@ pub async fn cmd_server_clone(
                         working_copy_state_path.clone(),
                         published_repo.settings(),
                     )
-                    .map_err(|e| user_error(format!("Failed to load working copy: {e:?}")))?
+                    .map_err(|e| super::server_error("Failed to load working copy", e))?
             } else {
                 working_copy_factory
                     .init_working_copy(
@@ -660,7 +656,7 @@ pub async fn cmd_server_clone(
                         workspace_name.clone(),
                         published_repo.settings(),
                     )
-                    .map_err(|e| user_error(format!("Failed to initialize working copy: {e:?}")))?
+                    .map_err(|e| super::server_error("Failed to initialize working copy", e))?
             };
             fs::write(working_copy_state_path.join("type"), working_copy.name()).map_err(|e| {
                 user_error(format!("Failed to write working copy type metadata: {e}"))
@@ -671,20 +667,20 @@ pub async fn cmd_server_clone(
                 working_copy,
                 published_repo.loader().clone(),
             )
-            .map_err(|e| user_error(format!("Failed to open cloned workspace: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to open cloned workspace", e))?;
             published_repo
                 .loader()
                 .workspace_store()
                 .add(workspace.workspace_name(), workspace.workspace_root())
                 .map_err(|e| {
-                    user_error(format!("Failed to register cloned workspace locally: {e:?}"))
+                    super::server_error("Failed to register cloned workspace locally", e)
                 })?;
             if target_commit.is_some() {
                 workspace
                     .check_out(own_op_id.clone(), None, &wc_commit)
                     .await
                     .map_err(|e| {
-                        user_error(format!("Failed to materialize cloned working copy: {e:?}"))
+                        super::server_error("Failed to materialize cloned working copy", e)
                     })?;
             }
             Ok(())
@@ -749,7 +745,7 @@ async fn select_default_clone_head(
             .store()
             .get_commit_async(head_id)
             .await
-            .map_err(|e| user_error(format!("Failed to read remote head commit: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to read remote head commit", e))?;
         if !commit.description().is_empty() {
             candidates.push((true, commit.committer().timestamp.timestamp.0, commit));
             continue;
@@ -757,7 +753,7 @@ async fn select_default_clone_head(
         let is_non_empty = !commit
             .is_empty(repo.index())
             .await
-            .map_err(|e| user_error(format!("Failed to inspect head tree: {e:?}")))?;
+            .map_err(|e| super::server_error("Failed to inspect head tree", e))?;
         // Only unwrap or skip an empty, undescribed head when it is a peer workspace's active `@`:
         // skip peer `@` commits directly atop `root()` (freshly initialized repos) and unwrap peer
         // `@` commits atop a single non-root parent so clones never stack directly on another
@@ -772,12 +768,12 @@ async fn select_default_clone_head(
                     .store()
                     .get_commit_async(parent_id)
                     .await
-                    .map_err(|e| user_error(format!("Failed to read parent commit: {e:?}")))?;
+                    .map_err(|e| super::server_error("Failed to read parent commit", e))?;
                 let parent_is_interesting = !parent.description().is_empty()
                     || !parent
                         .is_empty(repo.index())
                         .await
-                        .map_err(|e| user_error(format!("Failed to inspect parent tree: {e:?}")))?;
+                        .map_err(|e| super::server_error("Failed to inspect parent tree", e))?;
                 if parent_is_interesting {
                     candidates.push((true, parent.committer().timestamp.timestamp.0, parent));
                 } else if !wc_commit_ids.contains(parent_id) {

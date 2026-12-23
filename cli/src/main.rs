@@ -106,6 +106,12 @@ fn main() -> ExitCode {
         .add_store_factories(create_store_factories())
         .add_working_copy_factories(create_working_copy_factories())
         .add_subcommand(run_custom_command)
+        .add_dispatch_hook(async |ui, command_helper, dispatch| {
+            dispatch
+                .call(ui, command_helper)
+                .await
+                .map_err(commands::classify_auth_refusal)
+        })
         .run()
         .into();
     if exit_code == ExitCode::SUCCESS {

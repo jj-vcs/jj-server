@@ -73,7 +73,7 @@ impl ThinAuth {
         }
     }
 
-    fn resolve_with<F>(
+    pub(crate) fn resolve_with<F>(
         file: Result<Option<CredentialsFile>, jj_server_client_auth::AuthError>,
         explicit_token_file: Option<&Path>,
         per_user_token_cache: bool,
@@ -157,6 +157,20 @@ pub struct AuthInterceptor {
 }
 
 impl AuthInterceptor {
+    /// Wraps `channel` in the client's reaction to the server refusing the bearer: on
+    /// `UNAUTHENTICATED` the token is marked rejected (its cached copy deleted while the cache
+    /// still holds it), a refreshing source fetches a fresh one and the call is retried once;
+    /// on `not-admitted` the token is replaced without a retry. A commit token is not the
+    /// bearer, so its calls pass through unchanged.
+    pub fn status_layer<S>(&self, channel: S) -> jj_server_client_auth::AuthStatus<S> {
+        use jj_server_client_auth::AuthStatus;
+        if self.commit_token.is_some() {
+            AuthStatus::pass_through(channel)
+        } else {
+            AuthStatus::new(channel, Arc::clone(&self.credential))
+        }
+    }
+
     pub fn has_bearer(&self) -> bool {
         self.commit_token.is_none() && self.credential.has_credential()
     }
