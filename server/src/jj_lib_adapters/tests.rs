@@ -5239,6 +5239,211 @@ fn test_walk_budget_clamp_and_charge_saturation() {
     assert_eq!(outer.prefix_lookups(), usize::MAX);
 }
 
+/// Asserts `err` wraps the access denial a read-only adapter returns.
+fn assert_write_refused(
+    what: &str,
+    inner: Option<&(dyn std::error::Error + Send + Sync + 'static)>,
+) {
+    let denied = inner.and_then(|e| e.downcast_ref::<StoreError>());
+    assert!(
+        matches!(denied, Some(StoreError::AccessDenied(_))),
+        "{what}: {inner:?}"
+    );
+}
+
+fn backend_inner(err: &BackendError) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+    match err {
+        BackendError::Other(e) => Some(e.as_ref()),
+        _ => None,
+    }
+}
+
+fn op_store_inner(err: &OpStoreError) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+    match err {
+        OpStoreError::Other(e) => Some(e.as_ref()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_backend_refusing_writes_refuses_every_object_write() {
+    use jj_lib::backend::{CopyHistory, CopyId, Tree, TreeValue};
+    use jj_lib::repo_path::{RepoPathBuf, RepoPathComponentBuf};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let writable = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into());
+    let file_id = writable
+        .write_file(RepoPath::root(), &mut b"seed".as_slice())
+        .await
+        .unwrap();
+    let backend = ServerBackend::with_project(store.clone(), "ro-repo".into(), "ro-proj".into())
+        .refusing_writes(true);
+    // The same writes on a separate store give the content-addressed IDs a refused write would
+    // have stored under, so the test can check that nothing reached `store`.
+    let probe_store = Arc::new(CompositeStore::in_memory());
+    probe_store
+        .register_repo_in_project("ro-repo", Some("ro-proj"), None)
+        .await
+        .unwrap();
+    let probe = ServerBackend::with_project(probe_store, "ro-repo".into(), "ro-proj".into());
+    probe
+        .write_file(RepoPath::root(), &mut b"seed".as_slice())
+        .await
+        .unwrap();
+
+    let err = backend
+        .write_file(RepoPath::root(), &mut b"new".as_slice())
+        .await
+        .unwrap_err();
+    assert_write_refused("write_file", backend_inner(&err));
+    let refused_file = probe
+        .write_file(RepoPath::root(), &mut b"new".as_slice())
+        .await
+        .unwrap();
+    assert!(
+        writable
+            .read_file(RepoPath::root(), &refused_file)
+            .await
+            .is_err(),
+        "a refused file write must store nothing"
+    );
+    let err = backend
+        .write_symlink(RepoPath::root(), "target")
+        .await
+        .unwrap_err();
+    assert_write_refused("write_symlink", backend_inner(&err));
+    let refused_symlink = probe
+        .write_symlink(RepoPath::root(), "target")
+        .await
+        .unwrap();
+    assert!(
+        writable
+            .read_symlink(RepoPath::root(), &refused_symlink)
+            .await
+            .is_err(),
+        "a refused symlink write must store nothing"
+    );
+    let err = backend
+        .write_copy(&CopyHistory {
+            current_path: RepoPathBuf::from_internal_string("a").unwrap(),
+            parents: Vec::new(),
+            salt: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_write_refused("write_copy", backend_inner(&err));
+    let tree = Tree::from_sorted_entries(vec![(
+        RepoPathComponentBuf::new("a.txt".to_string()).unwrap(),
+        TreeValue::File {
+            id: file_id,
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        },
+    )]);
+    let err = backend
+        .write_tree(RepoPath::root(), &tree)
+        .await
+        .unwrap_err();
+    assert_write_refused("write_tree", backend_inner(&err));
+    let refused_tree = probe.write_tree(RepoPath::root(), &tree).await.unwrap();
+    assert!(
+        writable
+            .read_tree(RepoPath::root(), &refused_tree)
+            .await
+            .is_err(),
+        "a refused tree write must store nothing"
+    );
+    let signature = Signature {
+        name: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        timestamp: Timestamp {
+            timestamp: MillisSinceEpoch(1_700_000_000_000),
+            tz_offset: 0,
+        },
+    };
+    let commit = Commit {
+        parents: vec![CommitId::from_bytes(
+            &jj_server_common::ROOT_COMMIT_ID_BYTES,
+        )],
+        predecessors: Vec::new(),
+        root_tree: jj_lib::merge::Merge::resolved(TreeId::from_bytes(
+            &jj_server_common::EMPTY_TREE_ID_BYTES,
+        )),
+        conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
+        change_id: ChangeId::from_bytes(&[0x44; jj_server_common::CHANGE_ID_LENGTH]),
+        description: "refused".to_string(),
+        author: signature.clone(),
+        committer: signature,
+        secure_sig: None,
+    };
+    let err = backend
+        .write_commit(commit.clone(), None)
+        .await
+        .unwrap_err();
+    assert_write_refused("write_commit", backend_inner(&err));
+    let (refused_commit, _) = probe.write_commit(commit, None).await.unwrap();
+    assert!(
+        writable.read_commit(&refused_commit).await.is_err(),
+        "a refused commit write must store nothing"
+    );
+
+    // The refusal is the only difference: the same backend still reads.
+    backend
+        .read_tree(
+            RepoPath::root(),
+            &TreeId::from_bytes(&jj_server_common::EMPTY_TREE_ID_BYTES),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_op_store_refusing_writes_refuses_operations_and_views() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("ro-op-repo", Some("ro-op-proj"), None)
+        .await
+        .unwrap();
+    let op_store =
+        ServerOpStore::with_project_id(store.clone(), "ro-op-repo".into(), "ro-op-proj".into())
+            .refusing_writes(true);
+    let root_op = op_store
+        .read_operation(op_store.root_operation_id())
+        .await
+        .unwrap();
+    let root_view = op_store.read_view(&root_op.view_id).await.unwrap();
+    let err = op_store.write_view(&root_view).await.unwrap_err();
+    assert_write_refused("write_view", op_store_inner(&err));
+    let err = op_store.write_operation(&root_op).await.unwrap_err();
+    assert_write_refused("write_operation", op_store_inner(&err));
+
+    // A new operation, refused, is not stored: the ID a separate store gives it does not read
+    // back from this one. (A new view would need new commits; the view refusal above is the
+    // same check before the same store call.)
+    let mut new_op = root_op.clone();
+    new_op.metadata.description = "refused operation".to_string();
+    let err = op_store.write_operation(&new_op).await.unwrap_err();
+    assert_write_refused("write_operation (new)", op_store_inner(&err));
+    let probe_store = Arc::new(CompositeStore::in_memory());
+    probe_store
+        .register_repo_in_project("ro-op-repo", Some("ro-op-proj"), None)
+        .await
+        .unwrap();
+    let probe =
+        ServerOpStore::with_project_id(probe_store, "ro-op-repo".into(), "ro-op-proj".into());
+    let new_op_id = probe.write_operation(&new_op).await.unwrap();
+    let reader =
+        ServerOpStore::with_project_id(store.clone(), "ro-op-repo".into(), "ro-op-proj".into());
+    assert!(
+        reader.read_operation(&new_op_id).await.is_err(),
+        "a refused operation write must store nothing"
+    );
+}
+
 #[test]
 fn test_bounded_cache_true_lru_eviction_and_update_promotion() {
     let mut cache: BoundedCache<&str, usize> = BoundedCache::with_capacity(3);
