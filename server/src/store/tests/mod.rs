@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod objects;
+mod op_heads_rule;
 mod ops;
 mod ranges;
 mod repos;
