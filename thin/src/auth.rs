@@ -16,8 +16,9 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Credentials come from the user-level credentials file (through `jj-server-client-auth`),
-//! `--token-file`, or the legacy environment variables, and live in process memory only. They
-//! are never written to `.jj-server-thin/state.json` or included in error messages.
+//! `--token-file`, or the legacy environment variables, and live in process memory; `gcloud`
+//! tokens may also be shared through the per-user, memory-backed token cache. They are never
+//! written to `.jj-server-thin/state.json` or included in error messages.
 //!
 //! # Cross-Process and RPC Boundaries
 //! The server URL comes from `state.json` in the working directory, so a credential is
@@ -59,7 +60,9 @@ impl ThinAuth {
             Some(path) => CredentialsFile::load(&path),
             None => Ok(None),
         };
-        Self::resolve_with(file, explicit_token_file, |name| std::env::var_os(name))
+        Self::resolve_with(file, explicit_token_file, true, |name| {
+            std::env::var_os(name)
+        })
     }
 
     /// No credentials at all.
@@ -73,6 +76,7 @@ impl ThinAuth {
     fn resolve_with<F>(
         file: Result<Option<CredentialsFile>, jj_server_client_auth::AuthError>,
         explicit_token_file: Option<&Path>,
+        per_user_token_cache: bool,
         get_env: F,
     ) -> Result<Self>
     where
@@ -99,8 +103,12 @@ impl ThinAuth {
                 Some(val)
             }
         };
+        let mut client_auth = ClientAuth::new(file, legacy);
+        if per_user_token_cache {
+            client_auth = client_auth.with_per_user_token_cache();
+        }
         Ok(Self {
-            client_auth: Arc::new(ClientAuth::new(file, legacy)),
+            client_auth: Arc::new(client_auth),
             commit_token,
         })
     }
@@ -207,7 +215,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
         let file = CredentialsFile::parse(Path::new("/cfg/credentials.toml"), file).map(Some);
-        ThinAuth::resolve_with(file, token_file, move |k| vars.get(k).cloned())
+        ThinAuth::resolve_with(file, token_file, false, move |k| vars.get(k).cloned())
     }
 
     fn origin(raw: &str) -> Origin {
