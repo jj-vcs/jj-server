@@ -514,8 +514,8 @@ async fn list_commits_after_daemon_killed(
 }
 
 /// A write through a daemon that stopped answering fails and is not retried, since its outcome is
-/// unknown, but it marks the daemon unavailable: the next RPC goes directly at once instead of
-/// waiting about 6 s on the stopped daemon again.
+/// unknown, but it marks the daemon unavailable: the next call goes directly, even once the
+/// daemon answers again.
 async fn write_with_daemon_stopped(
     state_dir: &Path,
     store: &JjServerOpHeadsStore,
@@ -523,10 +523,12 @@ async fn write_with_daemon_stopped(
 ) {
     use jj_lib::op_heads_store::OpHeadsStore as _;
 
+    let (url, upstream) = fake_upstream::serve(Vec::new()).await;
     // Through the daemon, which this read starts.
     let heads = store.get_op_heads_without_reconciliation().await.unwrap();
     let pid = daemon_pid(state_dir);
     daemons.0.push(pid.clone());
+    read_symlink(&url, 1, None).await.unwrap();
     signal("-STOP", &pid);
 
     tokio::time::timeout(
@@ -537,50 +539,63 @@ async fn write_with_daemon_stopped(
     .expect("write hung")
     .expect_err("a write through the stopped daemon fails");
 
-    let start = Instant::now();
-    let again = tokio::time::timeout(
-        Duration::from_secs(15),
-        store.get_op_heads_without_reconciliation(),
-    )
-    .await
-    .expect("read hung")
-    .unwrap();
-    let elapsed = start.elapsed();
-    assert_eq!(again, heads);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "the read after the failed write took {elapsed:?}: it went through the stopped daemon"
+    // A call through the resumed daemon would reach jj-server on the daemon's connection.
+    signal("-CONT", &pid);
+    read_symlink(&url, 2, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(true);
+    read_symlink(&url, 3, None).await.unwrap();
+    jj_server_lib::daemon_client::force_direct_routing(false);
+
+    // The daemon forwards every call on its one connection to jj-server; direct calls share
+    // another, the client's pooled one.
+    let peers = upstream.symlink_peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 3, "{peers:?}");
+    assert_ne!(
+        peers[2], peers[0],
+        "the first call went directly: {peers:?}"
     );
+    assert_eq!(
+        peers[1], peers[2],
+        "the call after the failed write went through the daemon: {peers:?}"
+    );
+}
+
+/// Reads symlink `[id; 20]` from the jj-server at `url` on the shared runtime, as the backend's
+/// own calls, where the route to the daemon is cached.
+#[allow(clippy::result_large_err)]
+async fn read_symlink(
+    url: &str,
+    id: u8,
+    timeout: Option<Duration>,
+) -> Result<tonic::Response<jj_server_common::backend::ReadSymlinkResponse>, tonic::Status> {
+    let url = url.to_owned();
+    let call = async move {
+        let mut client = jj_server_lib::util::connect_backend_client(url).await?;
+        let mut req = tonic::Request::new(jj_server_common::backend::ReadSymlinkRequest {
+            project_id: "read-retry".to_owned(),
+            symlink_id: vec![id; 20],
+            path: String::new(),
+        });
+        if let Some(timeout) = timeout {
+            req.set_timeout(timeout);
+        }
+        Ok(client.read_symlink(req).await)
+    };
+    jj_server_lib::util::run_on_tokio(call).await.unwrap()
 }
 
 /// A call whose own deadline expires while a healthy daemon waits on a slow jj-server fails, but
 /// does not mark the daemon unavailable: the next call still goes through it.
 async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
     let (url, upstream) = fake_upstream::serve(Vec::new()).await;
-    // On the shared runtime, as the backend's own calls, where the route to the daemon is cached.
-    let read_symlink = |id: u8, timeout: Option<Duration>| {
-        let url = url.clone();
-        let call = async move {
-            let mut client = jj_server_lib::util::connect_backend_client(url).await?;
-            let mut req = tonic::Request::new(jj_server_common::backend::ReadSymlinkRequest {
-                project_id: "deadline".to_owned(),
-                symlink_id: vec![id; 20],
-                path: String::new(),
-            });
-            if let Some(timeout) = timeout {
-                req.set_timeout(timeout);
-            }
-            Ok(client.read_symlink(req).await)
-        };
-        async { jj_server_lib::util::run_on_tokio(call).await.unwrap() }
-    };
     // Through the daemon, which this call starts.
-    read_symlink(1, None).await.unwrap();
+    read_symlink(&url, 1, None).await.unwrap();
     daemons.0.push(daemon_pid(&PathBuf::from(
         std::env::var("JJ_SERVER_DAEMON_DIR").unwrap(),
     )));
 
     let status = read_symlink(
+        &url,
         fake_upstream::SLOW_SYMLINK_ID,
         Some(Duration::from_millis(300)),
     )
@@ -593,9 +608,9 @@ async fn deadline_through_daemon_keeps_it(daemons: &mut KillOnDrop) {
         status.metadata().is_empty(),
         "the daemon, not the client's timer, ended the call: {status:?}"
     );
-    read_symlink(2, None).await.unwrap();
+    read_symlink(&url, 2, None).await.unwrap();
     jj_server_lib::daemon_client::force_direct_routing(true);
-    read_symlink(3, None).await.unwrap();
+    read_symlink(&url, 3, None).await.unwrap();
     jj_server_lib::daemon_client::force_direct_routing(false);
 
     // The daemon forwards every call on its one connection to jj-server; direct calls share
