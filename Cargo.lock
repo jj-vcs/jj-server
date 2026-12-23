@@ -4441,6 +4441,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "jj-server-client-auth"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tonic 0.12.3",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
 name = "jj-server-common"
 version = "0.1.0"
 dependencies = [
