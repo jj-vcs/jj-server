@@ -27,11 +27,14 @@
 //! / [`AuthorizedStore::prepare_commit`] unconditionally stamp verified actor attribution before
 //! canonical digest validation.
 //!
+//! # Grants
+//! Store operations use the resource named by a typed grant. The workspace adapters
+//! still receive the underlying store after their existing policy checks.
+//!
 //! # Cross-Process and RPC Boundaries
 //! Extracts [`CallerIdentity`] exclusively from `tonic::Request` extensions populated by
 //! [`super::ServerAuthLayer`] and maps storage errors to deterministic `tonic::Status` codes.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::path::Path;
@@ -45,10 +48,10 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tonic::Status;
 use tracing::info;
 
+use super::authorize::{PermissionKind, authorize_now, perm};
 use super::{
-    AccessRequest, AuthorizationPolicy, Caller, CallerIdentity, CallerKind, Granted, Permission,
-    ProjectAccessPolicy, Resource, ServerAuthConfig, SystemPurpose, apply_commit_actor_attribution,
-    authorize, decide,
+    AuthorizationPolicy, Caller, CallerIdentity, CallerKind, Granted, ProjectAccessPolicy,
+    Resource, ServerAuthConfig, SystemPurpose, apply_commit_actor_attribution, authorize,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::jj_lib_adapters::{CallerCacheKey, ScopedCommitGraphCache, SharedCommitGraphCache};
@@ -176,41 +179,64 @@ impl AuthorizedStoreFactory {
     }
 
     /// Mints a read-only [`AuthorizedStore`] handle bound to `request`'s verified caller identity.
+    /// A commit-token scope on the request travels with the handle, so every decision on it is
+    /// confined to that scope.
     pub fn authorize_read<T>(
         &self,
         request: &tonic::Request<T>,
     ) -> AuthorizedStore<'_, ReadAccess> {
-        self.authorize_read_identity(request.extensions().get::<CallerIdentity>())
+        self.authorize_read_scoped(
+            request.extensions().get::<CallerIdentity>(),
+            request.extensions().get::<super::CommitTokenScope>(),
+        )
     }
 
-    /// Mints a read-only [`AuthorizedStore`] handle for an explicit caller identity.
+    /// Mints a read-only [`AuthorizedStore`] handle for an explicit caller identity. A
+    /// commit-scoped identity needs its scope, through [`Self::authorize_read_scoped`]; here every
+    /// decision on it is denied.
     pub fn authorize_read_identity(
         &self,
         identity: Option<&CallerIdentity>,
     ) -> AuthorizedStore<'_, ReadAccess> {
+        self.handle(identity.cloned(), None, None)
+    }
+
+    /// Mints a read-only [`AuthorizedStore`] handle for an explicit caller identity and the
+    /// verified commit-token scope the auth layer attached with it, if any.
+    pub fn authorize_read_scoped(
+        &self,
+        identity: Option<&CallerIdentity>,
+        scope: Option<&super::CommitTokenScope>,
+    ) -> AuthorizedStore<'_, ReadAccess> {
+        self.handle(identity.cloned(), scope.cloned(), None)
+    }
+
+    /// Mints a read-only handle for a named internal lookup that acts for no caller. Every call
+    /// on it is decided as [`Caller::System`] with `purpose`, which allows only that purpose's
+    /// own permission and resource kind; system callers never receive write handles.
+    pub(crate) fn authorize_system(
+        &self,
+        purpose: SystemPurpose,
+    ) -> AuthorizedStore<'_, ReadAccess> {
+        self.handle(None, None, Some(purpose))
+    }
+
+    fn handle<M>(
+        &self,
+        identity: Option<CallerIdentity>,
+        scope: Option<super::CommitTokenScope>,
+        system: Option<SystemPurpose>,
+    ) -> AuthorizedStore<'_, M> {
         AuthorizedStore {
             store: &self.store,
-            identity: identity.cloned(),
+            identity,
+            scope,
+            system,
             auth_enabled: self.auth_enabled,
             enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
             project_access_policy: self.project_access_policy.clone(),
             _mode: PhantomData,
         }
-    }
-
-    /// Mints a read-only handle for a named internal lookup that acts for no caller. The
-    /// [`SystemPurpose`] names why; system callers never receive write handles.
-    pub(crate) fn authorize_system_read(
-        &self,
-        purpose: SystemPurpose,
-    ) -> Result<AuthorizedStore<'_, ReadAccess>, Status> {
-        let store = self.authorize_read_identity(None);
-        let _: Granted = decide(
-            store.authorization_policy(),
-            Caller::System(purpose),
-            AccessRequest::new(Permission::RepoStateRead, Resource::Server),
-        )?;
-        Ok(store)
     }
 
     /// Mints a read-write [`AuthorizedStore`] handle bound to `request`'s verified caller
@@ -230,16 +256,9 @@ impl AuthorizedStoreFactory {
         &self,
         identity: Option<&CallerIdentity>,
     ) -> Result<AuthorizedStore<'_, WriteAccess>, Status> {
-        let store = AuthorizedStore {
-            store: &self.store,
-            identity: identity.cloned(),
-            auth_enabled: self.auth_enabled,
-            enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
-            project_access_policy: self.project_access_policy.clone(),
-            _mode: PhantomData,
-        };
+        let store = self.handle(identity.cloned(), None, None);
         // Read-only credentials are refused before any write handle exists.
-        let _: Granted = store.decide_now(Permission::ObjectWrite, Resource::Server)?;
+        let _: Granted<perm::ObjectWrite> = store.grant_now(Resource::Server)?;
         Ok(store)
     }
 
@@ -266,24 +285,60 @@ impl AuthorizedStoreFactory {
     }
 }
 
+/// A project-scoped check through the authorization decision, for code that resolves projects
+/// itself (op-heads reconciliation).
+pub(crate) type ProjectGate<'a> = dyn Fn(&str) -> Result<(), Status> + Send + Sync + 'a;
+
 /// Request-scoped facade over [`CompositeStore`] whose type parameter (`ReadAccess` vs.
 /// `WriteAccess`) restricts available methods and enforces caller attribution and repository
 /// write policy unconditionally.
 ///
-/// When `enforce_actor_repo_suffix` is enabled for OIDC actor callers, enforcement isolates
+/// Every public method begins by asking [`authorize`] for a typed [`Granted`] and then uses the
+/// project or repository that grant names. When
+/// `enforce_actor_repo_suffix` is enabled for OIDC actor callers, enforcement isolates
 /// **repository-scoped mutations** (`register_repo_in_project`, `delete_repository`,
 /// `put_operation`, `put_view`, `update_op_heads`, `publish_operation`, `reconcile_op_heads`,
 /// `put_workspace_cas_for_project`, `delete_workspace`) within a shared project, while
 /// content-addressed project object writes (`put_commit`, `put_tree`, `put_file`,
 /// `put_file_from_temp_file`, `put_symlink`) and reads remain shared across agents in the
-/// project for deduplication (per-project and per-repository RBAC is planned for M2).
+/// project for deduplication.
 pub struct AuthorizedStore<'a, M = ReadAccess> {
     store: &'a Arc<CompositeStore>,
     identity: Option<CallerIdentity>,
+    /// The verified commit-token scope that came with `identity`, which [`authorize`] confines.
+    scope: Option<super::CommitTokenScope>,
+    system: Option<SystemPurpose>,
     auth_enabled: bool,
     enforce_actor_repo_suffix: bool,
     project_access_policy: Option<Arc<ProjectAccessPolicy>>,
     _mode: PhantomData<M>,
+}
+
+/// A denial or a missing identity, as a store error.
+fn store_denial(status: Status) -> StoreError {
+    if status.code() == tonic::Code::PermissionDenied {
+        StoreError::AccessDenied(status.message().to_string())
+    } else {
+        StoreError::Backend(status.message().to_string())
+    }
+}
+
+fn no_target(kind: &str) -> StoreError {
+    StoreError::Backend(format!("authorization grant names no {kind}"))
+}
+
+fn granted_namespace<P: PermissionKind>(grant: &Granted<P>) -> StoreResult<&str> {
+    grant.namespace().ok_or_else(|| no_target("namespace"))
+}
+
+fn granted_repo<P: PermissionKind>(grant: &Granted<P>) -> StoreResult<(&str, Option<&str>)> {
+    let repo_id = grant.repo_id().ok_or_else(|| no_target("repository"))?;
+    Ok((repo_id, grant.project_id()))
+}
+
+fn granted_repo_in<P: PermissionKind>(grant: &Granted<P>) -> StoreResult<(&str, &str)> {
+    let (repo_id, project_id) = granted_repo(grant)?;
+    Ok((repo_id, project_id.ok_or_else(|| no_target("project"))?))
 }
 
 impl<M> AuthorizedStore<'_, M> {
@@ -299,33 +354,80 @@ impl<M> AuthorizedStore<'_, M> {
         }
     }
 
-    /// Runs [`authorize`] for this handle's caller.
-    async fn authorize(
-        &self,
-        permission: Permission,
-        resource: Resource<'_>,
-    ) -> Result<Granted, Status> {
-        let caller = Caller::from_request(self.auth_enabled, self.identity.as_ref(), None)?;
-        authorize(
-            self.authorization_policy(),
-            caller,
-            AccessRequest::new(permission, resource),
-        )
-        .await
+    fn caller(&self) -> Result<Caller<'_>, Status> {
+        match self.system {
+            Some(purpose) => Ok(Caller::System(purpose)),
+            None => Caller::from_request(
+                self.auth_enabled,
+                self.identity.as_ref(),
+                self.scope.as_ref(),
+            ),
+        }
     }
 
-    /// The same decision as [`Self::authorize`], for synchronous handle-minting paths.
-    fn decide_now(
+    /// Runs [`authorize`] for this handle's caller.
+    async fn grant<P: PermissionKind>(&self, resource: Resource<'_>) -> Result<Granted<P>, Status> {
+        authorize(self.authorization_policy(), self.caller()?, resource).await
+    }
+
+    /// The same decision as [`Self::grant`], for synchronous paths.
+    fn grant_now<P: PermissionKind>(&self, resource: Resource<'_>) -> Result<Granted<P>, Status> {
+        authorize_now(self.authorization_policy(), self.caller()?, resource)
+    }
+
+    async fn grant_store<P: PermissionKind>(
         &self,
-        permission: Permission,
         resource: Resource<'_>,
-    ) -> Result<Granted, Status> {
-        let caller = Caller::from_request(self.auth_enabled, self.identity.as_ref(), None)?;
-        decide(
-            self.authorization_policy(),
-            caller,
-            AccessRequest::new(permission, resource),
-        )
+    ) -> StoreResult<Granted<P>> {
+        self.grant(resource).await.map_err(store_denial)
+    }
+
+    fn grant_project<P: PermissionKind>(&self, project_id: &str) -> Result<Granted<P>, Status> {
+        self.grant_now(Resource::Project(project_id))
+    }
+
+    fn grant_project_store<P: PermissionKind>(&self, project_id: &str) -> StoreResult<Granted<P>> {
+        self.grant_project(project_id).map_err(store_denial)
+    }
+
+    fn grant_repo_in_store<P: PermissionKind>(
+        &self,
+        repo_id: &str,
+        project_id: &str,
+    ) -> StoreResult<Granted<P>> {
+        self.grant_now(Resource::RepositoryInProject {
+            repo_id,
+            project_id,
+        })
+        .map_err(store_denial)
+    }
+
+    /// A grant on `namespace_id`: resolved to its project and checked there when the
+    /// ServiceAccount policy applies to this caller, and checked as named otherwise.
+    async fn grant_namespace<P: PermissionKind>(
+        &self,
+        namespace_id: &str,
+        action: &str,
+    ) -> StoreResult<Granted<P>> {
+        if !self.enforces_project_access_policy() {
+            return self.grant_store(Resource::Namespace(namespace_id)).await;
+        }
+        self.grant_resolved_namespace(namespace_id, action).await
+    }
+
+    /// A grant on `repo_id`, checked first as named (role, credential and suffix constraints,
+    /// before any lookup) and then, when the ServiceAccount policy applies, against the project
+    /// it resolves to.
+    async fn grant_repo<P: PermissionKind>(
+        &self,
+        repo_id: &str,
+        action: &str,
+    ) -> StoreResult<Granted<P>> {
+        let named: Granted<P> = self.grant_store(Resource::Repository(repo_id)).await?;
+        if !self.enforces_project_access_policy() {
+            return Ok(named);
+        }
+        self.grant_resolved_repo(repo_id, action).await
     }
 
     /// Writes the registration audit line, with the canonical principal, that records who
@@ -346,34 +448,29 @@ impl<M> AuthorizedStore<'_, M> {
         );
     }
 
-    fn project_access_check(&self) -> Option<(&ProjectAccessPolicy, &str)> {
-        let policy = self.project_access_policy.as_deref()?;
-        let caller = self.identity.as_ref()?;
-        (caller.kind() == CallerKind::K8sServiceAccount).then_some((policy, caller.subject()))
-    }
-
+    /// Whether the ServiceAccount project policy applies to this caller, so project-scoped
+    /// calls must resolve the project before deciding. The decision itself is [`authorize`]'s.
     fn enforces_project_access_policy(&self) -> bool {
-        self.project_access_check().is_some()
+        self.project_access_policy.is_some()
+            && self
+                .identity
+                .as_ref()
+                .is_some_and(|caller| caller.kind() == CallerKind::K8sServiceAccount)
     }
 
-    /// Checks per-project Kubernetes ServiceAccount ACLs when configured.
+    /// Decides project-scoped access to `project_id` (the ServiceAccount policy is a ceiling
+    /// inside [`authorize`]).
     pub fn check_project_access(&self, project_id: &str) -> Result<(), Status> {
-        if let Some((policy, sa_sub)) = self.project_access_check() {
-            policy.check_service_account(project_id, sa_sub)?;
-        }
-        Ok(())
-    }
-
-    fn check_project_access_store(&self, project_id: &str) -> StoreResult<()> {
-        self.check_project_access(project_id)
-            .map_err(|status| StoreError::AccessDenied(status.message().to_string()))
+        self.grant_project::<perm::RepoStateRead>(project_id)
+            .map(drop)
     }
 
     fn deny_project_access_store(&self) -> StoreError {
-        let status = self
-            .check_project_access("")
-            .expect_err("empty project_id must fail closed under project ACL");
-        StoreError::AccessDenied(status.message().to_string())
+        match self.grant_project_store::<perm::RepoStateRead>("") {
+            Err(denied) => denied,
+            // Only reached when the policy applies, and it refuses the empty project.
+            Ok(_) => StoreError::AccessDenied("project access denied".to_string()),
+        }
     }
 
     async fn sanitize_repo_project_mismatch<T>(
@@ -391,29 +488,30 @@ impl<M> AuthorizedStore<'_, M> {
         if let Some(actual_project_id) =
             parse_repo_project_mismatch_actual(&msg, repo_id, expected_project_id)
         {
-            self.check_project_access_store(actual_project_id)?;
+            let _: Granted<perm::RepoStateRead> = self.grant_project_store(actual_project_id)?;
             return Err(StoreError::FailedPrecondition(msg));
         }
         if msg.contains("belongs to project '") {
             return Err(self.deny_project_access_store());
         }
         if let Some(actual_project_id) = self.store.get_repo_project_id_uncached(repo_id).await? {
-            self.check_project_access_store(&actual_project_id)?;
+            let _: Granted<perm::RepoStateRead> = self.grant_project_store(&actual_project_id)?;
         }
         Err(StoreError::FailedPrecondition(msg))
     }
 
-    async fn resolve_checked_repo_project(
+    /// Resolves `repo_id` to its project and decides `P` on the repository in that project.
+    async fn grant_resolved_repo<P: PermissionKind>(
         &self,
         repo_id: &str,
         action: &str,
-    ) -> StoreResult<String> {
+    ) -> StoreResult<Granted<P>> {
         let (project_id, from_cache) = self
             .store
             .resolve_repo_project_with_cache_status(repo_id, action)
             .await?;
-        match self.check_project_access_store(&project_id) {
-            Ok(()) => Ok(project_id),
+        match self.grant_repo_in_store(repo_id, &project_id) {
+            Ok(grant) => Ok(grant),
             Err(denied) => {
                 if from_cache {
                     // `get_repo_project_id_uncached` evicts the cached entry only when the live
@@ -427,27 +525,27 @@ impl<M> AuthorizedStore<'_, M> {
                             repo_id: repo_id.to_string(),
                             action: action.to_string(),
                         })?;
-                    if self.check_project_access_store(&fresh).is_err() {
-                        return Err(denied);
-                    }
-                    return Ok(fresh);
+                    return self
+                        .grant_repo_in_store(repo_id, &fresh)
+                        .map_err(|_| denied);
                 }
                 Err(denied)
             }
         }
     }
 
-    async fn resolve_checked_project_namespace(
+    /// Resolves `namespace_id` to its project and decides `P` on that project.
+    async fn grant_resolved_namespace<P: PermissionKind>(
         &self,
         namespace_id: &str,
         action: &str,
-    ) -> StoreResult<String> {
+    ) -> StoreResult<Granted<P>> {
         let (project_id, from_cache) = self
             .store
             .resolve_project_namespace_with_cache_status(namespace_id, action)
             .await?;
-        match self.check_project_access_store(&project_id) {
-            Ok(()) => Ok(project_id),
+        match self.grant_project_store(&project_id) {
+            Ok(grant) => Ok(grant),
             Err(denied) => {
                 if from_cache {
                     // `resolve_project_namespace_uncached` evicts the cached entry only when the
@@ -456,58 +554,11 @@ impl<M> AuthorizedStore<'_, M> {
                         .store
                         .resolve_project_namespace_uncached(namespace_id, action)
                         .await?;
-                    if self.check_project_access_store(&fresh).is_err() {
-                        return Err(denied);
-                    }
-                    return Ok(fresh);
+                    return self.grant_project_store(&fresh).map_err(|_| denied);
                 }
                 Err(denied)
             }
         }
-    }
-
-    async fn resolve_authorized_namespace<'a>(
-        &self,
-        namespace_id: &'a str,
-        action: &str,
-    ) -> StoreResult<Cow<'a, str>> {
-        if !self.enforces_project_access_policy() {
-            return Ok(Cow::Borrowed(namespace_id));
-        }
-        let project_id = self
-            .resolve_checked_project_namespace(namespace_id, action)
-            .await?;
-        Ok(Cow::Owned(project_id))
-    }
-
-    async fn resolve_authorized_repo_project(
-        &self,
-        repo_id: &str,
-        action: &str,
-    ) -> StoreResult<Option<String>> {
-        if !self.enforces_project_access_policy() {
-            return Ok(None);
-        }
-        let project_id = self.resolve_checked_repo_project(repo_id, action).await?;
-        Ok(Some(project_id))
-    }
-
-    pub async fn resolve_repo_project(&self, repo_id: &str, action: &str) -> StoreResult<String> {
-        self.resolve_checked_repo_project(repo_id, action).await
-    }
-
-    pub async fn resolve_project_namespace(
-        &self,
-        namespace_id: &str,
-        action: &str,
-    ) -> StoreResult<String> {
-        self.resolve_checked_project_namespace(namespace_id, action)
-            .await
-    }
-
-    pub async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
-        self.check_project_access_store(project_id)?;
-        self.store.is_project_registered(project_id).await
     }
 
     /// Hands the underlying store to in-process `jj_lib` adapters once this handle's policy
@@ -518,7 +569,7 @@ impl<M> AuthorizedStore<'_, M> {
     }
 
     /// Mints a `(project_id, caller_key)`-partitioned [`ScopedCommitGraphCache`] handle from an
-    /// opt-in [`SharedCommitGraphCache`] after verifying project access policy.
+    /// opt-in [`SharedCommitGraphCache`] after an `ObjectRead` grant on `project_id`.
     ///
     /// Always returns `Ok(None)` when the shared cache is unset/disabled or when the caller holds
     /// a [`CallerKind::CommitScoped`] token, and emits a structured `audit` info log on binding
@@ -528,7 +579,10 @@ impl<M> AuthorizedStore<'_, M> {
         project_id: &str,
         shared: Option<&Arc<SharedCommitGraphCache>>,
     ) -> StoreResult<Option<ScopedCommitGraphCache>> {
-        self.check_project_access_store(project_id)?;
+        // The commit graph is object data of `project_id`: decided as `ObjectRead` on it, like
+        // every other object read there.
+        let grant: Granted<perm::ObjectRead> = self.grant_project_store(project_id)?;
+        let project_id = granted_namespace(&grant)?;
         let Some(shared) = shared else {
             return Ok(None);
         };
@@ -564,26 +618,64 @@ impl<M> AuthorizedStore<'_, M> {
         )))
     }
 
+    /// Reads `repo_id`'s project binding without the cache, for a named system purpose
+    /// (evicting cached state).
+    pub(crate) async fn lookup_repo_binding(&self, repo_id: &str) -> StoreResult<Option<String>> {
+        let grant: Granted<perm::RepoStateRead> = self
+            .grant_store(Resource::RepositoryBinding(repo_id))
+            .await?;
+        let repo_id = grant
+            .binding_repo_id()
+            .ok_or_else(|| no_target("repository binding"))?;
+        self.store.get_repo_project_id_uncached(repo_id).await
+    }
+
+    pub async fn resolve_repo_project(&self, repo_id: &str, action: &str) -> StoreResult<String> {
+        let grant: Granted<perm::RepoStateRead> = self.grant_resolved_repo(repo_id, action).await?;
+        Ok(granted_repo_in(&grant)?.1.to_string())
+    }
+
+    pub async fn resolve_project_namespace(
+        &self,
+        namespace_id: &str,
+        action: &str,
+    ) -> StoreResult<String> {
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_resolved_namespace(namespace_id, action).await?;
+        Ok(granted_namespace(&grant)?.to_string())
+    }
+
+    pub async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+        let grant: Granted<perm::RepoStateRead> = self.grant_project_store(project_id)?;
+        self.store
+            .is_project_registered(granted_namespace(&grant)?)
+            .await
+    }
+
     pub async fn verify_repo_project(
         &self,
         repo_id: &str,
         expected_project_id: &str,
         action: &str,
     ) -> StoreResult<()> {
-        self.check_project_access_store(expected_project_id)?;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .verify_repo_project(repo_id, expected_project_id, action)
+            .verify_repo_project(repo_id, project_id, action)
             .await;
-        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+        self.sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await
     }
 
     pub async fn get_commit(&self, namespace_id: &str, commit_id: &[u8]) -> StoreResult<Commit> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "reading commits")
+        let grant: Granted<perm::ObjectRead> = self
+            .grant_namespace(namespace_id, "reading commits")
             .await?;
-        self.store.get_commit(&target, commit_id).await
+        self.store
+            .get_commit(granted_namespace(&grant)?, commit_id)
+            .await
     }
 
     pub(crate) async fn get_commits_with_generations_batch_in_project(
@@ -591,17 +683,19 @@ impl<M> AuthorizedStore<'_, M> {
         project_id: &str,
         commit_ids: &[Vec<u8>],
     ) -> StoreResult<std::collections::HashMap<Vec<u8>, (Commit, u64)>> {
-        self.check_project_access_store(project_id)?;
+        let grant: Granted<perm::ObjectRead> = self.grant_project_store(project_id)?;
         self.store
-            .get_commits_with_generations_batch_in_project(project_id, commit_ids)
+            .get_commits_with_generations_batch_in_project(granted_namespace(&grant)?, commit_ids)
             .await
     }
 
     pub async fn has_commit(&self, namespace_id: &str, commit_id: &[u8]) -> StoreResult<bool> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "checking commits")
+        let grant: Granted<perm::ObjectRead> = self
+            .grant_namespace(namespace_id, "checking commits")
             .await?;
-        self.store.has_commit(&target, commit_id).await
+        self.store
+            .has_commit(granted_namespace(&grant)?, commit_id)
+            .await
     }
 
     pub async fn list_commits_with_sync(
@@ -611,11 +705,16 @@ impl<M> AuthorizedStore<'_, M> {
         page_size: u32,
         since_token: &[u8],
     ) -> StoreResult<(Vec<CommitId>, Vec<u8>, Vec<u8>)> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "listing commits")
+        let grant: Granted<perm::ObjectRead> = self
+            .grant_namespace(namespace_id, "listing commits")
             .await?;
         self.store
-            .list_commits_with_sync(&target, page_token, page_size, since_token)
+            .list_commits_with_sync(
+                granted_namespace(&grant)?,
+                page_token,
+                page_size,
+                since_token,
+            )
             .await
     }
 
@@ -624,10 +723,12 @@ impl<M> AuthorizedStore<'_, M> {
         namespace_id: &str,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "resolving commit prefix")
+        let grant: Granted<perm::ObjectRead> = self
+            .grant_namespace(namespace_id, "resolving commit prefix")
             .await?;
-        self.store.resolve_commit_prefix(&target, hex_prefix).await
+        self.store
+            .resolve_commit_prefix(granted_namespace(&grant)?, hex_prefix)
+            .await
     }
 
     pub async fn get_tree_page(
@@ -637,11 +738,10 @@ impl<M> AuthorizedStore<'_, M> {
         page_token: &str,
         page_size: u32,
     ) -> StoreResult<(Vec<TreeEntry>, String)> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "reading trees")
-            .await?;
+        let grant: Granted<perm::ObjectRead> =
+            self.grant_namespace(namespace_id, "reading trees").await?;
         self.store
-            .get_tree_page(&target, tree_id, page_token, page_size)
+            .get_tree_page(granted_namespace(&grant)?, tree_id, page_token, page_size)
             .await
     }
 
@@ -650,10 +750,11 @@ impl<M> AuthorizedStore<'_, M> {
         namespace_id: &str,
         tree_ids: &[Vec<u8>],
     ) -> StoreResult<HashSet<Vec<u8>>> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "checking trees")
-            .await?;
-        self.store.find_existing_trees(&target, tree_ids).await
+        let grant: Granted<perm::ObjectRead> =
+            self.grant_namespace(namespace_id, "checking trees").await?;
+        self.store
+            .find_existing_trees(granted_namespace(&grant)?, tree_ids)
+            .await
     }
 
     pub async fn get_file_range_stream(
@@ -663,19 +764,20 @@ impl<M> AuthorizedStore<'_, M> {
         offset: u64,
         max_bytes: Option<u64>,
     ) -> StoreResult<mpsc::Receiver<StoreResult<Bytes>>> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "reading files")
-            .await?;
+        let grant: Granted<perm::ObjectRead> =
+            self.grant_namespace(namespace_id, "reading files").await?;
         self.store
-            .get_file_range_stream(&target, file_id, offset, max_bytes)
+            .get_file_range_stream(granted_namespace(&grant)?, file_id, offset, max_bytes)
             .await
     }
 
     pub async fn get_symlink(&self, namespace_id: &str, symlink_id: &[u8]) -> StoreResult<String> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "reading symlinks")
+        let grant: Granted<perm::ObjectRead> = self
+            .grant_namespace(namespace_id, "reading symlinks")
             .await?;
-        self.store.get_symlink(&target, symlink_id).await
+        self.store
+            .get_symlink(granted_namespace(&grant)?, symlink_id)
+            .await
     }
 
     pub async fn get_operation(
@@ -683,19 +785,19 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "reading operations")
-            .await?
-        {
-            let res = self
-                .store
-                .get_operation_for_project(repo_id, &project_id, op_id)
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo(repo_id, "reading operations").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .get_operation_for_project(repo_id, project_id, op_id)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => self.store.get_operation(repo_id, op_id).await,
         }
-        self.store.get_operation(repo_id, op_id).await
     }
 
     pub async fn get_operation_for_project(
@@ -704,12 +806,14 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
-        self.check_project_access_store(expected_project_id)?;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .get_operation_for_project(repo_id, project_id, op_id)
             .await;
-        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+        self.sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await
     }
 
@@ -718,19 +822,19 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "reading operations")
-            .await?
-        {
-            let res = self
-                .store
-                .get_operation_for_project(repo_id, &project_id, op_id)
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo(repo_id, "reading operations").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .get_operation_for_project(repo_id, project_id, op_id)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => self.store.get_operation_in_repo(repo_id, op_id).await,
         }
-        self.store.get_operation_in_repo(repo_id, op_id).await
     }
 
     pub async fn resolve_operation_prefix(
@@ -738,37 +842,39 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "resolving operation prefix")
-            .await?
-        {
-            let res = self
-                .store
-                .resolve_operation_prefix_for_project(repo_id, &project_id, hex_prefix)
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> = self
+            .grant_repo(repo_id, "resolving operation prefix")
+            .await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .resolve_operation_prefix_for_project(repo_id, project_id, hex_prefix)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => {
+                self.store
+                    .resolve_operation_prefix(repo_id, hex_prefix)
+                    .await
+            }
         }
-        self.store
-            .resolve_operation_prefix(repo_id, hex_prefix)
-            .await
     }
 
     pub async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "reading views")
-            .await?
-        {
-            let res = self
-                .store
-                .get_view_for_project(repo_id, &project_id, view_id)
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> = self.grant_repo(repo_id, "reading views").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .get_view_for_project(repo_id, project_id, view_id)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => self.store.get_view(repo_id, view_id).await,
         }
-        self.store.get_view(repo_id, view_id).await
     }
 
     pub async fn get_view_for_project(
@@ -777,12 +883,14 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
-        self.check_project_access_store(expected_project_id)?;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .get_view_for_project(repo_id, project_id, view_id)
             .await;
-        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+        self.sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await
     }
 
@@ -792,12 +900,14 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<bool> {
-        self.check_project_access_store(expected_project_id)?;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .has_view_for_project(repo_id, project_id, view_id)
             .await;
-        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+        self.sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await
     }
 
@@ -806,25 +916,28 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "reading views")
-            .await?
-        {
-            let res = self
-                .store
-                .get_view_for_project(repo_id, &project_id, view_id)
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> = self.grant_repo(repo_id, "reading views").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .get_view_for_project(repo_id, project_id, view_id)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => self.store.get_view_in_repo(repo_id, view_id).await,
         }
-        self.store.get_view_in_repo(repo_id, view_id).await
     }
 
     pub async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Vec<OpId>> {
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_store(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&grant)?;
         if self.enforces_project_access_policy() {
+            // The binding and the heads are read together, then decided on that project.
             let (project_id, heads) = self.store.get_repo_project_and_op_heads(repo_id).await?;
-            self.check_project_access_store(&project_id)?;
+            let _: Granted<perm::RepoStateRead> = self.grant_repo_in_store(repo_id, &project_id)?;
             return Ok(heads);
         }
         self.store.get_op_heads(repo_id).await
@@ -834,8 +947,11 @@ impl<M> AuthorizedStore<'_, M> {
         &self,
         repo_id: &str,
     ) -> StoreResult<(String, Vec<OpId>)> {
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_store(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&grant)?;
         let (project_id, heads) = self.store.get_repo_project_and_op_heads(repo_id).await?;
-        self.check_project_access_store(&project_id)?;
+        let _: Granted<perm::RepoStateRead> = self.grant_repo_in_store(repo_id, &project_id)?;
         Ok((project_id, heads))
     }
 
@@ -844,12 +960,15 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<Option<WorkspaceState>> {
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_store(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&grant)?;
         if self.enforces_project_access_policy() {
             let (project_id, ws) = self
                 .store
                 .get_workspace_with_project(repo_id, workspace_name)
                 .await?;
-            self.check_project_access_store(&project_id)?;
+            let _: Granted<perm::RepoStateRead> = self.grant_repo_in_store(repo_id, &project_id)?;
             return Ok(ws);
         }
         self.store.get_workspace(repo_id, workspace_name).await
@@ -860,11 +979,14 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<(String, Option<WorkspaceState>)> {
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_store(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&grant)?;
         let (project_id, ws) = self
             .store
             .get_workspace_with_project(repo_id, workspace_name)
             .await?;
-        self.check_project_access_store(&project_id)?;
+        let _: Granted<perm::RepoStateRead> = self.grant_repo_in_store(repo_id, &project_id)?;
         Ok((project_id, ws))
     }
 
@@ -875,41 +997,43 @@ impl<M> AuthorizedStore<'_, M> {
         limit: usize,
         max_bytes: Option<usize>,
     ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "listing workspaces")
-            .await?
-        {
-            let res = self
-                .store
-                .list_workspaces_page_for_project(
-                    repo_id,
-                    &project_id,
-                    after_workspace_name,
-                    limit,
-                    max_bytes,
-                )
-                .await;
-            return self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await;
+        let grant: Granted<perm::RepoStateRead> =
+            self.grant_repo(repo_id, "listing workspaces").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .list_workspaces_page_for_project(
+                        repo_id,
+                        project_id,
+                        after_workspace_name,
+                        limit,
+                        max_bytes,
+                    )
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await
+            }
+            (repo_id, None) => {
+                self.store
+                    .list_workspaces_page(repo_id, after_workspace_name, limit, max_bytes)
+                    .await
+            }
         }
-        self.store
-            .list_workspaces_page(repo_id, after_workspace_name, limit, max_bytes)
-            .await
     }
 }
 
 impl AuthorizedStore<'_, WriteAccess> {
     /// Checks OIDC actor repository-suffix policy for a write targeting `repo_id`.
     pub fn ensure_repo_write_authorized(&self, repo_id: &str) -> Result<(), Status> {
-        self.decide_now(Permission::RepoStateWrite, Resource::Repository(repo_id))
+        self.grant_now::<perm::RepoStateWrite>(Resource::Repository(repo_id))
             .map(drop)
     }
 
     /// Authorizes deleting `repo_id` (admin only, plus the suffix guard). Handlers call it before
     /// resolving or locking; [`Self::delete_repository`] checks again.
     pub async fn ensure_repo_delete_authorized(&self, repo_id: &str) -> Result<(), Status> {
-        self.authorize(Permission::RepoDelete, Resource::Repository(repo_id))
+        self.grant::<perm::RepoDelete>(Resource::Repository(repo_id))
             .await
             .map(drop)
     }
@@ -920,10 +1044,7 @@ impl AuthorizedStore<'_, WriteAccess> {
     /// by someone else after this lookup is refused, which matches an order in which this call
     /// ran first.
     async fn authorize_project_creation_if_missing(&self, project_id: &str) -> Result<(), Status> {
-        let denied = match self
-            .authorize(Permission::ProjectCreate, Resource::Server)
-            .await
-        {
+        let denied = match self.grant::<perm::ProjectCreate>(Resource::Server).await {
             Ok(_) => return Ok(()),
             Err(denied) => denied,
         };
@@ -940,6 +1061,7 @@ impl AuthorizedStore<'_, WriteAccess> {
         &self,
         requested_repo_id: Option<String>,
     ) -> Result<String, Status> {
+        let _: Granted<perm::RepoCreate> = self.grant_now(Resource::Server)?;
         let repo_id = match requested_repo_id {
             Some(raw) => raw,
             None => {
@@ -978,12 +1100,13 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: &str,
         name: Option<&str>,
     ) -> Result<(), Status> {
-        self.check_project_access(project_id)?;
+        let grant: Granted<perm::RepoCreate> = self.grant_project(project_id)?;
+        let project_id = granted_namespace(&grant)?;
         // Naming a project sets or replaces its alias, so a repeat with a name is not the
         // idempotent repeat a member may send: it needs `ProjectCreate` even when the project
         // exists. A repeat without a name changes nothing and stays open to members.
         if name.is_some_and(|name| !name.trim().is_empty()) {
-            self.authorize(Permission::ProjectCreate, Resource::Server)
+            self.grant::<perm::ProjectCreate>(Resource::Server)
                 .await
                 .map(drop)?;
         } else {
@@ -1008,9 +1131,7 @@ impl AuthorizedStore<'_, WriteAccess> {
                     verified_conflict_project = true;
                 }
                 if !verified_conflict_project && msg.contains("bound to project '") {
-                    return Err(self
-                        .check_project_access("")
-                        .expect_err("empty project_id must fail closed under project ACL"));
+                    return Err(self.deny_project_access_store().into());
                 }
                 Err(StoreError::ProjectAlreadyExists(msg).into())
             }
@@ -1024,12 +1145,15 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: Option<&str>,
         name: Option<&str>,
     ) -> Result<String, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
         let target_project = project_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(repo_id);
-        self.check_project_access(target_project)?;
+        let grant: Granted<perm::RepoCreate> = self.grant_now(Resource::RepositoryInProject {
+            repo_id,
+            project_id: target_project,
+        })?;
+        let (repo_id, target_project) = granted_repo_in(&grant)?;
         self.authorize_project_creation_if_missing(target_project)
             .await?;
         if self.enforces_project_access_policy()
@@ -1073,9 +1197,7 @@ impl AuthorizedStore<'_, WriteAccess> {
                     }
                 }
                 if !verified_conflict_project && msg.contains("bound to project '") {
-                    return Err(self
-                        .check_project_access("")
-                        .expect_err("empty project_id must fail closed under project ACL"));
+                    return Err(self.deny_project_access_store().into());
                 }
                 return Err(StoreError::RepoAlreadyExists(msg).into());
             }
@@ -1100,29 +1222,29 @@ impl AuthorizedStore<'_, WriteAccess> {
     ) -> Result<bool, Status> {
         // Deletion is a separate permission from writing: admins only, for now. Repository
         // owners will be allowed to delete once the access-control tables record owners.
-        let _: Granted = self
-            .authorize(Permission::RepoDelete, Resource::Repository(repo_id))
-            .await?;
-        let pinned_project: Option<String> = if let Some(pid) = expected_project_id {
-            self.check_project_access(pid)?;
-            Some(pid.to_string())
+        let named: Granted<perm::RepoDelete> = self.grant(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&named)?;
+        let pinned: Option<Granted<perm::RepoDelete>> = if let Some(pid) = expected_project_id {
+            Some(self.grant_repo_in_store(repo_id, pid)?)
         } else if self.enforces_project_access_policy() {
             match self
-                .resolve_checked_repo_project(repo_id, "deleting repository")
+                .grant_resolved_repo(repo_id, "deleting repository")
                 .await
             {
-                Ok(pid) => Some(pid),
+                Ok(grant) => Some(grant),
                 Err(StoreError::RepoNotFound { .. }) => return Ok(false),
                 Err(err) => return Err(err.into()),
             }
         } else {
             None
         };
-        let res = self
-            .store
-            .delete_repository(repo_id, pinned_project.as_deref())
-            .await;
-        let existed = match pinned_project.as_deref() {
+        let pinned_project = pinned
+            .as_ref()
+            .map(granted_repo_in)
+            .transpose()?
+            .map(|(_, project_id)| project_id);
+        let res = self.store.delete_repository(repo_id, pinned_project).await;
+        let existed = match pinned_project {
             Some(expected) => {
                 self.sanitize_repo_project_mismatch(repo_id, expected, res)
                     .await?
@@ -1145,6 +1267,7 @@ impl AuthorizedStore<'_, WriteAccess> {
     /// handle's [`CallerIdentity`] that can be passed to [`AuthorizedStore::put_commits_batch`]
     /// without re-hashing or re-stamping.
     pub fn prepare_commit(&self, mut commit: Commit) -> Result<PreparedCommit, Status> {
+        let _: Granted<perm::ObjectWrite> = self.grant_now(Resource::Server)?;
         let commit_id = self.prepare_commit_in_place(&mut commit)?;
         Ok(PreparedCommit {
             commit_id,
@@ -1166,16 +1289,17 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         commit: &mut Commit,
     ) -> Result<Vec<u8>, Status> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "writing commits")
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_namespace(namespace_id, "writing commits")
             .await?;
+        let target = granted_namespace(&grant)?;
         let commit_id = self.prepare_commit_in_place(commit)?;
         info!(
             "Writing commit {} for project {}",
             hex::encode(&commit_id),
             target
         );
-        self.store.put_commit(&target, &commit_id, commit).await?;
+        self.store.put_commit(target, &commit_id, commit).await?;
         Ok(commit_id)
     }
 
@@ -1191,31 +1315,16 @@ impl AuthorizedStore<'_, WriteAccess> {
         Ok(())
     }
 
-    /// Persists a parent-first batch of [`PreparedCommit`]s after resolving and authorizing
-    /// `namespace_id` once.
-    pub async fn put_commits_batch(
+    async fn put_commits_with_grant(
         &self,
-        namespace_id: &str,
+        grant: &Granted<perm::ObjectWrite>,
         commits: &[PreparedCommit],
     ) -> Result<(), Status> {
-        self.ensure_prepared_commits_match_caller(commits)?;
-        let project_id = self
-            .resolve_checked_project_namespace(namespace_id, "writing commits")
-            .await?;
-        self.put_commits_batch_for_project(&project_id, commits)
-            .await
-    }
-
-    pub(crate) async fn put_commits_batch_for_project(
-        &self,
-        project_id: &str,
-        commits: &[PreparedCommit],
-    ) -> Result<(), Status> {
-        self.check_project_access(project_id)?;
         self.ensure_prepared_commits_match_caller(commits)?;
         if commits.is_empty() {
             return Ok(());
         }
+        let project_id = granted_namespace(grant)?;
         info!(
             "Writing {} commits for project {}",
             commits.len(),
@@ -1231,16 +1340,43 @@ impl AuthorizedStore<'_, WriteAccess> {
         Ok(())
     }
 
+    /// Persists a parent-first batch of [`PreparedCommit`]s after resolving and authorizing
+    /// `namespace_id` once.
+    pub async fn put_commits_batch(
+        &self,
+        namespace_id: &str,
+        commits: &[PreparedCommit],
+    ) -> Result<(), Status> {
+        // Decided as named first, so a foreign prepared commit is refused before any lookup.
+        let _: Granted<perm::ObjectWrite> =
+            self.grant_store(Resource::Namespace(namespace_id)).await?;
+        self.ensure_prepared_commits_match_caller(commits)?;
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_resolved_namespace(namespace_id, "writing commits")
+            .await?;
+        self.put_commits_with_grant(&grant, commits).await
+    }
+
+    pub(crate) async fn put_commits_batch_for_project(
+        &self,
+        project_id: &str,
+        commits: &[PreparedCommit],
+    ) -> Result<(), Status> {
+        let grant: Granted<perm::ObjectWrite> = self.grant_project(project_id)?;
+        self.put_commits_with_grant(&grant, commits).await
+    }
+
     pub async fn put_tree(
         &self,
         namespace_id: &str,
         tree_id: &[u8],
         entries: &[TreeEntry],
     ) -> Result<(), Status> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "writing trees")
+        let grant: Granted<perm::ObjectWrite> =
+            self.grant_namespace(namespace_id, "writing trees").await?;
+        self.store
+            .put_tree(granted_namespace(&grant)?, tree_id, entries)
             .await?;
-        self.store.put_tree(&target, tree_id, entries).await?;
         Ok(())
     }
 
@@ -1250,10 +1386,13 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         trees: &[(&[u8], &[TreeEntry])],
     ) -> Result<(), Status> {
-        let project_id = self
-            .resolve_checked_project_namespace(namespace_id, "writing trees")
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_resolved_namespace(namespace_id, "writing trees")
             .await?;
-        self.put_trees_batch_for_project(&project_id, trees).await
+        self.store
+            .put_trees_batch_in_project(granted_namespace(&grant)?, trees)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn put_trees_batch_for_project(
@@ -1261,9 +1400,9 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: &str,
         trees: &[(&[u8], &[TreeEntry])],
     ) -> Result<(), Status> {
-        self.check_project_access(project_id)?;
+        let grant: Granted<perm::ObjectWrite> = self.grant_project(project_id)?;
         self.store
-            .put_trees_batch_in_project(project_id, trees)
+            .put_trees_batch_in_project(granted_namespace(&grant)?, trees)
             .await?;
         Ok(())
     }
@@ -1274,10 +1413,11 @@ impl AuthorizedStore<'_, WriteAccess> {
         file_id: &[u8],
         content: Bytes,
     ) -> Result<(), Status> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "writing files")
+        let grant: Granted<perm::ObjectWrite> =
+            self.grant_namespace(namespace_id, "writing files").await?;
+        self.store
+            .put_file(granted_namespace(&grant)?, file_id, content)
             .await?;
-        self.store.put_file(&target, file_id, content).await?;
         Ok(())
     }
 
@@ -1287,10 +1427,13 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         files: &[(&[u8], Bytes)],
     ) -> Result<(), Status> {
-        let project_id = self
-            .resolve_checked_project_namespace(namespace_id, "writing files")
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_resolved_namespace(namespace_id, "writing files")
             .await?;
-        self.put_files_batch_for_project(&project_id, files).await
+        self.store
+            .put_files_batch_in_project(granted_namespace(&grant)?, files)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn put_files_batch_for_project(
@@ -1298,9 +1441,9 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: &str,
         files: &[(&[u8], Bytes)],
     ) -> Result<(), Status> {
-        self.check_project_access(project_id)?;
+        let grant: Granted<perm::ObjectWrite> = self.grant_project(project_id)?;
         self.store
-            .put_files_batch_in_project(project_id, files)
+            .put_files_batch_in_project(granted_namespace(&grant)?, files)
             .await?;
         Ok(())
     }
@@ -1312,11 +1455,10 @@ impl AuthorizedStore<'_, WriteAccess> {
         temp_path: &Path,
         content_size: u64,
     ) -> Result<(), Status> {
-        let target = self
-            .resolve_authorized_namespace(namespace_id, "writing files")
-            .await?;
+        let grant: Granted<perm::ObjectWrite> =
+            self.grant_namespace(namespace_id, "writing files").await?;
         self.store
-            .put_file_from_temp_file(&target, file_id, temp_path, content_size)
+            .put_file_from_temp_file(granted_namespace(&grant)?, file_id, temp_path, content_size)
             .await?;
         Ok(())
     }
@@ -1327,11 +1469,11 @@ impl AuthorizedStore<'_, WriteAccess> {
         symlink_id: &[u8],
         target: &str,
     ) -> Result<(), Status> {
-        let namespace = self
-            .resolve_authorized_namespace(namespace_id, "writing symlinks")
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_namespace(namespace_id, "writing symlinks")
             .await?;
         self.store
-            .put_symlink(&namespace, symlink_id, target)
+            .put_symlink(granted_namespace(&grant)?, symlink_id, target)
             .await?;
         Ok(())
     }
@@ -1342,11 +1484,13 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         symlinks: &[(&[u8], &str)],
     ) -> Result<(), Status> {
-        let project_id = self
-            .resolve_checked_project_namespace(namespace_id, "writing symlinks")
+        let grant: Granted<perm::ObjectWrite> = self
+            .grant_resolved_namespace(namespace_id, "writing symlinks")
             .await?;
-        self.put_symlinks_batch_for_project(&project_id, symlinks)
-            .await
+        self.store
+            .put_symlinks_batch_in_project(granted_namespace(&grant)?, symlinks)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn put_symlinks_batch_for_project(
@@ -1354,9 +1498,9 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: &str,
         symlinks: &[(&[u8], &str)],
     ) -> Result<(), Status> {
-        self.check_project_access(project_id)?;
+        let grant: Granted<perm::ObjectWrite> = self.grant_project(project_id)?;
         self.store
-            .put_symlinks_batch_in_project(project_id, symlinks)
+            .put_symlinks_batch_in_project(granted_namespace(&grant)?, symlinks)
             .await?;
         Ok(())
     }
@@ -1367,37 +1511,35 @@ impl AuthorizedStore<'_, WriteAccess> {
         op_id: &[u8],
         op: &Operation,
     ) -> Result<(), Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "writing operations")
-            .await?
-        {
-            let res = self
-                .store
-                .put_operation_for_project(repo_id, &project_id, op_id, op)
-                .await;
-            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await?;
-        } else {
-            self.store.put_operation(repo_id, op_id, op).await?;
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo(repo_id, "writing operations").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .put_operation_for_project(repo_id, project_id, op_id, op)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await?;
+            }
+            (repo_id, None) => self.store.put_operation(repo_id, op_id, op).await?,
         }
         Ok(())
     }
 
     pub async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> Result<(), Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "writing views")
-            .await?
-        {
-            let res = self
-                .store
-                .put_view_for_project(repo_id, &project_id, view_id, view)
-                .await;
-            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await?;
-        } else {
-            self.store.put_view(repo_id, view_id, view).await?;
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo(repo_id, "writing views").await?;
+        match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .put_view_for_project(repo_id, project_id, view_id, view)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await?;
+            }
+            (repo_id, None) => self.store.put_view(repo_id, view_id, view).await?,
         }
         Ok(())
     }
@@ -1408,19 +1550,18 @@ impl AuthorizedStore<'_, WriteAccess> {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> Result<Vec<OpId>, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        let heads = if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "updating op heads")
-            .await?
-        {
-            let res = self
-                .store
-                .update_op_heads_for_project(repo_id, &project_id, old_ids, new_id)
-                .await;
-            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await?
-        } else {
-            self.store.update_op_heads(repo_id, old_ids, new_id).await?
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo(repo_id, "updating op heads").await?;
+        let heads = match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .update_op_heads_for_project(repo_id, project_id, old_ids, new_id)
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await?
+            }
+            (repo_id, None) => self.store.update_op_heads(repo_id, old_ids, new_id).await?,
         };
         Ok(heads)
     }
@@ -1434,29 +1575,24 @@ impl AuthorizedStore<'_, WriteAccess> {
         op: &Operation,
         old_ids: &[Vec<u8>],
     ) -> Result<Vec<OpId>, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        let heads = if let Some(project_id) = self
-            .resolve_authorized_repo_project(repo_id, "publishing operations")
-            .await?
-        {
-            let res = self
-                .store
-                .publish_operation_for_project(
-                    repo_id,
-                    &project_id,
-                    view_id,
-                    view,
-                    op_id,
-                    op,
-                    old_ids,
-                )
-                .await;
-            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
-                .await?
-        } else {
-            self.store
-                .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
-                .await?
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo(repo_id, "publishing operations").await?;
+        let heads = match granted_repo(&grant)? {
+            (repo_id, Some(project_id)) => {
+                let res = self
+                    .store
+                    .publish_operation_for_project(
+                        repo_id, project_id, view_id, view, op_id, op, old_ids,
+                    )
+                    .await;
+                self.sanitize_repo_project_mismatch(repo_id, project_id, res)
+                    .await?
+            }
+            (repo_id, None) => {
+                self.store
+                    .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
+                    .await?
+            }
         };
         Ok(heads)
     }
@@ -1472,22 +1608,15 @@ impl AuthorizedStore<'_, WriteAccess> {
         op: &Operation,
         old_ids: &[Vec<u8>],
     ) -> Result<Vec<OpId>, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        self.check_project_access(expected_project_id)?;
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .publish_operation_for_project(
-                repo_id,
-                expected_project_id,
-                view_id,
-                view,
-                op_id,
-                op,
-                old_ids,
-            )
+            .publish_operation_for_project(repo_id, project_id, view_id, view, op_id, op, old_ids)
             .await;
         let published = self
-            .sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+            .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
         Ok(published)
     }
@@ -1498,13 +1627,24 @@ impl AuthorizedStore<'_, WriteAccess> {
         kill_switch: Option<&ReconcileKillSwitch>,
         metrics: Option<&ServerMetrics>,
     ) -> Result<ReconcileOpHeadsResponse, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
+        let grant: Granted<perm::RepoStateWrite> = self.grant_now(Resource::Repository(repo_id))?;
+        let (repo_id, _) = granted_repo(&grant)?;
+        // Reconciliation resolves the project itself, possibly several times; each resolution is
+        // decided through the same function.
+        let gate = |project_id: &str| {
+            self.grant_now::<perm::RepoStateWrite>(Resource::RepositoryInProject {
+                repo_id,
+                project_id,
+            })
+            .map(drop)
+        };
         reconcile_repo_op_heads_proto_with_access_policy(
             Arc::clone(self.store),
             repo_id,
             kill_switch,
             metrics,
-            self.project_access_check(),
+            self.enforces_project_access_policy()
+                .then_some(&gate as &ProjectGate<'_>),
         )
         .await
     }
@@ -1525,13 +1665,14 @@ impl AuthorizedStore<'_, WriteAccess> {
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
     ) -> Result<Receipted<Vec<OpId>>, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
-        self.check_project_access(expected_project_id)?;
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo_in_store(repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
             .publish_operation_with_workspace_for_project(
                 repo_id,
-                expected_project_id,
+                project_id,
                 view_id,
                 view,
                 op_id,
@@ -1543,7 +1684,7 @@ impl AuthorizedStore<'_, WriteAccess> {
             )
             .await;
         let heads = self
-            .sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
+            .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
         Ok(heads)
     }
@@ -1555,19 +1696,15 @@ impl AuthorizedStore<'_, WriteAccess> {
         expected_operation_id: Option<&[u8]>,
         receipt: Option<&RequestReceipt>,
     ) -> Result<Receipted<()>, Status> {
-        self.ensure_repo_write_authorized(&workspace.repo_id)?;
-        self.check_project_access(expected_project_id)?;
+        let grant: Granted<perm::RepoStateWrite> =
+            self.grant_repo_in_store(&workspace.repo_id, expected_project_id)?;
+        let (repo_id, project_id) = granted_repo_in(&grant)?;
         let res = self
             .store
-            .put_workspace_cas_for_project(
-                expected_project_id,
-                workspace,
-                expected_operation_id,
-                receipt,
-            )
+            .put_workspace_cas_for_project(project_id, workspace, expected_operation_id, receipt)
             .await;
         let updated = self
-            .sanitize_repo_project_mismatch(&workspace.repo_id, expected_project_id, res)
+            .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
         Ok(updated)
     }
@@ -1578,22 +1715,25 @@ impl AuthorizedStore<'_, WriteAccess> {
         workspace_name: &str,
         receipt: Option<&RequestReceipt>,
     ) -> Result<Receipted<bool>, Status> {
-        self.ensure_repo_write_authorized(repo_id)?;
+        let named: Granted<perm::RepoStateWrite> =
+            self.grant(Resource::Repository(repo_id)).await?;
+        let (repo_id, _) = granted_repo(&named)?;
         if self.enforces_project_access_policy() {
-            let project_id = match self
-                .resolve_checked_repo_project(repo_id, "deleting workspaces")
+            let grant: Granted<perm::RepoStateWrite> = match self
+                .grant_resolved_repo(repo_id, "deleting workspaces")
                 .await
             {
-                Ok(pid) => pid,
+                Ok(grant) => grant,
                 Err(StoreError::RepoNotFound { .. }) => return Ok(Receipted::fresh(false)),
                 Err(err) => return Err(err.into()),
             };
+            let (repo_id, project_id) = granted_repo_in(&grant)?;
             let res = self
                 .store
-                .delete_workspace_for_project(repo_id, &project_id, workspace_name, receipt)
+                .delete_workspace_for_project(repo_id, project_id, workspace_name, receipt)
                 .await;
             let deleted = self
-                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .sanitize_repo_project_mismatch(repo_id, project_id, res)
                 .await?;
             return Ok(deleted);
         }

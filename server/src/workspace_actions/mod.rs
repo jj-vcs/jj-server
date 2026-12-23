@@ -762,20 +762,11 @@ impl Inner {
 
         // Check the authoritative repository binding (uncached) so a concurrent re-registration
         // under another project never loses its live RepoCache entry to a stale delete.
-        let live_project = match self
+        let live_project = self
             .authorizer
-            .authorize_system_read(crate::auth::SystemPurpose::BindingLookup)
-        {
-            Ok(store) => {
-                store
-                    .composite_store()
-                    .get_repo_project_id_uncached(repo_id)
-                    .await
-            }
-            Err(status) => Err(crate::store::StoreError::Backend(
-                status.message().to_string(),
-            )),
-        };
+            .authorize_system(crate::auth::SystemPurpose::BindingLookup)
+            .lookup_repo_binding(repo_id)
+            .await;
 
         if let Some(exp) = expected_project {
             let mut evict_projects: Vec<&str> = Vec::with_capacity(candidate_projects.len() + 1);
@@ -2448,7 +2439,7 @@ impl Workspaces for JjServerWorkspacesService {
         let store = self
             .inner
             .authorizer
-            .authorize_read_identity(identity.as_ref());
+            .authorize_read_scoped(identity.as_ref(), commit_scope.as_ref());
         store.check_project_access(&project_id)?;
         if let Some(scope) = commit_scope.as_ref() {
             if scope.project_id != project_id {

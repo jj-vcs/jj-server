@@ -1522,7 +1522,14 @@ mod tests {
             ..TestIdentity::default()
         }
         .build();
-        let auth_cs = authorizer.authorize_read_identity(Some(&commit_scoped));
+        // The auth layer attaches the verified scope with every commit-scoped identity.
+        let scope = crate::auth::CommitTokenScope {
+            project_id: "proj-allowed".to_string(),
+            commit_id: "00".repeat(20),
+            base_tree_id: None,
+            base_commit_id: None,
+        };
+        let auth_cs = authorizer.authorize_read_scoped(Some(&commit_scoped), Some(&scope));
         assert!(
             auth_cs
                 .authorized_commit_graph_cache("proj-allowed", Some(&shared))
