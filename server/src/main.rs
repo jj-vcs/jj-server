@@ -32,6 +32,9 @@
 //! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/readyz`,
 //! `/statz`, `/perfz`, and `/metrics` open for readiness and scraping. `jj_server.v1.Admin` gRPC
 //! is served on the main listener only.
+//! `--tls-cert`/`--tls-key` put the gRPC listener on TLS, validated before any listener binds
+//! and fixed until a restart; `/readyz` then also handshakes with it ([`jj_server::tls`]). A
+//! plaintext non-loopback listener requires explicit consent in config mode.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -76,6 +79,10 @@ use jj_server::store::{
     MetadataStore, PostgresConnectConfig, PostgresMetadataStore, ReplicatedBlobStore,
     ReplicatedBlobStoreConfig, S3BlobStore, S3ConnectConfig, SpannerConnectConfig,
     SpannerMetadataStore, SqliteMetadataStore, verify_git_blob_sha1,
+};
+use jj_server::tls::{
+    HandshakeCounters, HandshakeLimiter, PlaintextListenerRule, ServerTlsIdentity,
+    check_listener_transport, is_local_peer,
 };
 use jj_server::workspace::JjServerWorkspaceService;
 use jj_server::workspace_actions::{
@@ -592,6 +599,42 @@ struct Args {
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
 
+    /// PEM certificate chain (server certificate first, each certificate followed by its issuer)
+    /// for TLS on the gRPC listener; requires `--tls-key`. Checked at start-up (key matches,
+    /// names in subjectAltName, every certificate inside its validity window and signed by the
+    /// next) and read only then: rotate it with a rolling restart. The `--metrics-listen` port
+    /// stays plaintext
+    #[arg(long, env = "JJ_SERVER_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key (exactly one) for `--tls-cert`
+    #[arg(long, env = "JJ_SERVER_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Seconds a client has to finish the TLS handshake before the connection is closed and
+    /// counted in `jj_server_tls_handshake_timeouts_total`
+    #[arg(
+        long,
+        env = "JJ_SERVER_TLS_HANDSHAKE_TIMEOUT_SECS",
+        default_value_t = jj_server::tls::DEFAULT_TLS_HANDSHAKE_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..=300)
+    )]
+    tls_handshake_timeout_secs: u64,
+
+    /// Most TLS handshakes in progress at once; a connection accepted beyond that is closed at
+    /// once and counted in `jj_server_tls_handshakes_dropped_total`, with a warning at most
+    /// every 10 s. One more slot is kept for local peers, so the `/readyz` self-handshake works
+    /// while outside peers fill the rest. Clients that reach the server over loopback (a
+    /// same-host TCP proxy without TLS termination) count as local and can take that slot too,
+    /// so `/readyz` can then fail until a handshake finishes or times out
+    #[arg(
+        long,
+        env = "JJ_SERVER_TLS_MAX_PENDING_HANDSHAKES",
+        default_value_t = jj_server::tls::DEFAULT_TLS_MAX_PENDING_HANDSHAKES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=65_536)
+    )]
+    tls_max_pending_handshakes: usize,
+
     /// Maximum gRPC message size in bytes (64 MiB to 512 MiB; default 64 MiB, which clients
     /// rely on). Large unary payloads buffer in server RAM outside the streaming memory/spill
     /// budget, so raise this with care (for example `268435456` for 256 MiB). Unary `WriteFile`
@@ -801,19 +844,20 @@ fn enforce_plaintext_listener_policy(
     listen_addrs: &[std::net::SocketAddr],
     listener_tls_configured: bool,
     insecure_plaintext_listener: bool,
-) -> Result<(), String> {
-    if !config_mode || !auth_enabled || listener_tls_configured || insecure_plaintext_listener {
-        return Ok(());
-    }
-    if let Some(addr) = listen_addrs.iter().find(|addr| !addr.ip().is_loopback()) {
-        return Err(format!(
-            "--auth-config with a non-loopback listener ({addr}) requires TLS, so bearer tokens \
-             never cross the network in plaintext; TLS is not available in this build, so bind \
-             a loopback --host or pass --insecure-plaintext-listener \
-             (JJ_SERVER_INSECURE_PLAINTEXT_LISTENER) to accept plaintext"
-        ));
-    }
-    Ok(())
+) -> Result<Option<String>, String> {
+    let rule = if config_mode {
+        PlaintextListenerRule::Refuse
+    } else {
+        PlaintextListenerRule::Warn
+    };
+    check_listener_transport(
+        listen_addrs,
+        auth_enabled,
+        listener_tls_configured,
+        insecure_plaintext_listener,
+        rule,
+    )
+    .map_err(|e| format!("--auth-config requires TLS on non-loopback listeners: {e}"))
 }
 
 /// The first legacy `--auth-*` setting present, as a flag or its environment variable.
@@ -1507,6 +1551,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "Per-repository op-head reconciliation kill switch enabled"
         );
     }
+    let server_tls = load_listener_tls(&args)?;
     let auth_config_path = require_non_blank_path(
         args.auth_config.take(),
         "--auth-config",
@@ -1734,15 +1779,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         strict_auth_enabled,
         args.allow_unauthenticated,
     )?;
-    // TLS is not built into this server yet, so no listener is TLS-configured.
-    let listener_tls_configured = false;
-    enforce_plaintext_listener_policy(
+    if let Some(warning) = enforce_plaintext_listener_policy(
         config_mode,
         strict_auth_enabled,
         &listen_addrs,
-        listener_tls_configured,
+        server_tls.is_some(),
         args.insecure_plaintext_listener,
-    )?;
+    )? {
+        warn!("{warning}");
+    }
     match auth_startup_log(config_mode, auth_layer.is_enabled()) {
         AuthStartupLog::Config => info!(
             "gRPC authentication enabled from --auth-config (enforce_actor_repo_suffix={})",
@@ -2066,6 +2111,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let metrics = ServerMetrics::new();
     metrics.attach_reconcile_kill_switch(reconcile_kill_switch.clone());
+    if let Some(tls) = &server_tls {
+        metrics.set_tls_certificate_not_after(tls.not_after());
+        metrics.set_tls_handshake_slots(args.tls_max_pending_handshakes);
+    }
+    let tls_handshake_counters = HandshakeCounters {
+        dropped: metrics.tls_handshakes_dropped_counter(),
+        timed_out: metrics.tls_handshake_timeouts_counter(),
+        pending: metrics.tls_handshakes_pending_gauge(),
+        reserved: metrics.tls_handshakes_pending_reserved_gauge(),
+    };
+    let accept_errors = metrics.accept_errors_counter();
 
     let metadata_store: Arc<dyn MetadataStore> = match args.store_type {
         StoreType::Memory => Arc::new(MemoryMetadataStore::new()),
@@ -2394,9 +2450,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
         // `jj_server.v1.Admin` is served on the main listener only: a second gRPC route here
         // would be another plaintext path for bearer tokens, outside the main listener's rules.
+        // With TLS, ready also means the main listener completes a handshake now, so a wedged
+        // TLS port takes the pod out of the Service.
+        let tls_self_check = server_tls.as_ref().map(|tls| tls.self_check(local_addr));
         let readiness = ReadinessProbe::new(move || {
             let store = Arc::clone(&readiness_store);
-            async move { store.ping().await.map_err(|e| e.to_string()) }
+            let tls_self_check = tls_self_check.clone();
+            async move {
+                let (store_ready, tls_ready) = tokio::join!(
+                    async { store.ping().await.map_err(|e| e.to_string()) },
+                    async {
+                        match &tls_self_check {
+                            Some(check) => check.check().await,
+                            None => Ok(()),
+                        }
+                    }
+                );
+                store_ready.and(tls_ready)
+            }
         });
         let (bound, handle) = bind_and_serve_metrics_with_readiness(
             metrics_addr,
@@ -2431,17 +2502,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!("jj-server listening on {}", local_addr);
 
-    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
-    // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
-    // stalls on short-lived CLI connections.
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        |res| {
-            res.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        },
-    );
+    // Sets TCP_NODELAY on every accepted socket, and skips `accept` errors (EMFILE and the
+    // like) instead of ending tonic's accept stream, which would stop the server with exit
+    // code 0 (see `jj_server::listener`).
+    let incoming = jj_server::listener::accept_stream(listener, accept_errors);
     // Layer ordering (outermost -> innermost):
     // 1. `MetricsLayer`: records latency and the final gRPC status of each call to the
     //    JJ Server services that `ServerAuthLayer` lets through, ignoring health probes, and
@@ -2456,9 +2520,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     //    outgoing `grpc-message` header.
     // 3. `ServerAuthLayer`: validates credentials, injects `CallerIdentity` before services,
     //    and opens the `AuthGate` of the calls it lets through, for `MetricsLayer`.
-    Server::builder()
+    let mut server_builder = Server::builder()
         .tcp_nodelay(true)
-        .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
+        .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE);
+    if let Some(tls) = &server_tls {
+        server_builder = server_builder.tls_config(tls.tonic_config()?)?;
+    }
+    let router = server_builder
         .layer(MetricsLayer::new(metrics.clone()))
         .layer(
             ResilienceLayer::new(metrics)
@@ -2490,11 +2558,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             AdminServer::new(admin_service)
                 .max_decoding_message_size(admin_max_message_bytes)
                 .max_encoding_message_size(admin_max_message_bytes),
-        )
-        .serve_with_incoming_shutdown(incoming, async move {
-            let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await?;
+        );
+    let grpc_shutdown = async move {
+        let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
+    };
+    if server_tls.is_some() {
+        // tonic performs each handshake; `HandshakeLimiter` caps how many run at once and
+        // `HandshakeDeadline` bounds each one and keeps a failed handshake from ending tonic's
+        // accept stream (see `jj_server::tls`).
+        let limiter = HandshakeLimiter::new(
+            args.tls_max_pending_handshakes,
+            Duration::from_secs(args.tls_handshake_timeout_secs),
+            tls_handshake_counters,
+        );
+        let incoming = tokio_stream::StreamExt::filter_map(incoming, move |res| match res {
+            Ok(stream) => {
+                // Local peers may take the reserved slot, so the `/readyz` self-check
+                // connects even while outside peers hold every regular one.
+                let local = match (stream.peer_addr(), stream.local_addr()) {
+                    (Ok(peer), Ok(bound)) => is_local_peer(peer.ip(), bound.ip()),
+                    _ => false,
+                };
+                limiter.admit(stream, local).map(Ok)
+            }
+            Err(err) => Some(Err(err)),
+        });
+        router
+            .serve_with_incoming_shutdown(incoming, grpc_shutdown)
+            .await?;
+    } else {
+        router
+            .serve_with_incoming_shutdown(incoming, grpc_shutdown)
+            .await?;
+    }
 
     if let Some(mut handle) = metrics_task
         && tokio::time::timeout(Duration::from_secs(5), &mut handle)
@@ -2508,6 +2604,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Loads and validates `--tls-cert` and `--tls-key` (clap requires both or neither), logging the
+/// certificate's names and expiry, as a warning when expiry is near.
+/// Checked on the parsed value rather than with clap's `conflicts_with`, which counts
+/// `JJ_SERVER_INSECURE_PLAINTEXT_LISTENER=false` as present.
+fn load_listener_tls(args: &Args) -> Result<Option<ServerTlsIdentity>, String> {
+    let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) else {
+        return Ok(None);
+    };
+    if args.insecure_plaintext_listener {
+        return Err(
+            "--insecure-plaintext-listener cannot be used with --tls-cert: the listener serves TLS"
+                .to_string(),
+        );
+    }
+    let now = std::time::SystemTime::now();
+    let identity = ServerTlsIdentity::load(cert, key, now)?;
+    let (summary, expiry_near) = identity.startup_summary(now);
+    if expiry_near {
+        warn!("{summary}");
+    } else {
+        info!("{summary}");
+    }
+    Ok(Some(identity))
 }
 
 fn parse_s3_peer_configs(

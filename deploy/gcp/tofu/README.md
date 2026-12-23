@@ -337,7 +337,7 @@ Limits:
 
 * **No virtual file system yet:** every workspace is a full checkout. On-demand checkouts are the work of the companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs).
 * **One token for everyone:** anyone with the bearer token can read and write every repository on the server.
-* **Plaintext gRPC behind IAP or kubectl:** the IAP tunnel and `kubectl port-forward` encrypt traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does on a VM; on GKE the Services have no external address). Client VMs (`--clients`) talk to the server over the VPC without the tunnel, so their requests, bearer token included, cross the VPC as plaintext HTTP/2.
+* **Plaintext gRPC behind IAP or kubectl:** the IAP tunnel and `kubectl port-forward` encrypt traffic; this deployment does not turn on the server's own TLS (`--tls-cert`), so keep port 8080 closed to the internet (the firewall rule does on a VM; on GKE the Services have no external address). Client VMs (`--clients`) talk to the server over the VPC without the tunnel, so their requests, bearer token included, cross the VPC as plaintext HTTP/2.
 * **Slow bulk transfer:** import and export send one object per request, and a second import uploads everything again.
 * **Git tags are not imported.**
 * **One region, files up to 512 MiB each.**
