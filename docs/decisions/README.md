@@ -2,7 +2,7 @@
 
 ## Summary
 
-Core architectural choices in [JJ Server](../../README.md), the alternatives they reject, and the invariants every change must keep are organized by topic below. [System Design](../design.md), [Data Model](../data-model.md), and [Cloud Spanner and Cloud Storage Architecture](../spanner-and-gcs-design.md) explain how the system works. Consult the relevant topic before changing core boundaries.
+Core architectural choices in [JJ Server](../../README.md), the alternatives they reject, and the invariants every change must keep are organized by topic below. [System Design](../design.md), [Data Model](../data-model.md), [Cloud Spanner and Cloud Storage Architecture](../spanner-and-gcs-design.md), [Google Sign-In Design](../google-sign-in-design.md), and [Access Control Design](../access-control-design.md) explain how the system works or is planned to work. Consult the relevant topic before changing core boundaries.
 
 ## Decisions
 
@@ -15,6 +15,7 @@ Core architectural choices in [JJ Server](../../README.md), the alternatives the
 | [Global Bookmarks](global-bookmarks.md) | Project-scoped `GlobalBookmarks` outside repo OpLogs, UUIDv4-keyed history, `Projects.default_bookmark`, and `LandCommit` with `request_id` receipts (planned) | Shared-repo OpLog branches, dedicated `main_commit_id` column, sequential counters in primary keys, full Milestone 1 merge queue |
 | [Portability and Scale](portability-and-scale.md) | All backends compiled in, native Spanner GoogleSQL, row-locked PostgreSQL 17 (Milestone 1+), gated chunking, mountless container workflows | Cargo feature-gating backends, PGAdapter over Spanner, unmeasured chunking, build or console services in core crates |
 | [Access Control](access-control.md) | Per-Project object isolation, per-request server caches, path fields on RPCs, and planned external ACLs and deterministic gates | ACLs in the op log, caches before auth/audit, caching permission-denied results, floating-head tokens or LLM gates (planned) |
+| [Authentication](authentication.md) | Planned authenticator registry, admission-only caller identities with member and admin roles, strict config mode for public issuers, origin-bound client credentials, and TLS in jj-server | Public issuers without admission rules, opt-out auth flags, repository-chosen credential destinations, credential-holding daemons |
 
 ## When to Update a Decision
 
