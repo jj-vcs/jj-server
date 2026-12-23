@@ -1297,16 +1297,19 @@ pub enum AuthRejection {
     VerifierUnavailable,
     /// The call's deadline expired while `ServerAuthLayer` was verifying its credential.
     DeadlineExceeded,
+    /// A valid credential whose principal no admission rule admits (config mode only).
+    NotAdmitted,
 }
 
 impl AuthRejection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Missing,
         Self::Malformed,
         Self::Invalid,
         Self::CommitToken,
         Self::VerifierUnavailable,
         Self::DeadlineExceeded,
+        Self::NotAdmitted,
     ];
 
     fn label(self) -> &'static str {
@@ -1317,6 +1320,7 @@ impl AuthRejection {
             Self::CommitToken => "commit_token",
             Self::VerifierUnavailable => "verifier_unavailable",
             Self::DeadlineExceeded => "deadline_exceeded",
+            Self::NotAdmitted => "not_admitted",
         }
     }
 }
@@ -2128,6 +2132,7 @@ mod tests {
                 ("invalid", 0.0),
                 ("malformed", 0.0),
                 ("missing", 0.0),
+                ("not_admitted", 0.0),
                 ("verifier_unavailable", 0.0),
             ]
         );
@@ -2184,6 +2189,7 @@ mod tests {
                 ("invalid", 1.0),
                 ("malformed", 1.0),
                 ("missing", 1.0),
+                ("not_admitted", 1.0),
                 ("verifier_unavailable", 1.0),
             ]
         );
@@ -2198,7 +2204,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("jj_server_auth_rejections_total{"))
                 .count(),
-            6,
+            AuthRejection::ALL.len(),
             "every reason must have a series from startup"
         );
     }
@@ -2916,6 +2922,7 @@ jj_server_auth_rejections_total{reason="deadline_exceeded"} 0
 jj_server_auth_rejections_total{reason="invalid"} 0
 jj_server_auth_rejections_total{reason="malformed"} 0
 jj_server_auth_rejections_total{reason="missing"} 0
+jj_server_auth_rejections_total{reason="not_admitted"} 0
 jj_server_auth_rejections_total{reason="verifier_unavailable"} 0
 "#
         );

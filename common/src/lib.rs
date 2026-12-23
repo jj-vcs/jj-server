@@ -121,6 +121,19 @@ pub const CALLER_KEY_HEADER: &str = "x-jj-server-caller-key";
 /// the in-memory `token -> caller_key` verification mapping before re-validating upstream.
 pub const CALLER_TTL_SECS_HEADER: &str = "x-jj-server-caller-ttl-secs";
 
+/// gRPC response metadata naming why the server refused a call whose credential it verified.
+/// Clients branch on the value, never on the status message. Unknown values must be handled
+/// generically, so new reasons can be added without a client release.
+pub const AUTH_REASON_HEADER: &str = "x-jj-server-auth-reason";
+
+/// [`AUTH_REASON_HEADER`] value: the credential is valid, but no admission rule admits its
+/// principal on this server. Signing in again as the same account cannot help.
+pub const AUTH_REASON_NOT_ADMITTED: &str = "not-admitted";
+
+/// [`AUTH_REASON_HEADER`] value: the caller is admitted, but lacks the permission the call needs
+/// on its resource. It calls for no login hint, no retry and no credential-cache eviction.
+pub const AUTH_REASON_NOT_AUTHORIZED: &str = "not-authorized";
+
 /// Hard upper bound (in seconds) on how long `jj-server-daemon` may cache a verified
 /// `token -> caller_key` mapping in RAM before re-validating the token with `jj-server`.
 pub const MAX_CALLER_IDENTITY_TTL_SECS: u64 = 30;

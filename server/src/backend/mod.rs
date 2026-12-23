@@ -833,7 +833,8 @@ impl BackendService for JjServerBackendService {
             (bool, Option<tokio::sync::OwnedMutexGuard<()>>, Vec<String>),
             tonic::Status,
         > = async {
-            store.ensure_repo_write_authorized(&req.repo_id)?;
+            // Decide deletion before any lookup or lock, so refused calls cost nothing.
+            store.ensure_repo_delete_authorized(&req.repo_id).await?;
             if let Some(pid) = expected_project_id {
                 store.check_project_access(pid)?;
             }

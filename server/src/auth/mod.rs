@@ -54,9 +54,11 @@ use crate::metrics::AuthRejection;
 
 pub mod acl;
 mod admission;
+mod authorize;
 mod authorized_store;
 mod bearer;
 pub mod commit_token;
+mod config_file;
 mod issuer;
 mod oidc;
 mod registry;
@@ -67,8 +69,13 @@ mod tokenreview;
 pub use acl::ProjectAccessPolicy;
 #[cfg(test)]
 pub(crate) use admission::TestIdentity;
-use admission::{Authenticated, admit_legacy, commit_scoped_identity, compute_stable_caller_key};
+pub(crate) use admission::{Admission, Admit, NotAdmitted};
+use admission::{Authenticated, commit_scoped_identity, compute_stable_caller_key};
 pub use admission::{CallerIdentity, CallerKind, Principal, ServerRole};
+pub(crate) use authorize::{
+    AccessRequest, AuthorizationPolicy, Caller, Granted, Permission, Resource, SystemPurpose,
+    authorize, decide,
+};
 pub use authorized_store::{
     AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
@@ -83,8 +90,19 @@ pub use commit_token::{
     CommitTokenScope, DEFAULT_COMMIT_TOKEN_TTL_SECONDS, MAX_COMMIT_TOKEN_TTL_SECONDS,
     is_commit_scoped_allowed_path, is_commit_scoped_token,
 };
+pub use config_file::AuthConfigFile;
 pub use oidc::{OidcAuthConfig, OidcValidator};
-use registry::{AuthenticatorRegistry, JwtAuthenticator};
+use registry::{AuthenticatorRegistry, JwtAuthenticator, Verdict};
+
+/// `PERMISSION_DENIED` with the `not-admitted` reason.
+fn not_admitted_status(not_admitted: NotAdmitted) -> Status {
+    let mut status = Status::permission_denied(not_admitted.message);
+    status.metadata_mut().insert(
+        jj_server_common::AUTH_REASON_HEADER,
+        tonic::metadata::MetadataValue::from_static(jj_server_common::AUTH_REASON_NOT_ADMITTED),
+    );
+    status
+}
 pub use tokenreview::{K8sTokenReviewConfig, K8sTokenReviewValidator};
 
 /// Upper bound on an incoming Bearer credential (JWT or Kubernetes ServiceAccount token) in
@@ -96,6 +114,19 @@ pub const ACTOR_SUB_EXTERNAL_ID_KEY: &str = "actor-sub";
 
 /// `Commit.external_ids` key storing the verified actor or ServiceAccount UID when present.
 pub const ACTOR_UID_EXTERNAL_ID_KEY: &str = "actor-uid";
+
+/// `Commit.external_ids` key storing the issuer of the verified caller, so `actor-sub` names one
+/// principal. Stamped in config mode only, and only for real token issuers. Values on commits
+/// written before the `actor-` prefix was reserved may come from clients and are untrusted.
+pub const ACTOR_ISS_EXTERNAL_ID_KEY: &str = "actor-iss";
+
+/// The stricter rule for the `actor-iss` values this server stamps: within the shared length
+/// limit, printable ASCII without spaces. Config-mode startup refuses issuers that fail it.
+pub(crate) fn is_stampable_issuer(issuer: &str) -> bool {
+    !issuer.is_empty()
+        && issuer.len() <= jj_server_common::MAX_ACTOR_EXTERNAL_ID_LEN
+        && issuer.bytes().all(|b| b.is_ascii_graphic())
+}
 
 const MAX_CA_CERT_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
@@ -220,7 +251,7 @@ pub(super) struct VerifiedAuth {
 impl VerifiedAuth {
     /// The identity legacy admission builds from this credential.
     pub(super) fn identity(&self) -> CallerIdentity {
-        admit_legacy(self.authenticated.clone())
+        admission::admit_legacy(self.authenticated.clone())
     }
 
     /// The caller key the layer emits for this credential under legacy admission.
@@ -615,6 +646,16 @@ pub fn apply_commit_actor_attribution(
             uid.as_bytes().to_vec(),
         );
     }
+    if let Some(issuer) = caller.issuer_to_stamp() {
+        if is_stampable_issuer(&issuer) {
+            commit.external_ids.insert(
+                ACTOR_ISS_EXTERNAL_ID_KEY.to_string(),
+                issuer.as_bytes().to_vec(),
+            );
+        } else {
+            debug_assert!(false, "config-mode startup admits only stampable issuers");
+        }
+    }
 }
 
 /// The registry the legacy `--auth-*` flags describe: static tokens, at most one OIDC issuer,
@@ -625,9 +666,11 @@ fn legacy_registry(
     k8s_tokenreview: Option<K8sTokenReviewValidator>,
 ) -> Result<AuthenticatorRegistry, String> {
     AuthenticatorRegistry::new(
-        static_tokens,
-        oidc.into_iter().map(JwtAuthenticator::Oidc).collect(),
-        k8s_tokenreview,
+        (static_tokens, Admission::Legacy),
+        oidc.into_iter()
+            .map(|oidc| (JwtAuthenticator::Oidc(oidc), Admission::Legacy))
+            .collect(),
+        k8s_tokenreview.map(|k8s| (k8s, Admission::Legacy)),
     )
 }
 
@@ -661,8 +704,16 @@ impl ServerAuthState {
         self.registry.enforce_actor_repo_suffix()
     }
 
+    fn has_tokenreview(&self) -> bool {
+        self.registry.has_tokenreview()
+    }
+
+    #[cfg(test)]
     async fn authenticate_bearer_token(&self, token: &str) -> Result<VerifiedAuth, Status> {
-        self.registry.authenticate(token).await
+        self.registry
+            .authenticate(token)
+            .await
+            .map(|verdict| verdict.verified)
     }
 }
 
@@ -724,6 +775,12 @@ impl ServerAuthLayer {
 
     pub fn enforce_actor_repo_suffix(&self) -> bool {
         self.inner.enforce_actor_repo_suffix()
+    }
+
+    /// Returns `true` when Kubernetes `TokenReview` is configured, from legacy flags or from the
+    /// config file's `[tokenreview]` section.
+    pub fn has_tokenreview(&self) -> bool {
+        self.inner.has_tokenreview()
     }
 }
 
@@ -801,8 +858,9 @@ where
                 // The credential is valid, so the outcome, even a scope rejection, is recorded.
                 crate::metrics::mark_authenticated(&req);
                 if !is_commit_scoped_allowed_path(path) {
-                    return Ok(Status::permission_denied(
-                        "commit-scoped credentials are restricted to single-commit read RPCs",
+                    return Ok(authorize::not_authorized(
+                        "commit-scoped credentials are restricted to single-commit read RPCs"
+                            .to_string(),
                     )
                     .into_http());
                 }
@@ -831,22 +889,34 @@ where
                 }
             };
 
-            let auth_res = auth.authenticate_bearer_token(token.as_str()).await;
+            let auth_res = auth.registry.authenticate(token.as_str()).await;
             drop(token);
 
             match auth_res {
-                Ok(verified) => {
-                    // The credential is valid, so the outcome, even a scope rejection, is
-                    // recorded.
-                    crate::metrics::mark_authenticated(&req);
+                Ok(Verdict {
+                    verified,
+                    admission,
+                }) => {
                     let VerifiedAuth {
                         authenticated,
                         valid_until,
                     } = verified;
-                    let identity = admit_legacy(authenticated);
+                    let identity = match admission.admit_and_log(authenticated) {
+                        Ok(identity) => identity,
+                        Err(not_admitted) => {
+                            // A valid credential for a principal no rule admits: no caller key,
+                            // nothing cached, and a reason clients branch on.
+                            crate::metrics::mark_auth_rejected(&req, AuthRejection::NotAdmitted);
+                            return Ok(not_admitted_status(not_admitted).into_http());
+                        }
+                    };
+                    // The credential is valid and admitted, so the outcome, even a scope
+                    // rejection, is recorded.
+                    crate::metrics::mark_authenticated(&req);
                     if identity.is_worker_for_actor() && !is_read_only_grpc_path(path) {
-                        return Ok(Status::permission_denied(
-                            "worker-for-actor credentials are restricted to read-only RPCs",
+                        return Ok(authorize::not_authorized(
+                            "worker-for-actor credentials are restricted to read-only RPCs"
+                                .to_string(),
                         )
                         .into_http());
                     }

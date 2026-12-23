@@ -86,7 +86,7 @@ Existing deployments keep working unchanged, except one that points `--auth-oidc
 
 Creating a Project is a server-level capability, `ProjectCreate`, granted per admission rule (`create_projects`, default false); server admins always hold it. Workspace user rules combine in any order. A match in `google.users.rules` can grant creation to a single engineer while a domain rule admits their colleagues as members. For OIDC, TokenReview and Google service accounts, `project_creator_subjects` selects individual creators from already admitted subjects.
 
-All creation paths check it: `RegisterProject` on `BackendService` and `jj_server.v1.Admin`, and the implicit creation in `RegisterRepository` (including an empty `project_id` that defaults to a missing Project) and `OpenWorkspace`. A member without it who names a missing Project gets `PERMISSION_DENIED` with reason `not-authorized`, while existing Projects stay unaffected. Legacy mode is unchanged, since every caller is admin there. Once Project roles exist with the ACL work, the creator becomes the Project's admin.
+All creation paths check it: `RegisterProject` on `BackendService` and `jj_server.v1.Admin`, and the implicit creation in `RegisterRepository` (including an empty `project_id` that defaults to a missing Project) and `OpenWorkspace`. A member without it who names a missing Project gets `PERMISSION_DENIED` with reason `not-authorized`, while existing Projects stay unaffected. Naming an existing Project through `RegisterProject` replaces its alias, so it needs `ProjectCreate` too; a repeat without a name stays open to members. Legacy mode is unchanged, since every caller is admin there. Once Project roles exist with the ACL work, the creator becomes the Project's admin.
 
 ### Provenance
 

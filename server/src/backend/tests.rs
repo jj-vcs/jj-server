@@ -5001,6 +5001,347 @@ async fn test_resolve_change_prefix_lazy_deferred_parents_does_not_starve_main()
     }
 }
 
+fn with_identity<T>(identity: &crate::auth::CallerIdentity, msg: T) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.extensions_mut().insert(identity.clone());
+    req
+}
+
+fn auth_reason(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get(jj_server_common::AUTH_REASON_HEADER)
+        .and_then(|v| v.to_str().ok())
+}
+
+fn member_identity(subject: &str) -> crate::auth::CallerIdentity {
+    crate::auth::TestIdentity {
+        kind: crate::auth::CallerKind::OidcUser,
+        subject: subject.to_string(),
+        issuer: Some("https://idp.example.test".to_string()),
+        role: crate::auth::ServerRole::Member,
+        ..crate::auth::TestIdentity::default()
+    }
+    .build()
+}
+
+#[tokio::test]
+async fn project_creation_needs_the_capability_on_every_backend_path() {
+    let svc = make_service();
+    let member = member_identity("member");
+    let creator = crate::auth::TestIdentity {
+        create_projects: Some(true),
+        ..member_identity("creator").to_test()
+    }
+    .build();
+    let admin = crate::auth::TestIdentity {
+        role: crate::auth::ServerRole::Admin,
+        ..member_identity("admin").to_test()
+    }
+    .build();
+    // Legacy admission: every caller is an admin.
+    let legacy = crate::auth::TestIdentity::default().build();
+    let register_project = |id: &crate::auth::CallerIdentity, project: &str| {
+        svc.register_project(with_identity(
+            id,
+            RegisterProjectRequest {
+                project_id: Some(project.to_string()),
+                name: None,
+            },
+        ))
+    };
+    let register_repo = |id: &crate::auth::CallerIdentity, project: &str, repo: &str| {
+        svc.register_repository(with_identity(
+            id,
+            RegisterRepositoryRequest {
+                project_id: project.to_string(),
+                repo_id: Some(repo.to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+        ))
+    };
+
+    // A member without the capability cannot create a project, directly or implicitly.
+    let err = register_project(&member, "proj-member").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    let err = register_repo(&member, "proj-member", "repo-m")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    // A repository whose ID is its own project creates that project too.
+    let err = register_repo(&member, "repo-as-project", "repo-as-project")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert!(
+        !svc.authorizer
+            .authorize_read_identity(None)
+            .is_project_registered("proj-member")
+            .await
+            .unwrap(),
+        "a refused creation must create nothing"
+    );
+
+    // The capability, the admin role, and legacy admission all allow creation.
+    register_project(&creator, "proj-creator").await.unwrap();
+    register_repo(&creator, "proj-creator-implicit", "repo-c")
+        .await
+        .unwrap();
+    register_project(&admin, "proj-admin").await.unwrap();
+    register_repo(&admin, "proj-admin-implicit", "repo-a")
+        .await
+        .unwrap();
+    register_project(&legacy, "proj-legacy").await.unwrap();
+    register_repo(&legacy, "proj-legacy-implicit", "repo-l")
+        .await
+        .unwrap();
+
+    // An existing project needs no creation check.
+    register_repo(&member, "proj-admin", "repo-member-in-existing")
+        .await
+        .expect("members register repositories in existing projects");
+    register_project(&member, "proj-admin")
+        .await
+        .expect("re-registering an existing project is not a creation");
+    // Naming an existing project changes its alias, which needs the capability.
+    let rename = |id: &crate::auth::CallerIdentity, name: &str| {
+        svc.register_project(with_identity(
+            id,
+            RegisterProjectRequest {
+                project_id: Some("proj-admin".to_string()),
+                name: Some(name.to_string()),
+            },
+        ))
+    };
+    let err = rename(&member, "member-chosen-name").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    rename(&creator, "creator-chosen-name")
+        .await
+        .expect("a project creator may name an existing project");
+    rename(&admin, "admin-chosen-name")
+        .await
+        .expect("an admin may name an existing project");
+}
+
+#[tokio::test]
+async fn project_creation_is_checked_for_the_defaulted_and_generated_project_ids() {
+    let svc = make_service();
+    let member = member_identity("member-defaults");
+    let creator = crate::auth::TestIdentity {
+        create_projects: Some(true),
+        ..member_identity("creator-defaults").to_test()
+    }
+    .build();
+    let register_repo = |id: &crate::auth::CallerIdentity, project: &str, repo: &str| {
+        svc.register_repository(with_identity(
+            id,
+            RegisterRepositoryRequest {
+                project_id: project.to_string(),
+                repo_id: Some(repo.to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+        ))
+    };
+    let registered = |project: &str| {
+        let project = project.to_string();
+        let svc = &svc;
+        async move {
+            svc.authorizer
+                .authorize_read_identity(None)
+                .is_project_registered(&project)
+                .await
+                .unwrap()
+        }
+    };
+
+    // An empty project_id defaults to the repository ID, a missing project: creating it needs
+    // the capability.
+    let err = register_repo(&member, "", "repo-default")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    assert!(!registered("repo-default").await);
+    // No project_id: the server would generate a new project, which is a creation.
+    let err = svc
+        .register_project(with_identity(
+            &member,
+            RegisterProjectRequest {
+                project_id: None,
+                name: None,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+
+    // With the capability both create; then the defaulted project exists and needs no check.
+    let generated = svc
+        .register_project(with_identity(
+            &creator,
+            RegisterProjectRequest {
+                project_id: None,
+                name: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project_id;
+    assert!(registered(&generated).await);
+    register_repo(&creator, "", "repo-default").await.unwrap();
+    assert!(registered("repo-default").await);
+    register_repo(&member, "", "repo-default")
+        .await
+        .expect("the defaulted project exists now, so re-registering creates nothing");
+}
+
+#[tokio::test]
+async fn registration_audit_lines_carry_the_callers_email_and_role() {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .with_env_filter("audit=info")
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let svc = make_service();
+    let creator = crate::auth::TestIdentity {
+        create_projects: Some(true),
+        email: Some("creator@example.com".to_string()),
+        ..member_identity("creator-audit").to_test()
+    }
+    .build();
+    svc.register_project(with_identity(
+        &creator,
+        RegisterProjectRequest {
+            project_id: Some("proj-audit-registration".to_string()),
+            name: None,
+        },
+    ))
+    .await
+    .unwrap();
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let line = logs
+        .lines()
+        .find(|line| line.contains("Namespace registered"))
+        .unwrap_or_else(|| panic!("no registration audit line:\n{logs}"));
+    for field in [
+        "project_id=proj-audit-registration",
+        "caller_kind=\"oidc_user\"",
+        "caller_email=Some(\"creator@example.com\")",
+        "caller_role=Some(member)",
+    ] {
+        assert!(line.contains(field), "{field} missing: {line}");
+    }
+}
+
+#[tokio::test]
+async fn delete_repository_requires_the_admin_role() {
+    let svc = make_service();
+    let admin = crate::auth::TestIdentity {
+        role: crate::auth::ServerRole::Admin,
+        ..member_identity("admin").to_test()
+    }
+    .build();
+    svc.register_repository(with_identity(
+        &admin,
+        RegisterRepositoryRequest {
+            project_id: "proj-del".to_string(),
+            repo_id: Some("repo-del".to_string()),
+            name: None,
+            hash_algorithm: HashAlgorithm::Sha1 as i32,
+        },
+    ))
+    .await
+    .unwrap();
+    let delete = |id: &crate::auth::CallerIdentity| {
+        svc.delete_repository(with_identity(
+            id,
+            DeleteRepositoryRequest {
+                repo_id: "repo-del".to_string(),
+                project_id: Some("proj-del".to_string()),
+            },
+        ))
+    };
+    // A member with every other capability still cannot delete.
+    let member = crate::auth::TestIdentity {
+        create_projects: Some(true),
+        ..member_identity("member").to_test()
+    }
+    .build();
+    let err = delete(&member).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        auth_reason(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    assert!(err.message().contains("admin role"), "{err:?}");
+    assert!(
+        svc.authorizer
+            .authorize_read_identity(None)
+            .is_project_registered("proj-del")
+            .await
+            .unwrap()
+    );
+    delete(&admin).await.expect("admins delete repositories");
+}
+
+#[tokio::test]
+async fn auth_enabled_without_identity_is_denied_and_disabled_layer_allows() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let enabled =
+        crate::auth::AuthorizedStoreFactory::new(Arc::clone(&store)).with_auth_enabled(true);
+    let err = match enabled.authorize_write_identity(None) {
+        Ok(_) => panic!("an enabled layer without identity must deny"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    let disabled = crate::auth::AuthorizedStoreFactory::new(store);
+    let store = disabled.authorize_write_identity(None).unwrap();
+    store
+        .register_repo_in_project("repo-open", Some("proj-open"), None)
+        .await
+        .unwrap();
+    assert!(store.delete_repository("repo-open", None).await.unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_resolve_change_prefix_shared_commit_graph_cache_returns_not_found_and_data_loss() {
     use crate::auth::AuthorizedStoreFactory;

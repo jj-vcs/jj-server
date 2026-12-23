@@ -19022,3 +19022,137 @@ async fn test_revset_reject_unbounded_scans_differential_on_vs_off() {
     .await
     .unwrap();
 }
+
+fn with_caller<T>(identity: &CallerIdentity, msg: T) -> Request<T> {
+    let mut req = Request::new(msg);
+    req.extensions_mut().insert(identity.clone());
+    req
+}
+
+fn reason_of(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get(jj_server_common::AUTH_REASON_HEADER)
+        .and_then(|v| v.to_str().ok())
+}
+
+fn workspace_member(subject: &str) -> CallerIdentity {
+    TestIdentity {
+        kind: CallerKind::OidcUser,
+        subject: subject.into(),
+        issuer: Some("https://idp.example.test".into()),
+        role: crate::auth::ServerRole::Member,
+        ..TestIdentity::default()
+    }
+    .build()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_paths_need_the_capability_to_create_projects() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let admin_svc = h.svc.admin_service(memory_info());
+    let member = workspace_member("member");
+    let creator = TestIdentity {
+        create_projects: Some(true),
+        ..workspace_member("creator").to_test()
+    }
+    .build();
+    let admin = TestIdentity {
+        role: crate::auth::ServerRole::Admin,
+        ..workspace_member("admin").to_test()
+    }
+    .build();
+    let legacy = TestIdentity::default().build();
+    let register = |id: &CallerIdentity, project: &str| {
+        admin_svc.register_project(with_caller(
+            id,
+            RegisterProjectRequest {
+                project_id: project.into(),
+                object_format: 0,
+            },
+        ))
+    };
+    let open = |id: &CallerIdentity, project: &str, repo: &str| {
+        h.svc.open_workspace(with_caller(
+            id,
+            OpenWorkspaceRequest {
+                project_id: project.into(),
+                repo_id: repo.into(),
+                name: "main".into(),
+                base_commit_id: String::new(),
+            },
+        ))
+    };
+
+    let project = unique("proj");
+    let err = register(&member, &project).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        reason_of(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    let err = open(&member, &project, &unique("repo")).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        reason_of(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    assert!(!h.store.is_project_registered(&project).await.unwrap());
+
+    for allowed in [&creator, &admin, &legacy] {
+        let p = unique("proj");
+        assert!(register(allowed, &p).await.unwrap().into_inner().created);
+        open(allowed, &unique("proj"), &unique("repo"))
+            .await
+            .unwrap();
+    }
+
+    // An existing project needs no creation check, on either path.
+    let existing = unique("proj");
+    register(&admin, &existing).await.unwrap();
+    assert!(
+        !register(&member, &existing)
+            .await
+            .unwrap()
+            .into_inner()
+            .created
+    );
+    open(&member, &existing, &unique("repo"))
+        .await
+        .expect("members open workspaces in existing projects");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_delete_repository_requires_the_admin_role() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let admin_svc = h.svc.admin_service(memory_info());
+    let project = unique("proj");
+    let repo = unique("repo");
+    h.open(&project, &repo, "").await;
+    let delete = |id: &CallerIdentity| {
+        admin_svc.delete_repository(with_caller(
+            id,
+            DeleteRepositoryRequest {
+                project_id: project.clone(),
+                repo_id: repo.clone(),
+            },
+        ))
+    };
+    let member = TestIdentity {
+        create_projects: Some(true),
+        ..workspace_member("member").to_test()
+    }
+    .build();
+    let err = delete(&member).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(
+        reason_of(&err),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+    let admin = TestIdentity {
+        role: crate::auth::ServerRole::Admin,
+        ..workspace_member("admin").to_test()
+    }
+    .build();
+    assert!(delete(&admin).await.unwrap().into_inner().deleted);
+}
