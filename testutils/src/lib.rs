@@ -271,6 +271,8 @@ pub async fn spawn_server_with_args(extra_args: &[&str]) -> ServerGuard {
 }
 
 pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
+    "JJ_SERVER_AUTH_CONFIG",
+    "JJ_SERVER_INSECURE_PLAINTEXT_LISTENER",
     "HOST",
     "PORT",
     "STORE_TYPE",

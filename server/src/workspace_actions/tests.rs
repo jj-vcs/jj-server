@@ -49,7 +49,7 @@ struct Harness {
 fn harness(store: Arc<CompositeStore>) -> Harness {
     let metrics = ServerMetrics::new();
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         metrics.clone(),
         WorkspacesConfig::default(),
     );
@@ -865,7 +865,7 @@ async fn reconcile_kill_switch_blocks_quarantined_repo() {
     )
     .unwrap();
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             kill_switch: ks,
@@ -889,7 +889,7 @@ async fn reconcile_kill_switch_blocks_quarantined_repo() {
 async fn open_and_close_workspace_sync_metadata_table() {
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -934,7 +934,7 @@ async fn open_and_close_workspace_sync_metadata_table() {
 async fn query_indexes_foreign_commit_from_sibling_repo() {
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -1746,9 +1746,10 @@ async fn admin_delete_repository_does_not_leak_foreign_project_id_and_enforces_a
     store.register_project("proj-allowed", None).await.unwrap();
 
     let policy = ProjectAccessPolicy::parse("proj-allowed=ns/sa-allowed").unwrap();
-    let authorizer = AuthorizedStoreFactory::new(store.clone())
-        .with_project_access_policy(Some(Arc::new(policy)))
-        .with_actor_repo_suffix_enforcement(true);
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(Arc::new(policy)))
+            .with_actor_repo_suffix_enforcement(true);
     let svc = JjServerWorkspacesService::new(
         authorizer,
         ServerMetrics::new(),
@@ -1819,7 +1820,8 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
     let ks = ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), ["app_ns_bob"]).unwrap();
     let metrics = ServerMetrics::new();
     let authorizer =
-        AuthorizedStoreFactory::new(store.clone()).with_actor_repo_suffix_enforcement(true);
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_actor_repo_suffix_enforcement(true);
     let svc = JjServerWorkspacesService::new(
         authorizer,
         metrics.clone(),
@@ -2388,7 +2390,7 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             max_message_bytes: 256,
@@ -2744,8 +2746,9 @@ async fn open_workspace_checks_repo_ownership_before_quarantine_and_hides_bound_
     store.register_project("proj-allowed", None).await.unwrap();
 
     let policy = ProjectAccessPolicy::parse("proj-allowed=ns/sa-allowed").unwrap();
-    let authorizer = AuthorizedStoreFactory::new(store.clone())
-        .with_project_access_policy(Some(Arc::new(policy)));
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(Arc::new(policy)));
     let ks = ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), ["repo-secret"]).unwrap();
     let metrics = ServerMetrics::new();
     let svc = JjServerWorkspacesService::new(
@@ -4158,7 +4161,7 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             max_message_bytes: 256,
@@ -7159,7 +7162,7 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             max_message_bytes: 2048,
@@ -7236,7 +7239,7 @@ async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_byte
         Arc::new(MemoryBlobStore::new()),
     ));
     let counted_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(counted_store.clone()),
+        AuthorizedStoreFactory::new(counted_store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             max_message_bytes: 10_000,
@@ -7354,7 +7357,7 @@ async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled(
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -7416,7 +7419,8 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
     let svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
@@ -7672,7 +7676,8 @@ async fn delete_repository_reresolves_rebound_project_under_lock() {
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
     let svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
@@ -7860,7 +7865,7 @@ fn args_may_contain_commit_hex_matches_only_full_length_hex_runs() {
 async fn repo_cache_respects_epoch_in_cache_repo() {
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -7938,7 +7943,8 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
     use jj_server_common::backend::backend_service_server::BackendService as _;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
     let metrics = ServerMetrics::new();
     let svc = JjServerWorkspacesService::new(
         authorizer.clone(),
@@ -8270,7 +8276,7 @@ async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -8942,7 +8948,7 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
     let blobs = Arc::new(crate::store::MemoryBlobStore::new());
     let store = Arc::new(CompositeStore::new(meta.clone(), blobs));
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -9189,7 +9195,7 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
 
     // 4) Uncached RepoCache (repo_cache_entries == 0) keeps direct RPC_DEADLINE propagation.
     let uncached_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 0,
@@ -9690,7 +9696,8 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
     // Mismatched-suffix OidcActor cannot mutate via inline_changes on Query when
     // actor repo-suffix enforcement is enabled, while read-only Query still succeeds.
     let suffix_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()).with_actor_repo_suffix_enforcement(true),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_actor_repo_suffix_enforcement(true),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -9772,7 +9779,7 @@ async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_comman
     )
     .unwrap();
     let quar_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             kill_switch: ks,
@@ -13424,7 +13431,7 @@ async fn repo_cache_repeat_calls_reset_index_walk_budget_per_rpc() {
 
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -13913,7 +13920,7 @@ async fn cached_full_commit_id_prefix_hits_commit_graph_cache_without_db_prefix_
         Arc::new(crate::store::MemoryBlobStore::new()),
     ));
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -14103,7 +14110,7 @@ async fn cleanup_deleted_repo_evicts_same_project_reregistration_and_transient_l
         Arc::new(MemoryBlobStore::new()),
     ));
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 16,
@@ -15258,7 +15265,7 @@ async fn get_server_info_reports_the_configured_store_and_limits() {
     let ddl = "CREATE TABLE IF NOT EXISTS t (x INTEGER);";
     let store = Arc::new(CompositeStore::in_memory());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store),
+        AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             max_message_bytes: 2 * 1024 * 1024,
@@ -15294,7 +15301,7 @@ async fn get_server_info_lists_the_object_formats_registration_accepts() {
     let store = Arc::new(CompositeStore::in_memory());
     let backend = crate::backend::JjServerBackendService::new(store.clone());
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store),
+        AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -15676,7 +15683,8 @@ async fn shared_commit_graph_cache_reuses_entries_across_resolve_change_prefix_a
         meta.clone(),
         Arc::new(MemoryBlobStore::new()),
     ));
-    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
     let metrics = ServerMetrics::new();
     let shared_cache = Arc::new(SharedCommitGraphCache::new(1024));
 
@@ -15870,7 +15878,7 @@ async fn shared_commit_graph_cache_reuses_entries_across_resolve_change_prefix_a
     // also constructs an enabled L2 cache and reuses entries across requests for the same caller.
     let standalone_metrics = ServerMetrics::new();
     let standalone_ws = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         standalone_metrics.clone(),
         WorkspacesConfig {
             repo_cache_entries: 0,
@@ -15941,7 +15949,7 @@ async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_den
 
     // Explicit `Some(disabled_cache)` overrides non-zero `shared_commit_graph_cache_entries`.
     let override_disabled = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             repo_cache_entries: 0,
@@ -15968,7 +15976,8 @@ async fn repo_cache_and_shared_commit_graph_cache_reregister_and_project_acl_den
         .unwrap(),
     );
     let authorizer =
-        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
     let metrics = ServerMetrics::new();
     let svc = JjServerWorkspacesService::new(
         authorizer,
@@ -16226,7 +16235,7 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
         Arc::new(MemoryBlobStore::new()),
     ));
     let strict_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             reject_unbounded_scans: true,
@@ -16234,7 +16243,7 @@ async fn test_revset_operator_ceilings_and_reject_unbounded_scans_policy() {
         },
     );
     let default_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -18070,7 +18079,7 @@ async fn test_revset_validation_skips_unrelated_ref_sets_for_trunk() {
         Arc::new(MemoryBlobStore::new()),
     ));
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             reject_unbounded_scans: true,
@@ -18223,7 +18232,7 @@ async fn test_revset_validation_fails_closed_for_non_server_index() {
         Arc::new(MemoryBlobStore::new()),
     ));
     let svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             reject_unbounded_scans: true,
@@ -18345,7 +18354,7 @@ async fn test_query_log_bare_path_and_filtered_under_reject_unbounded_scans() {
         Arc::new(MemoryBlobStore::new()),
     ));
     let strict_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             reject_unbounded_scans: true,
@@ -18353,7 +18362,7 @@ async fn test_query_log_bare_path_and_filtered_under_reject_unbounded_scans() {
         },
     );
     let default_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );
@@ -18503,7 +18512,7 @@ async fn test_revset_reject_unbounded_scans_differential_on_vs_off() {
         Arc::new(MemoryBlobStore::new()),
     ));
     let strict_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig {
             reject_unbounded_scans: true,
@@ -18511,7 +18520,7 @@ async fn test_revset_reject_unbounded_scans_differential_on_vs_off() {
         },
     );
     let default_svc = JjServerWorkspacesService::new(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         ServerMetrics::new(),
         WorkspacesConfig::default(),
     );

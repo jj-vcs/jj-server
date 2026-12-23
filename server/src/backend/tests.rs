@@ -3784,7 +3784,8 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
 
     let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
     let authorizer =
-        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
     let ws_svc = JjServerWorkspacesService::new(
         authorizer.clone(),
         ServerMetrics::new(),
@@ -5326,14 +5327,17 @@ async fn delete_repository_requires_the_admin_role() {
 #[tokio::test]
 async fn auth_enabled_without_identity_is_denied_and_disabled_layer_allows() {
     let store = Arc::new(CompositeStore::in_memory());
-    let enabled =
-        crate::auth::AuthorizedStoreFactory::new(Arc::clone(&store)).with_auth_enabled(true);
+    let enabled = crate::auth::AuthorizedStoreFactory::new(
+        Arc::clone(&store),
+        crate::auth::AuthLayerMode::Enabled,
+    );
     let err = match enabled.authorize_write_identity(None) {
         Ok(_) => panic!("an enabled layer without identity must deny"),
         Err(err) => err,
     };
     assert_eq!(err.code(), tonic::Code::Internal);
-    let disabled = crate::auth::AuthorizedStoreFactory::new(store);
+    let disabled =
+        crate::auth::AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Disabled);
     let store = disabled.authorize_write_identity(None).unwrap();
     store
         .register_repo_in_project("repo-open", Some("proj-open"), None)
@@ -5368,7 +5372,7 @@ async fn test_resolve_change_prefix_shared_commit_graph_cache_returns_not_found_
     let shared_cache = Arc::new(SharedCommitGraphCache::new(1024));
     let metrics = ServerMetrics::new();
     let svc = JjServerBackendService::with_authorized_store(
-        AuthorizedStoreFactory::new(store.clone()),
+        AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled),
         metrics.clone(),
     )
     .with_shared_commit_graph_cache(Some(Arc::clone(&shared_cache)));
@@ -5552,4 +5556,32 @@ async fn test_resolve_change_prefix_shared_commit_graph_cache_returns_not_found_
         statz.commit_graph_cache_misses > 0,
         "with_shared_commit_graph_cache must attach cache stats to backend metrics"
     );
+}
+
+/// The factory's mode comes from the constructed layer, which counts commit tokens: a server
+/// whose only credential is a commit token still denies requests without an identity.
+#[test]
+fn layer_authorization_mode_counts_commit_tokens_and_denies_missing_identity() {
+    use crate::auth::{AuthLayerMode, CommitTokenAuthority, ServerAuthConfig, ServerAuthLayer};
+
+    let none = ServerAuthLayer::new(ServerAuthConfig::default()).unwrap();
+    assert_eq!(none.authorization_mode(), AuthLayerMode::Disabled);
+
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef".to_vec(), 600)
+            .unwrap();
+    let commit_only =
+        ServerAuthLayer::new_with_commit_tokens(ServerAuthConfig::default(), Arc::new(authority))
+            .unwrap();
+    assert_eq!(commit_only.authorization_mode(), AuthLayerMode::Enabled);
+
+    let factory = crate::auth::AuthorizedStoreFactory::new(
+        Arc::new(CompositeStore::in_memory()),
+        commit_only.authorization_mode(),
+    );
+    let err = match factory.authorize_write_identity(None) {
+        Ok(_) => panic!("a commit-token-only layer without identity must deny"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
 }

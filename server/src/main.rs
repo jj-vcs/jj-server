@@ -44,7 +44,7 @@ use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use jj_server::auth::{
-    AuthorizedStoreFactory, BearerAuthInterceptor, CommitTokenAuthority,
+    AuthConfigFile, AuthorizedStoreFactory, BearerAuthInterceptor, CommitTokenAuthority,
     DEFAULT_COMMIT_TOKEN_TTL_SECONDS, K8sTokenReviewConfig, MAX_COMMIT_TOKEN_TTL_SECONDS,
     OidcAuthConfig, ProjectAccessPolicy, ServerAuthConfig, ServerAuthLayer,
     enforce_bind_auth_policy, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
@@ -456,6 +456,20 @@ struct Args {
     #[arg(long = "auth-token-file", env = "JJ_SERVER_AUTH_TOKEN_FILE")]
     auth_token_file: Option<std::path::PathBuf>,
 
+    /// Config mode: authenticators and explicit admission rules (roles, who may create
+    /// projects) from a TOML file. Excludes every `--auth-*` flag and its environment variable
+    #[arg(long = "auth-config", env = "JJ_SERVER_AUTH_CONFIG")]
+    auth_config: Option<PathBuf>,
+
+    /// Config mode only: serve authenticated gRPC in plaintext on a non-loopback `--host`, so
+    /// bearer tokens cross the network unencrypted. Without it, config mode refuses such a
+    /// listener until TLS is configured
+    #[arg(
+        long = "insecure-plaintext-listener",
+        env = "JJ_SERVER_INSECURE_PLAINTEXT_LISTENER"
+    )]
+    insecure_plaintext_listener: bool,
+
     /// Allow binding to a non-loopback `--host` or `--metrics-listen` without authentication
     /// (for example behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
     #[arg(long, env = "JJ_SERVER_ALLOW_UNAUTHENTICATED")]
@@ -757,6 +771,93 @@ fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retr
     has_distinct_peer || replication_retry_ms > 0
 }
 
+/// Which authentication line the server logs at start-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthStartupLog {
+    /// `--auth-config`: enforced, by the file's rules.
+    Config,
+    /// Legacy `--auth-*` flags: enforced, every caller an admin.
+    Legacy,
+    /// No authentication: any caller is accepted.
+    Disabled,
+}
+
+/// The "authentication disabled" warning only when no authentication layer is enabled; config
+/// mode enforces its rules and never logs it.
+fn auth_startup_log(config_mode: bool, layer_enabled: bool) -> AuthStartupLog {
+    match (layer_enabled, config_mode) {
+        (false, _) => AuthStartupLog::Disabled,
+        (true, true) => AuthStartupLog::Config,
+        (true, false) => AuthStartupLog::Legacy,
+    }
+}
+
+/// Config mode: a non-loopback listener serves TLS whenever the auth layer is enabled,
+/// commit tokens included, unless the operator passed `--insecure-plaintext-listener`. Legacy
+/// mode keeps its plaintext listener, with the startup warning it already logs.
+fn enforce_plaintext_listener_policy(
+    config_mode: bool,
+    auth_enabled: bool,
+    listen_addrs: &[std::net::SocketAddr],
+    listener_tls_configured: bool,
+    insecure_plaintext_listener: bool,
+) -> Result<(), String> {
+    if !config_mode || !auth_enabled || listener_tls_configured || insecure_plaintext_listener {
+        return Ok(());
+    }
+    if let Some(addr) = listen_addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+        return Err(format!(
+            "--auth-config with a non-loopback listener ({addr}) requires TLS, so bearer tokens \
+             never cross the network in plaintext; TLS is not available in this build, so bind \
+             a loopback --host or pass --insecure-plaintext-listener \
+             (JJ_SERVER_INSECURE_PLAINTEXT_LISTENER) to accept plaintext"
+        ));
+    }
+    Ok(())
+}
+
+/// The first legacy `--auth-*` setting present, as a flag or its environment variable.
+fn legacy_auth_flag_in_use(args: &Args) -> Option<&'static str> {
+    let env_set = |name: &str| std::env::var_os(name).is_some();
+    let checks: [(&'static str, bool); 11] = [
+        (
+            "--auth-token",
+            !args.auth_tokens.is_empty() || env_set("JJ_SERVER_AUTH_TOKEN"),
+        ),
+        ("--auth-token-file", args.auth_token_file.is_some()),
+        ("--auth-oidc-issuer", args.auth_oidc_issuer.is_some()),
+        ("--auth-oidc-audience", args.auth_oidc_audience.is_some()),
+        ("--auth-oidc-jwks-uri", args.auth_oidc_jwks_uri.is_some()),
+        ("--auth-oidc-ca-cert", args.auth_oidc_ca_cert.is_some()),
+        // A boolean flag reads `false` from `JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX=false`, so
+        // the variable is checked for presence, not value.
+        (
+            "--auth-enforce-actor-repo-suffix",
+            args.auth_enforce_actor_repo_suffix
+                || env_set("JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX"),
+        ),
+        (
+            "--auth-k8s-tokenreview-url",
+            args.auth_k8s_tokenreview_url.is_some(),
+        ),
+        (
+            "--auth-k8s-tokenreview-aud",
+            args.auth_k8s_tokenreview_aud.is_some(),
+        ),
+        (
+            "--auth-k8s-ca-cert or --auth-k8s-sa-token-file",
+            args.auth_k8s_ca_cert.is_some() || args.auth_k8s_sa_token_file.is_some(),
+        ),
+        (
+            "--auth-k8s-allowed-service-accounts",
+            args.auth_k8s_allowed_service_accounts.is_some(),
+        ),
+    ];
+    checks
+        .into_iter()
+        .find_map(|(flag, present)| present.then_some(flag))
+}
+
 /// Refuses to bind `--metrics-listen` to a non-loopback interface without authentication unless
 /// `--allow-unauthenticated` is set, as for the main listener. `jj_server.v1.Admin` is no longer
 /// served there, but the startup rule is kept so existing deployments start exactly as before.
@@ -848,7 +949,8 @@ fn resolve_project_access_policy(
             if !k8s_tokenreview_enabled {
                 return Err(
                     "--project-sa-allowlist (JJ_SERVER_PROJECT_SA_ALLOWLIST) requires \
-                     --auth-k8s-tokenreview-url to be configured"
+                     Kubernetes TokenReview: --auth-k8s-tokenreview-url, or a [tokenreview] \
+                     section in --auth-config"
                         .to_string(),
                 );
             }
@@ -1405,6 +1507,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "Per-repository op-head reconciliation kill switch enabled"
         );
     }
+    let auth_config_path = require_non_blank_path(
+        args.auth_config.take(),
+        "--auth-config",
+        "JJ_SERVER_AUTH_CONFIG",
+    )?;
+    if auth_config_path.is_some() {
+        if let Some(flag) = legacy_auth_flag_in_use(&args) {
+            return Err(format!(
+                "--auth-config (or JJ_SERVER_AUTH_CONFIG) cannot be combined with {flag}: config \
+                 mode replaces every --auth-* flag; move that setting into the config file"
+            )
+            .into());
+        }
+    } else if args.insecure_plaintext_listener {
+        return Err(
+            "--insecure-plaintext-listener applies only with --auth-config; legacy \
+                    mode already allows a plaintext listener with a warning"
+                .into(),
+        );
+    }
     let mut combined_tokens = std::mem::take(&mut args.auth_tokens);
     if let Some(token_file) = &args.auth_token_file {
         match load_tokens_from_file(token_file) {
@@ -1565,31 +1687,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         args.commit_token_ttl_secs,
     )?);
     let commit_tokens_enabled = commit_tokens.is_configured();
-    let project_access_policy =
-        resolve_project_access_policy(args.project_sa_allowlist.take(), k8s_config.is_some())?
-            .map(Arc::new);
     if commit_tokens_enabled {
         info!(
             "Commit-scoped read-only tokens enabled (default TTL: {}s)",
             commit_tokens.default_ttl_secs()
         );
     }
-    if project_access_policy.is_some() {
-        info!("Per-project Kubernetes ServiceAccount allowlist enabled");
-    }
-
     let static_auth_enabled = auth.is_enabled();
     let oidc_enabled = oidc_config.is_some();
     let k8s_enabled = k8s_config.is_some();
-    let auth_layer = ServerAuthLayer::new_with_commit_tokens(
-        ServerAuthConfig {
-            static_tokens: auth,
-            oidc: oidc_config,
-            k8s_tokenreview: k8s_config,
-        },
-        commit_tokens,
-    )?;
+    let config_mode = auth_config_path.is_some();
+    let auth_layer = match &auth_config_path {
+        Some(path) => {
+            ServerAuthLayer::from_config_file(AuthConfigFile::load(path)?, commit_tokens)?
+        }
+        None => ServerAuthLayer::new_with_commit_tokens(
+            ServerAuthConfig {
+                static_tokens: auth,
+                oidc: oidc_config,
+                k8s_tokenreview: k8s_config,
+            },
+            commit_tokens,
+        )?,
+    };
     let enforce_actor_repo_suffix = auth_layer.enforce_actor_repo_suffix();
+    // Resolved after the layer, so config mode's `[tokenreview]` counts as TokenReview too.
+    let project_access_policy = resolve_project_access_policy(
+        args.project_sa_allowlist.take(),
+        auth_layer.has_tokenreview(),
+    )?
+    .map(Arc::new);
+    if project_access_policy.is_some() {
+        info!("Per-project Kubernetes ServiceAccount allowlist enabled");
+    }
 
     let strict_auth_enabled = auth_layer.is_enabled();
     let listen_addrs = resolve_listen_addrs(
@@ -1604,27 +1734,48 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         strict_auth_enabled,
         args.allow_unauthenticated,
     )?;
-    if auth_layer.is_enabled() {
-        let mut modes = Vec::new();
-        if static_auth_enabled {
-            modes.push("static-bearer");
-        }
-        if oidc_enabled {
-            modes.push("oidc-jwt");
-        }
-        if k8s_enabled {
-            modes.push("k8s-tokenreview");
-        }
-        if commit_tokens_enabled {
-            modes.push("commit-token");
-        }
-        info!(
-            "gRPC authentication enabled (modes: {}, enforce_actor_repo_suffix={})",
-            modes.join(", "),
+    // TLS is not built into this server yet, so no listener is TLS-configured.
+    let listener_tls_configured = false;
+    enforce_plaintext_listener_policy(
+        config_mode,
+        strict_auth_enabled,
+        &listen_addrs,
+        listener_tls_configured,
+        args.insecure_plaintext_listener,
+    )?;
+    match auth_startup_log(config_mode, auth_layer.is_enabled()) {
+        AuthStartupLog::Config => info!(
+            "gRPC authentication enabled from --auth-config (enforce_actor_repo_suffix={})",
             enforce_actor_repo_suffix
-        );
-    } else {
-        warn!("gRPC authentication disabled: gRPC services accept any caller");
+        ),
+        AuthStartupLog::Legacy => {
+            warn!(
+                "Legacy --auth-* flags: every authenticated caller is a server admin and may \
+                 delete any repository and create projects; use --auth-config for explicit \
+                 admission rules and roles"
+            );
+            let mut modes = Vec::new();
+            if static_auth_enabled {
+                modes.push("static-bearer");
+            }
+            if oidc_enabled {
+                modes.push("oidc-jwt");
+            }
+            if k8s_enabled {
+                modes.push("k8s-tokenreview");
+            }
+            if commit_tokens_enabled {
+                modes.push("commit-token");
+            }
+            info!(
+                "gRPC authentication enabled (modes: {}, enforce_actor_repo_suffix={})",
+                modes.join(", "),
+                enforce_actor_repo_suffix
+            );
+        }
+        AuthStartupLog::Disabled => {
+            warn!("gRPC authentication disabled: gRPC services accept any caller");
+        }
     }
 
     let default_data_dir = default_server_data_dir();
@@ -2165,7 +2316,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let readiness_store = Arc::clone(&store);
     let blob_store_max_file_bytes = store.max_blob_size_bytes();
-    let authorizer = AuthorizedStoreFactory::new(store)
+    let authorizer = AuthorizedStoreFactory::new(store, auth_layer.authorization_mode())
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
         .with_project_access_policy(project_access_policy);
     let shared_commit_graph_cache = (args.shared_commit_graph_cache_entries > 0).then(|| {
@@ -2476,6 +2627,26 @@ fn install_shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_mode_never_logs_authentication_as_disabled() {
+        assert_eq!(auth_startup_log(true, true), AuthStartupLog::Config);
+        assert_eq!(auth_startup_log(false, true), AuthStartupLog::Legacy);
+        assert_eq!(auth_startup_log(false, false), AuthStartupLog::Disabled);
+    }
+
+    #[test]
+    fn plaintext_listener_policy_covers_every_enabled_auth_layer_in_config_mode() {
+        let public: [std::net::SocketAddr; 1] = ["0.0.0.0:443".parse().unwrap()];
+        let loopback: [std::net::SocketAddr; 1] = ["127.0.0.1:443".parse().unwrap()];
+        // `auth_enabled` is `ServerAuthLayer::is_enabled`, which commit tokens alone also set.
+        assert!(enforce_plaintext_listener_policy(true, true, &public, false, false).is_err());
+        assert!(enforce_plaintext_listener_policy(true, true, &public, false, true).is_ok());
+        assert!(enforce_plaintext_listener_policy(true, true, &public, true, false).is_ok());
+        assert!(enforce_plaintext_listener_policy(true, true, &loopback, false, false).is_ok());
+        assert!(enforce_plaintext_listener_policy(false, true, &public, false, false).is_ok());
+        assert!(enforce_plaintext_listener_policy(true, false, &public, false, false).is_ok());
+    }
 
     #[test]
     fn test_cli_spanner_emulator_flag_defaults_false_and_parses_true() {

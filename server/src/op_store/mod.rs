@@ -198,8 +198,14 @@ impl JjServerOpStoreService {
         Self::with_metrics(store, ServerMetrics::new())
     }
 
+    /// Serves without an authentication layer ([`crate::auth::AuthLayerMode::Disabled`]): only
+    /// for servers and tests that mount none. Servers with an auth layer use
+    /// `with_authorized_store` with a factory built from the layer's mode.
     pub fn with_metrics(store: Arc<CompositeStore>, metrics: ServerMetrics) -> Self {
-        Self::with_authorized_store(AuthorizedStoreFactory::new(store), metrics)
+        Self::with_authorized_store(
+            AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Disabled),
+            metrics,
+        )
     }
 
     pub fn with_authorized_store(

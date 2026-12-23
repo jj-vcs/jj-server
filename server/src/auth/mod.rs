@@ -77,7 +77,7 @@ pub(crate) use authorize::{
     authorize, decide,
 };
 pub use authorized_store::{
-    AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
+    AuthLayerMode, AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
 pub(crate) use authorized_store::{CommitGraphCacheAuthProof, parse_repo_project_mismatch_actual};
 pub use bearer::{
@@ -771,6 +771,16 @@ impl ServerAuthLayer {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_enabled()
+    }
+
+    /// The [`AuthLayerMode`] for the [`AuthorizedStoreFactory`] behind this layer: enabled
+    /// whenever the layer authenticates anything, commit tokens alone included.
+    pub fn authorization_mode(&self) -> AuthLayerMode {
+        if self.is_enabled() {
+            AuthLayerMode::Enabled
+        } else {
+            AuthLayerMode::Disabled
+        }
     }
 
     pub fn enforce_actor_repo_suffix(&self) -> bool {

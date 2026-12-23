@@ -17739,7 +17739,10 @@ async fn test_filter_within_adaptive_batch_prefetch_reuse_lazy_errors_and_signed
     // 5) Overlay commit in `FilterWithin` works and NEVER leaks into L2 `SharedCommitGraphCache`;
     //    compound `author("alice") & signed()` preserves `JjStore` cached `secure_sig`!
     let shared_l2 = Arc::new(SharedCommitGraphCache::new(1024));
-    let authorizer = crate::auth::AuthorizedStoreFactory::new(store.clone());
+    let authorizer = crate::auth::AuthorizedStoreFactory::new(
+        store.clone(),
+        crate::auth::AuthLayerMode::Disabled,
+    );
     let scoped_l2 = authorizer
         .authorize_read_identity(None)
         .authorized_commit_graph_cache(proj, Some(&shared_l2))

@@ -32,7 +32,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures::Stream;
 use jj_server::auth::{
-    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, BearerAuthInterceptor,
+    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, AuthConfigFile, BearerAuthInterceptor,
     COMMIT_TOKEN_HEADER, CallerIdentity, CallerKind, CommitTokenAuthority, K8sTokenReviewConfig,
     K8sTokenReviewValidator, MAX_AUTH_TOKEN_BYTES, OidcAuthConfig, OidcValidator, ServerAuthConfig,
     ServerAuthLayer, apply_commit_actor_attribution, enforce_actor_repo_suffix,
@@ -5763,4 +5763,88 @@ async fn tokenreview_accepts_only_service_account_users() {
         validator.verify(&token).await.unwrap().subject(),
         "system:serviceaccount:ns:sa"
     );
+}
+
+#[tokio::test]
+async fn config_mode_admission_denies_unlisted_principals_with_not_admitted_and_no_caller_key() {
+    let key = TestSigningKey::generate_es256("ec-admission");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let config = AuthConfigFile::parse(&format!(
+        r#"
+        [[oidc]]
+        id = "idp"
+        issuer = "{issuer}"
+        audience = "jj-server"
+        claims = "actor"
+        admit = {{ subjects = ["listed"] }}
+        admin_subjects = ["boss"]
+        "#,
+        issuer = oidc.issuer
+    ))
+    .unwrap();
+    let auth_layer =
+        ServerAuthLayer::from_config_file(config, Arc::new(CommitTokenAuthority::disabled()))
+            .unwrap();
+    let srv = TestGrpcServer::start(auth_layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+    let token = |sub: &str| {
+        key.sign(&json!({
+            "iss": oidc.issuer,
+            "aud": "jj-server",
+            "sub": sub,
+            "exp": now_unix_secs() + 600,
+        }))
+    };
+
+    for _ in 0..2 {
+        // Denial is never cached: the same token is refused the same way every time.
+        let err = backend
+            .read_commit(with_bearer(
+                ReadCommitRequest::default(),
+                &token("stranger"),
+            ))
+            .await
+            .expect_err("an unlisted principal must not be admitted");
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(
+            err.metadata()
+                .get(jj_server_common::AUTH_REASON_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(jj_server_common::AUTH_REASON_NOT_ADMITTED)
+        );
+        assert!(
+            err.message()
+                .contains("stranger is signed in but is not allowed on this server"),
+            "{err:?}"
+        );
+        assert!(
+            err.metadata()
+                .get(jj_server_common::CALLER_KEY_HEADER)
+                .is_none(),
+            "a denied caller must get no caller key"
+        );
+        assert!(srv.spy.take_last_identity().is_none());
+    }
+
+    let resp = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &token("listed")))
+        .await
+        .expect("a listed principal is admitted");
+    assert!(
+        resp.metadata()
+            .get(jj_server_common::CALLER_KEY_HEADER)
+            .is_some()
+    );
+    let listed = srv.spy.take_last_identity().unwrap();
+    assert_eq!(
+        listed.principal().map(|p| p.encode()),
+        Some(format!("p1:{}:{}listed", oidc.issuer.len(), oidc.issuer))
+    );
+
+    backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &token("boss")))
+        .await
+        .expect("admin subjects are admitted without repeating them in admit");
+    let boss = srv.spy.take_last_identity().unwrap();
+    assert_ne!(listed.subject(), boss.subject());
 }
