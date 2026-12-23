@@ -1593,7 +1593,7 @@ async fn daemon_proxy_enforces_wire_version_header_and_allows_unversioned_caller
     });
     bad_op_req
         .metadata_mut()
-        .insert(crate::DAEMON_WIRE_VERSION_HEADER, "2".parse().unwrap());
+        .insert(crate::DAEMON_WIRE_VERSION_HEADER, "1".parse().unwrap()); // the version before this one
     let op_err = OpStoreService::read_view(&proxy, bad_op_req)
         .await
         .expect_err("OpStoreService must reject mismatched wire version");
@@ -1605,7 +1605,7 @@ async fn daemon_proxy_enforces_wire_version_header_and_allows_unversioned_caller
     });
     bad_ws_req
         .metadata_mut()
-        .insert(crate::DAEMON_WIRE_VERSION_HEADER, "2".parse().unwrap());
+        .insert(crate::DAEMON_WIRE_VERSION_HEADER, "1".parse().unwrap()); // the version before this one
     let ws_err = WorkspaceService::get_workspace(&proxy, bad_ws_req)
         .await
         .expect_err("WorkspaceService must reject mismatched wire version");

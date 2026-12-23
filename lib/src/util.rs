@@ -31,18 +31,20 @@
 //! [`run_on_tokio`] bridges `jj_lib`'s executor-agnostic async traits onto
 //! [`SHARED_RUNTIME`] via non-blocking `JoinHandle` awaits, while [`run_async`] bridges
 //! synchronous initialization entry points safely from any thread context.
-//! [`attach_bearer_token`] resolves `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` (fail-closed,
-//! symlink-following, 5s TTL cache) ahead of `JJ_SERVER_CLIENT_AUTH_TOKEN`.
+//! Every channel is dialled and pooled by a canonical [`Origin`], and [`ClientInterceptor`]
+//! attaches only that origin's credential decision from `jj-server-client-auth`; the raw
+//! repository URL is never dialled. Credentials go to jj-server-daemon only over its Unix
+//! socket, marked when the user allowed plaintext to the upstream.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use jj_server_client_auth::{ClientAuth, Origin, OriginCredential, PLAINTEXT_MARKER_HEADER};
 
 use jj_server_common::backend::backend_service_client::BackendServiceClient;
 use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
@@ -60,25 +62,32 @@ use crate::daemon_client::{
     mark_daemon_unavailable,
 };
 
-#[derive(Clone, Debug, Default)]
+/// Attaches the per-origin credential decision, and the daemon routing headers when routed
+/// through jj-server-daemon, to every request. There is no URL-less constructor: the
+/// credential decision names the origin the channel dials.
+#[derive(Clone, Debug)]
 pub struct ClientInterceptor {
+    credential: Arc<OriginCredential>,
     daemon_upstream: Option<MetadataValue<tonic::metadata::Ascii>>,
     daemon_secret: Option<MetadataValue<tonic::metadata::Ascii>>,
 }
 
 impl ClientInterceptor {
-    pub fn direct() -> Self {
+    /// For a channel that dials `credential.origin()` directly.
+    pub fn direct(credential: Arc<OriginCredential>) -> Self {
         Self {
+            credential,
             daemon_upstream: None,
             daemon_secret: None,
         }
     }
 
+    /// For a channel to jj-server-daemon that forwards to `credential.origin()`.
     pub fn via_daemon_with_secret(
-        upstream_url: &str,
+        credential: Arc<OriginCredential>,
         secret: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let val = MetadataValue::try_from(upstream_url)?;
+        let val = MetadataValue::try_from(credential.origin().as_str())?;
         let daemon_secret = match secret {
             Some(s) if !s.is_empty() => {
                 let mut sv = MetadataValue::try_from(s)?;
@@ -88,9 +97,14 @@ impl ClientInterceptor {
             _ => None,
         };
         Ok(Self {
+            credential,
             daemon_upstream: Some(val),
             daemon_secret,
         })
+    }
+
+    pub fn origin(&self) -> &Origin {
+        self.credential.origin()
     }
 }
 
@@ -102,13 +116,20 @@ impl Interceptor for ClientInterceptor {
                 jj_server_common::DAEMON_WIRE_VERSION_HEADER,
                 MetadataValue::from_static(jj_server_common::DAEMON_WIRE_VERSION_STR),
             );
+            if self.credential.sends_plaintext() {
+                req.metadata_mut()
+                    .insert(PLAINTEXT_MARKER_HEADER, MetadataValue::from_static("1"));
+            }
         }
         if let Some(secret) = &self.daemon_secret {
             req.metadata_mut()
                 .insert(DAEMON_SECRET_HEADER, secret.clone());
         }
         jj_server_common::telemetry::inject_current_context(req.metadata_mut());
-        attach_bearer_token(req)
+        if let Some(value) = self.credential.authorization().map_err(|e| e.to_status())? {
+            req.metadata_mut().insert("authorization", value);
+        }
+        Ok(req)
     }
 }
 
@@ -186,249 +207,6 @@ fn ensure_rustls_crypto_provider() {
     });
 }
 
-const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
-const TOKEN_FILE_CACHE_TTL: Duration = Duration::from_secs(5);
-
-struct CachedTokenFile {
-    path: OsString,
-    loaded_at: Instant,
-    header_val: MetadataValue<tonic::metadata::Ascii>,
-}
-
-struct TokenFileCache {
-    entry: Mutex<Option<CachedTokenFile>>,
-}
-
-impl TokenFileCache {
-    fn new() -> Self {
-        Self {
-            entry: Mutex::new(None),
-        }
-    }
-
-    fn get(
-        &self,
-        path: &OsStr,
-        now: Instant,
-        ttl: Duration,
-    ) -> Option<MetadataValue<tonic::metadata::Ascii>> {
-        let guard = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.as_ref()?;
-        if entry.path.as_os_str() != path {
-            return None;
-        }
-        let age = now.checked_duration_since(entry.loaded_at)?;
-        (age < ttl).then(|| entry.header_val.clone())
-    }
-
-    fn put(
-        &self,
-        path: OsString,
-        loaded_at: Instant,
-        header_val: MetadataValue<tonic::metadata::Ascii>,
-    ) {
-        let mut guard = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref()
-            && existing.path == path
-            && existing.loaded_at > loaded_at
-        {
-            return;
-        }
-        *guard = Some(CachedTokenFile {
-            path,
-            loaded_at,
-            header_val,
-        });
-    }
-
-    fn evict_if_not_newer(&self, path: &OsStr, at: Instant) {
-        let mut guard = self
-            .entry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref()
-            && existing.path.as_os_str() == path
-            && existing.loaded_at <= at
-        {
-            *guard = None;
-        }
-    }
-}
-
-static TOKEN_FILE_CACHE: LazyLock<TokenFileCache> = LazyLock::new(TokenFileCache::new);
-
-fn scrub_bytes(mut bytes: Vec<u8>) {
-    bytes.fill(0);
-    std::hint::black_box(bytes.as_slice());
-}
-
-fn read_bearer_token_file(path: &Path) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> {
-    let fail = |msg: String| Status::unauthenticated(msg);
-    let mut open_opts = fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Follow symlinks for atomic K8s projected SA volume rotations (`token -> ..data/token`);
-        // `O_NONBLOCK` ensures opening a FIFO fails fast at `is_file()` instead of hanging, and
-        // `O_NOCTTY` prevents acquiring a controlling terminal if pointed at a tty device.
-        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let file = open_opts.open(path).map_err(|e| {
-        fail(format!(
-            "failed to open JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}': {e}",
-            path.display()
-        ))
-    })?;
-    let metadata = file.metadata().map_err(|e| {
-        fail(format!(
-            "failed to inspect JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}': {e}",
-            path.display()
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(fail(format!(
-            "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' must be a regular file",
-            path.display()
-        )));
-    }
-    let cap = usize::try_from(metadata.len().min(MAX_TOKEN_FILE_BYTES))
-        .unwrap_or(0)
-        .saturating_add(32);
-    let mut raw_bytes = Vec::with_capacity(cap);
-    if let Err(e) = file
-        .take(MAX_TOKEN_FILE_BYTES + 1)
-        .read_to_end(&mut raw_bytes)
-    {
-        scrub_bytes(raw_bytes);
-        return Err(fail(format!(
-            "failed to read JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}': {e}",
-            path.display()
-        )));
-    }
-    if raw_bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
-        scrub_bytes(raw_bytes);
-        return Err(fail(format!(
-            "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let raw_string = match String::from_utf8(raw_bytes) {
-        Ok(s) => s,
-        Err(utf8_err) => {
-            scrub_bytes(utf8_err.into_bytes());
-            return Err(fail(format!(
-                "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' is not valid UTF-8",
-                path.display()
-            )));
-        }
-    };
-    let result = {
-        let trimmed = raw_string.trim();
-        if trimmed.is_empty() {
-            Err(fail(format!(
-                "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' is empty",
-                path.display()
-            )))
-        } else if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-            Err(fail(format!(
-                "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' contains invalid Bearer token characters",
-                path.display()
-            )))
-        } else {
-            let mut header_str = String::with_capacity("Bearer ".len() + trimmed.len());
-            header_str.push_str("Bearer ");
-            header_str.push_str(trimmed);
-            let parsed = MetadataValue::try_from(header_str.as_str()).map_err(|_| {
-                fail(format!(
-                    "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE '{}' contains invalid HTTP header bytes",
-                    path.display()
-                ))
-            });
-            scrub_bytes(header_str.into_bytes());
-            parsed.map(|mut val| {
-                val.set_sensitive(true);
-                val
-            })
-        }
-    };
-    scrub_bytes(raw_string.into_bytes());
-    result
-}
-
-pub(crate) fn attach_bearer_token_from_opt(
-    mut req: Request<()>,
-    raw_token: Option<&str>,
-) -> Result<Request<()>, Status> {
-    if let Some(token) = raw_token {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() {
-            let mut header_val =
-                MetadataValue::try_from(format!("Bearer {trimmed}")).map_err(|e| {
-                    Status::invalid_argument(format!("invalid JJ_SERVER_CLIENT_AUTH_TOKEN: {e}"))
-                })?;
-            header_val.set_sensitive(true);
-            req.metadata_mut().insert("authorization", header_val);
-        }
-    }
-    Ok(req)
-}
-
-fn attach_bearer_token_with<F>(
-    mut req: Request<()>,
-    token_file_env: Option<&OsStr>,
-    get_token_env: F,
-    cache: &TokenFileCache,
-    now: Instant,
-    ttl: Duration,
-) -> Result<Request<()>, Status>
-where
-    F: FnOnce() -> Option<String>,
-{
-    if let Some(raw_path) = token_file_env {
-        if raw_path.is_empty() || raw_path.to_str().is_some_and(|s| s.trim().is_empty()) {
-            return Err(Status::unauthenticated(
-                "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE is set but empty",
-            ));
-        }
-        if let Some(cached) = cache.get(raw_path, now, ttl) {
-            req.metadata_mut().insert("authorization", cached);
-            return Ok(req);
-        }
-        match read_bearer_token_file(Path::new(raw_path)) {
-            Ok(header_val) => {
-                cache.put(raw_path.to_os_string(), now, header_val.clone());
-                req.metadata_mut().insert("authorization", header_val);
-                return Ok(req);
-            }
-            Err(err) => {
-                cache.evict_if_not_newer(raw_path, now);
-                return Err(err);
-            }
-        }
-    }
-    let env_val = get_token_env();
-    attach_bearer_token_from_opt(req, env_val.as_deref())
-}
-
-pub fn attach_bearer_token(req: Request<()>) -> Result<Request<()>, Status> {
-    let token_file = std::env::var_os("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE");
-    attach_bearer_token_with(
-        req,
-        token_file.as_deref(),
-        || std::env::var("JJ_SERVER_CLIENT_AUTH_TOKEN").ok(),
-        &TOKEN_FILE_CACHE,
-        Instant::now(),
-        TOKEN_FILE_CACHE_TTL,
-    )
-}
-
 /// Returns whether `err` or any of its error sources is a gRPC `Code::NotFound` status.
 pub fn is_grpc_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
@@ -441,19 +219,16 @@ pub fn is_grpc_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-fn build_endpoint(url_str: &str) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+fn build_endpoint(origin: &Origin) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     // gRPC servers enforce a default 5-minute minimum ping interval and reject pings when no
     // streams are active (`too_many_pings`), so omit `keep_alive_while_idle`.
-    let mut endpoint = Endpoint::from_shared(url_str.to_string())?
+    let mut endpoint = Endpoint::from_shared(origin.as_str().to_string())?
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .http2_keep_alive_interval(Duration::from_secs(300))
         .keep_alive_timeout(Duration::from_secs(20));
 
-    if url_str
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
+    if origin.is_https() {
         ensure_rustls_crypto_provider();
         let mut tls = ClientTlsConfig::new().with_enabled_roots();
         if let Some(host) = endpoint.uri().host()
@@ -469,38 +244,38 @@ fn build_endpoint(url_str: &str) -> Result<Endpoint, Box<dyn std::error::Error +
     Ok(endpoint)
 }
 
-/// Connects or reuses a pooled HTTP/2 gRPC [`Channel`] for `server_url`.
+/// Connects or reuses a pooled HTTP/2 gRPC [`Channel`] for `origin`.
 /// Uses [`CHANNEL_POOL`] only when awaited inside [`SHARED_RUNTIME`] (via
 /// [`run_on_tokio`] or [`run_async`]); callers on other Tokio runtimes receive a
 /// fresh unpooled [`Channel`] bound to their runtime so short-lived runtimes cannot
 /// poison the process-wide pool with a dead connection after shutdown.
 pub async fn connect_channel(
-    server_url: impl Into<String>,
+    origin: &Origin,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let raw_url = server_url.into();
-    let url_str = raw_url.trim().trim_end_matches('/').to_string();
+    let key = origin.as_str();
     let on_shared_runtime = is_on_shared_runtime();
-    if on_shared_runtime && let Some(existing) = CHANNEL_POOL.lock().unwrap().get(&url_str).cloned()
-    {
+    if on_shared_runtime && let Some(existing) = CHANNEL_POOL.lock().unwrap().get(key).cloned() {
         return Ok(existing);
     }
 
-    let endpoint = build_endpoint(&url_str)?;
-    let channel = endpoint.connect().await?;
+    let endpoint = build_endpoint(origin)?;
+    // `localhost` is dialled at a literal loopback address, never through the resolver.
+    let channel = jj_server_client_auth::dial::connect(&endpoint).await?;
     if !on_shared_runtime {
         return Ok(channel);
     }
     let mut pool = CHANNEL_POOL.lock().unwrap();
     Ok(pool
-        .entry(url_str)
+        .entry(key.to_string())
         .or_insert_with(|| channel.clone())
         .clone())
 }
 
 /// Removes any cached HTTP/2 channel for `server_url` from the process-wide pool.
 pub fn evict_cached_channel(server_url: &str) {
-    let key = server_url.trim().trim_end_matches('/');
-    CHANNEL_POOL.lock().unwrap().remove(key);
+    if let Ok(origin) = Origin::parse(server_url) {
+        CHANNEL_POOL.lock().unwrap().remove(origin.as_str());
+    }
 }
 
 tokio::task_local! {
@@ -584,18 +359,49 @@ pub(crate) fn is_transport_failure(err: &(dyn std::error::Error + 'static)) -> b
     false
 }
 
-async fn connect_routed_channel(
-    server_url: impl Into<String>,
+/// Parses `server_url` and makes the credential decision for its origin.
+pub fn credential_for_url(
+    server_url: &str,
+) -> Result<Arc<OriginCredential>, Box<dyn std::error::Error + Send + Sync>> {
+    ClientAuth::global()
+        .for_url(server_url)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e.to_status()) })
+}
+
+/// Whether a daemon connection is the per-user Unix socket. A credential is sent to the daemon
+/// only over that socket; a loopback TCP hop is used for credential-free requests only.
+fn daemon_hop_carries_credentials(info: &crate::daemon_client::DaemonRuntimeInfo) -> bool {
+    if cfg!(unix) {
+        info.socket_path.is_some()
+    } else {
+        // Windows has only the secret-authenticated loopback TCP transport.
+        true
+    }
+}
+
+/// Whether a request with `credential` may go through the daemon reached as `info`: always
+/// without a credential, and with one only over a hop that may carry it.
+fn may_use_daemon_hop(
+    credential: &OriginCredential,
+    info: &crate::daemon_client::DaemonRuntimeInfo,
+) -> bool {
+    !credential.has_credential() || daemon_hop_carries_credentials(info)
+}
+
+pub(crate) async fn connect_routed_channel_for(
+    credential: Arc<OriginCredential>,
 ) -> Result<(RoutedChannel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
-    let url_str = server_url.into();
     let (force_direct, via_daemon) = READ_ROUTE
         .try_with(|(force, flag)| (*force, Some(Arc::clone(flag))))
         .unwrap_or((false, None));
     if !force_direct
         && is_daemon_enabled()
-        && let Ok((info, daemon_ch)) = connect_or_spawn_daemon(&url_str).await
-        && let Ok(interceptor) =
-            ClientInterceptor::via_daemon_with_secret(&url_str, info.secret.as_deref())
+        && let Ok((info, daemon_ch)) = connect_or_spawn_daemon(credential.origin().as_str()).await
+        && may_use_daemon_hop(&credential, &info)
+        && let Ok(interceptor) = ClientInterceptor::via_daemon_with_secret(
+            Arc::clone(&credential),
+            info.secret.as_deref(),
+        )
     {
         if let Some(flag) = via_daemon {
             flag.store(true, Ordering::Relaxed);
@@ -606,11 +412,18 @@ async fn connect_routed_channel(
         ));
     }
 
-    let channel = connect_channel(url_str).await?;
+    let channel = connect_channel(credential.origin()).await?;
     Ok((
         MapErr::new(channel, std::convert::identity),
-        ClientInterceptor::direct(),
+        ClientInterceptor::direct(credential),
     ))
+}
+
+async fn connect_routed_channel(
+    server_url: impl Into<String>,
+) -> Result<(RoutedChannel, ClientInterceptor), Box<dyn std::error::Error + Send + Sync>> {
+    let credential = credential_for_url(&server_url.into())?;
+    connect_routed_channel_for(credential).await
 }
 
 pub async fn connect_backend_client(
@@ -784,6 +597,10 @@ where
 mod tests {
     use super::*;
 
+    fn unauthenticated(url: &str) -> Arc<OriginCredential> {
+        OriginCredential::unauthenticated(Origin::parse(url).unwrap())
+    }
+
     /// Installs, once per test binary, a global subscriber with an OpenTelemetry layer: the
     /// shared runtime's threads see only the global one.
     fn install_global_opentelemetry_subscriber() {
@@ -811,7 +628,10 @@ mod tests {
         install_global_opentelemetry_subscriber();
         let span = tracing::info_span!("client action");
         let req = span
-            .in_scope(|| ClientInterceptor::direct().call(Request::new(())))
+            .in_scope(|| {
+                ClientInterceptor::direct(unauthenticated("http://127.0.0.1:1"))
+                    .call(Request::new(()))
+            })
             .unwrap();
         let traceparent = req
             .metadata()
@@ -851,267 +671,6 @@ mod tests {
         assert_eq!(inner, trace_id_of(&span));
     }
 
-    #[test]
-    fn bearer_interceptor_passes_through_and_formats_token() {
-        let req = attach_bearer_token_from_opt(Request::new(()), Some("  test-id-token  "))
-            .expect("valid token");
-        assert_eq!(
-            req.metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok()),
-            Some("Bearer test-id-token")
-        );
-
-        let passthrough = attach_bearer_token_from_opt(Request::new(()), None).expect("none");
-        assert!(passthrough.metadata().get("authorization").is_none());
-    }
-
-    fn assert_sensitive_auth(req: &Request<()>, expected: &str) {
-        let auth = req.metadata().get("authorization").expect("auth header");
-        assert!(auth.is_sensitive());
-        assert_eq!(auth.to_str().unwrap(), expected);
-    }
-
-    #[test]
-    fn token_file_takes_precedence_over_env_token_and_marks_header_sensitive() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sa.tok");
-        fs::write(&file, "  file-secret-token \n").unwrap();
-        let cache = TokenFileCache::new();
-        let now = Instant::now();
-
-        let req = attach_bearer_token_with(
-            Request::new(()),
-            Some(file.as_os_str()),
-            || Some("env-fallback-token".to_string()),
-            &cache,
-            now,
-            TOKEN_FILE_CACHE_TTL,
-        )
-        .unwrap();
-        assert_sensitive_auth(&req, "Bearer file-secret-token");
-
-        let fallback = attach_bearer_token_with(
-            Request::new(()),
-            None,
-            || Some("env-fallback-token".to_string()),
-            &cache,
-            now,
-            TOKEN_FILE_CACHE_TTL,
-        )
-        .unwrap();
-        assert_sensitive_auth(&fallback, "Bearer env-fallback-token");
-    }
-
-    #[test]
-    fn token_file_follows_symlink_rotation_and_respects_cache_ttl() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = TokenFileCache::new();
-        let t0 = Instant::now();
-        let load = |p: &Path, at: Instant| {
-            attach_bearer_token_with(
-                Request::new(()),
-                Some(p.as_os_str()),
-                || Some("env-fallback-must-not-be-used".to_string()),
-                &cache,
-                at,
-                TOKEN_FILE_CACHE_TTL,
-            )
-        };
-
-        #[cfg(unix)]
-        let token_path = {
-            use std::os::unix::fs::symlink;
-            for (d, tok) in [("..v1", "token-v1\n"), ("..v2", "token-v2\n")] {
-                fs::create_dir(dir.path().join(d)).unwrap();
-                fs::write(dir.path().join(d).join("token"), tok).unwrap();
-            }
-            symlink("..v1", dir.path().join("..data")).unwrap();
-            let link = dir.path().join("token");
-            symlink("..data/token", &link).unwrap();
-            link
-        };
-        #[cfg(not(unix))]
-        let token_path = {
-            let path = dir.path().join("token");
-            fs::write(&path, "token-v1\n").unwrap();
-            path
-        };
-
-        assert_sensitive_auth(&load(&token_path, t0).unwrap(), "Bearer token-v1");
-
-        // Rotate target atomically (Kubernetes projected volume symlink swap on Unix).
-        #[cfg(unix)]
-        {
-            let tmp = dir.path().join("..data_tmp");
-            std::os::unix::fs::symlink("..v2", &tmp).unwrap();
-            fs::rename(&tmp, dir.path().join("..data")).unwrap();
-        }
-        #[cfg(not(unix))]
-        fs::write(&token_path, "token-v2\n").unwrap();
-
-        // Within TTL, cached token is served without hitting disk; after TTL, rotation takes effect.
-        assert_sensitive_auth(
-            &load(&token_path, t0 + Duration::from_secs(4)).unwrap(),
-            "Bearer token-v1",
-        );
-        assert_sensitive_auth(
-            &load(&token_path, t0 + TOKEN_FILE_CACHE_TTL).unwrap(),
-            "Bearer token-v2",
-        );
-
-        // Different path misses cache immediately; deleting it after TTL fails closed and evicts.
-        let other = dir.path().join("other.tok");
-        fs::write(&other, "other-token\n").unwrap();
-        let t_other = t0 + TOKEN_FILE_CACHE_TTL + Duration::from_secs(1);
-        assert_sensitive_auth(&load(&other, t_other).unwrap(), "Bearer other-token");
-
-        fs::remove_file(&other).unwrap();
-        let err = load(&other, t_other + TOKEN_FILE_CACHE_TTL).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-        assert!(
-            cache
-                .get(other.as_os_str(), t_other, TOKEN_FILE_CACHE_TTL)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn token_file_fails_closed_without_fallback_or_secret_leak() {
-        let dir = tempfile::tempdir().unwrap();
-        let now = Instant::now();
-        let run = |path: &OsStr| {
-            let cache = TokenFileCache::new();
-            attach_bearer_token_with(
-                Request::new(()),
-                Some(path),
-                || Some("fallback-env-secret".to_string()),
-                &cache,
-                now,
-                TOKEN_FILE_CACHE_TTL,
-            )
-        };
-
-        for empty_path in ["", "   \t "] {
-            let err = run(OsStr::new(empty_path)).unwrap_err();
-            assert_eq!(err.code(), tonic::Code::Unauthenticated);
-            assert!(err.message().contains("empty"), "{}", err.message());
-        }
-
-        assert_eq!(
-            run(dir.path().join("missing.tok").as_os_str())
-                .unwrap_err()
-                .code(),
-            tonic::Code::Unauthenticated
-        );
-
-        let dir_err = run(dir.path().as_os_str()).unwrap_err();
-        assert_eq!(dir_err.code(), tonic::Code::Unauthenticated);
-        #[cfg(unix)]
-        assert!(
-            dir_err.message().contains("regular file"),
-            "{}",
-            dir_err.message()
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt as _;
-            let fifo = dir.path().join("token.fifo");
-            let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-            // SAFETY: `c_path` is a valid NUL-terminated path for creating a temporary test FIFO.
-            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-            let fifo_err = run(fifo.as_os_str()).unwrap_err();
-            assert_eq!(fifo_err.code(), tonic::Code::Unauthenticated);
-            assert!(
-                fifo_err.message().contains("regular file"),
-                "{}",
-                fifo_err.message()
-            );
-        }
-
-        let exact_max = dir.path().join("exact-max.tok");
-        fs::write(&exact_max, "a".repeat(MAX_TOKEN_FILE_BYTES as usize)).unwrap();
-        assert!(run(exact_max.as_os_str()).is_ok());
-
-        let oversized = dir.path().join("oversized.tok");
-        fs::write(&oversized, "s".repeat((MAX_TOKEN_FILE_BYTES as usize) + 1)).unwrap();
-        let size_err = run(oversized.as_os_str()).unwrap_err();
-        assert_eq!(size_err.code(), tonic::Code::Unauthenticated);
-        assert!(
-            size_err.message().contains("maximum size") && !size_err.message().contains("ssss")
-        );
-
-        for content in ["", "  \r\n\t "] {
-            let f = dir.path().join("empty.tok");
-            fs::write(&f, content).unwrap();
-            let err = run(f.as_os_str()).unwrap_err();
-            assert_eq!(err.code(), tonic::Code::Unauthenticated);
-            assert!(err.message().contains("empty"), "{}", err.message());
-        }
-
-        let bad_utf8 = dir.path().join("bad-utf8.tok");
-        fs::write(&bad_utf8, [b's', b'e', 0xff, 0xfe]).unwrap();
-        let utf8_err = run(bad_utf8.as_os_str()).unwrap_err();
-        assert_eq!(utf8_err.code(), tonic::Code::Unauthenticated);
-        assert!(
-            utf8_err.message().contains("UTF-8"),
-            "{}",
-            utf8_err.message()
-        );
-
-        for bad_tok in [
-            "secret-leak\r\nX-Injected: 1",
-            "secret-leak\nsecond-line",
-            "secret-leak with-space",
-            "secret-leak\twith-tab",
-            "secret-leak\0nul",
-            "secret-leak-é",
-        ] {
-            let f = dir.path().join("bad-chars.tok");
-            fs::write(&f, bad_tok).unwrap();
-            let err = run(f.as_os_str()).unwrap_err();
-            assert_eq!(err.code(), tonic::Code::Unauthenticated);
-            assert!(
-                !err.message().contains("secret-leak") && !err.message().contains("X-Injected"),
-                "error leaked token text: {}",
-                err.message()
-            );
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt as _;
-            let non_utf8_path = dir.path().join(OsStr::from_bytes(b"tok-\xff.txt"));
-            fs::write(&non_utf8_path, "unix-non-utf8-path-tok\n").unwrap();
-            assert_sensitive_auth(
-                &run(non_utf8_path.as_os_str()).unwrap(),
-                "Bearer unix-non-utf8-path-tok",
-            );
-        }
-
-        // Poisoned cache mutex recovers cleanly without panicking.
-        let poisoned = std::sync::Arc::new(TokenFileCache::new());
-        let p_clone = std::sync::Arc::clone(&poisoned);
-        let _ = std::thread::spawn(move || {
-            let _guard = p_clone.entry.lock().unwrap();
-            panic!("poison cache mutex");
-        })
-        .join();
-        let valid = dir.path().join("valid.tok");
-        fs::write(&valid, "after-poison\n").unwrap();
-        let req = attach_bearer_token_with(
-            Request::new(()),
-            Some(valid.as_os_str()),
-            || None,
-            &poisoned,
-            now,
-            TOKEN_FILE_CACHE_TTL,
-        )
-        .unwrap();
-        assert_sensitive_auth(&req, "Bearer after-poison");
-    }
-
     #[tokio::test]
     async fn shared_runtime_executes_from_inside_tokio_and_sync_contexts() {
         let async_val =
@@ -1127,9 +686,11 @@ mod tests {
 
     #[test]
     fn client_interceptor_attaches_upstream_and_daemon_secret_headers() {
-        let mut ic =
-            ClientInterceptor::via_daemon_with_secret("http://127.0.0.1:8080", Some("s3cr3t"))
-                .unwrap();
+        let mut ic = ClientInterceptor::via_daemon_with_secret(
+            unauthenticated("http://127.0.0.1:8080"),
+            Some("s3cr3t"),
+        )
+        .unwrap();
         let req = ic.call(Request::new(())).unwrap();
         assert_eq!(
             req.metadata()
@@ -1154,7 +715,7 @@ mod tests {
             "sensitive secret must be redacted in Debug"
         );
 
-        let mut direct = ClientInterceptor::direct();
+        let mut direct = ClientInterceptor::direct(unauthenticated("http://127.0.0.1:8080"));
         let direct_req = direct.call(Request::new(())).unwrap();
         assert!(
             direct_req
@@ -1165,13 +726,201 @@ mod tests {
         );
     }
 
+    type SeenHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    /// A loopback health server recording each request's `authorization` and plaintext marker.
+    fn capturing_server() -> (String, SeenHeaders, tokio::sync::oneshot::Sender<()>) {
+        let seen: SeenHeaders = Arc::default();
+        let seen_srv = Arc::clone(&seen);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let url = run_async(move || async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let incoming =
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                    .map_err(|e| format!("incoming error: {e}"))?;
+            let (reporter, health_service) = tonic_health::server::health_reporter();
+            let record = move |req: Request<()>| {
+                let get = |name: &str| {
+                    req.metadata()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                };
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push((get("authorization"), get(PLAINTEXT_MARKER_HEADER)));
+                Ok(req)
+            };
+            tokio::spawn(async move {
+                let _reporter = reporter;
+                let _ = tonic::transport::Server::builder()
+                    .layer(tonic::service::interceptor(record))
+                    .add_service(health_service)
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+            Ok(format!("http://{addr}"))
+        })
+        .unwrap();
+        (url, seen, shutdown_tx)
+    }
+
+    fn health_check(credential: Arc<OriginCredential>) {
+        use tonic_health::pb::HealthCheckRequest;
+        use tonic_health::pb::health_client::HealthClient;
+        run_async(move || async move {
+            let channel = connect_channel(credential.origin()).await?;
+            HealthClient::with_interceptor(channel, ClientInterceptor::direct(credential))
+                .check(HealthCheckRequest {
+                    service: String::new(),
+                })
+                .await?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// One process, two repositories on two loopback origins: only the origin bound in the
+    /// credentials file receives the credential, and the decision for the other fails. That
+    /// the connect functions stop on that failure before dialling is covered end to end by the
+    /// `elsewhere` probe in `server/tests/test_client_credentials.rs`, which goes through them.
+    #[test]
+    fn credentials_reach_only_the_bound_origin_per_repository() {
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv};
+
+        let (bound_url, bound_seen, stop_bound) = capturing_server();
+        let other_url = "http://127.0.0.1:9";
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "bound-token\n").unwrap();
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            &format!(
+                "[[origin]]\nurl = \"{bound_url}/\"\nsource = \"token_file\"\ntoken_file = \"{}\"\n",
+                tok.display()
+            ),
+        )
+        .map(Some);
+        let auth = ClientAuth::new(file, LegacyEnv::default());
+        health_check(auth.for_url(&bound_url).unwrap());
+        let err = auth.for_url(other_url).unwrap_err();
+        assert_eq!(err.kind(), jj_server_client_auth::LocalFailure::Unbound);
+        assert!(err.message().contains(other_url), "{err}");
+        assert_eq!(
+            bound_seen.lock().unwrap().as_slice(),
+            &[(Some("Bearer bound-token".to_string()), None)]
+        );
+        evict_cached_channel(&bound_url);
+        let _ = stop_bound.send(());
+    }
+
+    /// A credentialed request goes through the daemon only over its Unix socket; the loopback
+    /// TCP hop carries credential-free requests only (Windows has no other transport).
+    #[test]
+    fn credentials_use_the_daemon_only_over_its_unix_socket() {
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "t\n").unwrap();
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            &format!(
+                "[[origin]]\nurl = \"https://jj.example\"\nsource = \"token_file\"\n\
+                 token_file = \"{}\"\n",
+                tok.display()
+            ),
+        )
+        .map(Some);
+        let auth = ClientAuth::new(file, LegacyEnv::default());
+        let credentialed = auth.for_url("https://jj.example").unwrap();
+        assert!(credentialed.has_credential());
+        let anonymous = unauthenticated("https://jj.example");
+        let info = |socket: bool| crate::daemon_client::DaemonRuntimeInfo {
+            pid: 1,
+            socket_path: socket.then(|| "/run/user/1/jj-server/daemon.sock".to_string()),
+            tcp_addr: Some("http://127.0.0.1:50051".to_string()),
+            cache_dir: String::new(),
+            stats_path: String::new(),
+            default_upstream: None,
+            started_unix_secs: 1,
+            secret: Some("s".to_string()),
+            wire_version: jj_server_common::DAEMON_WIRE_VERSION,
+        };
+        assert!(may_use_daemon_hop(&credentialed, &info(true)));
+        assert!(may_use_daemon_hop(&anonymous, &info(true)));
+        assert!(may_use_daemon_hop(&anonymous, &info(false)));
+        assert_eq!(
+            may_use_daemon_hop(&credentialed, &info(false)),
+            !cfg!(unix),
+            "a credential must not cross the loopback TCP hop on Unix"
+        );
+    }
+
+    /// Through the daemon: the lib marks a request only when the user allowed its
+    /// credential to cross the network in clear, and never on a direct channel.
+    #[test]
+    fn interceptor_marks_daemon_requests_only_for_allowed_plaintext() {
+        use jj_server_client_auth::{CredentialsFile, LegacyEnv};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tok");
+        fs::write(&tok, "t\n").unwrap();
+        let entry = |url: &str, extra: &str| {
+            format!(
+                "[[origin]]\nurl = \"{url}\"\nsource = \"token_file\"\ntoken_file = \"{}\"\n{extra}\n",
+                tok.display()
+            )
+        };
+        let file = CredentialsFile::parse(
+            Path::new("/cfg/credentials.toml"),
+            &[
+                entry("http://jj.internal:8080", "allow_plaintext = true"),
+                entry("https://jj.example", ""),
+                entry("http://127.0.0.1:9", ""),
+            ]
+            .concat(),
+        )
+        .map(Some);
+        let auth = ClientAuth::new(file, LegacyEnv::default());
+        let marker = |url: &str, via_daemon: bool| {
+            let cred = auth.for_url(url).unwrap();
+            let mut ic = if via_daemon {
+                ClientInterceptor::via_daemon_with_secret(cred, None).unwrap()
+            } else {
+                ClientInterceptor::direct(cred)
+            };
+            let req = ic.call(Request::new(())).unwrap();
+            assert!(req.metadata().get("authorization").is_some(), "{url}");
+            if via_daemon {
+                assert_eq!(
+                    req.metadata()
+                        .get(UPSTREAM_HEADER)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    Origin::parse(url).unwrap().as_str()
+                );
+            }
+            req.metadata().get(PLAINTEXT_MARKER_HEADER).is_some()
+        };
+        assert!(marker("http://jj.internal:8080", true));
+        assert!(!marker("http://jj.internal:8080", false));
+        assert!(!marker("https://jj.example", true));
+        assert!(!marker("http://127.0.0.1:9", true));
+    }
+
     #[tokio::test]
     async fn connect_channel_https_installs_crypto_provider_without_panicking() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let err = connect_channel(format!("https://127.0.0.1:{port}"))
+        let err = connect_channel(&Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap())
             .await
             .expect_err("connecting to closed local HTTPS port should fail cleanly without panic");
         assert!(
@@ -1215,7 +964,7 @@ mod tests {
             .build()
             .unwrap();
         ephemeral_rt.block_on(async {
-            let ch = connect_channel(&url)
+            let ch = connect_channel(&Origin::parse(&url).unwrap())
                 .await
                 .expect("connect_channel on ephemeral runtime should succeed");
             assert!(
@@ -1239,7 +988,7 @@ mod tests {
 
         let url_shared = url.clone();
         run_async(move || async move {
-            let ch = connect_channel(&url_shared).await?;
+            let ch = connect_channel(&Origin::parse(&url_shared)?).await?;
             assert!(
                 CHANNEL_POOL.lock().unwrap().contains_key(&url_shared),
                 "connect_channel on SHARED_RUNTIME should populate CHANNEL_POOL"
@@ -1260,7 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_endpoint_https_ipv6_unbrackets_tls_server_name() {
-        let endpoint = build_endpoint("https://[::1]:50051")
+        let endpoint = build_endpoint(&Origin::parse("https://[::1]:50051").unwrap())
             .expect("https://[::1]:50051 should configure TLS cleanly");
         assert_eq!(endpoint.uri().host(), Some("[::1]"));
         let _channel = endpoint.connect_lazy();

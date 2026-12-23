@@ -28,19 +28,21 @@
 //! Inbound calls from jj-server-lib or jj-vfs pass `x-jj-server-upstream` metadata so a single
 //! per-user daemon routes across multiple local and remote JJ Server endpoints while
 //! forwarding each request's own `authorization` Bearer header (and `grpc-timeout` deadline
-//! on non-coalesced RPCs). The daemon holds no credentials of its own.
+//! on non-coalesced RPCs). The daemon holds no credentials of its own. Upstreams are
+//! canonicalised by the client's shared `Origin` normaliser, and a request carrying a
+//! credential to a non-loopback `http://` upstream is refused unless the lib marked it with
+//! `x-jj-server-plaintext-credential` (the user's per-origin plaintext override).
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv6Addr;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use jj_server_client_auth::{Origin, PLAINTEXT_MARKER_HEADER, check_plaintext_upstream};
 use lru::LruCache;
-use rustls::pki_types::{IpAddr as PkiIpAddr, ServerName};
 use tokio::sync::watch;
 use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 use crate::cache::clone_status;
@@ -48,6 +50,9 @@ use crate::cache::clone_status;
 /// Request metadata header set by `jj-server-lib` when routing through a shared per-user daemon
 /// so one local daemon can proxy multiple workspaces targeting distinct `server_url`s.
 pub const UPSTREAM_HEADER: &str = "x-jj-server-upstream";
+
+/// Commit-scoped read token header; never forwarded, but a credential for the plaintext rule.
+pub const COMMIT_TOKEN_HEADER: &str = "x-jj-server-commit-token";
 
 /// Standard gRPC over HTTP/2 deadline metadata header.
 pub const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
@@ -148,81 +153,13 @@ pub fn extract_auth_header(metadata: &MetadataMap) -> Result<Option<String>, Sta
     }
 }
 
+/// Canonicalises an upstream URL with the client's one origin normaliser
+/// ([`jj_server_client_auth::Origin`]), so the daemon dials exactly the origin the lib decided
+/// credentials for. Errors never echo the input.
 pub fn normalize_origin(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('#') {
-        return Err("upstream URI must not include a fragment".to_string());
-    }
-    let uri: Uri = trimmed
-        .parse()
-        .map_err(|e| format!("invalid upstream URI: {e}"))?;
-    let scheme = uri
-        .scheme_str()
-        .ok_or_else(|| "upstream URI is missing scheme (expected http or https)".to_string())?
-        .to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err("unsupported upstream scheme (expected http or https)".to_string());
-    }
-    let auth_part = uri
-        .authority()
-        .ok_or_else(|| "upstream URI is missing host authority".to_string())?;
-    if auth_part.as_str().contains('@') {
-        return Err("upstream URI must not include userinfo credentials".to_string());
-    }
-    if let Some(pq) = uri.path_and_query()
-        && pq.as_str() != "/"
-    {
-        return Err("upstream URI must not include a path or query".to_string());
-    }
-    let raw_host = auth_part.host();
-    if raw_host.is_empty() {
-        return Err("upstream URI is missing host".to_string());
-    }
-    let Some(rest) = auth_part.as_str().strip_prefix(raw_host) else {
-        return Err("upstream URI has malformed authority".to_string());
-    };
-    let port = if rest.is_empty() {
-        None
-    } else if let Some(port_str) = rest.strip_prefix(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("upstream URI has invalid port".to_string());
-        }
-        let parsed = port_str
-            .parse::<u16>()
-            .map_err(|_| "upstream URI has out-of-range port".to_string())?;
-        if parsed == 0 {
-            return Err("upstream URI has invalid port 0".to_string());
-        }
-        Some(parsed)
-    } else {
-        return Err("upstream URI has unexpected trailing authority characters".to_string());
-    };
-
-    let host = if let Some(bracketed) = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-    {
-        let addr: Ipv6Addr = bracketed
-            .parse()
-            .map_err(|e| format!("upstream URI has invalid IPv6 host: {e}"))?;
-        format!("[{addr}]")
-    } else if raw_host.contains('[') || raw_host.contains(']') {
-        return Err("upstream URI has malformed host".to_string());
-    } else {
-        let lower = raw_host.to_ascii_lowercase();
-        if !matches!(
-            ServerName::try_from(lower.as_str()),
-            Ok(ServerName::DnsName(_) | ServerName::IpAddress(PkiIpAddr::V4(_)))
-        ) {
-            return Err("upstream URI has invalid host".to_string());
-        }
-        lower
-    };
-
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let authority = match port {
-        Some(p) if p != default_port => format!("{host}:{p}"),
-        _ => host,
-    };
-    Ok(format!("{scheme}://{authority}"))
+    Origin::parse(raw)
+        .map(|o| o.as_str().to_string())
+        .map_err(|e| e.to_string())
 }
 
 impl UpstreamPool {
@@ -319,7 +256,9 @@ impl UpstreamPool {
                 )
             })?;
 
-        let normalized = normalize_origin(&candidate).map_err(Status::invalid_argument)?;
+        let origin =
+            Origin::parse(&candidate).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let normalized = origin.as_str().to_string();
         if let Some(allowed) = &self.allowed_origins
             && !allowed.contains(&normalized)
         {
@@ -327,6 +266,17 @@ impl UpstreamPool {
                 "upstream '{normalized}' is not permitted by allowlist"
             )));
         }
+        // The lib marks a request whose credential the user allowed to cross the network in
+        // clear; any other credentialed request to a non-loopback `http://` upstream is refused
+        // before it is forwarded or served from cache.
+        let carries_credential =
+            metadata.contains_key("authorization") || metadata.contains_key(COMMIT_TOKEN_HEADER);
+        check_plaintext_upstream(
+            &origin,
+            carries_credential,
+            metadata.contains_key(PLAINTEXT_MARKER_HEADER),
+        )
+        .map_err(|e| e.to_status())?;
         Ok(normalized)
     }
 
@@ -476,8 +426,9 @@ async fn connect_upstream(target_url: &str) -> Result<Channel, Status> {
         .map_err(|e| Status::internal(format!("TLS init task failed for {target_url}: {e}")))??;
     }
 
-    endpoint
-        .connect()
+    // The caller's bearer goes upstream: `localhost` is dialled at a literal loopback address,
+    // never through the resolver.
+    jj_server_client_auth::dial::connect(&endpoint)
         .await
         .map_err(|e| Status::unavailable(format!("failed to connect upstream {target_url}: {e}")))
 }
@@ -673,6 +624,69 @@ mod tests {
         assert_eq!(
             normalize_origin("https://Example.COM:443").unwrap(),
             "https://example.com"
+        );
+    }
+
+    /// On the daemon path: a credential to a non-loopback `http://` upstream needs the
+    /// lib's per-request plaintext marker; loopback and `https://` need none.
+    #[test]
+    fn resolve_target_url_refuses_unmarked_plaintext_credentials() {
+        let pool = UpstreamPool::new(None);
+        let meta_for = |upstream: &str, header: Option<&'static str>, marker: bool| {
+            let mut meta = MetadataMap::new();
+            meta.insert(UPSTREAM_HEADER, upstream.parse().unwrap());
+            if let Some(name) = header {
+                meta.insert(name, "Bearer tok".parse().unwrap());
+            }
+            if marker {
+                meta.insert(PLAINTEXT_MARKER_HEADER, "1".parse().unwrap());
+            }
+            meta
+        };
+        for header in ["authorization", COMMIT_TOKEN_HEADER] {
+            let err = pool
+                .resolve_target_url(&meta_for("http://jj.internal:8080", Some(header), false))
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{header}");
+            assert_eq!(
+                jj_server_client_auth::LocalFailure::from_metadata(err.metadata()),
+                Some(jj_server_client_auth::LocalFailure::Plaintext)
+            );
+            assert!(
+                pool.resolve_target_url(&meta_for("http://jj.internal:8080", Some(header), true))
+                    .is_ok()
+            );
+            for ok in [
+                "https://jj.internal",
+                "http://127.0.0.1:8080",
+                "http://[::1]:8080",
+            ] {
+                assert!(
+                    pool.resolve_target_url(&meta_for(ok, Some(header), false))
+                        .is_ok(),
+                    "{ok}"
+                );
+            }
+        }
+        assert!(
+            pool.resolve_target_url(&meta_for("http://jj.internal:8080", None, false))
+                .is_ok()
+        );
+        // The marker is never forwarded upstream.
+        let out = pool
+            .prepare_outbound(
+                &meta_for("http://jj.internal:8080", Some("authorization"), true),
+                (),
+            )
+            .unwrap();
+        assert!(out.metadata().get(PLAINTEXT_MARKER_HEADER).is_none());
+        // A default upstream gets the same check.
+        let default_pool = UpstreamPool::new(Some("http://jj.internal:8080".to_string()));
+        let mut meta = MetadataMap::new();
+        meta.insert("authorization", "Bearer tok".parse().unwrap());
+        assert_eq!(
+            default_pool.resolve_target_url(&meta).unwrap_err().code(),
+            tonic::Code::Unauthenticated
         );
     }
 

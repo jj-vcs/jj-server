@@ -1019,8 +1019,12 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
             }
             println!("    State recorded:   {}", state_path.display());
             if state.auth_token.is_some() {
+                let origins = std::iter::once(state.endpoints.primary.as_str())
+                    .chain(state.endpoints.peer.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 println!(
-                    "    Bearer token:     `auth_token` in the state file; export it as JJ_SERVER_CLIENT_AUTH_TOKEN for jj commands"
+                    "    Bearer token:     `auth_token` in the state file; export it as JJ_SERVER_CLIENT_AUTH_TOKEN for jj commands, with JJ_SERVER_CLIENT_AUTH_ORIGINS={origins}"
                 );
             }
             println!("    Next steps:       {}", format_next_steps(&env));

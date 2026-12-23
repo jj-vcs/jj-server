@@ -26,6 +26,8 @@
 #   WORKSPACE_DIR:    Destination checkout directory (default: /workspace)
 #   JJ_BIN:           Path to custom jj binary (default: jj)
 #   JJ_SERVER_CLIENT_AUTH_TOKEN: Bearer JWT / ServiceAccount token forwarded by jj
+#   JJ_SERVER_CLIENT_AUTH_ORIGINS: Origins the token is sent to (default: JJ_SERVER_URL when
+#                     the token is set; jj refuses an unbound token over non-loopback http://)
 
 set -euo pipefail
 
@@ -54,6 +56,10 @@ set -euo pipefail
     exit 1
   fi
 )
+
+if [[ -n "${JJ_SERVER_CLIENT_AUTH_TOKEN:-}${JJ_SERVER_CLIENT_AUTH_TOKEN_FILE:-}" ]]; then
+  export JJ_SERVER_CLIENT_AUTH_ORIGINS="${JJ_SERVER_CLIENT_AUTH_ORIGINS:-$JJ_SERVER_URL}"
+fi
 
 WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
 JJ_BIN="${JJ_BIN:-jj}"
