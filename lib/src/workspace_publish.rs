@@ -40,7 +40,7 @@ use jj_server_common::op_store::{PublishOperationRequest, WorkspaceUpdate};
 use jj_server_common::workspace::WorkspaceState;
 
 use crate::op_store::{operation_to_proto, read_view_from_server};
-use crate::util::{JjServerConfig, connect_op_store_client, run_on_tokio};
+use crate::util::{JjServerConfig, connect_op_store_client, publish_timed_out, run_on_tokio};
 use crate::write_batcher::get_shared_write_batcher;
 
 /// The outcome of [`publish_operation_with_workspace`].
@@ -74,7 +74,7 @@ pub enum WorkspacePublish {
 /// the view if it isn't staged, the flush of staged writes, and the publish) must finish within
 /// `timeout` (the read and the publish carry the time left as their `grpc-timeout`). If the
 /// time runs out before the publish is sent, nothing was published; once it is sent, the
-/// outcome is unknown. Either way a retry is safe.
+/// outcome is unknown. Either way a retry is safe. The time running out is `DEADLINE_EXCEEDED`.
 pub async fn publish_operation_with_workspace(
     config: &JjServerConfig,
     operation: &Operation,
@@ -117,7 +117,7 @@ pub async fn publish_operation_with_workspace(
                 )
                 .await
                 .map_err(|err| match err.downcast_ref::<tonic::Status>() {
-                    Some(status) if is_deadline(status.code()) => timed_out(timeout).into(),
+                    Some(status) if is_deadline(status.code()) => publish_timed_out(timeout).into(),
                     _ => err,
                 })?,
             };
@@ -151,7 +151,7 @@ pub async fn publish_operation_with_workspace(
                     return Ok(WorkspacePublish::PublishedRecordMoved);
                 }
                 Err(status) if is_deadline(status.code()) => {
-                    return Err(timed_out(timeout).into());
+                    return Err(publish_timed_out(timeout).into());
                 }
                 Err(status) => return Err(status.into()),
             };
@@ -176,13 +176,9 @@ pub async fn publish_operation_with_workspace(
             })
         })
         .await
-        .map_err(|_| timed_out(timeout))?
+        .map_err(|_| publish_timed_out(timeout))?
     })
     .await
-}
-
-fn timed_out(timeout: std::time::Duration) -> String {
-    format!("the publish didn't finish within {timeout:?}")
 }
 
 /// Whether `code` says the deadline ran out: the server answers `DEADLINE_EXCEEDED` (a little
@@ -488,7 +484,11 @@ mod tests {
             Vec::new(),
             Duration::from_millis(500),
         ))
-        .map_err(|err| err.to_string());
+        // A status as its code and message, so that tests see a typed deadline.
+        .map_err(|err| match err.downcast_ref::<tonic::Status>() {
+            Some(status) => format!("{:?}: {}", status.code(), status.message()),
+            None => err.to_string(),
+        });
         if let Some(batcher) = batcher {
             remove_shared_write_batcher(&config.server_url, "repo", "repo");
             assert!(
@@ -552,13 +552,19 @@ mod tests {
     #[test]
     fn test_deadline_exceeded_from_the_server_is_a_timeout() {
         let err = publish(Answer::Status(tonic::Code::DeadlineExceeded)).unwrap_err();
-        assert!(err.contains("didn't finish within"), "{err}");
+        assert!(
+            err.starts_with("DeadlineExceeded: the publish didn't finish within"),
+            "{err}"
+        );
     }
 
     #[test]
     fn test_a_server_that_never_answers_times_out() {
         let err = publish(Answer::Hang).unwrap_err();
-        assert!(err.contains("didn't finish within"), "{err}");
+        assert!(
+            err.starts_with("DeadlineExceeded: the publish didn't finish within"),
+            "{err}"
+        );
     }
 
     /// The view isn't staged (a retry after a flush, or a call without a write batcher), and
@@ -566,7 +572,10 @@ mod tests {
     #[test]
     fn test_a_view_read_that_never_answers_times_out() {
         let err = publish_with(Answer::Echo, ViewAnswer::Hang, false).unwrap_err();
-        assert!(err.contains("didn't finish within"), "{err}");
+        assert!(
+            err.starts_with("DeadlineExceeded: the publish didn't finish within"),
+            "{err}"
+        );
     }
 
     #[test]

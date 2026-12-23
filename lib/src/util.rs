@@ -28,6 +28,8 @@
 //! handshakes, or leaking dead channels from short-lived caller runtimes.
 //!
 //! # Cross-Process and RPC Boundaries
+//! Publish RPCs go through [`send_publish`], with a deadline: after `DEADLINE_EXCEEDED`,
+//! whether the operation became a head is unknown, and callers read the heads again.
 //! [`run_on_tokio`] bridges `jj_lib`'s executor-agnostic async traits onto
 //! [`SHARED_RUNTIME`] via non-blocking `JoinHandle` awaits, while [`run_async`] bridges
 //! synchronous initialization entry points safely from any thread context.
@@ -414,6 +416,61 @@ pub fn is_grpc_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// The time a publish RPC (`UpdateOpHeads`, `PublishOperation`, a `BatchWrite` that publishes)
+/// may take without objects to carry: [`publish_timeout`] adds time for those.
+pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The bytes per second [`publish_timeout`] allows for a publish's objects.
+const PUBLISH_BYTES_PER_SECOND: u64 = 512 * 1024;
+
+/// How long a publish RPC whose request is `request_bytes` long may take: [`PUBLISH_TIMEOUT`],
+/// plus a second for every 512 KiB of it, so that a slow link can carry a full `BatchWrite`.
+/// jj-server's own deadline for an RPC (60 s by default) still applies: it takes the shorter.
+pub fn publish_timeout(request_bytes: usize) -> Duration {
+    let bytes = u64::try_from(request_bytes).unwrap_or(u64::MAX);
+    PUBLISH_TIMEOUT + Duration::from_secs(bytes / PUBLISH_BYTES_PER_SECOND)
+}
+
+/// Sends a publish RPC: `message`, by `call`, within `timeout`. The request carries `timeout`
+/// as its `grpc-timeout`, so that the server bounds its own calls by it; the client gives up
+/// at `timeout` too, for a server that never answers.
+///
+/// # Errors
+///
+/// The RPC's status; `DEADLINE_EXCEEDED` when `timeout` runs out first. Whether the operation
+/// became a head is unknown then: read the heads before publishing it again, as a publish of
+/// an operation that another one builds on by now would make it a head again.
+pub async fn send_publish<M, T, Fut>(
+    message: M,
+    timeout: Duration,
+    call: impl FnOnce(Request<M>) -> Fut,
+) -> Result<T, Status>
+where
+    Fut: Future<Output = Result<T, Status>>,
+{
+    let mut request = Request::new(message);
+    request.set_timeout(timeout);
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, call(request)).await {
+        // tonic's channel enforces `grpc-timeout` too, and reports it as `CANCELLED`; its timer
+        // and ours fire on the same tick, in either order. A `CANCELLED` from upstream that
+        // comes after the deadline is taken for it too: the outcome is unknown either way.
+        Ok(Err(status))
+            if status.code() == tonic::Code::Cancelled && started.elapsed() >= timeout =>
+        {
+            Err(publish_timed_out(timeout))
+        }
+        Ok(result) => result,
+        Err(_) => Err(publish_timed_out(timeout)),
+    }
+}
+
+/// The error of a publish that didn't finish within `timeout`: `DEADLINE_EXCEEDED`, a typed
+/// status that callers can tell from the server's other answers.
+pub fn publish_timed_out(timeout: Duration) -> Status {
+    Status::deadline_exceeded(format!("the publish didn't finish within {timeout:?}"))
+}
+
 fn build_endpoint(url_str: &str) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     // gRPC servers enforce a default 5-minute minimum ping interval and reject pings when no
     // streams are active (`too_many_pings`), so omit `keep_alive_while_idle`.
@@ -750,6 +807,82 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_a_publish_that_never_answers_is_deadline_exceeded() {
+        let timeout = Duration::from_millis(50);
+        let status = send_publish((), timeout, |_| {
+            std::future::pending::<Result<(), Status>>()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+        assert!(
+            status.message().contains("didn't finish within 50ms"),
+            "{status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_publish_carries_its_deadline() {
+        let timeout = Duration::from_secs(7);
+        let header = send_publish((), timeout, |request| async move {
+            Ok::<_, Status>(request.metadata().get("grpc-timeout").cloned())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            header.as_ref().map(|value| value.to_str().unwrap()),
+            Some("7000000u"),
+            "the request carries no grpc-timeout of 7 s"
+        );
+    }
+
+    /// A jj-server that accepts the connection and never answers: the publish ends at its
+    /// deadline with `DEADLINE_EXCEEDED`, through tonic's channel, which enforces the
+    /// `grpc-timeout` too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_publish_to_a_server_that_never_answers_is_deadline_exceeded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let timeout = Duration::from_millis(300);
+        let status = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut client = connect_op_store_client(format!("http://{address}"))
+                .await
+                .unwrap();
+            let request = jj_server_common::op_store::UpdateOpHeadsRequest::default();
+            send_publish(request, timeout, |request| client.update_op_heads(request)).await
+        })
+        .await
+        .expect("the publish didn't end")
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_publish_passes_on_the_servers_answer() {
+        let status = send_publish((), PUBLISH_TIMEOUT, |_| async {
+            Err::<(), _>(Status::aborted("moved"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted);
+    }
+
+    #[test]
+    fn test_publish_timeout_grows_with_the_request() {
+        assert_eq!(publish_timeout(0), PUBLISH_TIMEOUT);
+        assert_eq!(
+            publish_timeout(jj_server_common::MAX_BATCH_FILE_BYTES),
+            PUBLISH_TIMEOUT + Duration::from_secs(32)
+        );
+    }
 
     /// Installs, once per test binary, a global subscriber with an OpenTelemetry layer: the
     /// shared runtime's threads see only the global one.
