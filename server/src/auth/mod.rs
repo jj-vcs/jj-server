@@ -57,6 +57,8 @@ mod admission;
 mod authorize;
 mod authorized_store;
 mod bearer;
+#[cfg(test)]
+mod boundary_tests;
 pub mod commit_token;
 mod config_file;
 mod google;

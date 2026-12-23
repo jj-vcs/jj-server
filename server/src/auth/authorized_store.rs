@@ -30,7 +30,7 @@
 //! # Grants
 //! Every `pub` and `pub(crate)` method on [`AuthorizedStore`] first obtains a typed
 //! [`Granted`] from [`authorize`] and then reads only the repository, project or namespace the
-//! grant names. The raw store leaves this module only inside a
+//! grant names (pinned by `boundary_tests`). The raw store leaves this module only inside a
 //! [`RepoAccess`] (built from a repository grant, typed [`WriteAccess`] only for a write handle
 //! and a `RepoStateWrite` grant) or a [`ProjectObjects`] (pinned to one granted project).
 //!
@@ -465,7 +465,7 @@ pub(crate) type ProjectGate<'a> = dyn Fn(&str) -> Result<(), Status> + Send + Sy
 /// write policy unconditionally.
 ///
 /// Every public method begins by asking [`authorize`] for a typed [`Granted`] and then uses the
-/// project or repository that grant names. When
+/// project or repository that grant names (pinned by a structural test). When
 /// `enforce_actor_repo_suffix` is enabled for OIDC actor callers, enforcement isolates
 /// **repository-scoped mutations** (`register_repo_in_project`, `delete_repository`,
 /// `put_operation`, `put_view`, `update_op_heads`, `publish_operation`, `reconcile_op_heads`,
