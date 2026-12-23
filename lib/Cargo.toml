@@ -9,7 +9,7 @@ jj-lib = "0.48.0"
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
-gix = "0.85.0"
+gix = "0.90.0"
 h2 = "0.4.15"
 hex = "0.4"
 hyper-util = { version = "0.1.20", features = ["tokio"] }
