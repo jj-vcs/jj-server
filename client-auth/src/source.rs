@@ -16,7 +16,7 @@
 //!
 //! # Invariants
 //! The set is closed: `gcloud` (an absolute path, configured or resolved once from `PATH`)
-//! only. Only the user's own, ownership-checked credentials file can
+//! and the GCE metadata server. Only the user's own, ownership-checked credentials file can
 //! name a program (`gcloud_path`), and it always runs with the fixed gcloud argv.
 //! A fetch is blocking and runs on its own thread, so the async callers work on any executor,
 //! including a current-thread Tokio runtime, without `block_in_place`. A token is accepted
@@ -35,6 +35,7 @@ use crate::token_file::{bearer_header, scrub};
 /// Longest email shown from a token's unverified claim (the longest valid address).
 const MAX_SHOWN_EMAIL_CHARS: usize = 254;
 
+pub(crate) mod gce_metadata;
 pub(crate) mod gcloud;
 
 /// A token a source returned, after the checks in [`FetchedToken::accept`].

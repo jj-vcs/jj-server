@@ -413,6 +413,11 @@ account = "alice@example.com"    # required; the token's email must match it
 # gcloud_path = "/opt/google-cloud-sdk/bin/gcloud"   # optional; else `gcloud` on PATH
 
 [[origin]]
+url = "https://jj.ci.example"
+source = "gce_metadata"          # a VM's service-account ID token
+audience = "https://jj.ci.example"
+
+[[origin]]
 url = "http://jj.internal:8080"
 source = "token_file"
 token_file = "/run/secrets/jj-internal.token"
@@ -420,7 +425,7 @@ allow_plaintext = true   # needed to send a credential in clear to a non-loopbac
 ```
 
 * **Trust checks:** On Unix the file and its directory must be owned by you (or root) and not be group- or world-writable. The file must not be a symbolic link. Unknown keys, unknown sources, duplicate origins and relative paths are errors. Any error in the file fails every connection that would use a credential, instead of falling back to none.
-* **Sources:** `gcloud` runs gcloud with a fixed command line, no shell, a 10 s timeout and no client credential variables, and refuses a token whose `email` is not the pinned `account` (so a VM's service account is never used by accident). Tokens are fetched before the first request and renewed in the background five minutes before they expire; they are kept in memory only.
+* **Sources:** `gcloud` runs gcloud with a fixed command line, no shell, a 10 s timeout and no client credential variables, and refuses a token whose `email` is not the pinned `account` (so a VM's service account is never used by accident). `gce_metadata` asks the metadata server at `169.254.169.254` for a `format=full` token. Tokens are fetched before the first request and renewed in the background five minutes before they expire; they are kept in memory only.
 * **Per-origin binding:** `jj`, `jj-server-thin` and `jj-server-daemon` canonicalise each server URL (lower-case host, default port dropped) and look up its entry. An origin without an entry gets no credential. Loopback origins are not exempt.
 * **Plaintext:** A credential is refused for a non-loopback `http://` origin unless its entry sets `allow_plaintext = true`. The per-user daemon refuses such a request unless the client marked it as allowed.
 * **Legacy variables:** `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` and `JJ_SERVER_CLIENT_AUTH_TOKEN` still work, with a warning. Set `JJ_SERVER_CLIENT_AUTH_ORIGINS` to a comma-separated list of origins to limit them to those servers; without it they go to every server, which a later release will stop. A legacy variable and a file entry that both apply to one origin is an error. `JJ_SERVER_COMMIT_TOKEN` follows the same origin rules.
