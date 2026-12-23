@@ -177,6 +177,10 @@ impl TokenSource for GcloudSource {
     fn describe(&self) -> String {
         format!("gcloud (account {})", self.account)
     }
+
+    fn rejection_hint(&self) -> String {
+        format!("Run `gcloud auth login {}`.", self.account)
+    }
 }
 
 /// The first stderr line starting with `ERROR:`, without control characters and bounded.

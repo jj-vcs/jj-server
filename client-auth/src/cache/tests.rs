@@ -386,6 +386,97 @@ fn a_discarded_token_is_deleted_only_while_the_entry_still_holds_it() {
     assert_eq!(b.fetch().unwrap().raw(), fresh.raw());
 }
 
+/// A rejected token leaves the shared entry when it is rejected, not at this process's next
+/// fetch, so a command that exits first does not hand it to the next command. While another
+/// fetch holds the lock, the entry is left to the deferred path.
+#[test]
+fn a_rejected_token_leaves_the_cache_at_once_when_the_lock_is_free() {
+    let Some(base) = tmpfs_base() else { return };
+    let cache = leak(TokenCache::open_in(base.path()).unwrap());
+    let key = TokenCache::key("gcloud", ACCOUNT);
+    let entry = base.path().join(CACHE_DIR_NAME).join(&key);
+    let fake = FakeGcloud::printing_token(&token_for(ACCOUNT, 3600));
+    let a = CachedSource::new(fake.source(), Some(cache), "gcloud", ACCOUNT.to_string());
+    let first = a.fetch().unwrap();
+    assert!(entry.exists());
+    a.discard(&first);
+    assert!(!entry.exists(), "the rejected token is still cached");
+
+    fake.set_token(&token_for(ACCOUNT, 3500));
+    let second = a.fetch().unwrap();
+    assert_eq!(fake.runs(), 2);
+    let held = cache.lock(&key).unwrap();
+    a.discard(&second);
+    assert!(
+        entry.exists(),
+        "the entry was deleted under another holder's lock"
+    );
+    drop(held);
+    fake.set_token(&token_for(ACCOUNT, 3400));
+    let third = a.fetch().unwrap();
+    assert_eq!(
+        fake.runs(),
+        3,
+        "the deferred path did not delete the rejected token"
+    );
+    assert_ne!(third.raw(), second.raw());
+}
+
+/// A server rejection in one process while another process has stored a newer token in the
+/// shared entry: the entry keeps the newer token, and the replacement uses it without running
+/// gcloud. When the entry still holds the rejected token, the replacement deletes it and runs
+/// gcloud.
+#[test]
+fn a_rejection_keeps_a_newer_token_another_process_stored() {
+    let Some(base) = tmpfs_base() else { return };
+    let cache = leak(TokenCache::open_in(base.path()).unwrap());
+    let entry = base
+        .path()
+        .join(CACHE_DIR_NAME)
+        .join(TokenCache::key("gcloud", ACCOUNT));
+    let fake_a = FakeGcloud::printing_token(&token_for(ACCOUNT, 3600));
+    let fake_b = FakeGcloud::printing_token(&token_for(ACCOUNT, 3500));
+    let managed = crate::managed::ManagedToken::new(Arc::new(CachedSource::new(
+        fake_a.source(),
+        Some(cache),
+        "gcloud",
+        ACCOUNT.to_string(),
+    )));
+    let other = CachedSource::new(fake_b.source(), Some(cache), "gcloud", ACCOUNT.to_string());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    rt.block_on(managed.ensure()).unwrap();
+    let rejected = managed.current().unwrap();
+    // The other process refreshes and stores a newer token.
+    other.forget();
+    let newer = other.fetch().unwrap();
+
+    managed.reject_if_current(Some(rejected.as_bytes()));
+    assert_eq!(
+        std::fs::read_to_string(&entry).unwrap(),
+        newer.raw(),
+        "the rejection deleted another process's newer token"
+    );
+    rt.block_on(managed.ensure_replaced()).unwrap();
+    assert_eq!(managed.current().unwrap(), newer.header);
+    assert_eq!(fake_a.runs(), 1, "the newer cached token was used");
+
+    // Now the entry holds the token that is rejected: it is deleted and gcloud runs.
+    fake_a.set_token(&token_for(ACCOUNT, 3400));
+    managed.reject_if_current(Some(newer.header.as_bytes()));
+    rt.block_on(managed.ensure_replaced()).unwrap();
+    assert_eq!(fake_a.runs(), 2);
+    let fresh = managed.current().unwrap();
+    assert_ne!(fresh, newer.header);
+    assert_eq!(
+        format!("Bearer {}", std::fs::read_to_string(&entry).unwrap()),
+        fresh.to_str().unwrap()
+    );
+}
+
 const UMASK_CHILD_VAR: &str = "JJ_SERVER_TOKEN_CACHE_TEST_UMASK_BASE";
 
 /// Runs in a child process, so its umask does not affect other tests; a no-op otherwise.

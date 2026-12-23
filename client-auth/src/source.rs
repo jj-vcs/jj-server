@@ -142,6 +142,10 @@ pub(crate) trait TokenSource: Send + Sync + fmt::Debug {
     }
     /// The source for messages, such as `gcloud (account alice@example.com)`.
     fn describe(&self) -> String;
+    /// What the user can do when the server rejects this source's token.
+    fn rejection_hint(&self) -> String {
+        format!("Check the credential from {}.", self.describe())
+    }
 }
 
 /// Runs `f` on a new thread and awaits its result without needing any particular executor.
