@@ -57,6 +57,8 @@ pub(crate) const REJECTED_TOKEN_BACKOFF: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct State {
     current: Option<FetchedToken>,
+    // Share the short-token renewal deadline across foreground and background fetches.
+    short_refresh_at: Option<Instant>,
     last_error: Option<AuthError>,
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -134,14 +136,18 @@ impl ManagedToken {
     /// rejection starts at most one fetch per block.
     fn needs_fetch(&self, margin: Duration) -> bool {
         let st = self.lock();
+        let now = SystemTime::now();
         st.rejected
-            || st
-                .current
-                .as_ref()
-                .is_none_or(|tok| tok.usable_until <= SystemTime::now() + margin)
+            || st.current.as_ref().is_none_or(|tok| {
+                tok.usable_until <= now
+                    || st.short_refresh_at.map_or_else(
+                        || tok.usable_until <= now + margin,
+                        |due| due <= Instant::now(),
+                    )
+            })
     }
 
-    /// Makes sure a token usable for at least [`REFRESH_MARGIN`] is warm, fetching if needed.
+    /// Reuse a warm token until its scheduled renewal or expiry.
     ///
     /// If the caller drops this future while a fetch runs, the fetch thread finishes on its
     /// own and its result is discarded; a later call may then start a second fetch. Callers
@@ -221,6 +227,12 @@ impl ManagedToken {
         }
         match result {
             Ok(tok) => {
+                let remaining = tok
+                    .usable_until
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                st.short_refresh_at = (remaining <= REFRESH_MARGIN)
+                    .then(|| Instant::now() + (remaining / 2).max(MIN_BACKOFF));
                 st.current = Some(tok);
                 st.rejected = false;
                 st.last_error = None;
@@ -284,6 +296,7 @@ impl ManagedToken {
         self.source.forget();
         let mut st = self.lock();
         st.current = None;
+        st.short_refresh_at = None;
         st.rejected = false;
         st.last_error = None;
         st.retry_at = None;
@@ -304,37 +317,43 @@ impl ManagedToken {
         if let Some(at) = st.retry_at {
             return at.saturating_duration_since(Instant::now());
         }
+        if let Some(at) = st.short_refresh_at {
+            return at.saturating_duration_since(Instant::now());
+        }
         match &st.current {
             Some(tok) => {
                 let remaining = tok
                     .usable_until
                     .duration_since(SystemTime::now())
                     .unwrap_or(Duration::ZERO);
-                let wait = remaining.saturating_sub(REFRESH_MARGIN);
-                // A token shorter-lived than the margin is renewed at half its remaining life,
-                // never in a tight loop.
-                if wait.is_zero() {
-                    (remaining / 2).max(MIN_BACKOFF)
-                } else {
-                    wait
-                }
+                remaining.saturating_sub(REFRESH_MARGIN)
             }
             None => Duration::ZERO,
         }
     }
 
-    /// The refresh task, the first time it is asked for; `None` afterwards. The caller must
-    /// spawn it on a runtime that lives as long as the process (the lib's shared runtime,
-    /// or jj-server-thin's main runtime); a dropped task is not restarted, and the token is
-    /// then renewed only by later `ensure` calls.
+    /// At most one live refresh future. Dropping it releases the reservation even before polling.
     pub(crate) fn refresh_task(
         self: &Arc<Self>,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         if self.refresh_started.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let this = Arc::downgrade(self);
-        Some(async move { Self::refresh_loop(this).await })
+        // Clears the flag when the task ends or is dropped, so a later caller can start one.
+        // Holds the token weakly, like the loop.
+        struct Reservation(Weak<ManagedToken>);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                if let Some(token) = self.0.upgrade() {
+                    token.refresh_started.store(false, Ordering::Release);
+                }
+            }
+        }
+        let reservation = Reservation(Arc::downgrade(self));
+        Some(async move {
+            Self::refresh_loop(Weak::clone(&reservation.0)).await;
+            drop(reservation);
+        })
     }
 
     /// Ends once the token is dropped; holds it only while deciding or fetching, never across
@@ -577,6 +596,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn short_lived_tokens_coalesce_across_waiters() {
+        let source = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            lifetime_secs: 60,
+            fail_from: usize::MAX,
+            delay: Duration::from_millis(10),
+            forgets: AtomicUsize::new(0),
+        });
+        let m = ManagedToken::new(source.clone());
+        tokio::try_join!(m.ensure(), m.ensure(), m.ensure()).unwrap();
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        m.lock().short_refresh_at = Some(Instant::now());
+        m.ensure().await.unwrap();
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_short_lived_token_is_not_refreshed_in_a_tight_loop() {
         let m = managed(60, usize::MAX, 0);
         m.ensure().await.unwrap();
@@ -650,7 +686,8 @@ mod tests {
             SystemTime::now() + REFRESH_MARGIN + Duration::from_millis(50);
         let task = m.refresh_task().expect("first call returns the task");
         assert!(m.refresh_task().is_none());
-        let handle = tokio::spawn(task);
+        drop(task);
+        let handle = tokio::spawn(m.refresh_task().unwrap());
         for _ in 0..200 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             if m.current().unwrap() != first {
@@ -659,5 +696,7 @@ mod tests {
         }
         assert_ne!(m.current().unwrap(), first);
         handle.abort();
+        let _ = handle.await;
+        assert!(m.refresh_task().is_some());
     }
 }

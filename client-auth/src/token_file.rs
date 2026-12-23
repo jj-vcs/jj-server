@@ -51,8 +51,7 @@ pub(crate) fn bearer_header(token: &str) -> Option<MetadataValue<Ascii>> {
 }
 
 pub(crate) fn scrub(mut bytes: Vec<u8>) {
-    bytes.fill(0);
-    std::hint::black_box(bytes.as_slice());
+    zeroize::Zeroize::zeroize(&mut bytes);
 }
 
 /// Reads a token file and returns its `Bearer` header. `label` names the setting in errors.

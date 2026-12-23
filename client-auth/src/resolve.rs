@@ -333,7 +333,7 @@ impl OriginCredential {
         }
     }
 
-    /// The background refresh task for a refreshing source, returned once per origin; the
+    /// At most one live refresh task per origin. Dropping it allows a replacement. The
     /// caller spawns it on a long-lived Tokio runtime with timers enabled.
     pub fn refresh_task(&self) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         match &self.kind {
