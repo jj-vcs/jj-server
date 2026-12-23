@@ -1911,6 +1911,53 @@ async fn k8s_tokenreview_accepts_caches_rotates_sa_token_and_rejects_invalid() {
 }
 
 #[tokio::test]
+async fn tokenreview_only_layer_routes_tokens_whose_issuer_is_not_a_url_to_tokenreview() {
+    // With no issuer table, a ServiceAccount token from a cluster whose issuer is not a URL
+    // (Kubernetes allows any string) reaches TokenReview, as it did before the registry.
+    let k8s = MockK8sServer::start(None).await;
+    let sa_token = |iss: &str| {
+        TestSigningKey::generate_rs256("k8s-kid-urn").sign(&json!({
+            "iss": iss,
+            "aud": "jj-server",
+            "sub": "system:serviceaccount:jj:runner",
+            "exp": now_unix_secs() + 600,
+        }))
+    };
+    let url_token = sa_token("https://kubernetes.default.svc");
+    let urn_token = sa_token("urn:example:cluster-a");
+    for token in [&url_token, &urn_token] {
+        k8s.register_token(
+            token,
+            "system:serviceaccount:jj:runner",
+            None,
+            Some("jj-server"),
+        );
+    }
+    let k8s_validator = K8sTokenReviewValidator::with_cache_ttl(
+        K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let auth_layer = ServerAuthLayer::from_validators(
+        BearerAuthInterceptor::default(),
+        None,
+        Some(k8s_validator),
+    );
+    let srv = TestGrpcServer::start(auth_layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+    let mut calls = Vec::new();
+    for token in [&url_token, &urn_token] {
+        let before = k8s.requests();
+        backend
+            .read_commit(with_bearer(ReadCommitRequest::default(), token))
+            .await
+            .expect("a registered ServiceAccount token must be accepted");
+        calls.push(k8s.requests() - before);
+    }
+    assert_eq!(calls, [1, 1], "TokenReview calls per token");
+}
+
+#[tokio::test]
 async fn static_bearer_token_and_health_check_coexist_with_oidc_and_k8s() {
     let key = TestSigningKey::generate_rs256("rsa-coexist");
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
@@ -5559,4 +5606,161 @@ async fn every_accepted_credential_is_recorded() {
         &["BackendService/ReadCommit OK"],
     );
     assert_rejections(&open_metrics, "a call with auth disabled", &[]);
+}
+
+/// Every spelling of one issuer that a token may carry in `iss`.
+fn issuer_spellings(host: &str, port: u16) -> Vec<String> {
+    let mut hosts = vec![
+        host.to_string(),
+        host.to_ascii_uppercase(),
+        format!("{host}."),
+    ];
+    let mixed: String = host
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    hosts.push(mixed);
+    let mut out = Vec::new();
+    for h in hosts {
+        // `http:/`, `http:\\` and `http:` are read as `http://` by URL parsers, so they are
+        // spellings of the same issuer too.
+        for scheme in [
+            "http://", "HTTP://", "Http://", "http:/", "http:\\", "HTTP:",
+        ] {
+            for suffix in ["", "/", "//", "?q=1", "#frag"] {
+                for (lead, trail) in [("", ""), (" ", ""), ("", "\t"), ("\n", " ")] {
+                    out.push(format!("{lead}{scheme}{h}:{port}{suffix}{trail}"));
+                    out.push(format!("{lead}{scheme}user@{h}:{port}{suffix}{trail}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn registry_routes_every_issuer_spelling_to_its_authenticator_never_to_tokenreview() {
+    let key = TestSigningKey::generate_rs256("routing-key");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let k8s = MockK8sServer::start(None).await;
+    let port: u16 = oidc
+        .issuer
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("mock issuer has a port");
+    // `localhost` gives the issuer a host name, so case and trailing-dot spellings apply.
+    let issuer = format!("http://localhost:{port}");
+    let mut oidc_config = OidcAuthConfig::new(&issuer, "jj-server");
+    // The mock's discovery document names 127.0.0.1, so point at its JWKS directly.
+    oidc_config.jwks_uri = Some(format!("{}/jwks.json", oidc.issuer));
+    let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
+        oidc: Some(oidc_config),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
+        ..Default::default()
+    })
+    .unwrap();
+    let srv = TestGrpcServer::start(auth_layer).await;
+    let mut backend = BackendServiceClient::new(srv.channel.clone());
+    let now = now_unix_secs();
+
+    let mut spellings: Vec<String> = issuer_spellings("localhost", port)
+        .into_iter()
+        .filter(|spelling| *spelling != issuer)
+        .collect();
+    // Spellings the normaliser cannot parse fail closed rather than reaching the catch-all.
+    spellings.push(format!("http://local\thost:{port}"));
+    spellings.push(format!("\u{1}http://localhost:{port}\u{1}"));
+    spellings.push(format!("http://localhost:{port}/\n/x"));
+    assert!(spellings.len() > 400);
+    for spelling in &spellings {
+        // Validly signed by the issuer's own key, so only the issuer spelling is wrong.
+        let token = key.sign(&json!({
+            "iss": spelling,
+            "aud": "jj-server",
+            "sub": "spelling-test",
+            "exp": now + 600,
+        }));
+        let err = backend
+            .read_commit(with_bearer(ReadCommitRequest::default(), &token))
+            .await
+            .expect_err("a variant issuer spelling must fail at the OIDC authenticator");
+        assert_eq!(err.code(), Code::Unauthenticated, "spelling {spelling:?}");
+    }
+    assert_eq!(
+        k8s.requests(),
+        0,
+        "no spelling of the OIDC issuer may reach TokenReview"
+    );
+
+    // Control: a JWT from another issuer does reach the catch-all.
+    let other = key.sign(&json!({
+        "iss": "http://other-issuer.localhost:1",
+        "aud": "jj-server",
+        "sub": "other",
+        "exp": now + 600,
+    }));
+    let _ = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &other))
+        .await;
+    assert_eq!(k8s.requests(), 1);
+
+    // The exact issuer still verifies.
+    let exact = key.sign(&json!({
+        "iss": issuer,
+        "aud": "jj-server",
+        "sub": "exact",
+        "exp": now + 600,
+    }));
+    backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &exact))
+        .await
+        .expect("the exact configured issuer must verify");
+    assert_eq!(k8s.requests(), 1);
+}
+
+#[tokio::test]
+async fn tokenreview_accepts_only_service_account_users() {
+    let k8s = MockK8sServer::start(None).await;
+    let validator =
+        K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"))
+            .unwrap();
+    for (label, username) in [
+        ("human", "alice@example.com"),
+        ("node", "system:node:worker-1"),
+        ("admin", "kubernetes-admin"),
+        ("lookalike", "system:serviceaccounts:ns"),
+        ("upper", "SYSTEM:SERVICEACCOUNT:ns:sa"),
+        ("empty", "system:serviceaccount:"),
+        ("no-name", "system:serviceaccount:ns"),
+        ("empty-name", "system:serviceaccount:ns:"),
+        ("extra", "system:serviceaccount:ns:sa:extra"),
+        ("slash", "system:serviceaccount:ns/x:sa"),
+    ] {
+        let token = make_k8s_sa_jwt(label);
+        k8s.register_token(&token, username, None, Some("jj-server"));
+        let err = validator
+            .verify(&token)
+            .await
+            .expect_err("a non-ServiceAccount user must be rejected");
+        assert!(err.contains("not a ServiceAccount"), "{label}: {err}");
+    }
+    let token = make_k8s_sa_jwt("real-sa");
+    k8s.register_token(
+        &token,
+        "system:serviceaccount:ns:sa",
+        None,
+        Some("jj-server"),
+    );
+    assert_eq!(
+        validator.verify(&token).await.unwrap().subject(),
+        "system:serviceaccount:ns:sa"
+    );
 }

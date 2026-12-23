@@ -502,7 +502,8 @@ struct Args {
     auth_enforce_actor_repo_suffix: bool,
 
     /// Optional Kubernetes API server URL (or full `tokenreviews` URL) for ServiceAccount
-    /// `TokenReview` authentication (requires `--auth-k8s-tokenreview-aud`)
+    /// `TokenReview` authentication (requires `--auth-k8s-tokenreview-aud`). Only ServiceAccount
+    /// users are accepted
     #[arg(
         long = "auth-k8s-tokenreview-url",
         env = "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL"
