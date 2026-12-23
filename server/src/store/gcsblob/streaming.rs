@@ -47,11 +47,14 @@ use crate::store::{
     BlobRecord, BlobStore, StoreError, StoreResult, expected_range_len, stream_inline_blob,
 };
 
-/// Returns `file` rewound, with the CRC32C of all its contents. The read and hash run in one task
-/// on the blocking pool, which stops at its next read once this future is dropped.
+/// Returns `file` rewound, with the CRC32C of all its contents, which must be `size` bytes: a file
+/// whose length changed since it was checked fails, rather than upload a shorter or longer payload
+/// under the blob's id. The read and hash run in one task on the blocking pool, which stops at its next read once
+/// this future is dropped.
 pub(super) async fn file_crc32c(
     file: tokio::fs::File,
     path: &Path,
+    size: u64,
 ) -> StoreResult<(tokio::fs::File, u32)> {
     use std::io::{Read, Seek};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +78,7 @@ pub(super) async fn file_crc32c(
     let hashed = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         file.rewind()?;
         let mut crc = 0;
+        let mut total = 0u64;
         let mut buf = vec![0; 1 << 20];
         loop {
             if cancelled.load(Ordering::Relaxed) {
@@ -88,13 +92,24 @@ pub(super) async fn file_crc32c(
                 break;
             }
             crc = crc32c::crc32c_append(crc, &buf[..n]);
+            total += n as u64;
+            // Grown: no need to read the rest.
+            if total > size {
+                break;
+            }
         }
         file.rewind()?;
-        Ok((file, crc))
+        Ok((file, crc, total))
     })
     .await
     .map_err(|e| StoreError::Backend(format!("CRC32C task of {} failed: {e}", path.display())))?;
-    let (file, crc) = hashed.map_err(read_err)?;
+    let (file, crc, total) = hashed.map_err(read_err)?;
+    if total != size {
+        return Err(StoreError::Backend(format!(
+            "staged blob {} changed while hashing: read {total} bytes, expected {size}",
+            path.display()
+        )));
+    }
     Ok((tokio::fs::File::from_std(file), crc))
 }
 
@@ -105,14 +120,16 @@ tokio::task_local! {
 }
 
 /// Whether `err` is Cloud Storage refusing an upload whose payload does not match the CRC32C sent
-/// with it: an HTTP 400 that names the CRC32C ("Provided CRC32C ... doesn't match calculated
-/// CRC32C ..."). Other 400s, such as a requester-pays bucket without a user project, are not.
+/// with it: an HTTP 400 that says so ("Provided CRC32C ... doesn't match calculated CRC32C ...").
+/// Other 400s, such as a requester-pays bucket without a user project or a malformed CRC32C, are
+/// not.
 pub(super) fn is_crc32c_refusal(err: &google_cloud_gax::error::Error) -> bool {
-    const NEEDLE: &[u8] = b"CRC32C";
+    const PHRASE: &str = "doesn't match calculated CRC32C";
+    const NEEDLE: &[u8] = PHRASE.as_bytes();
     err.http_status_code() == Some(400)
         && (err
             .status()
-            .is_some_and(|status| status.message.contains("CRC32C"))
+            .is_some_and(|status| status.message.contains(PHRASE))
             || err
                 .http_payload()
                 .is_some_and(|payload| payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)))
@@ -480,7 +497,7 @@ where
             // threshold sends the CRC32C as a trailing multipart part, which fake-gcs-server
             // stores as object data (jj-vcs/jj-server#110). Larger uploads read the file
             // twice either way: the client precomputes their CRC32C itself.
-            let (file, crc32c) = file_crc32c(file, temp_path).await?;
+            let (file, crc32c) = file_crc32c(file, temp_path, size).await?;
             let res = self
                 .client
                 .write_object(&self.bucket_resource, key, file)
