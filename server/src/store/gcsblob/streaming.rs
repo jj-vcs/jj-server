@@ -87,7 +87,12 @@ pub(super) async fn file_crc32c(
                     "the upload was cancelled",
                 ));
             }
-            let n = file.read(&mut buf)?;
+            let n = match file.read(&mut buf) {
+                Ok(n) => n,
+                // A signal interrupted the read before it read anything: read again.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 break;
             }
