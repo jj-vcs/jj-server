@@ -59,6 +59,7 @@ All names carry the `jj_server_` prefix. The `blob_*` metrics refer to the prima
 | `blob_singleflight_coalesced_total` | counter | | Concurrent fetches of one blob merged into one | `ReplicatedBlobStore` |
 | `commit_graph_cache_requests_total` | counter | `result` = `hit`, `miss` | Lookups in the opt-in shared commit-graph cache (`--shared-commit-graph-cache-entries`). `result="miss"` counts leader misses initiating a fetch and excludes coalesced singleflight waiters counted in `commit_graph_cache_singleflight_coalesced_total` | [server/src/jj_lib_adapters/index/shared_cache.rs](../server/src/jj_lib_adapters/index/shared_cache.rs) |
 | `commit_graph_cache_singleflight_coalesced_total` | counter | | Concurrent commit-graph lookups merged into one in-flight fetch | [server/src/jj_lib_adapters/index/shared_cache.rs](../server/src/jj_lib_adapters/index/shared_cache.rs) |
+| `auth_jwks_stale_served_total` | counter | | Token verifications that used cached OIDC or Google JWKS signing keys because a refresh failed. Keys stay usable at most `jwks_max_stale_age` (1 hour) after their last successful fetch, 45 minutes past the 15-minute cache lifetime for Google; after that, verification fails with `UNAVAILABLE` until a fetch succeeds. Each failed refresh also logs a warning | `OidcValidator` in [server/src/auth/oidc.rs](../server/src/auth/oidc.rs) |
 | `panics_total` | counter | | Panics caught in request handlers and middleware | [server/src/resilience/mod.rs](../server/src/resilience/mod.rs) |
 | `cas_mirror_dropped_total` | counter | | Reserved, always 0 | |
 
@@ -73,7 +74,7 @@ All names carry the `jj_server_` prefix. The `blob_*` metrics refer to the prima
 
 ### /statz
 
-`/statz` holds the counters and gauges from `/metrics` in one JSON object, without the RPC histograms, `rpc_requests_total`, `auth_rejections_total`, and `rpc_in_flight`. Some keys differ from the Prometheus names:
+`/statz` holds the counters and gauges from `/metrics` in one JSON object, without the RPC histograms, `rpc_requests_total`, `auth_rejections_total`, `auth_jwks_stale_served_total`, and `rpc_in_flight`. Some keys differ from the Prometheus names:
 
 | `/statz` key | Prometheus series |
 |---|---|
@@ -118,7 +119,7 @@ Every RPC runs under a `grpc_rpc` tracing span with an `x-request-id`, which jj-
 
 Lines on the `audit` tracing target are on by default (`audit=info`), also when `RUST_LOG` sets other levels without naming `audit`. They never contain a credential.
 
-* **Admission:** `event="admitted"` (INFO) records `caller_kind`, `caller_issuer`, `caller_subject` (the token's stable subject), `caller_email`, the `rule` that admitted the caller (such as `admit.subjects`, `admin_subjects`, `static_tokens.role`, or `legacy` for the `--auth-*` flags), `caller_role`, and `create_projects`. `event="not_admitted"` (WARN) records the principal and the reason the caller was given. Each replica logs a given decision at most once every 5 minutes, so every admitted principal appears without a line per call, and a changed rule, role or email shows up as a new line. Use these lines to confirm who a caller is, and who was refused after a rule was removed.
+* **Admission:** `event="admitted"` (INFO) records `caller_kind`, `caller_issuer`, `caller_subject` (the token's stable subject), `caller_email`, the `rule` that admitted the caller (such as `admit.subjects`, `admin_subjects`, `static_tokens.role`, or `legacy` for the `--auth-*` flags), `caller_role`, and `create_projects`. Google users are admitted by `google.users.admin_emails`, `google.users.emails` or `google.users.domains`. `event="not_admitted"` (WARN) records the principal and the reason the caller was given; a validly signed Google token that fits no token class, such as one issued to another client (`azp`), has `caller_kind="unclassified"`. Each replica logs a given decision at most once every 5 minutes, so every admitted principal appears without a line per call, and a changed rule, role or email shows up as a new line. Use these lines to confirm who a caller is, and who was refused after a rule was removed.
 * **Registration and deletion:** `Namespace registered` (project and repository registration) and `delete_repository` / `delete_repository_rejected` record the caller's kind, principal, subject, verified email and role.
 
 ## Traces

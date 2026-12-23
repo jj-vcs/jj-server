@@ -573,6 +573,14 @@ pub(crate) fn author_for_identity(identity: Option<&CallerIdentity>) -> (String,
     let Some(caller) = identity else {
         return ("jj-server".to_string(), "jj-server@localhost".to_string());
     };
+    // A verified email (Google Workspace users): the local part names the author.
+    if caller.kind() == CallerKind::OidcUser
+        && let Some((raw_name, raw_email)) = crate::auth::git_author_from_email(caller)
+    {
+        let name = sanitize_git_ident(&raw_name, "jj-server");
+        let email = sanitize_git_ident(&raw_email, "jj-server@localhost");
+        return (name, email);
+    }
     match caller.kind() {
         CallerKind::OidcActor => {
             let raw_name = caller

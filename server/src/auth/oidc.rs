@@ -20,7 +20,9 @@
 //! the configured issuer here (see `issuer::normalize_issuer`), where decoding still requires
 //! exact issuer equality, so variants never fall through to other authenticators.
 //! Construction refuses known public multi-tenant issuers in every normalised spelling, because
-//! this validator admits every verified token and has no allowlist.
+//! the generic (actor) claims variant admits every verified token under the legacy flags. The
+//! Google claims variant is built only by config mode, with Google's pinned JWKS, both Google
+//! issuer spellings, RS256 only, and classification by audience (see `google`).
 //!
 //! # Concurrency and Merge Invariants
 //! Initial JWKS loads and miss-triggered refreshes serialize behind a singleflight mutex with
@@ -39,6 +41,7 @@ use jsonwebtoken::jwk::{
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
+use super::google::{GOOGLE_ISSUERS, GOOGLE_JWKS_URI, GoogleClasses, classify_google};
 use super::issuer::{normalize_issuer, public_issuer_host};
 use super::{
     Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
@@ -47,6 +50,11 @@ use super::{
 };
 
 use super::admission::VerifiedCredential;
+
+/// Clock skew tolerated on `exp` and `nbf`, in seconds: a token is accepted up to a minute after
+/// it expires and a minute before it becomes valid. Set here rather than left to the library
+/// default, so the window is a decision of this server.
+pub(super) const JWT_CLOCK_LEEWAY_SECS: u64 = 60;
 
 const DEFAULT_JWKS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(60 * 60);
@@ -187,6 +195,16 @@ pub(super) fn validate_discovery_document(
     Ok(validated_jwks_uri)
 }
 
+/// The single-string `aud` of a token whose signature has already verified.
+fn extract_verified_payload_audience(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?.trim_end_matches('=');
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims.get("aud")?.as_str().map(str::to_string)
+}
+
 #[derive(Deserialize)]
 struct UnverifiedIssuerClaim {
     #[serde(default)]
@@ -221,13 +239,34 @@ pub(super) fn extract_unverified_issuer(token: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct OidcClaims {
-    sub: String,
+pub(super) struct OidcClaims {
+    pub(super) sub: String,
     exp: u64,
     #[serde(rename = "actor.ate.dev", default)]
     actor: Option<serde_json::Value>,
     #[serde(rename = "worker-for-actor", default)]
     worker_for_actor: Option<serde_json::Value>,
+    // Read only by the Google claims variant. Untyped, so a generic issuer's unusual values
+    // never fail decoding that ignored them before.
+    #[serde(default)]
+    pub(super) aud: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) azp: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) email: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) email_verified: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) hd: Option<serde_json::Value>,
+}
+
+/// How a verified token's claims become an [`Authenticated`] credential.
+#[derive(Clone, Debug)]
+pub(super) enum ClaimsVariant {
+    /// Agent Substrate actor claims: the legacy and generic behaviour.
+    Actor,
+    /// Google ID tokens, classified by the audience they matched.
+    Google(GoogleClasses),
 }
 
 #[derive(Default)]
@@ -251,12 +290,14 @@ struct InitialJwksLookup {
 enum DecodeFailure {
     KeyOrSignature(String),
     ClaimsOrFormat(String),
+    /// The signature verified and the token has expired.
+    Expired(String),
 }
 
 impl DecodeFailure {
     fn into_message(self) -> String {
         match self {
-            Self::KeyOrSignature(msg) | Self::ClaimsOrFormat(msg) => msg,
+            Self::KeyOrSignature(msg) | Self::ClaimsOrFormat(msg) | Self::Expired(msg) => msg,
         }
     }
 }
@@ -264,6 +305,11 @@ impl DecodeFailure {
 /// Async OIDC / Agent Substrate Actor JWT validator backed by cached JWKS discovery.
 pub struct OidcValidator {
     issuer: String,
+    /// Exact `iss` values accepted; the first is the canonical issuer the identity records.
+    accepted_issuers: Vec<String>,
+    /// Exact `aud` values accepted.
+    audiences: Vec<String>,
+    claims: ClaimsVariant,
     issuer_arc: Arc<str>,
     audience_arc: Arc<str>,
     normalized_issuer: String,
@@ -334,6 +380,9 @@ impl OidcValidator {
         Ok(Self {
             issuer_arc: Arc::from(issuer.as_str()),
             audience_arc: Arc::from(audience.as_str()),
+            accepted_issuers: vec![issuer.clone()],
+            audiences: vec![audience.clone()],
+            claims: ClaimsVariant::Actor,
             issuer,
             normalized_issuer,
             audience,
@@ -348,6 +397,64 @@ impl OidcValidator {
         })
     }
 
+    /// The Google ID-token authenticator: both Google issuer spellings, Google's pinned JWKS
+    /// endpoint with no discovery, RS256 only, and claims classified by audience.
+    pub(super) fn google(classes: GoogleClasses) -> Result<Self, String> {
+        Self::google_with_jwks_uri(classes, GOOGLE_JWKS_URI.to_string())
+    }
+
+    fn google_with_jwks_uri(classes: GoogleClasses, jwks_uri: String) -> Result<Self, String> {
+        let audiences = classes.all_audiences();
+        if audiences.is_empty() {
+            return Err("Google authenticator needs at least one audience".to_string());
+        }
+        let joined_audiences = audiences.join(",");
+        let issuer = GOOGLE_ISSUERS[0].to_string();
+        let normalized_issuer =
+            normalize_issuer(&issuer).ok_or("Google issuer has no host to route by")?;
+        Ok(Self {
+            issuer_arc: Arc::from(issuer.as_str()),
+            // Every configured audience, for diagnostics; each identity records the one its
+            // token matched.
+            audience_arc: Arc::from(joined_audiences.as_str()),
+            accepted_issuers: GOOGLE_ISSUERS.iter().map(|s| s.to_string()).collect(),
+            audiences,
+            claims: ClaimsVariant::Google(classes),
+            issuer,
+            normalized_issuer,
+            audience: joined_audiences,
+            explicit_jwks_uri: Some(jwks_uri),
+            enforce_actor_repo_suffix: false,
+            jwks_ttl: DEFAULT_JWKS_CACHE_TTL,
+            jwks_max_stale_age: DEFAULT_JWKS_MAX_STALE_AGE,
+            refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
+            client: build_http_client(None)?,
+            cache: tokio::sync::RwLock::new(JwksCacheState::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// A Google authenticator whose JWKS comes from `jwks_uri`, for in-process tests that sign
+    /// tokens with a test key. Not reachable from configuration: production pins Google's JWKS.
+    #[cfg(test)]
+    pub(super) fn google_for_test(classes: GoogleClasses, jwks_uri: String) -> Self {
+        Self::google_with_jwks_uri(classes, jwks_uri).expect("test Google authenticator")
+    }
+
+    /// Shortens the JWKS cache lifetime and the refresh cooldown, so a test can pass them.
+    #[cfg(test)]
+    pub(super) fn with_jwks_timing_for_test(mut self, ttl: Duration, cooldown: Duration) -> Self {
+        self.jwks_ttl = ttl;
+        self.refresh_cooldown = cooldown;
+        self
+    }
+
+    /// The JWKS cache lifetime and how long after the last successful fetch keys stay usable.
+    #[cfg(test)]
+    pub(super) fn jwks_bounds_for_test(&self) -> (Duration, Duration) {
+        (self.jwks_ttl, self.jwks_max_stale_age)
+    }
+
     /// Overrides the bounded stale-JWKS serving window used when a post-TTL refresh fails.
     pub fn with_jwks_max_stale_age(mut self, jwks_max_stale_age: Duration) -> Self {
         self.jwks_max_stale_age = jwks_max_stale_age;
@@ -358,6 +465,8 @@ impl OidcValidator {
         &self.issuer
     }
 
+    /// The configured audience; for the Google variant, every configured audience joined by
+    /// commas (each identity records the one its token matched).
     pub fn audience(&self) -> &str {
         &self.audience
     }
@@ -479,6 +588,7 @@ impl OidcValidator {
                 if let (Some(jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at)
                     && fetched_at.elapsed() < self.jwks_max_stale_age
                 {
+                    crate::metrics::JWKS_STALE_KEYS_SERVED.inc();
                     tracing::debug!(
                         issuer = %self.issuer,
                         age_secs = fetched_at.elapsed().as_secs(),
@@ -551,6 +661,7 @@ impl OidcValidator {
                     && fetched_at.elapsed() < self.jwks_max_stale_age
                 {
                     let err_msg = err.into_message();
+                    crate::metrics::JWKS_STALE_KEYS_SERVED.inc();
                     tracing::warn!(
                         issuer = %self.issuer,
                         age_secs = fetched_at.elapsed().as_secs(),
@@ -645,9 +756,10 @@ impl OidcValidator {
         let mut validation = Validation::new(alg);
         validation.validate_exp = true;
         validation.validate_nbf = true;
+        validation.leeway = JWT_CLOCK_LEEWAY_SECS;
         validation.validate_aud = true;
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.audience]);
+        validation.set_issuer(&self.accepted_issuers);
+        validation.set_audience(&self.audiences);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
 
         let mut last_err = None;
@@ -660,6 +772,12 @@ impl OidcValidator {
                     | jsonwebtoken::errors::ErrorKind::InvalidEcdsaKey
                     | jsonwebtoken::errors::ErrorKind::InvalidRsaKey(_) => {
                         last_err = Some(err);
+                    }
+                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
+                        // `jsonwebtoken` checks claims only after the signature verifies.
+                        return Err(DecodeFailure::Expired(format!(
+                            "JWT verification failed: {err}"
+                        )));
                     }
                     _ => {
                         // Cryptographic signature verified (or token format/claims failed);
@@ -675,6 +793,73 @@ impl OidcValidator {
             || "no matching JWK found".to_string(),
             |e| format!("JWT verification failed: {e}"),
         )))
+    }
+
+    /// Expired tokens are reported distinctly only by the Google variant, and only after the
+    /// signature verified; the generic variant keeps its single invalid-credential result.
+    /// `token`'s signature has verified when this runs, so its payload is authentic; "expired"
+    /// is reported only for a token whose audience is configured, because the decoder checks
+    /// `exp` before `aud`, and a token for another audience must not look merely stale.
+    fn expired(&self, token: &str, message: String) -> VerifyError {
+        match self.claims {
+            ClaimsVariant::Actor => VerifyError::InvalidCredential(message),
+            ClaimsVariant::Google(_)
+                if !extract_verified_payload_audience(token)
+                    .is_some_and(|aud| self.audiences.contains(&aud)) =>
+            {
+                VerifyError::InvalidCredential(message)
+            }
+            ClaimsVariant::Google(_) => VerifyError::Expired(message),
+        }
+    }
+
+    fn decode_error(&self, token: &str, failure: DecodeFailure) -> VerifyError {
+        match failure {
+            DecodeFailure::Expired(message) => self.expired(token, message),
+            other => VerifyError::InvalidCredential(other.into_message()),
+        }
+    }
+
+    fn actor_authenticated(
+        &self,
+        claims: &OidcClaims,
+        subject: String,
+    ) -> Result<Authenticated, VerifyError> {
+        let is_worker_for_actor = parse_worker_for_actor(claims.worker_for_actor.as_ref());
+        let (kind, actor_uid, actor_name, atespace) = match &claims.actor {
+            None | Some(serde_json::Value::Null) => (CallerKind::OidcUser, None, None, None),
+            Some(serde_json::Value::Object(map)) => {
+                let atespace = parse_optional_claim_string(map, "atespace")
+                    .map_err(VerifyError::InvalidCredential)?;
+                let actor_name = parse_optional_claim_string(map, "actorName")
+                    .map_err(VerifyError::InvalidCredential)?;
+                let actor_uid = parse_optional_claim_string(map, "actorUID")
+                    .map_err(VerifyError::InvalidCredential)?;
+                (CallerKind::OidcActor, actor_uid, actor_name, atespace)
+            }
+            Some(_) => {
+                return Err(VerifyError::InvalidCredential(
+                    "actor.ate.dev claim must be a JSON object when present".to_string(),
+                ));
+            }
+        };
+
+        Ok(Authenticated {
+            kind,
+            issuer: Some(Arc::clone(&self.issuer_arc)),
+            subject,
+            audience: Some(Arc::clone(&self.audience_arc)),
+            email: None,
+            hosted_domain: None,
+            actor_uid,
+            actor_name,
+            atespace,
+            is_worker_for_actor,
+        })
+    }
+
+    pub(super) fn is_google(&self) -> bool {
+        matches!(self.claims, ClaimsVariant::Google(_))
     }
 
     /// The issuer in [`normalize_issuer`] form, which the authenticator registry routes by.
@@ -704,10 +889,15 @@ impl OidcValidator {
         }
         let alg = match header.alg {
             Algorithm::RS256 => Algorithm::RS256,
-            Algorithm::ES256 => Algorithm::ES256,
+            Algorithm::ES256 if matches!(self.claims, ClaimsVariant::Actor) => Algorithm::ES256,
             other => {
                 return Err(VerifyError::InvalidCredential(format!(
-                    "unsupported JWT algorithm {other:?} (only RS256 and ES256 are allowed)"
+                    "unsupported JWT algorithm {other:?} (allowed: {})",
+                    if self.is_google() {
+                        "RS256"
+                    } else {
+                        "RS256 and ES256"
+                    }
                 )));
             }
         };
@@ -715,7 +905,8 @@ impl OidcValidator {
         // Pre-filter on exact unverified `iss` before fetching JWKS so tokens from other issuers
         // (such as Kubernetes ServiceAccount JWTs) and trailing-slash / host-case variants fail
         // closed immediately without triggering discovery/JWKS network I/O or burning cooldown.
-        if extract_unverified_issuer(token).as_deref() != Some(self.issuer.as_str()) {
+        if !extract_unverified_issuer(token).is_some_and(|iss| self.accepted_issuers.contains(&iss))
+        {
             return Err(VerifyError::InvalidCredential(
                 "JWT issuer does not match configured OIDC issuer".to_string(),
             ));
@@ -726,6 +917,7 @@ impl OidcValidator {
         let claims = if !initial.keys.is_empty() {
             match self.decode_with_keys(token, alg, &initial.keys) {
                 Ok(claims) => claims,
+                Err(DecodeFailure::Expired(err)) => return Err(self.expired(token, err)),
                 Err(DecodeFailure::ClaimsOrFormat(err)) => {
                     return Err(VerifyError::InvalidCredential(err));
                 }
@@ -751,7 +943,7 @@ impl OidcValidator {
                                 && !refreshed_keys.is_empty()
                             {
                                 self.decode_with_keys(token, alg, &refreshed_keys)
-                                    .map_err(|e| VerifyError::InvalidCredential(e.into_message()))?
+                                    .map_err(|e| self.decode_error(token, e))?
                             } else {
                                 return Err(VerifyError::InvalidCredential(err));
                             }
@@ -785,41 +977,36 @@ impl OidcValidator {
                 ));
             }
             self.decode_with_keys(token, alg, &refreshed_keys)
-                .map_err(|e| VerifyError::InvalidCredential(e.into_message()))?
+                .map_err(|e| self.decode_error(token, e))?
         };
 
         let subject =
             validate_identity_text(&claims.sub, "sub").map_err(VerifyError::InvalidCredential)?;
-        let is_worker_for_actor = parse_worker_for_actor(claims.worker_for_actor.as_ref());
-        let (kind, actor_uid, actor_name, atespace) = match &claims.actor {
-            None | Some(serde_json::Value::Null) => (CallerKind::OidcUser, None, None, None),
-            Some(serde_json::Value::Object(map)) => {
-                let atespace = parse_optional_claim_string(map, "atespace")
-                    .map_err(VerifyError::InvalidCredential)?;
-                let actor_name = parse_optional_claim_string(map, "actorName")
-                    .map_err(VerifyError::InvalidCredential)?;
-                let actor_uid = parse_optional_claim_string(map, "actorUID")
-                    .map_err(VerifyError::InvalidCredential)?;
-                (CallerKind::OidcActor, actor_uid, actor_name, atespace)
+        let authenticated = match &self.claims {
+            ClaimsVariant::Actor => self.actor_authenticated(&claims, subject)?,
+            ClaimsVariant::Google(classes) => {
+                classify_google(&claims, classes, &self.issuer_arc, subject).inspect_err(|err| {
+                    // A validly signed token that fits no class is an admission decision.
+                    // The email is logged only when Google verified it, so the audit record never
+                    // names an address nobody verified.
+                    if let VerifyError::NotAdmissible(reason) = err {
+                        let verified_email = claims
+                            .email
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|_| {
+                                super::google::email_verified(claims.email_verified.as_ref())
+                            });
+                        super::admission::log_not_admitted(
+                            None,
+                            Some(&self.issuer),
+                            &claims.sub,
+                            verified_email,
+                            reason,
+                        );
+                    }
+                })?
             }
-            Some(_) => {
-                return Err(VerifyError::InvalidCredential(
-                    "actor.ate.dev claim must be a JSON object when present".to_string(),
-                ));
-            }
-        };
-
-        let authenticated = Authenticated {
-            kind,
-            issuer: Some(Arc::clone(&self.issuer_arc)),
-            subject,
-            audience: Some(Arc::clone(&self.audience_arc)),
-            email: None,
-            hosted_domain: None,
-            actor_uid,
-            actor_name,
-            atespace,
-            is_worker_for_actor,
         };
         // Bound the monotonic horizon to 24h so `Instant::checked_add` cannot overflow on distant
         // `exp` claims; `ServerAuthService` caps the emitted header TTL to

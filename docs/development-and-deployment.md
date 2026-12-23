@@ -350,8 +350,9 @@ enforce_actor_repo_suffix = true # server-wide, for actors from every issuer
 
 [static_tokens]                  # optional; secrets stay in the token file
 token_file = "/etc/jj-server/tokens"
-role = "member"                  # required: "member" or "admin"
+role = "member"                  # required; never "admin" beside [google]
 create_projects = false
+allow_alongside_public_issuers = true # required when [google] is set
 
 [[oidc]]                         # any number, each with a distinct issuer
 id = "substrate"
@@ -360,6 +361,15 @@ audience = "jj-server"
 claims = "actor"
 admit = { any = true }           # or { subjects = ["..."] }; required
 admin_subjects = []
+create_projects = false
+
+[google.users]                   # Google Workspace users with gcloud ID tokens
+audiences = ["32555940559.apps.googleusercontent.com"]
+domains = ["example.com"]        # matched against the token's hd claim only
+emails = ["contractor@partner.example"] # Workspace accounts (hd present), any domain
+                                 # consumer accounts (gmail.com, googlemail.com) are refused:
+                                 # they carry no hd, so the user class never admits them
+admin_emails = ["lead@example.com"]      # keep small: see the note below
 create_projects = false
 
 [tokenreview]                    # optional catch-all for ServiceAccount tokens
@@ -371,6 +381,8 @@ audience = "jj-server"
 admit = { subjects = ["system:serviceaccount:ci:runner"] }
 admin_subjects = ["system:serviceaccount:platform:cleanup"]
 ```
+
+The gcloud audience is shared: a token minted with `gcloud auth print-identity-token` is accepted by every service that trusts that audience, so any such service can replay it here as its user until it expires (about an hour). Hand these tokens only to services you trust, and keep `admin_emails` small. Email and domain rules trust the current owner of the domain: if a listed domain changes hands, its new owner's accounts match the same rules.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 

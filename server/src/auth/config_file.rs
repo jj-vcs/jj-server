@@ -22,6 +22,9 @@
 //! `create_projects = true`, which defaults to `false`; admins always hold it. Static tokens
 //! cannot sit beside a public-issuer authenticator unless `allow_alongside_public_issuers` is
 //! set, and then never as admins. Configured issuers must be stampable as `actor-iss`.
+//! `[google.users]` is the exception to `admit`: Google is a public issuer, so it admits only by
+//! name (hosted domains matched against `hd`, and verified emails), has no `any`, and takes
+//! admins only from `admin_emails`.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Config mode excludes the legacy `--auth-*` flags (checked in `main.rs`) and takes effect by
@@ -33,6 +36,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use super::google::{GoogleClasses, GoogleUserRules, domain_set, email_set};
 use super::registry::{AuthenticatorRegistry, JwtAuthenticator};
 use super::{
     Admission, Admit, BearerAuthInterceptor, CommitTokenAuthority, K8sTokenReviewConfig,
@@ -52,6 +56,28 @@ pub struct AuthConfigFile {
     #[serde(default)]
     oidc: Vec<OidcSection>,
     tokenreview: Option<TokenReviewSection>,
+    google: Option<GoogleSection>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleSection {
+    users: Option<GoogleUsersSection>,
+}
+
+/// Google Workspace users. No `admit` and no `any`: a public issuer admits only by name.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleUsersSection {
+    audiences: Vec<String>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    emails: Vec<String>,
+    #[serde(default)]
+    admin_emails: Vec<String>,
+    #[serde(default)]
+    create_projects: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -135,7 +161,10 @@ impl AuthConfigFile {
     /// Parses config text, rejecting unknown keys.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let config: Self = toml::from_str(raw).map_err(|err| err.to_string())?;
-        if config.static_tokens.is_none() && config.oidc.is_empty() && config.tokenreview.is_none()
+        if config.static_tokens.is_none()
+            && config.oidc.is_empty()
+            && config.tokenreview.is_none()
+            && config.google.is_none()
         {
             return Err("configures no authenticator".to_string());
         }
@@ -221,15 +250,56 @@ fn rule_admission(
     })
 }
 
+fn audience_list(field: &str, entries: &[String]) -> Result<Vec<String>, String> {
+    if entries.is_empty() {
+        return Err(format!("{field} must list at least one audience"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if entry.is_empty() || entry.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "{field} entry {entry:?} must be non-empty without whitespace"
+            ));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Err(format!("{field} lists {entry:?} twice"));
+        }
+    }
+    Ok(entries.to_vec())
+}
+
+fn google_authenticator(google: &GoogleSection) -> Result<(JwtAuthenticator, Admission), String> {
+    let Some(users) = &google.users else {
+        return Err("[google] needs a [google.users] section".to_string());
+    };
+    let user_audiences = audience_list("[google.users] audiences", &users.audiences)?;
+    let rules = GoogleUserRules {
+        domains: domain_set("[google.users] domains", &users.domains)?,
+        emails: email_set("[google.users] emails", &users.emails)?,
+        admin_emails: email_set("[google.users] admin_emails", &users.admin_emails)?,
+        create_projects: users.create_projects,
+    };
+    if rules.domains.is_empty() && rules.emails.is_empty() && rules.admin_emails.is_empty() {
+        return Err(
+            "[google.users] admits no one: list domains, emails or admin_emails".to_string(),
+        );
+    }
+    let validator = OidcValidator::google(GoogleClasses { user_audiences })
+        .map_err(|err| format!("[google]: {err}"))?;
+    Ok((
+        JwtAuthenticator::Oidc(validator),
+        Admission::Google { users: Some(rules) },
+    ))
+}
+
 impl ServerAuthLayer {
     /// Builds the config-mode layer.
     pub fn from_config_file(
         config: AuthConfigFile,
         commit_tokens: Arc<CommitTokenAuthority>,
     ) -> Result<Self, String> {
-        // No authenticator type in this build verifies a public issuer: the OIDC type refuses
-        // them at construction.
-        let public_issuer_configured = false;
+        // Google is the only public-issuer type; the generic OIDC type refuses public issuers.
+        let public_issuer_configured = config.google.is_some();
 
         let (static_tokens, static_admission) = match &config.static_tokens {
             // No tokens, so nothing matches; the admission is still the least privileged one, so
@@ -301,6 +371,10 @@ impl ServerAuthLayer {
             })
             .map_err(|err| format!("{label}: {err}"))?;
             jwt.push((JwtAuthenticator::Oidc(validator), admission));
+        }
+
+        if let Some(google) = &config.google {
+            jwt.push(google_authenticator(google)?);
         }
 
         let catch_all = match &config.tokenreview {
@@ -554,6 +628,110 @@ mod tests {
         };
         let err = rule_admission("[google.users]", &admit, &[], false, true).unwrap_err();
         assert!(err.contains("refused for a public issuer"), "{err}");
+    }
+
+    const GOOGLE: &str = r#"
+        [google.users]
+        audiences = ["32555940559.apps.googleusercontent.com"]
+        domains = ["Example.com"]
+    "#;
+
+    #[test]
+    fn google_users_admit_only_by_name() {
+        assert!(build(GOOGLE).is_ok());
+        // I3: no `any`, no `admit` and no empty rule for a public issuer.
+        for bad in [
+            "admit = { any = true }",
+            "any = true",
+            "subjects = [\"1234\"]",
+        ] {
+            let err = build(&format!("{GOOGLE}\n{bad}")).unwrap_err();
+            assert!(err.contains("unknown field"), "{bad}: {err}");
+        }
+        let empty = "[google.users]\naudiences = [\"a.apps.googleusercontent.com\"]";
+        assert!(build(empty).unwrap_err().contains("admits no one"));
+        let no_aud = "[google.users]\naudiences = []\ndomains = [\"example.com\"]";
+        assert!(build(no_aud).unwrap_err().contains("at least one audience"));
+        for (field, entry) in [
+            ("domains", "gmail.com"),
+            ("domains", "GoogleMail.com"),
+            ("domains", "*.example.com"),
+            ("domains", "alice@example.com"),
+            ("domains", " example.com"),
+            ("domains", ""),
+            ("domains", "https://example.com"),
+            ("domains", "example.com."),
+            ("domains", ".example.com"),
+            ("domains", "example.com/"),
+            ("domains", "-example.com"),
+            ("domains", "localhost"),
+            ("emails", "a@b@example.com"),
+            ("emails", "a@example"),
+            ("emails", "alice"),
+            ("emails", "@example.com"),
+            ("emails", "*@example.com"),
+            ("admin_emails", "bob example.com"),
+        ] {
+            let raw = format!(
+                "[google.users]\naudiences = [\"a.apps.googleusercontent.com\"]\n{field} = [{entry:?}]"
+            );
+            assert!(build(&raw).is_err(), "{field} = {entry:?}");
+        }
+        assert!(build("[google]\n").unwrap_err().contains("[google.users]"));
+    }
+
+    #[test]
+    fn static_tokens_beside_google_need_the_override_and_never_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "secret\n").unwrap();
+        let with_static = |extra: &str| {
+            format!(
+                "{GOOGLE}\n[static_tokens]\ntoken_file = {:?}\n{extra}",
+                tokens.display().to_string()
+            )
+        };
+        let err = build(&with_static("role = \"member\"")).unwrap_err();
+        assert!(err.contains("allow_alongside_public_issuers"), "{err}");
+        let err = build(&with_static(
+            "role = \"admin\"\nallow_alongside_public_issuers = true",
+        ))
+        .unwrap_err();
+        assert!(err.contains("role = \"admin\""), "{err}");
+        assert!(
+            build(&with_static(
+                "role = \"member\"\nallow_alongside_public_issuers = true"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_documented_example_config_starts() {
+        let doc = include_str!("../../../docs/development-and-deployment.md");
+        let start = doc
+            .find("```toml\nenforce_actor_repo_suffix")
+            .expect("documented example");
+        let body = &doc[start + "```toml\n".len()..];
+        let example = &body[..body.find("```").unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "secret\n").unwrap();
+        let example = example.replace(
+            "\"/etc/jj-server/tokens\"",
+            &format!("{:?}", tokens.display().to_string()),
+        );
+        build(&example).expect("the documented example starts");
+    }
+
+    #[test]
+    fn google_issuer_cannot_also_be_a_generic_oidc_issuer() {
+        let raw = format!(
+            "{GOOGLE}\n[[oidc]]\nid = \"g\"\nissuer = \"https://accounts.google.com\"\n\
+             audience = \"x\"\nclaims = \"actor\"\nadmit = {{ subjects = [\"a\"] }}"
+        );
+        let err = build(&raw).unwrap_err();
+        assert!(err.contains("public multi-tenant"), "{err}");
     }
 
     #[test]
