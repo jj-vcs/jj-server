@@ -10,11 +10,13 @@ publish = false
 # jj-server binary must never call into it.
 
 [dependencies]
+base64 = "0.22"
 http = "1"
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
-tokio = { version = "1.39", features = ["net"] }
+tokio = { version = "1.39", features = ["net", "sync", "time"] }
 tonic = "0.12.3"
 tower-service = "0.3"
 tracing = "0.1"
@@ -24,4 +26,4 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1.39", features = ["macros", "net", "rt", "time"] }
+tokio = { version = "1.39", features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time"] }

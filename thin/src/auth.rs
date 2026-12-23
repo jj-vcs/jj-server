@@ -156,6 +156,25 @@ impl AuthInterceptor {
     pub fn has_commit_token(&self) -> bool {
         self.commit_token.is_some()
     }
+
+    /// Makes the bearer ready: a `gcloud` source fetches its token here,
+    /// off the request path, and its refresh task starts on the current Tokio runtime. A
+    /// failure is reported before any request is sent.
+    pub async fn prepare(&self) -> Result<()> {
+        if self.commit_token.is_some() {
+            return Ok(());
+        }
+        self.credential
+            .prepare()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(task) = self.credential.refresh_task()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(task);
+        }
+        Ok(())
+    }
 }
 
 impl Interceptor for AuthInterceptor {
@@ -429,6 +448,58 @@ mod tests {
             .to_string();
         assert!(err.contains("--token-file"), "{err}");
         assert!(!err.contains("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE"), "{err}");
+    }
+
+    /// A `gcloud` entry: `prepare` fetches the token before any request (the interceptor
+    /// never runs gcloud), and the commit-token path never runs gcloud at all.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepare_fetches_a_gcloud_token_and_the_commit_token_skips_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.\
+            eyJleHAiOiA0MTAyNDQ0ODAwLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20ifQ.c2ln";
+        let dir = tempfile::tempdir().unwrap();
+        let gcloud = dir.path().join("gcloud");
+        let runs = dir.path().join("runs");
+        fs::write(
+            &gcloud,
+            format!(
+                "#!/bin/sh\necho run >> '{}'\necho {TOKEN}\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = format!(
+            "[[origin]]\nurl = \"https://jj.example\"\nsource = \"gcloud\"\n\
+             account = \"alice@example.com\"\ngcloud_path = \"{}\"\n",
+            gcloud.display()
+        );
+        let with_commit_token = resolve(&entry, None, &[(COMMIT_TOKEN_VAR, "jjscs1.p.s".into())])
+            .unwrap()
+            .interceptor_for(&origin("https://jj.example"))
+            .unwrap();
+        with_commit_token.prepare().await.unwrap();
+        assert!(!runs.exists(), "the commit-token path ran gcloud");
+
+        let mut ic = resolve(&entry, None, &[])
+            .unwrap()
+            .interceptor_for(&origin("https://jj.example"))
+            .unwrap();
+        let err = ic.call(Request::new(())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        ic.prepare().await.unwrap();
+        let req = ic.call(Request::new(())).unwrap();
+        assert_eq!(
+            req.metadata()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("Bearer {TOKEN}")
+        );
+        assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
     }
 
     #[test]
