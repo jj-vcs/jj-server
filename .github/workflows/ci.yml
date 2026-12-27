@@ -14,9 +14,10 @@
 
 name: ci
 
-# fmt, clippy and the full test suite on every pull request and on pushes to
-# `main` and `develop`. For a pull request the checkout is GitHub's merge ref,
-# so the jobs test the result of merging the pull request into its base.
+# fmt, clippy, the full test suite and a macOS build of the tests on every pull
+# request and on pushes to `main` and `develop`. For a pull request the checkout
+# is GitHub's merge ref, so the jobs test the result of merging the pull request
+# into its base.
 #
 # The tests that need a backing service skip themselves when it is missing.
 # Here every service is provided and the JJ_SERVER_REQUIRE_* variables turn a
@@ -78,6 +79,23 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # The other jobs run on Linux only, so a test target that does not compile on
+  # macOS would go unnoticed. This job only builds the tests; it runs none.
+  test-build-macos:
+    name: test build (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo test --workspace --all-targets --no-run --locked
 
   test:
     name: test
