@@ -464,9 +464,13 @@ pub fn publish_timeout(request_bytes: usize) -> Duration {
 ///
 /// # Errors
 ///
-/// The RPC's status; `DEADLINE_EXCEEDED` when `timeout` runs out first. Whether the operation
-/// became a head is unknown then: read the heads before publishing it again, as a publish of
-/// an operation that another one builds on by now would make it a head again.
+/// The RPC's status; `DEADLINE_EXCEEDED` when `timeout` runs out first. After that, or after
+/// any error that isn't the server's answer (a connection that broke mid-request), whether the
+/// operation became a head is unknown: the server may still apply a request it has received.
+/// For a publish without a workspace record (`UpdateOpHeads`, which isn't a compare-and-swap),
+/// read the heads before publishing it again: a publish of an operation that another one
+/// builds on by now would make it a head again. A publish with a workspace record is safe to
+/// retry (see [`crate::workspace_publish::publish_operation_with_workspace`]).
 pub async fn send_publish<M, T, Fut>(
     message: M,
     timeout: Duration,
@@ -478,17 +482,27 @@ where
     let mut request = Request::new(message);
     request.set_timeout(timeout);
     let started = Instant::now();
-    match tokio::time::timeout(timeout, call(request)).await {
-        // tonic's channel enforces `grpc-timeout` too, and reports it as `CANCELLED`; its timer
-        // and ours fire on the same tick, in either order. A `CANCELLED` from upstream that
-        // comes after the deadline is taken for it too: the outcome is unknown either way.
-        Ok(Err(status))
-            if status.code() == tonic::Code::Cancelled && started.elapsed() >= timeout =>
-        {
+    let answer = tokio::time::timeout(timeout, call(request)).await.ok();
+    publish_outcome(answer, started.elapsed(), timeout)
+}
+
+/// What [`send_publish`] returns for `answer` (`None`: the client gave up at `timeout`) that
+/// came `elapsed` after the request was sent.
+///
+/// tonic's channel enforces `grpc-timeout` too, and reports it as `CANCELLED`; its timer and
+/// the client's fire on the same tick, in either order. A `CANCELLED` from upstream that comes
+/// at or after the deadline is taken for it too: the outcome is unknown either way.
+fn publish_outcome<T>(
+    answer: Option<Result<T, Status>>,
+    elapsed: Duration,
+    timeout: Duration,
+) -> Result<T, Status> {
+    match answer {
+        Some(Err(status)) if status.code() == tonic::Code::Cancelled && elapsed >= timeout => {
             Err(publish_timed_out(timeout))
         }
-        Ok(result) => result,
-        Err(_) => Err(publish_timed_out(timeout)),
+        Some(result) => result,
+        None => Err(publish_timed_out(timeout)),
     }
 }
 
@@ -844,11 +858,14 @@ mod tests {
     #[tokio::test]
     async fn test_a_publish_that_never_answers_is_deadline_exceeded() {
         let timeout = Duration::from_millis(50);
-        let status = send_publish((), timeout, |_| {
+        // Bounded: without the client's own timeout this call would never end.
+        let sent = send_publish((), timeout, |_| {
             std::future::pending::<Result<(), Status>>()
-        })
-        .await
-        .unwrap_err();
+        });
+        let status = tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("send_publish didn't enforce its deadline")
+            .unwrap_err();
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
         assert!(
             status.message().contains("didn't finish within 50ms"),
@@ -906,6 +923,32 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Aborted);
+    }
+
+    /// tonic's `CANCELLED` for a `grpc-timeout` that ran out is the deadline, whichever timer
+    /// fired first; a `CANCELLED` before the deadline, and any other status after it, is the
+    /// server's answer.
+    #[test]
+    fn test_a_cancelled_publish_at_the_deadline_is_deadline_exceeded() {
+        let timeout = Duration::from_millis(300);
+        let cancelled = || Some(Err::<(), _>(Status::cancelled("Timeout expired")));
+        for elapsed in [timeout, timeout + Duration::from_millis(1)] {
+            let status = publish_outcome(cancelled(), elapsed, timeout).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{elapsed:?}");
+            assert!(status.message().contains("300ms"), "{status:?}");
+        }
+        let early = timeout - Duration::from_millis(1);
+        let status = publish_outcome(cancelled(), early, timeout).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Cancelled);
+        let late = Some(Err::<(), _>(Status::aborted("moved")));
+        let status = publish_outcome(late, timeout * 2, timeout).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(
+            publish_outcome(Some(Ok(7)), timeout * 2, timeout).unwrap(),
+            7
+        );
+        let status = publish_outcome::<()>(None, timeout, timeout).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     }
 
     #[test]

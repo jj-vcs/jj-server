@@ -303,6 +303,8 @@ mod tests {
         get_op_heads_error: Option<tonic::Code>,
         reconcile: MockReconcileBehavior,
         get_op_heads_calls: Arc<AtomicUsize>,
+        /// The `grpc-timeout` of each `UpdateOpHeads` that came.
+        update_op_heads_deadlines: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     }
 
     impl ConfigurableOpHeadsServer {
@@ -312,6 +314,7 @@ mod tests {
                 get_op_heads_error: None,
                 reconcile: MockReconcileBehavior::Status(reconcile_status),
                 get_op_heads_calls: Arc::new(AtomicUsize::new(0)),
+                update_op_heads_deadlines: Default::default(),
             }
         }
     }
@@ -356,9 +359,17 @@ mod tests {
         }
         async fn update_op_heads(
             &self,
-            _: Request<UpdateOpHeadsRequest>,
+            request: Request<UpdateOpHeadsRequest>,
         ) -> Result<Response<UpdateOpHeadsResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            let deadline = request.metadata().get("grpc-timeout");
+            let deadline = deadline.map(|value| value.to_str().unwrap().to_owned());
+            self.update_op_heads_deadlines
+                .lock()
+                .unwrap()
+                .push(deadline);
+            Ok(Response::new(UpdateOpHeadsResponse {
+                current_op_head_ids: vec![request.into_inner().new_op_head_id],
+            }))
         }
         async fn reconcile_op_heads(
             &self,
@@ -399,6 +410,22 @@ mod tests {
             Ok(format!("http://{addr}"))
         })
         .unwrap()
+    }
+
+    /// A store without a write batcher publishes with `UpdateOpHeads` itself.
+    #[tokio::test]
+    async fn update_op_heads_without_a_batcher_carries_a_deadline() {
+        let server = ConfigurableOpHeadsServer::with_status(Vec::new(), tonic::Code::Unimplemented);
+        let deadlines = Arc::clone(&server.update_op_heads_deadlines);
+        let url = spawn_mock_op_heads_server(server).await;
+
+        let store = JjServerOpHeadsStore::new("repo-1".to_string(), url);
+        let root = OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+        let new = OperationId::from_bytes(&[0x11; jj_server_common::ROOT_OPERATION_ID_BYTES.len()]);
+        store.update_op_heads(&[root], &new).await.unwrap();
+
+        let deadline = format!("{}u", PUBLISH_TIMEOUT.as_micros());
+        assert_eq!(*deadlines.lock().unwrap(), [Some(deadline)]);
     }
 
     #[tokio::test]
@@ -491,6 +518,7 @@ mod tests {
             get_op_heads_error: Some(tonic::Code::PermissionDenied),
             reconcile: MockReconcileBehavior::Status(tonic::Code::PermissionDenied),
             get_op_heads_calls: Arc::new(AtomicUsize::new(0)),
+            update_op_heads_deadlines: Default::default(),
         })
         .await;
         let denied_store = JjServerOpHeadsStore::new("repo-1".to_string(), denied_url);
@@ -521,6 +549,7 @@ mod tests {
                 "server op-head reconciliation is quarantined for repository 'repo-1'".to_string(),
             ),
             get_op_heads_calls: Arc::clone(&get_op_heads_calls),
+            update_op_heads_deadlines: Default::default(),
         })
         .await;
 
@@ -564,6 +593,7 @@ mod tests {
                 current_op_head_ids: vec![head_a.clone(), head_b.clone()],
             }),
             get_op_heads_calls: Arc::clone(&get_op_heads_calls),
+            update_op_heads_deadlines: Default::default(),
         })
         .await;
 
