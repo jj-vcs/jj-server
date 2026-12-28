@@ -118,10 +118,52 @@ pub(super) async fn file_crc32c(
     Ok((tokio::fs::File::from_std(file), crc))
 }
 
+/// Opens the staged file at `path` for its upload, with the CRC32C of its contents: its length
+/// must be `size`, when it is opened and still when it has been hashed (see [`file_crc32c`]).
+pub(super) async fn open_staged_file(
+    path: &Path,
+    size: u64,
+) -> StoreResult<(tokio::fs::File, u32)> {
+    let file = tokio::fs::File::open(path).await.map_err(|e| {
+        StoreError::Backend(format!(
+            "failed to open staged blob {}: {e}",
+            path.display()
+        ))
+    })?;
+    let actual_size = file
+        .metadata()
+        .await
+        .map_err(|e| {
+            StoreError::Backend(format!(
+                "failed to stat staged blob {}: {e}",
+                path.display()
+            ))
+        })?
+        .len();
+    if actual_size != size {
+        return Err(StoreError::Backend(format!(
+            "staged blob {} has {actual_size} bytes, expected {size}",
+            path.display()
+        )));
+    }
+    #[cfg(test)]
+    if let Ok(len) = RESIZE_AFTER_SIZE_CHECK.try_with(|len| *len) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(len))
+            .unwrap();
+    }
+    file_crc32c(file, path, size).await
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// XORed into the CRC32C a file upload sends, so a test can make Cloud Storage refuse it.
     pub(super) static CRC32C_FLIP: u32;
+    /// The length a staged file is truncated or grown to right after its size was checked, so a
+    /// test can change it before it is hashed.
+    pub(super) static RESIZE_AFTER_SIZE_CHECK: u64;
 }
 
 /// Whether `err` is Cloud Storage refusing an upload whose payload does not match the CRC32C sent
@@ -474,35 +516,12 @@ where
     ) -> StoreResult<()> {
         let key = Self::object_key(blob_id)?;
         crate::resilience::run_with_rpc_deadline("Cloud Storage file write", async {
-            let file = tokio::fs::File::open(temp_path).await.map_err(|e| {
-                StoreError::Backend(format!(
-                    "failed to open staged blob {}: {e}",
-                    temp_path.display()
-                ))
-            })?;
-            let actual_size = file
-                .metadata()
-                .await
-                .map_err(|e| {
-                    StoreError::Backend(format!(
-                        "failed to stat staged blob {}: {e}",
-                        temp_path.display()
-                    ))
-                })?
-                .len();
-            if actual_size != size {
-                return Err(StoreError::Backend(format!(
-                    "staged blob {} has {actual_size} bytes, expected {size}",
-                    temp_path.display()
-                )));
-            }
-
             // Sent with the upload, so Cloud Storage refuses a payload that does not match it
             // before the object exists. Without it, an upload under the client's resumable
             // threshold sends the CRC32C as a trailing multipart part, which fake-gcs-server
             // stores as object data (jj-vcs/jj-server#110). Larger uploads read the file
             // twice either way: the client precomputes their CRC32C itself.
-            let (file, crc32c) = file_crc32c(file, temp_path, size).await?;
+            let (file, crc32c) = open_staged_file(temp_path, size).await?;
             let res = self
                 .client
                 .write_object(&self.bucket_resource, key, file)

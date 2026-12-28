@@ -2973,6 +2973,69 @@ async fn gcs_blob_store_contract_suite_emulator() {
     crate::store::tests::run_blob_store_contract_tests(store).await;
 }
 
+/// The upload opens the staged file, checks its size and hashes it: a file that is truncated or
+/// grows after the size check fails before anything is uploaded, as the hash checks the size that
+/// was given, not the file's new length. One that doesn't change gets its whole CRC32C, and one of
+/// another size when it is opened fails at once.
+#[tokio::test]
+async fn staged_file_that_changes_after_its_size_check_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    let payload = b"from-temp-file-payload";
+    for len in [5, 30] {
+        std::fs::write(&path, payload).unwrap();
+        let err = super::streaming::RESIZE_AFTER_SIZE_CHECK
+            .scope(len, super::streaming::open_staged_file(&path, 22))
+            .await
+            .expect_err("hashed a staged file that changed");
+        assert!(
+            matches!(&err, StoreError::Backend(msg) if msg.contains("changed while hashing: read") && msg.contains("expected 22")),
+            "{len}: {err:?}"
+        );
+    }
+    std::fs::write(&path, payload).unwrap();
+    let (_, crc) = super::streaming::open_staged_file(&path, 22).await.unwrap();
+    assert_eq!(crc, crc32c::crc32c(payload));
+    let err = super::streaming::open_staged_file(&path, 23)
+        .await
+        .expect_err("opened a staged file of another size");
+    assert!(
+        matches!(&err, StoreError::Backend(msg) if msg.contains("has 22 bytes, expected 23")),
+        "{err:?}"
+    );
+}
+
+/// `put_blob_from_file` checks the staged file against the size its caller gives, not the file's
+/// own: a 22-byte file sent as 23 bytes is refused before any request. The store points at a port
+/// nothing listens on, so no emulator is needed: a request would fail differently, or hang until
+/// the timeout.
+#[tokio::test]
+async fn put_blob_from_file_checks_the_callers_size() {
+    use crate::store::BlobStore as _;
+
+    let cfg = GcsConnectConfig {
+        bucket: "unused-bucket".to_string(),
+        endpoint: Some("http://127.0.0.1:9".to_string()),
+        emulator: false,
+        disable_read_retries: true,
+    };
+    let store = GcsBlobStore::connect(&cfg).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    std::fs::write(&path, b"from-temp-file-payload").unwrap();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.put_blob_from_file(&[0x99; 20], &path, 23),
+    )
+    .await
+    .expect("sent a request for a file of the wrong size")
+    .expect_err("uploaded a file of the wrong size");
+    assert!(
+        matches!(&err, StoreError::Backend(msg) if msg.contains("has 22 bytes, expected 23")),
+        "{err:?}"
+    );
+}
+
 /// Cloud Storage refuses a file upload whose CRC32C doesn't match its payload: the store reports
 /// it as corruption, as it did when the client found the mismatch, and stores nothing.
 #[tokio::test]
