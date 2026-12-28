@@ -1,0 +1,203 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: cloud
+
+# The tests that ci.yml runs on emulators, run on real Cloud Spanner and Cloud
+# Storage: the metadata store contract suite, the blob store contract suite,
+# the CRC32C refusal of a file upload, and the two-writer race on a server
+# whose metadata is in Cloud Spanner. They are the tests named *_cloud and
+# test_two_writer_race_cloud_spanner; without the variables below they skip
+# themselves, as they do in ci.yml.
+#
+# Each run creates two databases of its own, ci-<run id>-<attempt>-m and -r, in
+# a Spanner instance shared with other setups, and drops them when it ends,
+# also when it fails. A run that is killed before that leaves them behind: the
+# sweep job drops every ci-* database older than 6 hours. The blob tests use a
+# bucket of their own, which only these runs use: their blob ids are fixed, so
+# the bucket is emptied before and after each run, and the runs go one at a
+# time (concurrency: while one runs, GitHub keeps only the newest waiting run,
+# so a burst of pushes to main tests the last one). A lifecycle rule on the
+# bucket deletes what is left after a day.
+#
+# Where: the repository variables CLOUD_CI_PROJECT, CLOUD_CI_WIF_PROVIDER
+# (projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>),
+# CLOUD_CI_SERVICE_ACCOUNT (the account the jobs act as), CLOUD_CI_SPANNER_INSTANCE and
+# CLOUD_CI_GCS_BUCKET. Unless all five are set, the jobs do not run. The shared
+# instance can be switched off to save its cost; the run then says so and
+# passes without testing anything.
+#
+# Credentials: the jobs sign in with GitHub's OIDC token (Workload Identity
+# Federation), no keys, in the GitHub environment cloud-ci. They run only code
+# from main (a push to it, the schedule, or Run workflow on main), as the tests
+# compile and run with the credentials in reach.
+#
+# Schedule: 05:30 UTC, after the nightly benchmark's window (from 02:00 UTC,
+# about 2.5 hours), which shares the instance and its capacity. A push to main
+# inside that window tests nothing and says so; the next nightly run tests it.
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  PROJECT: ${{ vars.CLOUD_CI_PROJECT }}
+  INSTANCE: ${{ vars.CLOUD_CI_SPANNER_INSTANCE }}
+  BUCKET: ${{ vars.CLOUD_CI_GCS_BUCKET }}
+
+jobs:
+  # Named test like ci.yml's job: rust-cache keys its cache by the job's name,
+  # so this job reads the cache ci.yml's test job saves.
+  test:
+    name: tests on Cloud Spanner and Cloud Storage
+    if: >-
+      vars.CLOUD_CI_PROJECT != '' && vars.CLOUD_CI_WIF_PROVIDER != '' && vars.CLOUD_CI_SERVICE_ACCOUNT != '' && vars.CLOUD_CI_SPANNER_INSTANCE != '' && vars.CLOUD_CI_GCS_BUCKET != ''
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: cloud-ci
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.CLOUD_CI_WIF_PROVIDER }}
+          service_account: ${{ vars.CLOUD_CI_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.CLOUD_CI_PROJECT }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Check that the Spanner instance is on
+        id: instance
+        # Only NOT_FOUND means off: a refused or failed read fails the run
+        # rather than pass it with nothing tested.
+        run: |
+          now=$(date -u +%H%M)
+          if [[ $GITHUB_EVENT_NAME == push && $now > 0159 && $now < 0430 ]]; then
+            echo "::notice::pushed during the nightly benchmark's window (02:00-04:30 UTC): nothing is tested; the 05:30 run tests main"
+            echo "on=no" >> "$GITHUB_OUTPUT"
+          elif out=$(gcloud spanner instances describe "$INSTANCE" --project "$PROJECT" --format='value(name)' 2>&1); then
+            echo "on=yes" >> "$GITHUB_OUTPUT"
+          elif [[ $out == *NOT_FOUND* ]]; then
+            echo "::notice::the Spanner instance $INSTANCE is off: nothing is tested"
+            echo "on=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+      - name: Name this run's databases
+        if: steps.instance.outputs.on == 'yes'
+        id: names
+        run: |
+          base="projects/$PROJECT/instances/$INSTANCE/databases/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "metadata=$base-m" >> "$GITHUB_OUTPUT"
+          echo "race=$base-r" >> "$GITHUB_OUTPUT"
+      - name: Drop ci-* databases that killed runs left
+        if: steps.instance.outputs.on == 'yes'
+        # The instance holds at most 10 databases: free their places first.
+        run: scripts/cloud-sweep.sh "$PROJECT" "$INSTANCE" 6
+      - name: Empty the bucket
+        if: steps.instance.outputs.on == 'yes'
+        run: scripts/cloud-empty-bucket.sh "$BUCKET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.instance.outputs.on == 'yes'
+        with:
+          # ci.yml saves the cache; this workflow only reads it.
+          save-if: false
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        if: steps.instance.outputs.on == 'yes'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Create the race's database with the schema
+        if: steps.instance.outputs.on == 'yes'
+        env:
+          RACE_DATABASE: ${{ steps.names.outputs.race }}
+        # The race's server starts without --spanner-auto-migrate: creating a
+        # database takes longer than the tests wait for a server to listen.
+        run: |
+          cargo build --locked -p jj-server --bin jj-server
+          target/debug/jj-server --migrate-only --store-type spanner \
+            --spanner-database "$RACE_DATABASE" --spanner-auto-migrate
+      - name: Run the tests
+        if: steps.instance.outputs.on == 'yes'
+        env:
+          JJ_SERVER_REQUIRE_CLOUD: "1"
+          JJ_SERVER_CLOUD_SPANNER_DATABASE: ${{ steps.names.outputs.metadata }}
+          JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE: ${{ steps.names.outputs.race }}
+          JJ_SERVER_CLOUD_GCS_BUCKET: ${{ vars.CLOUD_CI_GCS_BUCKET }}
+        # The cloud profile (.config/nextest.toml) does not retry: a second try
+        # would run on the data of the first.
+        run: >-
+          cargo nextest run --workspace --locked --profile cloud
+          -E 'test(/_cloud$/) | test(=test_two_writer_race_cloud_spanner)'
+      - name: Drop this run's databases and empty the bucket
+        if: always() && steps.names.outcome == 'success'
+        env:
+          METADATA_DATABASE: ${{ steps.names.outputs.metadata }}
+          RACE_DATABASE: ${{ steps.names.outputs.race }}
+        run: |
+          status=0
+          for database in "$METADATA_DATABASE" "$RACE_DATABASE"; do
+            # Three tries; a database the run never got to create is not an error.
+            for try in 1 2 3; do
+              if out=$(gcloud spanner databases delete "${database##*/}" --instance "$INSTANCE" \
+                --project "$PROJECT" --quiet 2>&1) || [[ $out == *NOT_FOUND* ]]; then
+                continue 2
+              fi
+              echo "$out" >&2
+              sleep $((try * 10))
+            done
+            echo "::error::could not drop ${database##*/}: the sweep drops it after 6 hours"
+            status=1
+          done
+          scripts/cloud-empty-bucket.sh "$BUCKET" || status=1
+          exit "$status"
+
+  sweep:
+    name: drop ci-* databases older than 6 hours
+    if: >-
+      vars.CLOUD_CI_PROJECT != '' && vars.CLOUD_CI_WIF_PROVIDER != '' && vars.CLOUD_CI_SERVICE_ACCOUNT != '' && vars.CLOUD_CI_SPANNER_INSTANCE != '' && vars.CLOUD_CI_GCS_BUCKET != ''
+      && github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cloud-ci
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.CLOUD_CI_WIF_PROVIDER }}
+          service_account: ${{ vars.CLOUD_CI_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.CLOUD_CI_PROJECT }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Drop them
+        run: scripts/cloud-sweep.sh "$PROJECT" "$INSTANCE" 6

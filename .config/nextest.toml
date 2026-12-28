@@ -23,6 +23,14 @@ retries = 1
 # hangs then fails with its name instead of using up the job's timeout.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Used by the cloud workflow (.github/workflows/cloud.yml), which runs a few
+# tests on real Cloud Spanner and Cloud Storage. No retries: a second try would
+# run on the data the first one left. The same timeout as ci.
+[profile.cloud]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Tests in server/tests/test_postgres_store.rs assert exact MVCC values on
 # an idle cluster, and serialize with the other Postgres tests through an
 # in-process lock. nextest runs every test in its own process, so that lock

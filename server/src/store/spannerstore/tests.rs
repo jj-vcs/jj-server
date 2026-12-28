@@ -1235,6 +1235,36 @@ fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
     assert_eq!(total_reconstructed, long_entries.len());
 }
 
+/// The metadata store contract suite on real Cloud Spanner (CI's cloud workflow,
+/// `.github/workflows/cloud.yml`): the database in `JJ_SERVER_CLOUD_SPANNER_DATABASE`
+/// (`projects/<p>/instances/<i>/databases/<db>`), which the test creates with the schema, with the
+/// caller's Application Default Credentials. The workflow names a database for this run only and
+/// drops it afterwards. Skipped without it (a panic with `JJ_SERVER_REQUIRE_CLOUD=1`).
+#[tokio::test]
+async fn spanner_metadata_store_contract_suite_cloud() {
+    let Some(database) = std::env::var("JJ_SERVER_CLOUD_SPANNER_DATABASE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        assert!(
+            !matches!(
+                std::env::var("JJ_SERVER_REQUIRE_CLOUD").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            ),
+            "JJ_SERVER_REQUIRE_CLOUD=1 but JJ_SERVER_CLOUD_SPANNER_DATABASE is not set"
+        );
+        return;
+    };
+    let cfg = SpannerConnectConfig {
+        database,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = Arc::new(SpannerMetadataStore::connect(&cfg).await.unwrap());
+    crate::store::tests::run_metadata_store_contract_tests(store).await;
+}
+
 #[tokio::test]
 async fn spanner_metadata_store_contract_suite_emulator() {
     let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
