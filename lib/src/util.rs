@@ -443,19 +443,27 @@ pub fn is_grpc_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// The time a publish RPC (`UpdateOpHeads`, `PublishOperation`, a `BatchWrite` that publishes)
-/// may take without objects to carry: [`publish_timeout`] adds time for those.
+/// The time a publish RPC that carries no objects (`UpdateOpHeads`) may take.
+/// [`publish_timeout`] is for one that carries some.
 pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The bytes per second [`publish_timeout`] allows for a publish's objects.
-const PUBLISH_BYTES_PER_SECOND: u64 = 512 * 1024;
+/// The least time [`publish_timeout`] gives: jj-server's default deadline for an RPC, which is
+/// all that bounds such a publish when the client sends none. A shorter one would fail an
+/// upload over a slow link that jj-server would still have taken.
+const PUBLISH_WITH_OBJECTS_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long a publish RPC whose request is `request_bytes` long may take: [`PUBLISH_TIMEOUT`],
-/// plus a second for every 512 KiB of it, so that a slow link can carry a full `BatchWrite`.
-/// jj-server's own deadline for an RPC (60 s by default) still applies: it takes the shorter.
+/// The bytes per second [`publish_timeout`] allows for a publish's request, on top of
+/// [`PUBLISH_WITH_OBJECTS_TIMEOUT`].
+const PUBLISH_BYTES_PER_SECOND: u64 = 128 * 1024;
+
+/// How long a publish RPC whose request is `request_bytes` long (`PublishOperation`, a
+/// `BatchWrite` that publishes) may take: 60 s, plus a second for every 128 KiB of it.
+/// jj-server's own deadline for an RPC (60 s by default) still applies, and it takes the
+/// shorter: against a jj-server that answers, this never ends a publish that would have gone
+/// through without it. It bounds the wait for one that doesn't answer.
 pub fn publish_timeout(request_bytes: usize) -> Duration {
     let bytes = u64::try_from(request_bytes).unwrap_or(u64::MAX);
-    PUBLISH_TIMEOUT + Duration::from_secs(bytes / PUBLISH_BYTES_PER_SECOND)
+    PUBLISH_WITH_OBJECTS_TIMEOUT + Duration::from_secs(bytes / PUBLISH_BYTES_PER_SECOND)
 }
 
 /// Sends a publish RPC: `message`, by `call`, within `timeout`. The request carries `timeout`
@@ -953,11 +961,23 @@ mod tests {
 
     #[test]
     fn test_publish_timeout_grows_with_the_request() {
-        assert_eq!(publish_timeout(0), PUBLISH_TIMEOUT);
+        assert_eq!(publish_timeout(0), Duration::from_secs(60));
         assert_eq!(
             publish_timeout(jj_server_common::MAX_BATCH_FILE_BYTES),
-            PUBLISH_TIMEOUT + Duration::from_secs(32)
+            Duration::from_secs(60 + 128)
         );
+    }
+
+    /// 6 MiB over a link of 128 KiB/s takes about 50 s, which jj-server's default deadline of
+    /// 60 s allows: the client's must not be shorter.
+    #[test]
+    fn test_publish_timeout_is_never_shorter_than_jj_servers_default() {
+        for request_bytes in [0, 1, 6 << 20, jj_server_common::MAX_GRPC_MESSAGE_BYTES] {
+            assert!(
+                publish_timeout(request_bytes) >= Duration::from_secs(60),
+                "{request_bytes}"
+            );
+        }
     }
 
     /// Installs, once per test binary, a global subscriber with an OpenTelemetry layer: the
