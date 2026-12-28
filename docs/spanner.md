@@ -212,6 +212,21 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 
 The test ([cli/tests/test_two_writer_race.rs](../cli/tests/test_two_writer_race.rs)) runs 50 rounds in which two clients start from the same base operation head, synchronize at a barrier, and send `UpdateOpHeads` at the same time. Every round verifies that both lock-free additive `UpdateOpHeads` calls succeed with zero lost updates, that `GetOpHeads` retains both concurrent sibling heads, and that `ReconcileOpHeads` merges the divergent heads back to a single operation head.
 
+## Tests on Cloud Spanner and Cloud Storage in CI
+
+CI's `test` job ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) runs the store tests on the emulators. The `cloud` workflow ([.github/workflows/cloud.yml](../.github/workflows/cloud.yml)) runs some of them again on the real services: the metadata store contract suite on Cloud Spanner, the blob store contract suite and the CRC32C refusal of a file upload on Cloud Storage, and the race above on a server whose metadata is in Cloud Spanner. It runs on each push to `main`, every night and on demand (Run workflow), never on pull requests. Each run creates two databases of its own, named `ci-<run id>-<attempt>-…`, and drops them at its end; the nightly and on-demand runs also drop any `ci-*` database older than 6 hours, which only a run killed before its end leaves. The workflow file lists the repository variables it needs.
+
+The same tests run from a checkout, with Application Default Credentials (`gcloud auth application-default login`) that may create databases on the instance and write to the bucket. They skip themselves when their variable is unset; `JJ_SERVER_REQUIRE_CLOUD=1` makes that a failure. The blob tests use fixed blob ids, so give them an empty bucket that nothing else uses:
+
+```sh
+JJ_SERVER_CLOUD_SPANNER_DATABASE="projects/$PROJECT/instances/$INSTANCE/databases/dev-mine-m" \
+JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE="projects/$PROJECT/instances/$INSTANCE/databases/dev-mine-r" \
+JJ_SERVER_CLOUD_GCS_BUCKET=my-empty-test-bucket \
+    cargo nextest run --workspace -E 'test(/_cloud$/) | test(=test_two_writer_race_cloud_spanner)'
+```
+
+The race's database must already have the schema: create it first with `jj-server --migrate-only --store-type spanner --spanner-database "$JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE" --spanner-auto-migrate`. Drop both databases afterwards with `gcloud spanner databases delete`. Don't name them `ci-*`: the workflow's sweep drops those after 6 hours.
+
 ## Stop and clean up
 
 ```sh

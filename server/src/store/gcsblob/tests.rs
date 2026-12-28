@@ -3036,6 +3036,67 @@ async fn put_blob_from_file_checks_the_callers_size() {
     );
 }
 
+/// A store on the real Cloud Storage bucket in `JJ_SERVER_CLOUD_GCS_BUCKET`, with the caller's
+/// Application Default Credentials, or `None` without one (a panic with
+/// `JJ_SERVER_REQUIRE_CLOUD=1`). CI's cloud workflow (`.github/workflows/cloud.yml`) gives it a
+/// bucket that only its runs use, one at a time, and empties it before and after each run: the
+/// tests' blob ids are fixed, so they need an empty bucket.
+async fn cloud_store(test: &str) -> Option<Arc<GcsBlobStore>> {
+    let Some(bucket) = std::env::var("JJ_SERVER_CLOUD_GCS_BUCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        if matches!(
+            std::env::var("JJ_SERVER_REQUIRE_CLOUD").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        ) {
+            panic!("{test}: JJ_SERVER_REQUIRE_CLOUD=1 but JJ_SERVER_CLOUD_GCS_BUCKET is not set");
+        }
+        return None;
+    };
+    let cfg = GcsConnectConfig {
+        bucket,
+        endpoint: None,
+        emulator: false,
+        disable_read_retries: false,
+    };
+    Some(Arc::new(GcsBlobStore::connect(&cfg).await.unwrap()))
+}
+
+/// The blob store contract suite on real Cloud Storage (CI's cloud workflow).
+#[tokio::test]
+async fn gcs_blob_store_contract_suite_cloud() {
+    let Some(store) = cloud_store("gcs_blob_store_contract_suite_cloud").await else {
+        return;
+    };
+    crate::store::tests::run_blob_store_contract_tests(store).await;
+}
+
+/// Real Cloud Storage refuses a file upload whose CRC32C doesn't match its payload, as the
+/// emulator does in `gcs_file_upload_with_a_wrong_crc32c_is_corruption_emulator`: the error the
+/// store recognises is the real service's.
+#[tokio::test]
+async fn gcs_file_upload_with_a_wrong_crc32c_is_corruption_cloud() {
+    use crate::store::BlobStore as _;
+
+    let Some(store) = cloud_store("gcs_file_upload_with_a_wrong_crc32c_is_corruption_cloud").await
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.bin");
+    std::fs::write(&path, b"from-temp-file-payload").unwrap();
+    // Not one of the contract suite's ids, which run on the same bucket.
+    let blob_id = vec![0xc1; jj_server_common::FILE_ID_LENGTH];
+    let err = super::streaming::CRC32C_FLIP
+        .scope(1, store.put_blob_from_file(&blob_id, &path, 22))
+        .await
+        .expect_err("Cloud Storage accepted a wrong CRC32C");
+    assert!(matches!(err, StoreError::Corruption(_)), "{err:?}");
+    assert!(store.get_blob(&blob_id).await.unwrap().is_none());
+}
+
 /// Cloud Storage refuses a file upload whose CRC32C doesn't match its payload: the store reports
 /// it as corruption, as it did when the client found the mismatch, and stores nothing.
 #[tokio::test]

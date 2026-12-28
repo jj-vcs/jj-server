@@ -186,6 +186,38 @@ async fn test_two_writer_race_sqlite() {
     run_two_writer_race(server.url().to_string()).await;
 }
 
+/// The race on a server whose metadata store is real Cloud Spanner (CI's cloud workflow,
+/// `.github/workflows/cloud.yml`): the database in `JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE`
+/// (`projects/<p>/instances/<i>/databases/<db>`), which already has the schema (the workflow
+/// creates it with `jj-server --migrate-only`, so the server starts within its 10 s). The server
+/// uses the caller's Application Default Credentials and keeps blobs in memory: the race only
+/// touches operations. Skipped without it (a panic with `JJ_SERVER_REQUIRE_CLOUD=1`).
+#[tokio::test]
+async fn test_two_writer_race_cloud_spanner() {
+    let Some(database) = std::env::var("JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        assert!(
+            !matches!(
+                std::env::var("JJ_SERVER_REQUIRE_CLOUD").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            ),
+            "JJ_SERVER_REQUIRE_CLOUD=1 but JJ_SERVER_CLOUD_SPANNER_RACE_DATABASE is not set"
+        );
+        return;
+    };
+    let database_arg = format!("--spanner-database={database}");
+    let server = testutils::spawn_server_with_args(&[
+        "--store-type=spanner",
+        &database_arg,
+        "--blob-store=memory",
+    ])
+    .await;
+    run_two_writer_race(server.url().to_string()).await;
+}
+
 /// Runs against an already-started server, e.g. one on the Spanner store or the emulator:
 /// JJ_SERVER_RACE_URL=http://127.0.0.1:8080 cargo test --test test_two_writer_race -- --ignored
 #[tokio::test]
