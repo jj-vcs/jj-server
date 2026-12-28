@@ -117,7 +117,9 @@ pub async fn publish_operation_with_workspace(
                 )
                 .await
                 .map_err(|err| match err.downcast_ref::<tonic::Status>() {
-                    Some(status) if is_deadline(status.code()) => publish_timed_out(timeout).into(),
+                    Some(status) if is_deadline(status.code(), deadline) => {
+                        publish_timed_out(timeout).into()
+                    }
                     _ => err,
                 })?,
             };
@@ -150,7 +152,7 @@ pub async fn publish_operation_with_workspace(
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
                     return Ok(WorkspacePublish::PublishedRecordMoved);
                 }
-                Err(status) if is_deadline(status.code()) => {
+                Err(status) if is_deadline(status.code(), deadline) => {
                     return Err(publish_timed_out(timeout).into());
                 }
                 Err(status) => return Err(status.into()),
@@ -181,10 +183,17 @@ pub async fn publish_operation_with_workspace(
     .await
 }
 
-/// Whether `code` says the deadline ran out: the server answers `DEADLINE_EXCEEDED` (a little
-/// before it), or tonic gives up on the client with `CANCELLED`.
-fn is_deadline(code: tonic::Code) -> bool {
-    matches!(code, tonic::Code::DeadlineExceeded | tonic::Code::Cancelled)
+/// Whether `code` says that `deadline` ran out: the server answers `DEADLINE_EXCEEDED` (a
+/// little before it), or tonic gives up on the client with `CANCELLED` when it comes. A
+/// `CANCELLED` before the deadline is the server's answer, not the deadline.
+fn is_deadline(code: tonic::Code, deadline: tokio::time::Instant) -> bool {
+    // tonic's timer runs from the request's `grpc-timeout`, which is rounded down.
+    const ROUNDING: std::time::Duration = std::time::Duration::from_millis(10);
+    match code {
+        tonic::Code::DeadlineExceeded => true,
+        tonic::Code::Cancelled => tokio::time::Instant::now() + ROUNDING >= deadline,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -556,6 +565,13 @@ mod tests {
             err.starts_with("DeadlineExceeded: the publish didn't finish within"),
             "{err}"
         );
+    }
+
+    /// A `CANCELLED` that jj-server answers at once is its answer, not the deadline.
+    #[test]
+    fn test_an_immediate_cancel_from_the_server_is_not_a_timeout() {
+        let err = publish(Answer::Status(tonic::Code::Cancelled)).unwrap_err();
+        assert!(err.starts_with("Cancelled"), "{err}");
     }
 
     #[test]
