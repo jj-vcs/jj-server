@@ -1714,8 +1714,10 @@ impl WriteBatcher {
     /// before other writes of this transaction go first, in segments of their own.
     ///
     /// The RPC that publishes has a deadline ([`crate::util::publish_timeout`]); the flushes
-    /// before it don't. A publish that runs out of it fails with `DEADLINE_EXCEEDED`, and whether
-    /// the operation became a head is unknown: read the heads before publishing it again.
+    /// before it don't, so a server that stops answering before the publish still holds the
+    /// caller until the connection's keepalive gives up. A publish that runs out of its deadline
+    /// fails with `DEADLINE_EXCEEDED`, and whether the operation became a head is unknown: read
+    /// the heads before publishing it again.
     pub async fn flush_and_publish(
         self: &Arc<Self>,
         old_op_head_ids: Vec<Vec<u8>>,
@@ -3348,6 +3350,52 @@ mod tests {
         );
         assert_eq!(server.write_op_calls.load(Ordering::SeqCst), 1);
         assert_eq!(server.publish_op_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.publishes_without_deadline.load(Ordering::SeqCst), 0);
+    }
+
+    /// An operation staged after the published one keeps the publish out of `BatchWrite` and
+    /// `PublishOperation`: the staged writes are flushed, and `UpdateOpHeads` publishes.
+    #[tokio::test]
+    async fn write_batcher_general_fallback_update_op_heads_carries_a_deadline() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+
+        let view = View {
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            wc_commit_ids: Default::default(),
+            local_bookmarks: Default::default(),
+            remote_bookmarks: Default::default(),
+        };
+        let view_id = crate::op_store::hash_view(&view).unwrap();
+        let operation = |description: &str, parent: Vec<u8>| Operation {
+            view_id: view_id.clone(),
+            parents: vec![parent],
+            metadata: Some(OperationMetadata {
+                description: description.to_string(),
+                ..Default::default()
+            }),
+            commit_predecessors: Vec::new(),
+            commit_predecessors_set: true,
+        };
+        let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let op1 = operation("op1", root.clone());
+        let op1_id = crate::op_store::hash_operation(&op1).unwrap();
+        let op2 = operation("op2", op1_id.clone());
+        let op2_id = crate::op_store::hash_operation(&op2).unwrap();
+
+        batcher.stage_view(view_id.clone(), view);
+        batcher.stage_operation(op1_id.clone(), op1);
+        batcher.stage_operation(op2_id, op2);
+
+        batcher.flush_and_publish(vec![root], op1_id).await.unwrap();
+        assert_eq!(server.update_op_heads_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.publish_op_calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.publishes_without_deadline.load(Ordering::SeqCst), 0);
     }
 
