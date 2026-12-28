@@ -32,6 +32,12 @@ use testutils::spawn_sqlite_server;
 
 const ROUNDS: usize = 50;
 
+/// Rounds on real Cloud Spanner: each round is about six calls to the instance, several of them
+/// read-write transactions that conflict on purpose, and from a CI runner each costs a network
+/// round trip to the instance's region. 50 rounds didn't finish in nextest's 300 s there; whether
+/// they were slow or stuck is what the per-round times in the log will tell.
+const CLOUD_ROUNDS: usize = 10;
+
 fn make_op(parent: Vec<u8>, desc: String, ts: i64) -> Operation {
     Operation {
         parents: vec![parent],
@@ -51,7 +57,8 @@ fn make_op(parent: Vec<u8>, desc: String, ts: i64) -> Operation {
     }
 }
 
-async fn run_two_writer_race(server_url: String) {
+async fn run_two_writer_race(server_url: String, rounds: usize) {
+    assert!(rounds > 0, "the race needs at least one round");
     let mut backend = BackendServiceClient::connect(server_url.clone())
         .await
         .unwrap();
@@ -93,7 +100,8 @@ async fn run_two_writer_race(server_url: String) {
         .await
         .unwrap();
 
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
+        let started = std::time::Instant::now();
         let barrier = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
         for writer in 0..2u8 {
@@ -176,6 +184,8 @@ async fn run_two_writer_race(server_url: String) {
             "round {round}: reconciled repo must have a single head"
         );
         base = reconciled.op_head;
+        // Shown when the test fails or times out, to tell a slow round from a stuck one.
+        eprintln!("round {round} took {:?}", started.elapsed());
     }
 }
 
@@ -183,7 +193,7 @@ async fn run_two_writer_race(server_url: String) {
 async fn test_two_writer_race_sqlite() {
     let db_file = NamedTempFile::new().unwrap();
     let server = spawn_sqlite_server(db_file.path()).await;
-    run_two_writer_race(server.url().to_string()).await;
+    run_two_writer_race(server.url().to_string(), ROUNDS).await;
 }
 
 /// The race on a server whose metadata store is real Cloud Spanner (CI's cloud workflow,
@@ -215,7 +225,7 @@ async fn test_two_writer_race_cloud_spanner() {
         "--blob-store=memory",
     ])
     .await;
-    run_two_writer_race(server.url().to_string()).await;
+    run_two_writer_race(server.url().to_string(), CLOUD_ROUNDS).await;
 }
 
 /// Runs against an already-started server, e.g. one on the Spanner store or the emulator:
@@ -224,5 +234,5 @@ async fn test_two_writer_race_cloud_spanner() {
 #[ignore]
 async fn test_two_writer_race_external_server() {
     let url = std::env::var("JJ_SERVER_RACE_URL").expect("set JJ_SERVER_RACE_URL");
-    run_two_writer_race(url).await;
+    run_two_writer_race(url, ROUNDS).await;
 }
