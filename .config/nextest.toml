@@ -23,6 +23,14 @@ retries = 1
 # hangs then fails with its name instead of using up the job's timeout.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# The race's rounds are sequential round trips to the instance (see CLOUD_ROUNDS in
+# cli/tests/test_two_writer_race.rs), so it gets more time than the store suites. Its output is
+# shown even when it passes, so the log has the time of each round.
+[[profile.cloud.overrides]]
+filter = 'test(=test_two_writer_race_cloud_spanner)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+success-output = "immediate"
+
 # Used by the cloud workflow (.github/workflows/cloud.yml), which runs a few
 # tests on real Cloud Spanner and Cloud Storage. No retries: a second try would
 # run on the data the first one left. The same timeout as ci.
