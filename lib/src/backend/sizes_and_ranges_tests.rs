@@ -105,6 +105,8 @@ struct FakeServer {
     error_after_data: Option<tonic::Code>,
     /// Sends an empty chunk before each chunk.
     empty_chunks: bool,
+    /// Fails the next `ReadTree` of a second page, once.
+    fail_second_page_once: std::sync::atomic::AtomicBool,
     /// Set when a `ReadFile` response stream is dropped: the client reset or
     /// finished the call.
     stream_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -198,6 +200,9 @@ impl BackendService for FakeServer {
         } else {
             req.page_token.trim_start_matches('p').parse().unwrap()
         };
+        if page == 1 && self.fail_second_page_once.swap(false, Ordering::SeqCst) {
+            return Err(Status::permission_denied("page 2 fails once"));
+        }
         let next_page_token = if page + 1 < pages.len() {
             format!("p{:06}", page + 1)
         } else {
@@ -1081,4 +1086,250 @@ fn test_one_file_named_twice_has_its_size() {
         sizes,
         HashMap::from([(FileId::new(git_blob_id(b"same")), 4)])
     );
+}
+
+/// A server tree of `n` sized files, in pages of `page` entries.
+fn paged_tree(n: usize, page: usize) -> (Vec<u8>, Vec<Vec<TreeEntry>>) {
+    let entries: Vec<TreeEntry> = (0..n)
+        .map(|i| file_entry(&format!("f{i:04}"), &content_of(i), Some(i as u64)))
+        .collect();
+    let tree_id = tree_id_of(&entries);
+    (
+        tree_id,
+        entries.chunks(page).map(<[TreeEntry]>::to_vec).collect(),
+    )
+}
+
+/// Asks `backend` for the sizes of the empty tree, which needs no call: from
+/// then on, `read_tree` keeps the sizes it was sent.
+fn ask_for_sizes(backend: &JjServerBackend) {
+    let empty_tree_id = backend.empty_tree_id().clone();
+    block_on(backend.read_tree_file_sizes(RepoPath::root(), &empty_tree_id)).unwrap();
+}
+
+/// A backend that was never asked for sizes (the jj CLI) keeps nothing from
+/// `read_tree`.
+#[test]
+fn test_read_tree_keeps_no_sizes_before_sizes_are_asked_for() {
+    let (tree_id, tree_pages) = paged_tree(10, 400);
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), tree_pages)]),
+        ..FakeServer::default()
+    });
+    let tree_id = TreeId::new(tree_id);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+
+    assert!(!backend.tree_sizes.is_on());
+    backend.tree_sizes.turn_on();
+    assert_eq!(backend.tree_sizes.take(RepoPath::root(), &tree_id), None);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 1);
+}
+
+/// The sizes asked for after `read_tree` come from its answer, for a tree of
+/// one page and of three: one `ReadTree` per page, not two.
+#[test]
+fn test_sizes_after_read_tree_need_no_call() {
+    for (pages, n) in [(1, 10), (3, 1000)] {
+        let (tree_id, tree_pages) = paged_tree(n, 400);
+        assert_eq!(tree_pages.len(), pages);
+        let (backend, fake) = backend_on(FakeServer {
+            trees: HashMap::from([(tree_id.clone(), tree_pages)]),
+            ..FakeServer::default()
+        });
+        let tree_id = TreeId::new(tree_id);
+        ask_for_sizes(&backend);
+
+        block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+        let sizes = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+
+        assert_eq!(sizes.len(), n);
+        for i in 0..n {
+            assert_eq!(sizes[&FileId::new(git_blob_id(&content_of(i)))], i as u64);
+        }
+        assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), pages);
+    }
+}
+
+/// The sizes of a `read_tree` answer are used once: asked for again, they
+/// come from the server.
+#[test]
+fn test_sizes_after_read_tree_are_used_once() {
+    let (tree_id, tree_pages) = paged_tree(10, 400);
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), tree_pages)]),
+        ..FakeServer::default()
+    });
+    let tree_id = TreeId::new(tree_id);
+    ask_for_sizes(&backend);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+    let first = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+    let second = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+
+    assert_eq!(first, second);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A `read_tree` that fails keeps nothing for the sizes: they are asked for
+/// and refused again.
+#[test]
+fn test_sizes_after_a_failed_read_tree_are_asked_for() {
+    let requested = vec![0x42; jj_server_common::TREE_ID_LENGTH];
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(
+            requested.clone(),
+            vec![vec![file_entry("a", b"a", Some(1))]],
+        )]),
+        ..FakeServer::default()
+    });
+    let tree_id = TreeId::new(requested);
+    ask_for_sizes(&backend);
+
+    let err = block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap_err();
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+    let err = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap_err();
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A staged tree is read from the write batcher, and nothing is kept for its
+/// sizes.
+#[test]
+fn test_read_tree_of_a_staged_tree_keeps_no_sizes() {
+    let (backend, fake) = backend_on(FakeServer::default());
+    let batcher = Arc::new(WriteBatcher::new(
+        backend.server_url.clone(),
+        "proj-1",
+        "repo-1",
+    ));
+    let backend = backend.with_write_batcher(batcher);
+    ask_for_sizes(&backend);
+    let path = RepoPath::from_internal_string("a").unwrap();
+    let file_id =
+        block_on(backend.write_file(path, &mut futures::io::Cursor::new(b"staged".to_vec())))
+            .unwrap();
+    let tree = jj_lib::backend::Tree::from_sorted_entries(vec![(
+        path.components().next().unwrap().to_owned(),
+        jj_lib::backend::TreeValue::File {
+            id: file_id,
+            executable: false,
+            copy_id: jj_lib::backend::CopyId::placeholder(),
+        },
+    )]);
+    let tree_id = block_on(backend.write_tree(RepoPath::root(), &tree)).unwrap();
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.tree_sizes.take(RepoPath::root(), &tree_id), None);
+}
+
+/// A staged file's length still wins over the size `read_tree` was sent.
+#[test]
+fn test_the_length_of_a_staged_file_wins_after_read_tree() {
+    let entries = vec![file_entry("a", b"staged", Some(999))];
+    let tree_id = TreeId::new(tree_id_of(&entries));
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.to_bytes(), vec![entries])]),
+        ..FakeServer::default()
+    });
+    let batcher = Arc::new(WriteBatcher::new(
+        backend.server_url.clone(),
+        "proj-1",
+        "repo-1",
+    ));
+    let backend = backend.with_write_batcher(batcher);
+    let id = block_on(backend.write_file(
+        RepoPath::from_internal_string("a").unwrap(),
+        &mut futures::io::Cursor::new(b"staged".to_vec()),
+    ))
+    .unwrap();
+    ask_for_sizes(&backend);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+    let sizes = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+
+    assert_eq!(sizes, HashMap::from([(id, 6)]));
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Two sizes for one file are refused after `read_tree` too.
+#[test]
+fn test_two_sizes_for_one_file_are_refused_after_read_tree() {
+    let entries = vec![
+        file_entry("a", b"same", Some(4)),
+        file_entry("b", b"same", Some(5)),
+    ];
+    let tree_id = TreeId::new(tree_id_of(&entries));
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.to_bytes(), vec![entries])]),
+        ..FakeServer::default()
+    });
+    ask_for_sizes(&backend);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+    let err = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap_err();
+
+    assert!(err.to_string().contains("two sizes"), "{err}");
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A `read_tree` that fails on its second page keeps nothing: the sizes then
+/// come from the server, and the next successful `read_tree` hands its sizes
+/// over again.
+#[test]
+fn test_a_read_tree_failing_mid_pages_keeps_nothing() {
+    let (tree_id, tree_pages) = paged_tree(1000, 400);
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([(tree_id.clone(), tree_pages)]),
+        fail_second_page_once: true.into(),
+        ..FakeServer::default()
+    });
+    let tree_id = TreeId::new(tree_id);
+    ask_for_sizes(&backend);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap_err();
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
+    let sizes = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+    assert_eq!(sizes.len(), 1000);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 5);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_id)).unwrap();
+    let sizes = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_id)).unwrap();
+    assert_eq!(sizes.len(), 1000);
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 8);
+}
+
+/// Sizes kept for one tree are not used for another: each tree gets its own
+/// sizes, the other tree's from the server.
+#[test]
+fn test_sizes_kept_for_one_tree_are_not_used_for_another() {
+    let entries_a = vec![file_entry("f", b"aaaa", Some(4))];
+    let entries_b = vec![file_entry("f", b"bbbbbbb", Some(7))];
+    let tree_a = tree_id_of(&entries_a);
+    let tree_b = tree_id_of(&entries_b);
+    let (backend, fake) = backend_on(FakeServer {
+        trees: HashMap::from([
+            (tree_a.clone(), vec![entries_a]),
+            (tree_b.clone(), vec![entries_b]),
+        ]),
+        ..FakeServer::default()
+    });
+    let (tree_a, tree_b) = (TreeId::new(tree_a), TreeId::new(tree_b));
+    ask_for_sizes(&backend);
+
+    block_on(backend.read_tree(RepoPath::root(), &tree_a)).unwrap();
+    let sizes_b = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_b)).unwrap();
+    assert_eq!(
+        sizes_b,
+        HashMap::from([(FileId::new(git_blob_id(b"bbbbbbb")), 7)])
+    );
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
+    let sizes_a = block_on(backend.read_tree_file_sizes(RepoPath::root(), &tree_a)).unwrap();
+    assert_eq!(
+        sizes_a,
+        HashMap::from([(FileId::new(git_blob_id(b"aaaa")), 4)])
+    );
+    assert_eq!(fake.read_tree_calls.load(Ordering::SeqCst), 2);
 }
