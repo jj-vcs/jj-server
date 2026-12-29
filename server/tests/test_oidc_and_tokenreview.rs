@@ -5111,6 +5111,15 @@ async fn batch_write_enforces_worker_for_actor_and_actor_repo_suffix() {
 /// outermost, then [`ResilienceLayer`], then `auth_layer`. It returns the [`ServerMetrics`] the
 /// metrics layer records into.
 async fn start_metered_server(auth_layer: ServerAuthLayer) -> (TestGrpcServer, ServerMetrics) {
+    start_metered_server_with_rpc_timeout(auth_layer, None).await
+}
+
+/// Like [`start_metered_server`], with the server's default deadline for every RPC set to
+/// `rpc_timeout` when it is given.
+async fn start_metered_server_with_rpc_timeout(
+    auth_layer: ServerAuthLayer,
+    rpc_timeout: Option<Duration>,
+) -> (TestGrpcServer, ServerMetrics) {
     let metrics = ServerMetrics::new();
     let spy = SpyServices::new(auth_layer.enforce_actor_repo_suffix());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5118,11 +5127,15 @@ async fn start_metered_server(auth_layer: ServerAuthLayer) -> (TestGrpcServer, S
     let incoming = TcpListenerStream::new(listener);
     let spy_clone = spy.clone();
     let layer_metrics = metrics.clone();
+    let mut resilience = ResilienceLayer::new(layer_metrics.clone());
+    if let Some(timeout) = rpc_timeout {
+        resilience = resilience.with_default_timeouts(Some(timeout), Some(timeout));
+    }
     let task = tokio::spawn(async move {
         let _ = Server::builder()
             .http2_max_header_list_size(64 * 1024)
-            .layer(MetricsLayer::new(layer_metrics.clone()))
-            .layer(ResilienceLayer::new(layer_metrics))
+            .layer(MetricsLayer::new(layer_metrics))
+            .layer(resilience)
             .layer(auth_layer)
             .add_service(BackendServiceServer::new(spy_clone.clone()))
             .add_service(OpStoreServiceServer::new(spy_clone.clone()))
@@ -5399,7 +5412,11 @@ async fn verifier_timeout_adds_no_rpc_metric_samples() {
         ..Default::default()
     })
     .unwrap();
-    let (srv, metrics) = start_metered_server(layer).await;
+    // The deadline is the server's default, not a `grpc-timeout` from the client: Tonic's client
+    // channel enforces a `grpc-timeout` too and reports its own expiry as `CANCELLED`, so on a
+    // busy machine the client's timer could end the call before the server's answer arrived.
+    let (srv, metrics) =
+        start_metered_server_with_rpc_timeout(layer, Some(Duration::from_millis(100))).await;
     let mut backend = BackendServiceClient::new(srv.channel.clone());
 
     let jwt = key.sign(&json!({
@@ -5409,9 +5426,10 @@ async fn verifier_timeout_adds_no_rpc_metric_samples() {
         "exp": now_unix_secs() + 600,
     }));
     oidc.set_jwks_delay(Duration::from_millis(500));
-    let mut req = with_bearer(ReadCommitRequest::default(), &jwt);
-    req.set_timeout(Duration::from_millis(100));
-    let err = backend.read_commit(req).await.unwrap_err();
+    let err = backend
+        .read_commit(with_bearer(ReadCommitRequest::default(), &jwt))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::DeadlineExceeded);
     assert_recorded(&metrics, "a verifier that outlives the deadline", &[]);
     assert_rejections(
