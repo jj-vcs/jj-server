@@ -536,7 +536,7 @@ pub trait MetadataStore: Send + Sync {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>>;
+    ) -> StoreResult<crate::store::HeadsUpdate>;
     /// Updates operation heads atomically after verifying `repo_id` is still bound to
     /// `expected_project_id` (and, when `require_op_exists` is true, that `new_head_id` exists
     /// in `Operations`) inside the same lock or transaction.
@@ -547,7 +547,7 @@ pub trait MetadataStore: Send + Sync {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>>;
+    ) -> StoreResult<crate::store::HeadsUpdate>;
     async fn publish_operation_atomic(
         &self,
         repo_id: &str,
@@ -556,7 +556,7 @@ pub trait MetadataStore: Send + Sync {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>>;
+    ) -> StoreResult<crate::store::HeadsUpdate>;
     /// Atomically persists `view`, `op`, and updated `OpHeads` after verifying `repo_id` is still
     /// bound to `expected_project_id` inside the same lock or transaction. When
     /// `require_dependencies_exist` is true and `op_id` is not already published, also verifies
@@ -573,7 +573,7 @@ pub trait MetadataStore: Send + Sync {
         op: &Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>>;
+    ) -> StoreResult<crate::store::HeadsUpdate>;
     /// Does what [`Self::publish_operation_for_project`] does and, in the same lock or
     /// transaction, moves the record of `workspace.workspace_name`: it checks the stored record
     /// against `expected_operation_id` with [`check_workspace_cas_precondition`] (empty: the
@@ -607,7 +607,7 @@ pub trait MetadataStore: Send + Sync {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         let _ = (
             receipt,
             repo_id,

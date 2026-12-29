@@ -565,7 +565,7 @@ impl MetadataStore for TimedMetadataStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let _timer = self.time("update_op_heads");
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
@@ -577,7 +577,7 @@ impl MetadataStore for TimedMetadataStore {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let _timer = self.time("update_op_heads_for_project");
         self.inner
             .update_op_heads_for_project(
@@ -598,7 +598,7 @@ impl MetadataStore for TimedMetadataStore {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let _timer = self.time("publish_operation_atomic");
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
@@ -615,7 +615,7 @@ impl MetadataStore for TimedMetadataStore {
         op: &Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let _timer = self.time("publish_operation_for_project");
         self.inner
             .publish_operation_for_project(
@@ -644,7 +644,7 @@ impl MetadataStore for TimedMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         let _timer = self.time("publish_operation_with_workspace_for_project");
         self.inner
             .publish_operation_with_workspace_for_project(

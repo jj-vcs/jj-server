@@ -1401,7 +1401,7 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -1411,7 +1411,7 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -1430,7 +1430,7 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
             op_id: &[u8],
             op: &Operation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -1445,7 +1445,7 @@ async fn write_files_and_batch_write_resolve_project_once_and_batch_metadata_cal
             op: &Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,

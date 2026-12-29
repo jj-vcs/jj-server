@@ -241,15 +241,16 @@ impl SpannerMetadataStore {
             {
                 Err(err) => Ok(TxAction::Rollback(Err(err))),
                 Ok(mutation) => {
+                    let written = mutation.is_some();
                     let receipt_mutation = receipt.as_ref().map(|receipt| {
                         super::receipts::receipt_mutation(&ws.repo_id, receipt, &[])
                     });
                     let mutations: Vec<_> = mutation.into_iter().chain(receipt_mutation).collect();
                     if mutations.is_empty() {
-                        return Ok(TxAction::Rollback(Ok(Receipted::fresh(()))));
+                        return Ok(TxAction::Rollback(Ok(Receipted::ran((), written))));
                     }
                     tx.buffer(mutations)?;
-                    Ok(TxAction::Commit(Receipted::fresh(())))
+                    Ok(TxAction::Commit(Receipted::ran((), written)))
                 }
             }
         })

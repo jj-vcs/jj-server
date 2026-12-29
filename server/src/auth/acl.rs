@@ -1784,7 +1784,7 @@ mod tests {
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -1794,7 +1794,7 @@ mod tests {
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -1813,7 +1813,7 @@ mod tests {
             op_id: &[u8],
             op: &jj_server_common::op_store::Operation,
             old_ids: &[Vec<u8>],
-        ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -1829,7 +1829,7 @@ mod tests {
             op: &jj_server_common::op_store::Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,

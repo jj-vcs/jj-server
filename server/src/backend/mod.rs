@@ -50,7 +50,9 @@ use tracing::{error, info};
 use jj_server_common::backend::backend_service_server::BackendService;
 use jj_server_common::backend::*;
 
-use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
+use crate::auth::{
+    AuthorizedStore, AuthorizedStoreFactory, DeletionAudit, ReadAccess, WriteAccess,
+};
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
 use crate::jj_lib_adapters::{
     MAX_ANCESTRY_WALK_COMMITS, SharedCommitGraphCache, resolve_change_prefix_batched,
@@ -816,17 +818,7 @@ impl BackendService for JjServerBackendService {
         request: tonic::Request<DeleteRepositoryRequest>,
     ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
         let store = self.authorizer.authorize_write(&request)?;
-        let remote_addr = request
-            .remote_addr()
-            .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-        let caller = store.caller_identity();
-        let caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str());
-        let caller_issuer = caller.and_then(|c| c.issuer());
-        let caller_subject = caller.map(|c| c.subject());
-        let caller_uid = caller.and_then(|c| c.actor_uid());
-        let caller_principal = caller.and_then(|c| c.principal()).map(|p| p.encode());
-        let caller_email = caller.and_then(|c| c.email());
-        let caller_role = caller.map(|c| c.audit_role());
+        let remote_addr = request.remote_addr();
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         let expected_project_id = match req.project_id.as_deref() {
@@ -836,6 +828,12 @@ impl BackendService for JjServerBackendService {
             }
             None => None,
         };
+        let mut audit = DeletionAudit::new(
+            store.caller_identity(),
+            remote_addr,
+            &req.repo_id,
+            expected_project_id,
+        );
         let delete_result: Result<
             (bool, Option<tokio::sync::OwnedMutexGuard<()>>, Vec<String>),
             tonic::Status,
@@ -878,6 +876,7 @@ impl BackendService for JjServerBackendService {
                 } else {
                     (None, Vec::new())
                 };
+            audit.sent_to_store();
             let existed = store
                 .delete_repository(&req.repo_id, expected_project_id)
                 .await?;
@@ -893,26 +892,12 @@ impl BackendService for JjServerBackendService {
                 {
                     cleanup.invalidate_repo_project_cache(&req.repo_id, expected);
                 }
-                tracing::warn!(
-                    target: "audit",
-                    event = "delete_repository_rejected",
-                    repo_id = %req.repo_id,
-                    project_id = ?expected_project_id,
-                    remote_addr = %remote_addr,
-                    caller_kind = caller_kind,
-                    caller_issuer = ?caller_issuer,
-                    caller_subject = ?caller_subject,
-                    caller_principal = ?caller_principal,
-                    caller_email = ?caller_email,
-                    caller_role = ?caller_role,
-                    caller_uid = ?caller_uid,
-                    code = ?status.code(),
-                    error = %status.message(),
-                    "Repository deletion rejected"
-                );
+                audit.failed(&status);
                 return Err(status);
             }
         };
+        // Before the cleanup below: the repository is gone even if the caller hangs up there.
+        audit.deleted(existed);
         if let (Some(cleanup), Some(guard)) = (&self.workspace_repo_cleanup, delete_guard.as_ref())
         {
             cleanup
@@ -929,22 +914,6 @@ impl BackendService for JjServerBackendService {
             self.metrics.record_repository_deleted(&req.repo_id);
         }
         drop(delete_guard);
-        tracing::warn!(
-            target: "audit",
-            event = "delete_repository",
-            repo_id = %req.repo_id,
-            project_id = ?expected_project_id,
-            remote_addr = %remote_addr,
-            caller_kind = caller_kind,
-            caller_issuer = ?caller_issuer,
-            caller_subject = ?caller_subject,
-            caller_principal = ?caller_principal,
-            caller_email = ?caller_email,
-            caller_role = ?caller_role,
-            caller_uid = ?caller_uid,
-            existed = existed,
-            "Repository deleted"
-        );
         Ok(tonic::Response::new(DeleteRepositoryResponse { existed }))
     }
 

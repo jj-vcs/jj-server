@@ -548,6 +548,35 @@ async fn repeating_a_project_registration_is_audited_as_a_repeat() {
     assert!(lines[1].contains("created=false"), "{logs}");
 }
 
+/// Another caller registers the project while this call is under way: whatever the answer says
+/// about who created it, the audit line says the same.
+#[tokio::test]
+async fn a_racing_project_registration_is_answered_as_it_is_audited() {
+    let meta = Arc::new(GatedWalkMeta::new());
+    let h = harness(Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    )));
+    let project = unique("proj");
+    let (logs, _guard) = crate::backend::tests::capture_audit_logs();
+    meta.register_after_lookup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let created = h
+        .svc
+        .admin_service(memory_info())
+        .register_project(Request::new(RegisterProjectRequest {
+            project_id: project.clone(),
+            object_format: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .created;
+    let logs = logs.text();
+    let line = logs.lines().find(|l| l.contains(&project)).unwrap();
+    assert!(line.contains(&format!("created={created}")), "{line}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_service_registers_deletes_and_reports_stats() {
     let h = harness(Arc::new(CompositeStore::in_memory()));
@@ -3465,7 +3494,7 @@ impl MetadataStore for CountingCommitLookupMeta {
         r: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(r, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -3475,7 +3504,7 @@ impl MetadataStore for CountingCommitLookupMeta {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
         req_op: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(r, ep, old_ids, new_id, req_op)
             .await
@@ -3488,7 +3517,7 @@ impl MetadataStore for CountingCommitLookupMeta {
         oid: &[u8],
         op: &jj_server_common::op_store::Operation,
         old_ids: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(r, vid, v, oid, op, old_ids)
             .await
@@ -3503,7 +3532,7 @@ impl MetadataStore for CountingCommitLookupMeta {
         op: &jj_server_common::op_store::Operation,
         old_ids: &[Vec<u8>],
         req_deps: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(r, ep, vid, v, oid, op, old_ids, req_deps)
             .await
@@ -5641,7 +5670,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -5651,7 +5680,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -5670,7 +5699,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             op_id: &[u8],
             op: &Operation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -5685,7 +5714,7 @@ async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() 
             op: &Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,
@@ -6418,6 +6447,19 @@ struct GatedWalkMeta {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     active_block: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    after_write: std::sync::Mutex<AfterWrite>,
+    /// Another caller registers a project right after the next lookup found it missing.
+    register_after_lookup: std::sync::atomic::AtomicBool,
+}
+
+/// What a write that is logged for audit does once it is committed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterWrite {
+    Answer,
+    /// The answer never comes, and the caller gives up.
+    Hang,
+    /// The connection breaks before the answer.
+    LoseAnswer,
 }
 
 impl GatedWalkMeta {
@@ -6431,6 +6473,8 @@ impl GatedWalkMeta {
             entered: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             active_block: std::sync::Mutex::new(None),
+            after_write: std::sync::Mutex::new(AfterWrite::Answer),
+            register_after_lookup: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -6438,6 +6482,17 @@ impl GatedWalkMeta {
         *self.active_block.lock().unwrap() = Some(Arc::clone(&self.release));
         self.pause_next_fetch
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn after_write<T>(&self, answer: T) -> crate::store::StoreResult<T> {
+        let after = *self.after_write.lock().unwrap();
+        match after {
+            AfterWrite::Answer => Ok(answer),
+            AfterWrite::Hang => std::future::pending().await,
+            AfterWrite::LoseAnswer => Err(crate::store::StoreError::Unavailable(
+                "connection reset".into(),
+            )),
+        }
     }
 }
 
@@ -6454,10 +6509,18 @@ impl MetadataStore for GatedWalkMeta {
         project_id: &str,
         name: Option<&str>,
     ) -> crate::store::StoreResult<()> {
-        self.inner.register_project(project_id, name).await
+        self.inner.register_project(project_id, name).await?;
+        self.after_write(()).await
     }
     async fn is_project_registered(&self, project_id: &str) -> crate::store::StoreResult<bool> {
-        self.inner.is_project_registered(project_id).await
+        let registered = self.inner.is_project_registered(project_id).await?;
+        if self
+            .register_after_lookup
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner.register_project(project_id, None).await?;
+        }
+        Ok(registered)
     }
     async fn get_repo_project_id(
         &self,
@@ -6477,18 +6540,22 @@ impl MetadataStore for GatedWalkMeta {
         project_id: &str,
         name: Option<&str>,
     ) -> crate::store::StoreResult<String> {
-        self.inner
+        let project = self
+            .inner
             .register_repo_in_project(repo_id, project_id, name)
-            .await
+            .await?;
+        self.after_write(project).await
     }
     async fn delete_repository(
         &self,
         repo_id: &str,
         expected_project_id: Option<&str>,
     ) -> crate::store::StoreResult<bool> {
-        self.inner
+        let existed = self
+            .inner
             .delete_repository(repo_id, expected_project_id)
-            .await
+            .await?;
+        self.after_write(existed).await
     }
     async fn get_commit(
         &self,
@@ -6772,8 +6839,9 @@ impl MetadataStore for GatedWalkMeta {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
-        self.inner.update_op_heads(repo_id, old_ids, new_id).await
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
+        let answer = self.inner.update_op_heads(repo_id, old_ids, new_id).await?;
+        self.after_write(answer).await
     }
     async fn update_op_heads_for_project(
         &self,
@@ -6782,8 +6850,9 @@ impl MetadataStore for GatedWalkMeta {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
-        self.inner
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
+        let answer = self
+            .inner
             .update_op_heads_for_project(
                 repo_id,
                 expected_project_id,
@@ -6791,7 +6860,8 @@ impl MetadataStore for GatedWalkMeta {
                 new_head_id,
                 require_op_exists,
             )
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn publish_operation_atomic(
         &self,
@@ -6801,10 +6871,12 @@ impl MetadataStore for GatedWalkMeta {
         op_id: &[u8],
         op: &jj_server_common::op_store::Operation,
         old_ids: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
-        self.inner
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
+        let answer = self
+            .inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn publish_operation_for_project(
         &self,
@@ -6816,8 +6888,9 @@ impl MetadataStore for GatedWalkMeta {
         op: &jj_server_common::op_store::Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
-        self.inner
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
+        let answer = self
+            .inner
             .publish_operation_for_project(
                 repo_id,
                 expected_project_id,
@@ -6828,7 +6901,8 @@ impl MetadataStore for GatedWalkMeta {
                 old_op_head_ids,
                 require_dependencies_exist,
             )
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn compare_and_swap_op_heads(
         &self,
@@ -6836,9 +6910,11 @@ impl MetadataStore for GatedWalkMeta {
         expected_old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> crate::store::StoreResult<()> {
-        self.inner
+        let answer = self
+            .inner
             .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn update_op_heads_cas_for_project(
         &self,
@@ -6848,7 +6924,8 @@ impl MetadataStore for GatedWalkMeta {
         new_head_id: &[u8],
         require_op_exists: bool,
     ) -> crate::store::StoreResult<()> {
-        self.inner
+        let answer = self
+            .inner
             .update_op_heads_cas_for_project(
                 repo_id,
                 expected_project_id,
@@ -6856,7 +6933,8 @@ impl MetadataStore for GatedWalkMeta {
                 new_head_id,
                 require_op_exists,
             )
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn get_workspace(
         &self,
@@ -6881,9 +6959,11 @@ impl MetadataStore for GatedWalkMeta {
         workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> crate::store::StoreResult<()> {
-        self.inner
+        let answer = self
+            .inner
             .put_workspace_cas(workspace, expected_operation_id)
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn put_workspace_cas_for_project(
         &self,
@@ -6893,7 +6973,8 @@ impl MetadataStore for GatedWalkMeta {
         require_operation_exists: bool,
         receipt: Option<&crate::store::RequestReceipt>,
     ) -> crate::store::StoreResult<crate::store::Receipted<()>> {
-        self.inner
+        let answer = self
+            .inner
             .put_workspace_cas_for_project(
                 expected_project_id,
                 workspace,
@@ -6901,7 +6982,8 @@ impl MetadataStore for GatedWalkMeta {
                 require_operation_exists,
                 receipt,
             )
-            .await
+            .await?;
+        self.after_write(answer).await
     }
     async fn list_workspaces(
         &self,
@@ -6932,7 +7014,8 @@ impl MetadataStore for GatedWalkMeta {
         repo_id: &str,
         workspace_name: &str,
     ) -> crate::store::StoreResult<bool> {
-        self.inner.delete_workspace(repo_id, workspace_name).await
+        let answer = self.inner.delete_workspace(repo_id, workspace_name).await?;
+        self.after_write(answer).await
     }
     async fn delete_workspace_for_project(
         &self,
@@ -6941,9 +7024,11 @@ impl MetadataStore for GatedWalkMeta {
         workspace_name: &str,
         receipt: Option<&crate::store::RequestReceipt>,
     ) -> crate::store::StoreResult<crate::store::Receipted<bool>> {
-        self.inner
+        let answer = self
+            .inner
             .delete_workspace_for_project(repo_id, expected_project_id, workspace_name, receipt)
-            .await
+            .await?;
+        self.after_write(answer).await
     }
 }
 
@@ -8867,7 +8952,7 @@ impl MetadataStore for GatedSqliteMeta {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -8877,7 +8962,7 @@ impl MetadataStore for GatedSqliteMeta {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(
                 repo_id,
@@ -8896,7 +8981,7 @@ impl MetadataStore for GatedSqliteMeta {
         op_id: &[u8],
         op: &jj_server_common::op_store::Operation,
         old_ids: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
@@ -8911,7 +8996,7 @@ impl MetadataStore for GatedSqliteMeta {
         op: &jj_server_common::op_store::Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(
                 repo_id,
@@ -10728,7 +10813,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -10738,7 +10823,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -10757,7 +10842,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
             op_id: &[u8],
             op: &Operation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -10772,7 +10857,7 @@ async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
             op: &Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,
@@ -19897,4 +19982,257 @@ async fn queries_on_a_cached_repository_do_not_drop_each_others_merged_files() {
     .await
     .unwrap();
     assert!(h.svc.inner.repo_cache.hits() >= hits + 3);
+}
+
+/// The same for a change to operation heads or a workspace record: the line is not lost with the
+/// call that would have written it.
+#[tokio::test]
+async fn changes_to_heads_and_workspaces_with_a_lost_answer_are_logged_as_unknown() {
+    use jj_server_common::op_store::{Operation, View};
+    use jj_server_common::{ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES};
+
+    let (logs, _guard) = crate::backend::tests::capture_audit_logs();
+    let meta = Arc::new(GatedWalkMeta::new());
+    let store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let project = unique("proj");
+    // A caller under a project policy takes other store calls than one without.
+    let policy = crate::auth::ProjectAccessPolicy::parse(&format!("{project}=ns/sa")).unwrap();
+    let factory = AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+        .with_project_access_policy(Some(Arc::new(policy)));
+    let bound = TestIdentity {
+        kind: CallerKind::K8sServiceAccount,
+        subject: "system:serviceaccount:ns:sa".to_string(),
+        ..TestIdentity::default()
+    }
+    .build();
+    let callers = [None, Some(&bound)];
+    let hang_up = std::time::Duration::from_millis(50);
+    let (view_id, op_id) = (vec![0xaa; 64], vec![0xbb; 64]);
+    let view = View {
+        head_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
+        ..View::default()
+    };
+    let op = Operation {
+        view_id: view_id.clone(),
+        parents: vec![ROOT_OPERATION_ID_BYTES.to_vec()],
+        ..Operation::default()
+    };
+    let old = [ROOT_OPERATION_ID_BYTES.to_vec()];
+
+    for (after, caller) in [AfterWrite::Hang, AfterWrite::LoseAnswer]
+        .into_iter()
+        .flat_map(|after| callers.map(|caller| (after, caller)))
+    {
+        for (call, event) in [
+            ("update heads", "op_heads_changed"),
+            ("publish", "op_heads_changed"),
+            ("publish in project", "op_heads_changed"),
+            ("update workspace", "workspace_updated"),
+            ("delete workspace", "workspace_deleted"),
+        ] {
+            let repo = unique("repo");
+            store
+                .register_repo_in_project(&repo, Some(&project), None)
+                .await
+                .unwrap();
+            let record = jj_server_common::workspace::WorkspaceState {
+                repo_id: repo.clone(),
+                user: "alice".to_string(),
+                workspace_name: "ws".to_string(),
+                operation_id: ROOT_OPERATION_ID_BYTES.to_vec(),
+                tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                ..Default::default()
+            };
+            let handle = factory.authorize_write_identity(caller).unwrap();
+            match call {
+                "update heads" => {
+                    store.put_view(&repo, &view_id, &view).await.unwrap();
+                    store.put_operation(&repo, &op_id, &op).await.unwrap();
+                }
+                "delete workspace" => {
+                    handle
+                        .put_workspace_cas_for_project(&project, &record, Some(&[]), None)
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let before = logs.text().len();
+            *meta.after_write.lock().unwrap() = after;
+            let answer = async {
+                match call {
+                    "update heads" => handle.update_op_heads(&repo, &old, &op_id).await.map(drop),
+                    "publish" => handle
+                        .publish_operation(&repo, &view_id, &view, &op_id, &op, &old)
+                        .await
+                        .map(drop),
+                    "publish in project" => handle
+                        .publish_operation_for_project(
+                            &repo, &project, &view_id, &view, &op_id, &op, &old,
+                        )
+                        .await
+                        .map(drop),
+                    "update workspace" => handle
+                        .put_workspace_cas_for_project(&project, &record, Some(&[]), None)
+                        .await
+                        .map(drop),
+                    _ => handle.delete_workspace(&repo, "ws", None).await.map(drop),
+                }
+            };
+            // Dropping the call is what a hang-up does to a handler.
+            match (after, tokio::time::timeout(hang_up, answer).await) {
+                (AfterWrite::Hang, Err(_)) => {}
+                (AfterWrite::LoseAnswer, Ok(Err(status))) => {
+                    assert_eq!(status.code(), Code::Unavailable, "{call}");
+                }
+                (_, other) => panic!("{call} {after:?}: {other:?}"),
+            }
+            *meta.after_write.lock().unwrap() = AfterWrite::Answer;
+            let text = logs.text().split_off(before);
+            let lines: Vec<&str> = text.lines().filter(|l| l.contains(&repo)).collect();
+            assert_eq!(lines.len(), 1, "{call} {after:?}: {lines:#?}");
+            for field in [
+                format!("event=\"{event}\""),
+                "outcome=\"unknown\"".to_string(),
+            ] {
+                assert!(lines[0].contains(&field), "{call} {after:?}: {lines:?}");
+            }
+        }
+    }
+}
+
+/// A caller that hangs up, or a lost database answer, after a deletion or a registration was
+/// committed leaves a line that says the outcome is unknown, never none and never a rejection.
+/// The calls go over a socket, so the hang-up is a real one.
+#[tokio::test]
+async fn deletions_and_registrations_with_a_lost_answer_are_logged_as_unknown() {
+    use jj_server_common::backend::backend_service_client::BackendServiceClient;
+    use jj_server_common::backend::backend_service_server::BackendServiceServer;
+    use jj_server_common::v1::admin_client::AdminClient;
+    use jj_server_common::v1::admin_server::AdminServer;
+
+    let (logs, _guard) = crate::backend::tests::capture_audit_logs();
+    let meta = Arc::new(GatedWalkMeta::new());
+    let h = harness(Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    )));
+    let backend = crate::backend::JjServerBackendService::with_authorized_store(
+        AuthorizedStoreFactory::new(h.store.clone(), crate::auth::AuthLayerMode::Disabled),
+        ServerMetrics::new(),
+    )
+    .with_workspace_repo_cleanup(h.svc.repo_cleanup());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(BackendServiceServer::new(backend))
+            .add_service(AdminServer::new(h.svc.admin_service(memory_info())))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(url)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut backend = BackendServiceClient::new(channel.clone());
+    let mut admin = AdminClient::new(channel);
+    let project = unique("proj");
+    let hang_up = std::time::Duration::from_millis(200);
+
+    for after in [AfterWrite::Hang, AfterWrite::LoseAnswer] {
+        for call in ["register", "backend delete", "admin delete"] {
+            let repo = unique("repo");
+            if call != "register" {
+                h.store
+                    .register_repo_in_project(&repo, Some(&project), None)
+                    .await
+                    .unwrap();
+            }
+            *meta.after_write.lock().unwrap() = after;
+            let answer = async {
+                match call {
+                    "register" => backend
+                        .register_repository(RegisterRepositoryRequest {
+                            project_id: project.clone(),
+                            repo_id: Some(repo.clone()),
+                            name: None,
+                            hash_algorithm: HashAlgorithm::Sha1 as i32,
+                        })
+                        .await
+                        .map(drop),
+                    "backend delete" => backend
+                        .delete_repository(jj_server_common::backend::DeleteRepositoryRequest {
+                            repo_id: repo.clone(),
+                            project_id: None,
+                        })
+                        .await
+                        .map(drop),
+                    _ => admin
+                        .delete_repository(DeleteRepositoryRequest {
+                            repo_id: repo.clone(),
+                            project_id: String::new(),
+                        })
+                        .await
+                        .map(drop),
+                }
+            };
+            match (after, tokio::time::timeout(hang_up, answer).await) {
+                (AfterWrite::Hang, Err(_)) => {}
+                (AfterWrite::LoseAnswer, Ok(Err(status))) => {
+                    assert_eq!(status.code(), Code::Unavailable, "{call}");
+                }
+                (_, other) => panic!("{call} {after:?}: {other:?}"),
+            }
+            let event = match call {
+                "register" => "event=\"register_repository\"",
+                _ => "event=\"delete_repository\"",
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let text = loop {
+                let text = logs.text();
+                if text.contains(&repo) || std::time::Instant::now() > deadline {
+                    break text;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            let lines: Vec<&str> = text.lines().filter(|l| l.contains(&repo)).collect();
+            assert_eq!(lines.len(), 1, "{call} {after:?}: {lines:#?}");
+            assert!(lines[0].contains(event), "{call} {after:?}: {lines:?}");
+            assert!(
+                lines[0].contains("outcome=\"unknown\""),
+                "{call} {after:?}: {lines:?}"
+            );
+            *meta.after_write.lock().unwrap() = AfterWrite::Answer;
+        }
+    }
+
+    // An answered registration says whether it also created the project.
+    let (repo, other) = (unique("repo"), unique("repo"));
+    let fresh = unique("proj");
+    for repo in [&repo, &other] {
+        backend
+            .register_repository(RegisterRepositoryRequest {
+                project_id: fresh.clone(),
+                repo_id: Some(repo.clone()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            })
+            .await
+            .unwrap();
+    }
+    let text = logs.text();
+    for (repo, project_created) in [(&repo, true), (&other, false)] {
+        let line = text.lines().find(|l| l.contains(repo.as_str())).unwrap();
+        assert!(line.contains("outcome=\"ok\""), "{line}");
+        assert!(line.contains(" created=true"), "{line}");
+        assert!(
+            line.contains(&format!("project_created={project_created}")),
+            "{line}"
+        );
+    }
+    server.abort();
 }

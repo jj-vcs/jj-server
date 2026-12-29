@@ -32,7 +32,7 @@ use super::codec::map_pg_err;
 use super::pool::run_pg_bounded;
 use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
 use crate::store::{
-    OpId, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation, op_heads_sets_equal,
+    HeadsUpdate, OpId, RequestReceipt, StoreError, StoreResult, op_heads_sets_equal,
 };
 
 /// The body of `publish_operation_atomic_inner`, in the caller's transaction: locks the
@@ -51,7 +51,7 @@ async fn publish_operation_in_tx(
     old_ids: &[Vec<u8>],
     external_view_id: Option<&[u8]>,
     required_parents: &[Vec<u8>],
-) -> Result<StoreResult<(Vec<OpId>, bool)>, tokio_postgres::Error> {
+) -> Result<StoreResult<(HeadsUpdate, bool)>, tokio_postgres::Error> {
     let locked = tx
         .query_opt(
             "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
@@ -68,7 +68,7 @@ async fn publish_operation_in_tx(
         return Ok(Err(e));
     }
 
-    let mut current_heads = load_op_heads_in_tx(tx, repo_id).await?;
+    let current_heads = load_op_heads_in_tx(tx, repo_id).await?;
     let published_row = tx
         .query_opt(
             "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
@@ -76,7 +76,7 @@ async fn publish_operation_in_tx(
         )
         .await?;
     if published_row.is_some_and(|r| r.get::<_, bool>(0)) {
-        return Ok(Ok((current_heads, true)));
+        return Ok(Ok((HeadsUpdate::unchanged(current_heads), true)));
     }
 
     if let Some(ext_view_id) = external_view_id {
@@ -136,10 +136,10 @@ async fn publish_operation_in_tx(
     )
     .await?;
 
-    apply_op_heads_mutation(&mut current_heads, old_ids, op_id);
+    let update = HeadsUpdate::apply(current_heads, old_ids, op_id);
     apply_op_heads_tables_in_tx(tx, repo_id, old_ids, op_id).await?;
 
-    Ok(Ok((current_heads, false)))
+    Ok(Ok((update, false)))
 }
 
 async fn load_op_heads_in_tx(
@@ -459,7 +459,7 @@ impl PostgresMetadataStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(str::to_string);
         let old_ids = old_ids.to_vec();
@@ -487,7 +487,7 @@ impl PostgresMetadataStore {
                     return Ok(Err(e));
                 }
 
-                let mut current_heads = load_op_heads_in_tx(tx, &repo_id).await?;
+                let current_heads = load_op_heads_in_tx(tx, &repo_id).await?;
                 let published_row = tx
                     .query_opt(
                         "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
@@ -507,10 +507,10 @@ impl PostgresMetadataStore {
                         .iter()
                         .any(|h| h.as_slice() == new_id.as_slice())
                 {
-                    return Ok(Ok(current_heads));
+                    return Ok(Ok(HeadsUpdate::unchanged(current_heads)));
                 }
 
-                apply_op_heads_mutation(&mut current_heads, &old_ids, &new_id);
+                let update = HeadsUpdate::apply(current_heads, &old_ids, &new_id);
                 apply_op_heads_tables_in_tx(tx, &repo_id, &old_ids, &new_id).await?;
 
                 if published_row.is_some() && !already_published {
@@ -521,7 +521,7 @@ impl PostgresMetadataStore {
                     .await?;
                 }
 
-                Ok(Ok(current_heads))
+                Ok(Ok(update))
             })
         })
         .await
@@ -538,7 +538,7 @@ impl PostgresMetadataStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(str::to_string);
         let view_id = view_id.to_vec();
@@ -604,7 +604,7 @@ impl PostgresMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<crate::store::Receipted<Vec<OpId>>> {
+    ) -> StoreResult<crate::store::Receipted<crate::store::HeadsUpdate>> {
         let receipt = receipt.clone();
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.to_string();
@@ -667,7 +667,7 @@ impl PostgresMetadataStore {
                     Err(err) => return Ok(Err(err)),
                 }
                 // The operation is in this transaction now: no separate existence check.
-                if let Err(err) = super::workspaces::put_workspace_cas_in_tx(
+                let written = match super::workspaces::put_workspace_cas_in_tx(
                     tx,
                     Some(&expected_project_id),
                     &ws,
@@ -677,13 +677,16 @@ impl PostgresMetadataStore {
                 )
                 .await?
                 {
-                    return Ok(Err(crate::store::publish_with_workspace_conflict(
-                        err,
-                        already_published,
-                    )));
-                }
+                    Ok(written) => written,
+                    Err(err) => {
+                        return Ok(Err(crate::store::publish_with_workspace_conflict(
+                            err,
+                            already_published,
+                        )));
+                    }
+                };
                 super::receipts::finish_receipt(tx, &repo_id, &receipt, &[]).await?;
-                Ok(Ok(crate::store::Receipted::fresh(heads)))
+                Ok(Ok(crate::store::Receipted::ran(heads, written)))
             })
         })
         .await

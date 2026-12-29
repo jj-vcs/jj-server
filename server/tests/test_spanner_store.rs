@@ -426,7 +426,7 @@ async fn test_spanner_concurrent_op_heads_under_fault_injection_preserves_all_si
         .update_op_heads("race-repo", &expected_ops, &merged_op)
         .await
         .unwrap();
-    assert_eq!(collapsed, vec![merged_op]);
+    assert_eq!(collapsed.heads, vec![merged_op]);
 }
 
 #[tokio::test]
@@ -1369,7 +1369,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_retry, vec![prev_op.clone()]);
+    assert_eq!(heads_after_retry.heads, vec![prev_op.clone()]);
 
     // Transactional dependency checks reject missing non-root parent ops and external views
     // when `require_dependencies_exist = true`.

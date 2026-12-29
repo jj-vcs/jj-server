@@ -51,10 +51,12 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tonic::Status;
 use tracing::info;
 
+use super::audit::Created;
 use super::authorize::{PermissionKind, authorize_now, perm};
 use super::{
-    AuthorizationPolicy, Caller, CallerIdentity, CallerKind, Granted, ProjectAccessPolicy,
-    Resource, ServerAuthConfig, SystemPurpose, apply_commit_actor_attribution, authorize,
+    AuthorizationPolicy, Caller, CallerIdentity, CallerKind, ChangeAudit, Granted,
+    ProjectAccessPolicy, Resource, ServerAuthConfig, SystemPurpose, apply_commit_actor_attribution,
+    authorize,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::jj_lib_adapters::{CallerCacheKey, ScopedCommitGraphCache, SharedCommitGraphCache};
@@ -254,6 +256,7 @@ impl AuthorizedStoreFactory {
     ) -> AuthorizedStore<'_, M> {
         AuthorizedStore {
             store: &self.store,
+            audit: ChangeAudit::current(identity.clone()),
             identity,
             scope,
             system,
@@ -325,6 +328,7 @@ pub(crate) struct RepoAccess<A: AccessMode> {
     /// The opt-in shared commit-graph cache, bound to `project_id` and the caller when the
     /// grant was exchanged; `None` when the cache is off or the caller bypasses it.
     commit_graph_cache: Option<ScopedCommitGraphCache>,
+    audit: ChangeAudit,
     access: PhantomData<A>,
 }
 
@@ -337,6 +341,7 @@ pub(crate) type RepoAccessParts = (
     Option<CallerIdentity>,
     bool,
     Option<ScopedCommitGraphCache>,
+    ChangeAudit,
 );
 
 impl<A: AccessMode> RepoAccess<A> {
@@ -349,6 +354,7 @@ impl<A: AccessMode> RepoAccess<A> {
             self.identity,
             self.repo_bound,
             self.commit_graph_cache,
+            self.audit,
         )
     }
 }
@@ -482,6 +488,8 @@ pub struct AuthorizedStore<'a, M = ReadAccess> {
     auth_enabled: bool,
     enforce_actor_repo_suffix: bool,
     project_access_policy: Option<Arc<ProjectAccessPolicy>>,
+    /// Who this handle's changes are logged as, and under which RPC.
+    audit: ChangeAudit,
     _mode: PhantomData<M>,
 }
 
@@ -599,35 +607,6 @@ impl<M> AuthorizedStore<'_, M> {
             return Ok(named);
         }
         self.grant_resolved_repo(repo_id, action).await
-    }
-
-    /// Writes the registration audit line, with the canonical principal, that records who
-    /// created a project or repository until creator columns exist. `created` is `false` for a
-    /// repeat of an existing registration, which names a caller who did not create it. It comes
-    /// from a lookup before the write, so of two concurrent first registrations both may say
-    /// `true`.
-    fn audit_registration(
-        &self,
-        event: &'static str,
-        project_id: &str,
-        repo_id: Option<&str>,
-        created: bool,
-    ) {
-        let caller = self.identity.as_ref();
-        info!(
-            target: "audit",
-            event = event,
-            project_id = %project_id,
-            repo_id = ?repo_id,
-            created,
-            caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str()),
-            caller_principal = ?caller.and_then(|c| c.principal()).map(|p| p.encode()),
-            caller_issuer = ?caller.and_then(|c| c.issuer()),
-            caller_subject = ?caller.map(|c| c.subject()),
-            caller_email = ?caller.and_then(|c| c.email()),
-            caller_role = ?caller.map(|c| c.audit_role()),
-            "Namespace registered"
-        );
     }
 
     /// Whether the ServiceAccount project policy applies to this caller, so project-scoped
@@ -852,6 +831,7 @@ impl<M> AuthorizedStore<'_, M> {
             repo_bound: false,
             commit_graph_cache: self
                 .authorized_commit_graph_cache(project_id, shared_commit_graph_cache)?,
+            audit: self.audit.clone(),
             access: PhantomData,
         })
     }
@@ -875,6 +855,7 @@ impl<M> AuthorizedStore<'_, M> {
             repo_bound: true,
             commit_graph_cache: self
                 .authorized_commit_graph_cache(project_id, shared_commit_graph_cache)?,
+            audit: self.audit.clone(),
             access: PhantomData,
         })
     }
@@ -1446,11 +1427,14 @@ impl AuthorizedStore<'_, WriteAccess> {
         self.store.try_acquire_stream_memory_permit(bytes)
     }
 
+    /// Registers a project and returns whether this call created it: the `created` of its audit
+    /// line, so that an answer built from it never contradicts the log. It is looked up before
+    /// the write, so of two simultaneous first registrations both can get `true`.
     pub async fn register_project(
         &self,
         project_id: &str,
         name: Option<&str>,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         let grant: Granted<perm::RepoCreate> = self.grant_project(project_id)?;
         let project_id = granted_namespace(&grant)?;
         // Naming a project sets or replaces its alias, so on a project that exists it is a
@@ -1466,11 +1450,21 @@ impl AuthorizedStore<'_, WriteAccess> {
                 .await
                 .map(drop)?;
         }
-        match self.store.register_project(project_id, name).await {
-            Ok(()) => {
-                self.audit_registration("register_project", project_id, None, created);
-                Ok(())
-            }
+        let registration = self.audit.registration(
+            project_id,
+            None,
+            Created {
+                project: created,
+                repo: false,
+            },
+        );
+        let res = self.store.register_project(project_id, name).await;
+        match &res {
+            Ok(()) => registration.succeeded(project_id),
+            Err(err) => registration.failed(err),
+        }
+        match res {
+            Ok(()) => Ok(created),
             Err(StoreError::ProjectAlreadyExists(msg)) if self.enforces_project_access_policy() => {
                 let mut verified_conflict_project = false;
                 if let Some(bound_proj) = parse_bound_to_project(&msg) {
@@ -1507,7 +1501,8 @@ impl AuthorizedStore<'_, WriteAccess> {
             project_id: target_project,
         })?;
         let (repo_id, target_project) = granted_repo_in(&grant)?;
-        self.authorize_project_creation_if_missing(target_project)
+        let project_created = self
+            .authorize_project_creation_if_missing(target_project)
             .await?;
         let existing_project = self.store.get_repo_project_id_uncached(repo_id).await?;
         if self.enforces_project_access_policy()
@@ -1515,12 +1510,29 @@ impl AuthorizedStore<'_, WriteAccess> {
         {
             self.check_project_access(existing_project)?;
         }
-        let created = existing_project.is_none();
-        let bound_project = match self
+        let registration = self.audit.registration(
+            target_project,
+            Some(repo_id),
+            Created {
+                project: project_created,
+                repo: existing_project.is_none(),
+            },
+        );
+        let res = self
             .store
             .register_repo_in_project(repo_id, Some(target_project), name)
-            .await
-        {
+            .await;
+        match &res {
+            Ok(bound) => match self.check_project_access(bound) {
+                Ok(()) => registration.succeeded(bound),
+                Err(refused) => {
+                    registration.refused();
+                    return Err(refused);
+                }
+            },
+            Err(err) => registration.failed(err),
+        }
+        let bound_project = match res {
             Ok(bound) => bound,
             Err(StoreError::RepoAlreadyExists(msg)) if self.enforces_project_access_policy() => {
                 let mut verified_conflict_project = false;
@@ -1565,13 +1577,6 @@ impl AuthorizedStore<'_, WriteAccess> {
             }
             Err(err) => return Err(err.into()),
         };
-        self.check_project_access(&bound_project)?;
-        self.audit_registration(
-            "register_repository",
-            &bound_project,
-            Some(repo_id),
-            created,
-        );
         Ok(bound_project)
     }
 
@@ -1913,16 +1918,23 @@ impl AuthorizedStore<'_, WriteAccess> {
             self.grant_repo(repo_id, "updating op heads").await?;
         let heads = match granted_repo(&grant)? {
             (repo_id, Some(project_id)) => {
+                let change = self.audit.heads(repo_id, old_ids, new_id);
                 let res = self
                     .store
                     .update_op_heads_for_project(repo_id, project_id, old_ids, new_id)
                     .await;
+                change.settle_heads(&res);
                 self.sanitize_repo_project_mismatch(repo_id, project_id, res)
                     .await?
             }
-            (repo_id, None) => self.store.update_op_heads(repo_id, old_ids, new_id).await?,
+            (repo_id, None) => {
+                let change = self.audit.heads(repo_id, old_ids, new_id);
+                let res = self.store.update_op_heads(repo_id, old_ids, new_id).await;
+                change.settle_heads(&res);
+                res?
+            }
         };
-        Ok(heads)
+        Ok(heads.heads)
     }
 
     pub async fn publish_operation(
@@ -1938,22 +1950,28 @@ impl AuthorizedStore<'_, WriteAccess> {
             self.grant_repo(repo_id, "publishing operations").await?;
         let heads = match granted_repo(&grant)? {
             (repo_id, Some(project_id)) => {
+                let change = self.audit.heads(repo_id, old_ids, op_id);
                 let res = self
                     .store
                     .publish_operation_for_project(
                         repo_id, project_id, view_id, view, op_id, op, old_ids,
                     )
                     .await;
+                change.settle_heads(&res);
                 self.sanitize_repo_project_mismatch(repo_id, project_id, res)
                     .await?
             }
             (repo_id, None) => {
-                self.store
+                let change = self.audit.heads(repo_id, old_ids, op_id);
+                let res = self
+                    .store
                     .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
-                    .await?
+                    .await;
+                change.settle_heads(&res);
+                res?
             }
         };
-        Ok(heads)
+        Ok(heads.heads)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1970,14 +1988,16 @@ impl AuthorizedStore<'_, WriteAccess> {
         let grant: Granted<perm::RepoStateWrite> =
             self.grant_repo_in_store(repo_id, expected_project_id)?;
         let (repo_id, project_id) = granted_repo_in(&grant)?;
+        let change = self.audit.heads(repo_id, old_ids, op_id);
         let res = self
             .store
             .publish_operation_for_project(repo_id, project_id, view_id, view, op_id, op, old_ids)
             .await;
+        change.settle_heads(&res);
         let published = self
             .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
-        Ok(published)
+        Ok(published.heads)
     }
 
     pub async fn reconcile_op_heads(
@@ -2004,6 +2024,7 @@ impl AuthorizedStore<'_, WriteAccess> {
             metrics,
             self.enforces_project_access_policy()
                 .then_some(&gate as &ProjectGate<'_>),
+            Some(&self.audit),
         )
         .await;
         if matches!(&res, Err(status) if status.code() == tonic::Code::NotFound) {
@@ -2034,6 +2055,10 @@ impl AuthorizedStore<'_, WriteAccess> {
         let grant: Granted<perm::RepoStateWrite> =
             self.grant_repo_in_store(repo_id, expected_project_id)?;
         let (repo_id, project_id) = granted_repo_in(&grant)?;
+        let heads_change = self.audit.heads(repo_id, old_ids, op_id);
+        let workspace_change = self
+            .audit
+            .workspace_update(repo_id, &workspace.workspace_name);
         let res = self
             .store
             .publish_operation_with_workspace_for_project(
@@ -2049,10 +2074,16 @@ impl AuthorizedStore<'_, WriteAccess> {
                 receipt,
             )
             .await;
-        let heads = self
+        heads_change.settle_receipted_heads(&res);
+        workspace_change.settle_receipted(&res, |_| None);
+        let published = self
             .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
-        Ok(heads)
+        Ok(Receipted {
+            answer: published.answer.heads,
+            replayed: published.replayed,
+            record_unchanged: published.record_unchanged,
+        })
     }
 
     pub async fn put_workspace_cas_for_project(
@@ -2065,10 +2096,14 @@ impl AuthorizedStore<'_, WriteAccess> {
         let grant: Granted<perm::RepoStateWrite> =
             self.grant_repo_in_store(&workspace.repo_id, expected_project_id)?;
         let (repo_id, project_id) = granted_repo_in(&grant)?;
+        let change = self
+            .audit
+            .workspace_update(repo_id, &workspace.workspace_name);
         let res = self
             .store
             .put_workspace_cas_for_project(project_id, workspace, expected_operation_id, receipt)
             .await;
+        change.settle_receipted(&res, |()| None);
         let updated = self
             .sanitize_repo_project_mismatch(repo_id, project_id, res)
             .await?;
@@ -2094,10 +2129,12 @@ impl AuthorizedStore<'_, WriteAccess> {
                 Err(err) => return Err(err.into()),
             };
             let (repo_id, project_id) = granted_repo_in(&grant)?;
+            let change = self.audit.workspace_delete(repo_id, workspace_name);
             let res = self
                 .store
                 .delete_workspace_for_project(repo_id, project_id, workspace_name, receipt)
                 .await;
+            change.settle_delete(&res);
             let deleted = self
                 .sanitize_repo_project_mismatch(repo_id, project_id, res)
                 .await?;
@@ -2118,14 +2155,22 @@ impl AuthorizedStore<'_, WriteAccess> {
                 Err(StoreError::RepoNotFound { .. }) => return Ok(Receipted::fresh(false)),
                 Err(err) => return Err(err.into()),
             };
-            let deleted = self
+            let change = self.audit.workspace_delete(repo_id, workspace_name);
+            let res = self
                 .store
                 .delete_workspace_for_project(repo_id, &project_id, workspace_name, receipt)
-                .await?;
-            return Ok(deleted);
+                .await;
+            change.settle_delete(&res);
+            return Ok(res?);
         }
-        let existed = self.store.delete_workspace(repo_id, workspace_name).await?;
-        Ok(Receipted::fresh(existed))
+        let change = self.audit.workspace_delete(repo_id, workspace_name);
+        let res = self
+            .store
+            .delete_workspace(repo_id, workspace_name)
+            .await
+            .map(Receipted::fresh);
+        change.settle_delete(&res);
+        Ok(res?)
     }
 }
 

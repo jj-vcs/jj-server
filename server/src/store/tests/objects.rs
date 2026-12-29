@@ -1482,7 +1482,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_pub, vec![op_id.clone()]);
+    assert_eq!(heads_after_pub.heads, vec![op_id.clone()]);
     assert_eq!(
         meta.get_view(&repo_id, &view_id).await.unwrap(),
         Some(first_view.clone()),
@@ -1543,7 +1543,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
         )
         .await
         .unwrap();
-    assert_eq!(heads2, vec![op2_id.clone()]);
+    assert_eq!(heads2.heads, vec![op2_id.clone()]);
 
     // Retrying publish_operation_atomic on already-published op_id (superseded) and op2_id
     // with altered payloads must keep original bytes and op heads intact.
@@ -1558,7 +1558,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
         )
         .await
         .unwrap();
-    assert_eq!(retry_superseded, vec![op2_id.clone()]);
+    assert_eq!(retry_superseded.heads, vec![op2_id.clone()]);
     let retry_current = meta
         .publish_operation_atomic(
             &repo_id,
@@ -1570,7 +1570,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
         )
         .await
         .unwrap();
-    assert_eq!(retry_current, vec![op2_id.clone()]);
+    assert_eq!(retry_current.heads, vec![op2_id.clone()]);
     meta.put_view(&repo_id, &view2_id, &view2_alt)
         .await
         .unwrap();

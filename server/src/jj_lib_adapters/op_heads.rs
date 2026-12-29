@@ -27,6 +27,7 @@ use jj_lib::object_id::ObjectId;
 use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
 use jj_lib::op_store::OperationId;
 
+use crate::auth::ChangeAudit;
 use crate::store::{CompositeStore, StoreError};
 
 pub struct ServerOpHeadsStore {
@@ -34,6 +35,8 @@ pub struct ServerOpHeadsStore {
     repo_id: String,
     pinned_project_id: Option<String>,
     expected_heads: Option<Vec<Vec<u8>>>,
+    /// Whose merge this is, for the audit log.
+    audit: Option<ChangeAudit>,
 }
 
 impl Debug for ServerOpHeadsStore {
@@ -56,6 +59,7 @@ impl ServerOpHeadsStore {
             repo_id,
             pinned_project_id: None,
             expected_heads: None,
+            audit: None,
         }
     }
 
@@ -69,6 +73,7 @@ impl ServerOpHeadsStore {
             repo_id,
             pinned_project_id: Some(project_id),
             expected_heads: None,
+            audit: None,
         }
     }
 
@@ -85,23 +90,27 @@ impl ServerOpHeadsStore {
             repo_id,
             pinned_project_id: None,
             expected_heads: Some(expected_heads),
+            audit: None,
         }
     }
 
     /// Creates an op-heads store pinned to both `project_id` and `expected_heads`:
     /// `update_op_heads()` atomically swaps the full expected head set via
-    /// [`CompositeStore::compare_and_swap_op_heads_for_project`].
-    pub fn with_expected_heads_for_project(
+    /// [`CompositeStore::compare_and_swap_op_heads_for_project`]. With `audit`, a swap is logged as
+    /// that caller's change.
+    pub(crate) fn with_expected_heads_for_project(
         store: Arc<CompositeStore>,
         repo_id: String,
         project_id: String,
         expected_heads: Vec<Vec<u8>>,
+        audit: Option<ChangeAudit>,
     ) -> Self {
         Self {
             store,
             repo_id,
             pinned_project_id: Some(project_id),
             expected_heads: Some(expected_heads),
+            audit,
         }
     }
 }
@@ -121,14 +130,23 @@ impl OpHeadsStore for ServerOpHeadsStore {
 
         let res = match (&self.expected_heads, &self.pinned_project_id) {
             (Some(expected), Some(project_id)) => {
-                self.store
+                let change = self
+                    .audit
+                    .as_ref()
+                    .map(|audit| audit.heads(&self.repo_id, expected, new_id.as_bytes()));
+                let res = self
+                    .store
                     .compare_and_swap_op_heads_for_project(
                         &self.repo_id,
                         project_id,
                         expected,
                         new_id.as_bytes(),
                     )
-                    .await
+                    .await;
+                if let Some(change) = change {
+                    change.settle_swap(&res);
+                }
+                res
             }
             (Some(expected), None) => {
                 self.store

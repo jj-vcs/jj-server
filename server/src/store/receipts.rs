@@ -79,6 +79,9 @@ pub struct Receipted<T> {
     pub answer: T,
     /// Whether the answer is replayed from a receipt.
     pub replayed: bool,
+    /// Whether a call that ran found the workspace record already as asked, and so did not write
+    /// it. Always `false` for a replay, and for a delete, whose answer says what it found.
+    pub record_unchanged: bool,
 }
 
 impl<T> Receipted<T> {
@@ -87,6 +90,7 @@ impl<T> Receipted<T> {
         Self {
             answer,
             replayed: false,
+            record_unchanged: false,
         }
     }
 
@@ -95,6 +99,15 @@ impl<T> Receipted<T> {
         Self {
             answer,
             replayed: true,
+            record_unchanged: false,
+        }
+    }
+
+    /// The answer of a call that ran, and whether it wrote the workspace record.
+    pub(crate) fn ran(answer: T, record_written: bool) -> Self {
+        Self {
+            record_unchanged: !record_written,
+            ..Self::fresh(answer)
         }
     }
 }

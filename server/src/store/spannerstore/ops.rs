@@ -31,8 +31,8 @@ use prost::Message;
 use super::codec::{drain_first_row, is_already_exists, map_spanner_err};
 use super::{SpannerMetadataStore, TxAction, UNNEST_BATCH_SIZE};
 use crate::store::{
-    OpId, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
-    collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
+    HeadsUpdate, OpId, RequestReceipt, StoreError, StoreResult, collect_non_root_op_parents,
+    op_heads_sets_equal, verify_optional_repo_project,
 };
 
 const MAX_INSERT_RACE_RETRIES: usize = 3;
@@ -40,10 +40,10 @@ const MAX_INSERT_RACE_RETRIES: usize = 3;
 /// What publishing an operation writes, planned in the caller's read-write transaction.
 pub(super) enum PublishPlan {
     /// The operation is published already: nothing to write; the current heads.
-    AlreadyPublished(Vec<OpId>),
+    AlreadyPublished(HeadsUpdate),
     /// The mutations to buffer, and the heads after them.
     Apply {
-        heads: Vec<OpId>,
+        heads: HeadsUpdate,
         mutations: Vec<Mutation>,
     },
 }
@@ -84,7 +84,7 @@ pub(super) async fn plan_publish_in_tx(
             action: "publishing operation".to_string(),
         }));
     };
-    let mut current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
+    let current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
     if current_heads.is_empty() {
         return Ok(Err(StoreError::RepoNotFound {
             repo_id: repo_id.clone(),
@@ -120,7 +120,9 @@ pub(super) async fn plan_publish_in_tx(
     };
 
     if already_published {
-        return Ok(Ok(PublishPlan::AlreadyPublished(current_heads)));
+        return Ok(Ok(PublishPlan::AlreadyPublished(HeadsUpdate::unchanged(
+            current_heads,
+        ))));
     }
 
     if let Some(ext_view_id) = &external_view_id {
@@ -179,7 +181,7 @@ pub(super) async fn plan_publish_in_tx(
     let view_rs = tx.execute_query(view_check_stmt).await?;
     let view_exists = drain_first_row(view_rs).await?.is_some();
 
-    apply_op_heads_mutation(&mut current_heads, &old_ids, &op_id);
+    let heads = HeadsUpdate::apply(current_heads, &old_ids, &op_id);
 
     // Preserve first-writer bytes for existing Views and Operations rows while
     // still marking an existing unpublished operation `Published = true`.
@@ -226,13 +228,10 @@ pub(super) async fn plan_publish_in_tx(
             .set("RepoId")
             .to(&repo_id)
             .set("OpHeads")
-            .to(&current_heads)
+            .to(&heads.heads)
             .build(),
     );
-    Ok(Ok(PublishPlan::Apply {
-        heads: current_heads,
-        mutations,
-    }))
+    Ok(Ok(PublishPlan::Apply { heads, mutations }))
 }
 
 /// The error of a publish with a workspace whose read-write transaction failed for good (after
@@ -483,7 +482,7 @@ impl SpannerMetadataStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let old_ids = old_ids.to_vec();
@@ -502,7 +501,7 @@ impl SpannerMetadataStore {
                     action: "updating op heads".to_string(),
                 })));
             };
-            let mut current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
+            let current_heads: Vec<Vec<u8>> = row.get("OpHeads")?;
             if current_heads.is_empty() {
                 return Ok(TxAction::Rollback(Err(StoreError::RepoNotFound {
                     repo_id: repo_id.clone(),
@@ -547,10 +546,12 @@ impl SpannerMetadataStore {
                     .iter()
                     .any(|h| h.as_slice() == new_id.as_slice())
             {
-                return Ok(TxAction::Rollback(Ok(current_heads)));
+                return Ok(TxAction::Rollback(Ok(HeadsUpdate::unchanged(
+                    current_heads,
+                ))));
             }
 
-            apply_op_heads_mutation(&mut current_heads, &old_ids, &new_id);
+            let update = HeadsUpdate::apply(current_heads, &old_ids, &new_id);
 
             let mut mutations = Vec::with_capacity(2);
             mutations.push(
@@ -558,7 +559,7 @@ impl SpannerMetadataStore {
                     .set("RepoId")
                     .to(&repo_id)
                     .set("OpHeads")
-                    .to(&current_heads)
+                    .to(&update.heads)
                     .build(),
             );
             if op_row.is_some() && !already_published {
@@ -574,7 +575,7 @@ impl SpannerMetadataStore {
                 );
             }
             tx.buffer(mutations)?;
-            Ok(TxAction::Commit(current_heads))
+            Ok(TxAction::Commit(update))
         })
         .await
         .map_err(map_spanner_err)?
@@ -591,7 +592,7 @@ impl SpannerMetadataStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let view_bytes = view.encode_to_vec();
         let op_bytes = op.encode_to_vec();
         let external_view_id = (require_dependencies_exist
@@ -674,7 +675,7 @@ impl SpannerMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<crate::store::Receipted<Vec<OpId>>> {
+    ) -> StoreResult<crate::store::Receipted<crate::store::HeadsUpdate>> {
         let view_bytes = view.encode_to_vec();
         let op_bytes = op.encode_to_vec();
         let external_view_id = (require_dependencies_exist
@@ -762,10 +763,13 @@ impl SpannerMetadataStore {
                         PublishPlan::AlreadyPublished(heads) => (heads, Vec::new()),
                         PublishPlan::Apply { heads, mutations } => (heads, mutations),
                     };
+                    let written = workspace_mutation.is_some();
                     mutations.extend(workspace_mutation);
                     mutations.push(super::receipts::receipt_mutation(&repo_id, &receipt, &[]));
                     tx.buffer(mutations)?;
-                    Ok(TxAction::Commit(crate::store::Receipted::fresh(heads)))
+                    Ok(TxAction::Commit(crate::store::Receipted::ran(
+                        heads, written,
+                    )))
                 })
                 .await;
 

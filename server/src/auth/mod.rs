@@ -54,6 +54,7 @@ use crate::metrics::AuthRejection;
 
 pub mod acl;
 mod admission;
+mod audit;
 mod authorize;
 mod authorized_store;
 mod bearer;
@@ -76,6 +77,7 @@ pub(crate) use admission::{Admission, Admit, NotAdmitted};
 use admission::{Authenticated, commit_scoped_identity, compute_stable_caller_key};
 pub use admission::{CallerIdentity, CallerKind, Principal, ServerRole};
 // Deciding stays inside this module: code elsewhere holds grants but can never mint one.
+pub(crate) use audit::{ChangeAudit, DeletionAudit};
 pub(in crate::auth) use authorize::{AuthorizationPolicy, Caller, authorize};
 pub(crate) use authorize::{Granted, Resource, SystemPurpose, not_authorized, perm};
 pub(crate) use authorized_store::{
@@ -868,6 +870,18 @@ impl<S> tower::Layer<S> for ServerAuthLayer {
     }
 }
 
+/// Runs the RPC with its path set for the audit lines of the changes it makes.
+async fn serve<S, ReqBody>(
+    mut inner: S,
+    req: http::Request<ReqBody>,
+) -> Result<S::Response, S::Error>
+where
+    S: tower::Service<http::Request<ReqBody>>,
+{
+    let path = req.uri().path().to_string();
+    audit::with_rpc(&path, async move { inner.call(req).await }).await
+}
+
 /// `tower::Service` produced by [`ServerAuthLayer`].
 #[derive(Clone, Debug)]
 pub struct ServerAuthService<S> {
@@ -942,12 +956,12 @@ where
                 }
                 req.extensions_mut().insert(identity);
                 req.extensions_mut().insert(scope);
-                return inner.call(req).await;
+                return serve(inner, req).await;
             }
 
             if !auth.is_enabled() {
                 crate::metrics::mark_authenticated(&req);
-                return inner.call(req).await;
+                return serve(inner, req).await;
             }
 
             let token = match extract_http_bearer_token(req.headers()) {
@@ -997,7 +1011,7 @@ where
                     }
                     let stable_caller_key = compute_stable_caller_key(&identity);
                     req.extensions_mut().insert(identity);
-                    let mut resp = inner.call(req).await?;
+                    let mut resp = serve(inner, req).await?;
                     // Attach verified caller cache metadata only when the RPC did not fail with a
                     // Trailers-Only gRPC error so workstation daemons never cache identities from
                     // rejected requests. Recompute remaining TTL after `inner.call(req)` so slow

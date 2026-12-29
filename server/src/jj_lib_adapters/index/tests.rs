@@ -663,7 +663,7 @@ impl MetadataStore for CountingMetadataStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<crate::store::OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -673,7 +673,7 @@ impl MetadataStore for CountingMetadataStore {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<crate::store::OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(
                 repo_id,
@@ -692,7 +692,7 @@ impl MetadataStore for CountingMetadataStore {
         op_id: &[u8],
         op: &jj_server_common::op_store::Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<crate::store::OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
@@ -707,7 +707,7 @@ impl MetadataStore for CountingMetadataStore {
         op: &jj_server_common::op_store::Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<crate::store::OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(
                 repo_id,
