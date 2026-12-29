@@ -1092,6 +1092,13 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
         assert!(body.contains("0.0.0.0:50052"));
         assert!(body.contains("JJ_SERVER_AUTH_OIDC_ISSUER"));
         assert!(body.contains("JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL"));
+        assert!(
+            body.contains(
+                "readinessProbe:\n            httpGet:\n              path: /readyz\n              \
+                 port: metrics\n"
+            ),
+            "{rel} must wait for the OIDC issuer's keys, which only /readyz does"
+        );
         assert!(body.contains("port: 50051"));
         assert!(body.contains("port: 50052"));
         assert_readonly_containers_have_writable_tmp_emptydir(

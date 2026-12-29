@@ -1008,3 +1008,58 @@ async fn test_observability_readyz_live_tcp_returns_503_on_backend_failure() {
     let _ = shutdown_tx.send(true);
     metrics_task.await.unwrap();
 }
+
+/// A server started while its OIDC issuer is down serves, stays live and is not ready; it becomes
+/// ready by itself once the issuer answers, with no token presented.
+#[tokio::test]
+async fn test_readyz_waits_for_the_oidc_issuers_keys_at_startup() {
+    // A usable public key (RFC 7517, appendix A.1).
+    let jwks = serde_json::json!({ "keys": [{
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+        "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+        "kid": "1"
+    }]});
+    let up = Arc::new(AtomicBool::new(false));
+    let issuer_up = Arc::clone(&up);
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let answer = issuer_up.load(Ordering::SeqCst).then(|| jwks.clone());
+            async move {
+                answer
+                    .map(axum::Json)
+                    .ok_or(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let idp = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = testutils::spawn_server_with_args(&[
+        &format!("--auth-oidc-issuer={issuer}"),
+        "--auth-oidc-audience=jj-server",
+        &format!("--auth-oidc-jwks-uri={issuer}/jwks.json"),
+        "--metrics-listen=127.0.0.1:0",
+    ])
+    .await;
+    let metrics = server.metrics_addr().expect("metrics listener");
+    let (status, _, body) = http_get(metrics, "/readyz").await;
+    assert_eq!((status, body.as_str()), (503, "not ready\n"));
+    let (status, _, _) = http_get(metrics, "/healthz").await;
+    assert_eq!(status, 200, "a key outage must not restart the server");
+
+    up.store(true, Ordering::SeqCst);
+    // The server retries every 10 s.
+    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+        while http_get(metrics, "/readyz").await.0 != 200 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    ready.await.expect("ready once the issuer answers");
+    idp.abort();
+}

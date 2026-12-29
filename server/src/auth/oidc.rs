@@ -27,13 +27,18 @@
 //! # Concurrency and Merge Invariants
 //! Initial JWKS loads and miss-triggered refreshes serialize behind a singleflight mutex with
 //! cooldown backoff so unknown-`kid` bursts and identity-provider outages cannot flood remote
-//! discovery or JWKS endpoints. After `jwks_ttl` expires, failed refreshes serve stale cached
-//! keys for up to `jwks_max_stale_age` (default 1h) before failing closed with `UNAVAILABLE`.
+//! discovery or JWKS endpoints. After `jwks_ttl` expires, the cached keys stay usable for up to
+//! `jwks_max_stale_age` (default 1h) before calls fail closed with `UNAVAILABLE`. In that window
+//! one task per validator refreshes them, with its own time limit, so no caller's deadline can cut
+//! a refresh short or start the cooldown. A caller whose token the old keys can verify waits for it
+//! at most [`STALE_REFRESH_TIMEOUT`]; one whose key ID they lack waits for the result.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rsa::PublicEncryptingKey;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ParsedPublicKey, RsaPublicKeyComponents};
 use base64::Engine as _;
 use jsonwebtoken::jwk::{
     AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
@@ -45,8 +50,8 @@ use super::google::{GOOGLE_ISSUERS, GoogleClasses, classify_google};
 use super::issuer::{normalize_issuer, public_issuer_host};
 use super::{
     Authenticated, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_HTTP_BODY_BYTES, VerifiedAuth,
-    VerifyError, build_http_client, effective_http_timeout, read_bounded_json,
-    validate_endpoint_url, validate_identity_text,
+    VerifyError, build_http_client, read_bounded_json, validate_endpoint_url,
+    validate_identity_text,
 };
 
 use super::admission::VerifiedCredential;
@@ -58,7 +63,12 @@ pub(super) const JWT_CLOCK_LEEWAY_SECS: u64 = 60;
 
 const DEFAULT_JWKS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(60 * 60);
-const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Longest wait for a refresh by a caller whose token the last keys may verify. It bounds what an
+/// issuer that accepts connections and never answers costs one caller per refresh. The refresh
+/// itself goes on: only its own result counts as a failure.
+const STALE_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_CANDIDATE_KEYS: usize = 8;
 
 /// Configuration for validating OIDC / Agent Substrate Actor JWTs via JWKS.
@@ -170,6 +180,40 @@ fn jwk_matches_algorithm(jwk: &Jwk, alg: Algorithm) -> bool {
     }
 }
 
+/// Whether a fetched key can verify any signature. `DecodingKey::from_jwk` only decodes the
+/// base64url text, so a corrupt key passes it and then refuses every token, as if the token were
+/// at fault. Keys of a kind this server never verifies with are not usable either.
+fn has_valid_key_material(jwk: &Jwk) -> bool {
+    let decode = |text: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .ok()
+    };
+    match &jwk.algorithm {
+        AlgorithmParameters::RSA(rsa) => {
+            let (Some(n), Some(e)) = (decode(&rsa.n), decode(&rsa.e)) else {
+                return false;
+            };
+            // A product of two odd primes is odd, and aws-lc-rs does not check it.
+            if n.last().is_none_or(|byte| byte % 2 == 0) {
+                return false;
+            }
+            // Refuses a modulus outside the sizes that RS256 verification accepts, too.
+            let key: Result<PublicEncryptingKey, _> = RsaPublicKeyComponents { n, e }.try_into();
+            key.is_ok()
+        }
+        AlgorithmParameters::EllipticCurve(ec) if ec.curve == EllipticCurve::P256 => {
+            let (Some(x), Some(y)) = (decode(&ec.x), decode(&ec.y)) else {
+                return false;
+            };
+            // The uncompressed form; parsing checks that the point is on the curve.
+            let point = [&[0x04], x.as_slice(), y.as_slice()].concat();
+            ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point).is_ok()
+        }
+        _ => false,
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct OidcDiscoveryDocument {
     pub(super) issuer: String,
@@ -272,11 +316,30 @@ pub(super) enum ClaimsVariant {
 #[derive(Default)]
 struct JwksCacheState {
     jwks: Option<JwkSet>,
+    /// Keys the issuer published in the same set that can verify nothing. A token that names one
+    /// of them is not at fault.
+    unusable: Vec<Jwk>,
     fetched_at: Option<Instant>,
     generation: u64,
     last_forced_refresh: Option<Instant>,
     last_forced_refresh_failed: bool,
     last_initial_fetch_failure: Option<Instant>,
+}
+
+/// The keys of one answer of the issuer: at least one usable, and those that can verify nothing.
+struct FetchedKeys {
+    usable: JwkSet,
+    unusable: Vec<Jwk>,
+}
+
+/// Why the keys are fetched, which decides the cooldown that the fetch starts.
+#[derive(Clone, Copy)]
+enum RefreshReason {
+    /// There are no keys, or they have expired. A failure starts the cooldown.
+    NoFreshKeys,
+    /// A token names a key that the current ones lack. Any result starts the cooldown, so tokens
+    /// with made-up key IDs cannot make the server ask the issuer over and over.
+    UnknownKey,
 }
 
 struct InitialJwksLookup {
@@ -314,14 +377,24 @@ pub struct OidcValidator {
     audience_arc: Arc<str>,
     normalized_issuer: String,
     audience: String,
-    explicit_jwks_uri: Option<String>,
     enforce_actor_repo_suffix: bool,
     jwks_ttl: Duration,
     jwks_max_stale_age: Duration,
     refresh_cooldown: Duration,
+    source: Arc<JwksSource>,
+}
+
+/// Where the keys come from and the last ones fetched. Shared with the task that refreshes them.
+struct JwksSource {
+    issuer: String,
+    explicit_jwks_uri: Option<String>,
+    /// The signature algorithms the validator accepts; a key set without a key for one of them is
+    /// a failed fetch.
+    algorithms: &'static [Algorithm],
     client: reqwest::Client,
     cache: tokio::sync::RwLock<JwksCacheState>,
-    refresh_lock: tokio::sync::Mutex<()>,
+    /// Held across a fetch, so one runs at a time. Taken before `cache`, never after it.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for OidcValidator {
@@ -329,7 +402,7 @@ impl std::fmt::Debug for OidcValidator {
         f.debug_struct("OidcValidator")
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
-            .field("explicit_jwks_uri", &self.explicit_jwks_uri)
+            .field("explicit_jwks_uri", &self.source.explicit_jwks_uri)
             .field("enforce_actor_repo_suffix", &self.enforce_actor_repo_suffix)
             .finish()
     }
@@ -378,6 +451,12 @@ impl OidcValidator {
         };
         let client = build_http_client(config.ca_cert.as_deref())?;
         Ok(Self {
+            source: Arc::new(JwksSource::new(
+                issuer.clone(),
+                explicit_jwks_uri,
+                &[Algorithm::RS256, Algorithm::ES256],
+                client,
+            )),
             issuer_arc: Arc::from(issuer.as_str()),
             audience_arc: Arc::from(audience.as_str()),
             accepted_issuers: vec![issuer.clone()],
@@ -386,14 +465,10 @@ impl OidcValidator {
             issuer,
             normalized_issuer,
             audience,
-            explicit_jwks_uri,
             enforce_actor_repo_suffix: config.enforce_actor_repo_suffix,
             jwks_ttl,
             jwks_max_stale_age: DEFAULT_JWKS_MAX_STALE_AGE,
             refresh_cooldown,
-            client,
-            cache: tokio::sync::RwLock::new(JwksCacheState::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -413,6 +488,12 @@ impl OidcValidator {
         let normalized_issuer =
             normalize_issuer(&issuer).ok_or("Google issuer has no host to route by")?;
         Ok(Self {
+            source: Arc::new(JwksSource::new(
+                issuer.clone(),
+                Some(jwks_uri),
+                &[Algorithm::RS256],
+                build_http_client(None)?,
+            )),
             issuer_arc: Arc::from(issuer.as_str()),
             // Every configured audience, for diagnostics; each identity records the one its
             // token matched.
@@ -423,14 +504,10 @@ impl OidcValidator {
             issuer,
             normalized_issuer,
             audience: joined_audiences,
-            explicit_jwks_uri: Some(jwks_uri),
             enforce_actor_repo_suffix: false,
             jwks_ttl: DEFAULT_JWKS_CACHE_TTL,
             jwks_max_stale_age: DEFAULT_JWKS_MAX_STALE_AGE,
             refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
-            client: build_http_client(None)?,
-            cache: tokio::sync::RwLock::new(JwksCacheState::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -474,40 +551,121 @@ impl OidcValidator {
     pub fn enforce_actor_repo_suffix(&self) -> bool {
         self.enforce_actor_repo_suffix
     }
+}
 
-    async fn send_get_with_deadline(
-        &self,
-        url: &str,
-        label: &'static str,
-    ) -> Result<reqwest::Response, VerifyError> {
-        let timeout = effective_http_timeout(HTTP_REQUEST_TIMEOUT)?;
-        let req = self.client.get(url).timeout(timeout);
-        let res = match tokio::time::timeout(timeout, req.send()).await {
-            Ok(res) => res,
-            Err(_) => {
-                return if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
-                    Err(VerifyError::DeadlineExceeded(format!(
-                        "gRPC deadline exceeded during {label} request"
-                    )))
-                } else {
-                    Err(VerifyError::Backend(format!("{label} request timed out")))
-                };
-            }
-        };
-        res.map_err(|e| {
-            if e.is_timeout()
-                && crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero())
-            {
-                VerifyError::DeadlineExceeded(format!(
-                    "gRPC deadline exceeded during {label} request"
-                ))
-            } else {
-                VerifyError::Backend(format!("{label} request failed: {e}"))
+impl JwksSource {
+    fn new(
+        issuer: String,
+        explicit_jwks_uri: Option<String>,
+        algorithms: &'static [Algorithm],
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            issuer,
+            explicit_jwks_uri,
+            algorithms,
+            client,
+            cache: tokio::sync::RwLock::new(JwksCacheState::default()),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Puts a fetched key set in use.
+    async fn store(&self, fetched: FetchedKeys, reason: RefreshReason) {
+        let mut guard = self.cache.write().await;
+        let now = Instant::now();
+        guard.jwks = Some(fetched.usable);
+        guard.unusable = fetched.unusable;
+        guard.fetched_at = Some(now);
+        guard.last_initial_fetch_failure = None;
+        guard.last_forced_refresh_failed = false;
+        if matches!(reason, RefreshReason::UnknownKey) {
+            guard.last_forced_refresh = Some(now);
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    /// Fetches the keys in a task of its own, which holds `refresh_guard` until it ends. Every
+    /// fetch goes through here. The task has no caller's deadline, only [`HTTP_REQUEST_TIMEOUT`]
+    /// per request, and goes on when its caller stops waiting. Only its own result starts a
+    /// cooldown, so callers with short deadlines cannot keep a healthy issuer's new keys out.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+        reason: RefreshReason,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        let source = Arc::clone(self);
+        tokio::spawn(async move {
+            let _refresh_guard = refresh_guard;
+            match source.fetch_usable_jwks().await {
+                Ok(fetched) => {
+                    source.store(fetched, reason).await;
+                    Ok(())
+                }
+                Err(err) => {
+                    let message = err.into_message();
+                    crate::metrics::JWKS_REFRESH_FAILURES.inc();
+                    let mut guard = source.cache.write().await;
+                    // After the attempt ends, so a slow failure does not use up its own cooldown.
+                    match reason {
+                        RefreshReason::NoFreshKeys => {
+                            guard.last_initial_fetch_failure = Some(Instant::now());
+                        }
+                        RefreshReason::UnknownKey => {
+                            guard.last_forced_refresh = Some(Instant::now());
+                            guard.last_forced_refresh_failed = true;
+                        }
+                    }
+                    // The start-up loop reports a failure to get the first keys.
+                    if guard.jwks.is_some() {
+                        tracing::warn!(
+                            issuer = %source.issuer,
+                            "JWKS refresh failed ({message}); the last keys stay in use within the \
+                             max stale window"
+                        );
+                    }
+                    Err(message)
+                }
             }
         })
     }
 
-    async fn fetch_jwks_from_remote(&self) -> Result<JwkSet, VerifyError> {
+    async fn send_get(
+        &self,
+        url: &str,
+        label: &'static str,
+    ) -> Result<reqwest::Response, VerifyError> {
+        let req = self.client.get(url).timeout(HTTP_REQUEST_TIMEOUT);
+        match tokio::time::timeout(HTTP_REQUEST_TIMEOUT, req.send()).await {
+            Ok(res) => res.map_err(|e| {
+                // Without the URL: its query string can hold a secret, and this text is logged.
+                VerifyError::Backend(format!("{label} request failed: {}", e.without_url()))
+            }),
+            Err(_) => Err(VerifyError::Backend(format!("{label} request timed out"))),
+        }
+    }
+
+    /// Fetches the issuer's keys. A set with no usable key is a failed fetch, like an unreachable
+    /// issuer: it never replaces the keys in use, and callers get `UNAVAILABLE`, not a refusal
+    /// that blames their token. Keys that cannot verify anything are kept apart.
+    async fn fetch_usable_jwks(&self) -> Result<FetchedKeys, VerifyError> {
+        let jwks = self.download_jwks().await?;
+        let published = jwks.keys.len();
+        let (keys, unusable) = jwks.keys.into_iter().partition(has_valid_key_material);
+        let usable = JwkSet { keys };
+        if !self
+            .algorithms
+            .iter()
+            .any(|&alg| !OidcValidator::find_candidate_keys(&usable, None, alg).is_empty())
+        {
+            return Err(VerifyError::Backend(format!(
+                "JWKS holds no usable signing key ({published} keys)"
+            )));
+        }
+        Ok(FetchedKeys { usable, unusable })
+    }
+
+    async fn download_jwks(&self) -> Result<JwkSet, VerifyError> {
         let jwks_uri = if let Some(explicit) = &self.explicit_jwks_uri {
             explicit.clone()
         } else {
@@ -515,9 +673,7 @@ impl OidcValidator {
                 "{}/.well-known/openid-configuration",
                 self.issuer.trim_end_matches('/')
             );
-            let resp = self
-                .send_get_with_deadline(&discovery_url, "OIDC discovery")
-                .await?;
+            let resp = self.send_get(&discovery_url, "OIDC discovery").await?;
             if !resp.status().is_success() {
                 return Err(VerifyError::Backend(format!(
                     "OIDC discovery returned HTTP {}",
@@ -529,7 +685,7 @@ impl OidcValidator {
             validate_discovery_document(&self.issuer, &doc).map_err(VerifyError::Backend)?
         };
 
-        let resp = self.send_get_with_deadline(&jwks_uri, "JWKS").await?;
+        let resp = self.send_get(&jwks_uri, "JWKS").await?;
         if !resp.status().is_success() {
             return Err(VerifyError::Backend(format!(
                 "JWKS endpoint returned HTTP {}",
@@ -541,19 +697,38 @@ impl OidcValidator {
 
     async fn lock_refresh_with_deadline(
         &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, VerifyError> {
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, VerifyError> {
+        let lock = Arc::clone(&self.refresh_lock).lock_owned();
         match crate::resilience::remaining_rpc_deadline() {
             Some(rem) if rem.is_zero() => Err(VerifyError::DeadlineExceeded(
                 "gRPC deadline expired waiting for JWKS refresh lock".to_string(),
             )),
-            Some(rem) => match tokio::time::timeout(rem, self.refresh_lock.lock()).await {
+            Some(rem) => match tokio::time::timeout(rem, lock).await {
                 Ok(guard) => Ok(guard),
                 Err(_) => Err(VerifyError::DeadlineExceeded(
                     "gRPC deadline exceeded waiting for JWKS refresh lock".to_string(),
                 )),
             },
-            None => Ok(self.refresh_lock.lock().await),
+            None => Ok(lock.await),
         }
+    }
+}
+
+impl OidcValidator {
+    /// Whether the issuer's keys were fetched at least once. Never turns false again: a later
+    /// outage keeps the last keys, and their age is checked where they are used.
+    pub(super) async fn has_fetched_keys(&self) -> bool {
+        self.source.cache.read().await.jwks.is_some()
+    }
+
+    /// Fetches the issuer's keys if none are cached, within [`HTTP_REQUEST_TIMEOUT`] per request.
+    /// After a failure it answers from the refresh cooldown, so calling it in a loop does not
+    /// hammer the issuer.
+    pub(super) async fn prefetch_keys(&self) -> Result<(), String> {
+        self.get_candidate_keys_initial(None, Algorithm::RS256)
+            .await
+            .map(drop)
+            .map_err(VerifyError::into_message)
     }
 
     pub(super) fn find_candidate_keys(
@@ -606,7 +781,7 @@ impl OidcValidator {
                 Err(VerifyError::Backend(backoff_msg))
             };
         {
-            let guard = self.cache.read().await;
+            let guard = self.source.cache.read().await;
             if let (Some(jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at)
                 && fetched_at.elapsed() < self.jwks_ttl
             {
@@ -625,9 +800,30 @@ impl OidcValidator {
             }
         }
 
-        let _refresh_guard = self.lock_refresh_with_deadline().await?;
+        let refresh_guard = match Arc::clone(&self.source.refresh_lock).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Another caller is refreshing. Expired keys that may still be used answer this
+                // call at once; a token they do not match waits for that refresh in
+                // `refresh_jwks_on_miss`. Not counted as stale: the refresh has not failed.
+                let guard = self.source.cache.read().await;
+                if let (Some(jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at)
+                    && fetched_at.elapsed() < self.jwks_max_stale_age
+                {
+                    return Ok(InitialJwksLookup {
+                        keys: Self::find_candidate_keys(jwks, kid, alg),
+                        fetched_at,
+                        generation: guard.generation,
+                        just_fetched: false,
+                        stale_fallback_err: None,
+                    });
+                }
+                drop(guard);
+                self.source.lock_refresh_with_deadline().await?
+            }
+        };
         {
-            let guard = self.cache.read().await;
+            let guard = self.source.cache.read().await;
             if let (Some(jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at)
                 && fetched_at.elapsed() < self.jwks_ttl
             {
@@ -651,49 +847,148 @@ impl OidcValidator {
         // `refresh_cooldown` so an IDP outage fails fast instead of serially hammering the IDP
         // (without letting a single caller's tight local deadline poison the shared cooldown),
         // while serving stale cached keys for up to `jwks_max_stale_age` during transient outages.
-        let jwks = match self.fetch_jwks_from_remote().await {
-            Ok(jwks) => jwks,
-            Err(err @ VerifyError::DeadlineExceeded(_)) => return Err(err),
-            Err(err) => {
-                let mut guard = self.cache.write().await;
-                guard.last_initial_fetch_failure = Some(Instant::now());
-                if let (Some(stale_jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at)
-                    && fetched_at.elapsed() < self.jwks_max_stale_age
+        let stale = {
+            let guard = self.source.cache.read().await;
+            match (&guard.jwks, guard.fetched_at) {
+                (Some(jwks), Some(fetched_at))
+                    if fetched_at.elapsed() < self.jwks_max_stale_age =>
                 {
-                    let err_msg = err.into_message();
-                    crate::metrics::JWKS_STALE_KEYS_SERVED.inc();
-                    tracing::warn!(
-                        issuer = %self.issuer,
-                        age_secs = fetched_at.elapsed().as_secs(),
-                        max_stale_secs = self.jwks_max_stale_age.as_secs(),
-                        "JWKS refresh failed ({err_msg}); serving stale cached JWKS within max stale window"
-                    );
-                    return Ok(InitialJwksLookup {
-                        keys: Self::find_candidate_keys(stale_jwks, kid, alg),
+                    Some(InitialJwksLookup {
+                        keys: Self::find_candidate_keys(jwks, kid, alg),
                         fetched_at,
                         generation: guard.generation,
-                        just_fetched: true,
-                        stale_fallback_err: Some(err_msg),
-                    });
+                        just_fetched: false,
+                        stale_fallback_err: None,
+                    })
                 }
-                return Err(err);
+                _ => None,
             }
         };
-        let keys = Self::find_candidate_keys(&jwks, kid, alg);
-        let fetched_at = Instant::now();
-        let mut guard = self.cache.write().await;
-        guard.jwks = Some(jwks);
-        guard.fetched_at = Some(fetched_at);
-        guard.last_initial_fetch_failure = None;
-        guard.last_forced_refresh_failed = false;
-        guard.generation = guard.generation.wrapping_add(1);
-        let generation = guard.generation;
+        if let Some(stale) = stale {
+            return self.refresh_expired(refresh_guard, stale, kid, alg).await;
+        }
+        // Keys past their stale limit, or none yet: every caller needs the result of this fetch.
+        let refresh = self
+            .source
+            .spawn_refresh(refresh_guard, RefreshReason::NoFreshKeys);
+        self.wait_for_refresh(refresh).await?;
+        self.just_fetched(kid, alg).await
+    }
+
+    /// Waits for `refresh` up to the caller's deadline; without one, the refresh's own request
+    /// timeouts bound the wait. Dropping this future leaves the refresh running.
+    async fn wait_for_refresh(
+        &self,
+        refresh: tokio::task::JoinHandle<Result<(), String>>,
+    ) -> Result<(), VerifyError> {
+        let finished = match crate::resilience::remaining_rpc_deadline() {
+            Some(rem) => tokio::time::timeout(rem, refresh).await.map_err(|_| {
+                VerifyError::DeadlineExceeded(
+                    "gRPC deadline exceeded waiting for a JWKS refresh".to_string(),
+                )
+            })?,
+            None => refresh.await,
+        };
+        finished
+            .unwrap_or_else(|join| Err(format!("JWKS refresh task failed: {join}")))
+            .map_err(VerifyError::Backend)
+    }
+
+    /// The error for a token whose key the server lacks, with `message` if the token is at fault.
+    /// When the issuer published that key and it can verify nothing, the issuer is.
+    async fn no_key(&self, kid: Option<&str>, alg: Algorithm, message: &str) -> VerifyError {
+        let guard = self.source.cache.read().await;
+        let published = kid.is_some()
+            && guard
+                .unusable
+                .iter()
+                .any(|jwk| jwk.common.key_id.as_deref() == kid && jwk_matches_algorithm(jwk, alg));
+        if published {
+            VerifyError::Backend(
+                "the issuer published the token's key in unusable form".to_string(),
+            )
+        } else {
+            VerifyError::InvalidCredential(message.to_string())
+        }
+    }
+
+    /// The candidates in the key set that a fetch has just put in use.
+    async fn just_fetched(
+        &self,
+        kid: Option<&str>,
+        alg: Algorithm,
+    ) -> Result<InitialJwksLookup, VerifyError> {
+        let guard = self.source.cache.read().await;
+        let (Some(jwks), Some(fetched_at)) = (&guard.jwks, guard.fetched_at) else {
+            return Err(VerifyError::Backend("no JWKS after a fetch".to_string()));
+        };
         Ok(InitialJwksLookup {
-            keys,
+            keys: Self::find_candidate_keys(jwks, kid, alg),
             fetched_at,
-            generation,
+            generation: guard.generation,
             just_fetched: true,
             stale_fallback_err: None,
+        })
+    }
+
+    /// Starts a refresh of expired keys that may still be used (`stale`) and waits for it. A
+    /// caller whose token they may verify waits at most [`STALE_REFRESH_TIMEOUT`], or half of its
+    /// remaining deadline so that it has time to use them. A caller whose key ID they lack can
+    /// only be answered by the new keys, so it waits for the refresh to end, up to its deadline.
+    /// Dropping this future leaves the refresh running.
+    async fn refresh_expired(
+        &self,
+        refresh_guard: tokio::sync::OwnedMutexGuard<()>,
+        stale: InitialJwksLookup,
+        kid: Option<&str>,
+        alg: Algorithm,
+    ) -> Result<InitialJwksLookup, VerifyError> {
+        let refresh = self
+            .source
+            .spawn_refresh(refresh_guard, RefreshReason::NoFreshKeys);
+        let remaining = crate::resilience::remaining_rpc_deadline();
+        let bound = if stale.keys.is_empty() {
+            // Without a deadline the refresh's own request timeouts bound the wait.
+            remaining
+        } else {
+            Some(remaining.map_or(STALE_REFRESH_TIMEOUT, |rem| {
+                STALE_REFRESH_TIMEOUT.min(rem / 2)
+            }))
+        };
+        let finished = match bound {
+            Some(bound) => tokio::time::timeout(bound, refresh).await.ok(),
+            None => Some(refresh.await),
+        };
+        let failure = match finished {
+            Some(Ok(Ok(()))) => return self.just_fetched(kid, alg).await,
+            Some(Ok(Err(message))) => message,
+            Some(Err(join)) => format!("JWKS refresh task failed: {join}"),
+            // Still running. A token that these keys turn out not to verify waits for the result
+            // in `refresh_jwks_on_miss`. Not counted as stale: the refresh has not failed.
+            // The keys may have passed their age limit during the wait.
+            None if !stale.keys.is_empty() => {
+                if stale.fetched_at.elapsed() >= self.jwks_max_stale_age {
+                    return Err(VerifyError::Backend(
+                        "the last JWKS keys are too old and their refresh has not finished"
+                            .to_string(),
+                    ));
+                }
+                return Ok(stale);
+            }
+            None => {
+                return Err(VerifyError::DeadlineExceeded(
+                    "gRPC deadline exceeded waiting for a JWKS refresh".to_string(),
+                ));
+            }
+        };
+        if stale.fetched_at.elapsed() >= self.jwks_max_stale_age {
+            return Err(VerifyError::Backend(failure));
+        }
+        crate::metrics::JWKS_STALE_KEYS_SERVED.inc();
+        Ok(InitialJwksLookup {
+            just_fetched: true,
+            stale_fallback_err: Some(failure),
+            ..stale
         })
     }
 
@@ -704,9 +999,9 @@ impl OidcValidator {
         observed_fetched_at: Instant,
         observed_generation: u64,
     ) -> Result<Option<Vec<DecodingKey>>, VerifyError> {
-        let _refresh_guard = self.lock_refresh_with_deadline().await?;
+        let refresh_guard = self.source.lock_refresh_with_deadline().await?;
         {
-            let guard = self.cache.read().await;
+            let guard = self.source.cache.read().await;
             // If another concurrent request refreshed the cache while we waited for
             // `refresh_lock`, reuse the newly cached JWKS (for both kid-bearing and kid-less
             // tokens) before consulting the forced-refresh cooldown.
@@ -715,6 +1010,15 @@ impl OidcValidator {
                     || guard.generation != observed_generation)
             {
                 return Ok(Some(Self::find_candidate_keys(jwks, kid, alg)));
+            }
+            // The refresh of expired keys that this call waited for has failed. Another one now
+            // would only make this call, and those in line behind it, wait in full again.
+            if let Some(failed_at) = guard.last_initial_fetch_failure
+                && failed_at.elapsed() < self.refresh_cooldown
+            {
+                return Err(VerifyError::Backend(
+                    "JWKS fetch backoff active after recent failure".to_string(),
+                ));
             }
             if let Some(last_forced) = guard.last_forced_refresh
                 && last_forced.elapsed() < self.refresh_cooldown
@@ -728,23 +1032,13 @@ impl OidcValidator {
             }
         }
 
-        let fetch_res = self.fetch_jwks_from_remote().await;
-        if let Err(err @ VerifyError::DeadlineExceeded(_)) = fetch_res {
-            return Err(err);
-        }
-        let completed_at = Instant::now();
-        let mut guard = self.cache.write().await;
-        // Record the forced-refresh timestamp after the network attempt finishes (including on
-        // failure/timeout) so unknown-kid storms cannot repeatedly hammer an unreachable IDP.
-        guard.last_forced_refresh = Some(completed_at);
-        guard.last_forced_refresh_failed = fetch_res.is_err();
-        let jwks = fetch_res?;
-        let keys = Self::find_candidate_keys(&jwks, kid, alg);
-        guard.jwks = Some(jwks);
-        guard.fetched_at = Some(completed_at);
-        guard.last_initial_fetch_failure = None;
-        guard.generation = guard.generation.wrapping_add(1);
-        Ok(Some(keys))
+        let refresh = self
+            .source
+            .spawn_refresh(refresh_guard, RefreshReason::UnknownKey);
+        self.wait_for_refresh(refresh).await?;
+        self.just_fetched(kid, alg)
+            .await
+            .map(|lookup| Some(lookup.keys))
     }
 
     fn decode_with_keys(
@@ -888,8 +1182,7 @@ impl OidcValidator {
             ));
         }
         let alg = match header.alg {
-            Algorithm::RS256 => Algorithm::RS256,
-            Algorithm::ES256 if matches!(self.claims, ClaimsVariant::Actor) => Algorithm::ES256,
+            alg if self.source.algorithms.contains(&alg) => alg,
             other => {
                 return Err(VerifyError::InvalidCredential(format!(
                     "unsupported JWT algorithm {other:?} (allowed: {})",
@@ -959,22 +1252,24 @@ impl OidcValidator {
             if let Some(stale_err) = initial.stale_fallback_err {
                 return Err(VerifyError::Backend(stale_err));
             }
-            return Err(VerifyError::InvalidCredential(
-                "no matching JWK found".to_string(),
-            ));
+            return Err(self.no_key(kid, alg, "no matching JWK found").await);
         } else {
             let Some(refreshed_keys) = self
                 .refresh_jwks_on_miss(kid, alg, initial.fetched_at, initial.generation)
                 .await?
             else {
-                return Err(VerifyError::InvalidCredential(
-                    "unknown JWT kid and JWKS refresh cooldown is active".to_string(),
-                ));
+                return Err(self
+                    .no_key(
+                        kid,
+                        alg,
+                        "unknown JWT kid and JWKS refresh cooldown is active",
+                    )
+                    .await);
             };
             if refreshed_keys.is_empty() {
-                return Err(VerifyError::InvalidCredential(
-                    "no matching JWK found after JWKS refresh".to_string(),
-                ));
+                return Err(self
+                    .no_key(kid, alg, "no matching JWK found after JWKS refresh")
+                    .await);
             }
             self.decode_with_keys(token, alg, &refreshed_keys)
                 .map_err(|e| self.decode_error(token, e))?

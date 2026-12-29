@@ -160,11 +160,14 @@ spec:
               containerPort: 8080
             - name: metrics
               containerPort: 50052
+          # /readyz waits for the OIDC issuer's signing keys; the gRPC health service does not.
           readinessProbe:
-            grpc:
-              port: 8080
+            httpGet:
+              path: /readyz
+              port: metrics
             initialDelaySeconds: 2
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             grpc:
               port: 8080

@@ -915,6 +915,11 @@ impl ServerMetrics {
             "Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE",
             JWKS_STALE_KEYS_SERVED.clone(),
         );
+        registry.register(
+            "jj_server_auth_jwks_refresh_failures",
+            "Fetches of an issuer's JWKS signing keys that failed: refused, timed out, or returned no usable key",
+            JWKS_REFRESH_FAILURES.clone(),
+        );
         registry.register_collector(Box::new(ScrapeTimeMetrics(Arc::clone(&scrape_time))));
         Self {
             inner: Arc::new(ServerMetricsInner {
@@ -1465,6 +1470,9 @@ pub enum AuthRejection {
 /// since the OIDC validators that count it are built before [`ServerMetrics`]; every
 /// [`ServerMetrics`] registers the same counter.
 pub(crate) static JWKS_STALE_KEYS_SERVED: LazyLock<Counter> = LazyLock::new(Counter::default);
+
+/// Failed fetches of an issuer's JWKS signing keys. Process-wide, like [`JWKS_STALE_KEYS_SERVED`].
+pub(crate) static JWKS_REFRESH_FAILURES: LazyLock<Counter> = LazyLock::new(Counter::default);
 
 impl AuthRejection {
     const ALL: [Self; 7] = [
@@ -3012,6 +3020,8 @@ jj_server_active_workspaces 0
 jj_server_panics_total 0
 # HELP jj_server_auth_jwks_stale_served_total Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE.
 # TYPE jj_server_auth_jwks_stale_served_total counter
+# HELP jj_server_auth_jwks_refresh_failures_total Fetches of an issuer's JWKS signing keys that failed: refused, timed out, or returned no usable key.
+# TYPE jj_server_auth_jwks_refresh_failures_total counter
 # HELP jj_server_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0).
 # TYPE jj_server_cas_mirror_dropped_total counter
 jj_server_cas_mirror_dropped_total 0
@@ -3082,6 +3092,10 @@ jj_server_accept_errors_total 0
             .into_iter()
             .partition(|line| line.starts_with("jj_server_auth_jwks_stale_served_total "));
         assert_eq!(stale.len(), 1, "{stale:?}");
+        let (failures, rest): (Vec<&str>, Vec<&str>) = rest
+            .into_iter()
+            .partition(|line| line.starts_with("jj_server_auth_jwks_refresh_failures_total "));
+        assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(rest.concat(), expected);
         in_flight.sort_unstable();
         assert_eq!(

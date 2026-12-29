@@ -141,6 +141,9 @@ const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 // Cap outage warnings to at most once every 30s per auth backend so sustained IDP or API-server
 // failures keep operators informed without flooding logs on every rejected request.
 const BACKEND_WARN_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// How often startup retries an issuer whose keys it could not fetch. The same as the refresh
+/// cooldown, so each retry asks the issuer instead of getting the cooldown's answer.
+const ISSUER_KEY_RETRY_INTERVAL: Duration = oidc::DEFAULT_JWKS_REFRESH_COOLDOWN;
 
 #[derive(Debug)]
 struct BackendWarnRateLimiterState {
@@ -790,6 +793,32 @@ impl ServerAuthLayer {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_enabled()
+    }
+
+    /// Fetches the signing keys of every configured OIDC and Google issuer, retrying until each
+    /// has answered once. A server runs it at startup, beside serving; see
+    /// [`Self::check_issuer_keys`].
+    pub async fn fetch_issuer_keys(&self) {
+        self.inner
+            .registry
+            .fetch_issuer_keys(ISSUER_KEY_RETRY_INTERVAL)
+            .await;
+    }
+
+    /// `Err` until every configured issuer's keys were fetched once, for the readiness probe: a
+    /// new replica without keys would refuse that issuer's callers, so a rollout during an
+    /// issuer outage must keep the old replicas. Stays `Ok` afterwards, because a later outage
+    /// would otherwise take every replica out at once.
+    pub async fn check_issuer_keys(&self) -> Result<(), String> {
+        let missing = self.inner.registry.issuers_without_keys().await;
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "signing keys not fetched yet from: {}",
+                missing.join(", ")
+            ))
+        }
     }
 
     /// The [`AuthLayerMode`] for the [`AuthorizedStoreFactory`] behind this layer: enabled
