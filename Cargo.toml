@@ -1,3 +1,16 @@
 [workspace]
 resolver = "2"
 members = ["server", "daemon", "thin", "testutils", "cli", "lib", "common", "xtask"]
+
+# The server hashes every uploaded file, and the client also hashes files up to 1 MiB, through
+# gix-hash and sha1-checked. Unoptimized, that hashing makes debug builds slow enough to look hung
+# on a busy machine.
+[profile.dev.package.gix-hash]
+opt-level = 3
+
+[profile.dev.package.sha1-checked]
+opt-level = 3
+
+# The cache daemon hashes with this crate.
+[profile.dev.package.sha1]
+opt-level = 3
