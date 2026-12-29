@@ -270,6 +270,21 @@ pub(super) fn compute_git_tree_hash(tree: &Tree) -> BackendResult<gix::hash::Obj
         .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))
 }
 
+/// Each file entry's id and the size the server stored with it.
+fn proto_file_sizes(
+    entries: &[jj_server_common::backend::TreeEntry],
+) -> super::tree_sizes_handoff::FileSizes {
+    entries
+        .iter()
+        .filter_map(|entry| match entry.value.as_ref()?.value.as_ref()? {
+            jj_server_common::backend::tree_value::Value::File(file) => {
+                Some((FileId::from_bytes(&file.id), file.size_bytes))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn verify_git_tree_digest(
     proto_entries: &[jj_server_common::backend::TreeEntry],
     expected_id: &TreeId,
@@ -621,23 +636,30 @@ impl JjServerBackend {
             return Ok(Tree::from_sorted_entries(vec![]));
         }
 
-        let proto_entries = self.read_tree_proto_entries(path, id).await?;
+        let (proto_entries, from_server) = self.read_tree_proto_entries(path, id).await?;
         verify_git_tree_digest(&proto_entries, id)?;
-        tree_from_proto_entries(proto_entries)
+        let file_sizes =
+            (from_server && self.tree_sizes.is_on()).then(|| proto_file_sizes(&proto_entries));
+        let tree = tree_from_proto_entries(proto_entries)?;
+        if let Some(file_sizes) = file_sizes {
+            self.tree_sizes.put(path, id, file_sizes);
+        }
+        Ok(tree)
     }
 
     /// The entries of tree `id` as the server stores them: from the write
-    /// batcher if the tree is staged there, or else from `ReadTree`, all pages.
+    /// batcher if the tree is staged there, or else from `ReadTree`, all pages,
+    /// with `true` in the second case.
     /// Not verified against `id`; callers verify them with `verify_git_tree_digest`.
     async fn read_tree_proto_entries(
         &self,
         path: &RepoPath,
         id: &TreeId,
-    ) -> BackendResult<Vec<jj_server_common::backend::TreeEntry>> {
+    ) -> BackendResult<(Vec<jj_server_common::backend::TreeEntry>, bool)> {
         if let Some(batcher) = &self.batcher
             && let Some(staged_entries) = batcher.get_staged_tree(id.as_bytes())
         {
-            return Ok(staged_entries);
+            return Ok((staged_entries, false));
         }
 
         let server_url = self.server_url.clone();
@@ -723,7 +745,7 @@ impl JjServerBackend {
             Err(e) => BackendError::Other(e),
         })
         .map_err(|err| self.explain_not_found(ObjectKind::Tree, id.as_bytes(), err))?;
-        Ok(proto_entries)
+        Ok((proto_entries, true))
     }
 
     pub(super) async fn write_tree_rpc(
@@ -804,15 +826,30 @@ impl JjServerBackend {
     /// Subtrees, symlinks and submodules are left out. The entries are
     /// verified against `id` as in `read_tree`, since the sizes are keyed by
     /// the ids they name.
+    ///
+    /// The first call turns on a hand-off: from then on, `read_tree` of a tree
+    /// fetched from the server keeps its sizes, and a later call for the same
+    /// path and tree uses them, once, and makes no call, unless newer trees
+    /// pushed them out of the bounded hand-off.
     pub async fn read_tree_file_sizes(
         &self,
         path: &RepoPath,
         id: &TreeId,
     ) -> BackendResult<std::collections::HashMap<FileId, u64>> {
+        self.tree_sizes.turn_on();
         if *id == self.empty_tree_id {
             return Ok(std::collections::HashMap::new());
         }
-        let proto_entries = self.read_tree_proto_entries(path, id).await?;
+        let file_sizes = match self.tree_sizes.take(path, id) {
+            Some(file_sizes) => file_sizes,
+            None => {
+                let (proto_entries, _) = self.read_tree_proto_entries(path, id).await?;
+                let file_sizes = proto_file_sizes(&proto_entries);
+                verify_git_tree_digest(&proto_entries, id)?;
+                tree_from_proto_entries(proto_entries)?;
+                file_sizes
+            }
+        };
         let staged_size = |file_id: &[u8]| {
             self.batcher
                 .as_ref()
@@ -820,16 +857,11 @@ impl JjServerBackend {
                 .map(|staged| staged.len() as u64)
         };
         let mut sizes = std::collections::HashMap::new();
-        for entry in &proto_entries {
-            let Some(Some(jj_server_common::backend::tree_value::Value::File(file))) =
-                entry.value.as_ref().map(|value| value.value.as_ref())
-            else {
+        for (file_id, server_size) in file_sizes {
+            let Some(size) = staged_size(file_id.as_bytes()).or(server_size) else {
                 continue;
             };
-            let Some(size) = staged_size(&file.id).or(file.size_bytes) else {
-                continue;
-            };
-            match sizes.entry(FileId::from_bytes(&file.id)) {
+            match sizes.entry(file_id) {
                 std::collections::hash_map::Entry::Vacant(vacant) => {
                     vacant.insert(size);
                 }
@@ -848,8 +880,6 @@ impl JjServerBackend {
                 std::collections::hash_map::Entry::Occupied(_) => {}
             }
         }
-        verify_git_tree_digest(&proto_entries, id)?;
-        tree_from_proto_entries(proto_entries)?;
         Ok(sizes)
     }
 

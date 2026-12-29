@@ -58,6 +58,7 @@ use crate::write_batcher::{ObjectKind, WriteBatcher};
 
 pub(crate) mod codec;
 mod streaming;
+mod tree_sizes_handoff;
 
 pub use codec::{apply_commit_signing, commit_from_proto, commit_to_proto};
 pub use streaming::{FileChunks, tree_entry_from_proto, tree_entry_to_proto};
@@ -76,6 +77,8 @@ pub struct JjServerBackend {
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
+    /// Sizes of the trees `read_tree` just fetched, for `read_tree_file_sizes`.
+    tree_sizes: tree_sizes_handoff::TreeSizesHandoff,
 }
 
 impl JjServerBackend {
@@ -219,6 +222,7 @@ impl JjServerBackend {
             root_commit_id,
             root_change_id,
             empty_tree_id,
+            tree_sizes: Default::default(),
         })
     }
 
@@ -236,6 +240,7 @@ impl JjServerBackend {
             root_commit_id,
             root_change_id,
             empty_tree_id,
+            tree_sizes: Default::default(),
         }
     }
 
