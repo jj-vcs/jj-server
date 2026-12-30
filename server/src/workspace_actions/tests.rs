@@ -14349,6 +14349,22 @@ async fn divergent_rewrite_precheck_charges_and_clamps_outer_budgets_across_retr
                 base.view().heads().contains(&wc_id),
                 "precondition: base view head must contain wc_id"
             );
+            // `jj_lib`'s op-head merge walks operations newest end time (in milliseconds) first,
+            // then breaks ties by time zone offset and operation id. A branch op that ends in the
+            // same millisecond as `base` can be popped after it, so the walk reads `base`'s
+            // ancestors too and the merge costs more op reads than in a repo without the tie.
+            // Case 3 caps its budget at case 1's cost, so both repos must cost the same: wait
+            // until the clock is past `base`'s end time.
+            use std::time::{Duration, Instant};
+            let base_end = base.operation().metadata().time.end.timestamp;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while jj_lib::backend::Timestamp::now().timestamp <= base_end {
+                assert!(
+                    Instant::now() < deadline,
+                    "the clock did not pass the base operation's end time within 1 s"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let empty_tree =
                 MergedTree::resolved(base.store().clone(), base.store().empty_tree_id().clone());
 
