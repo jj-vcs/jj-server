@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Audit lines for changes to repository state: one per successful change to operation heads or
-//! a workspace record, naming the caller and the RPC, and one per registration and deletion.
+//! Audit lines for changes to repository state: one before and one after each change to operation
+//! heads or a workspace record, naming the caller and the RPC, and each registration and deletion.
 //!
 //! # Cross-Process and RPC Boundaries
 //! [`super::ServerAuthService`] sets the RPC for the time a handler runs, and a store handle
@@ -23,6 +23,11 @@
 //! dropping the pending change writes the line with `outcome="unknown"`: a client cannot keep a
 //! change out of the log by hanging up. [`PendingRegistration`] and [`DeletionAudit`] do the same
 //! for registrations and deletions.
+//!
+//! A process that is killed drops nothing. So a line with `outcome="started"` goes out before the
+//! store call, and every such line gets exactly one more with the same `audit_id`, also when
+//! nothing changed. A started line without its second one means that the server died in between
+//! and the store may or may not have the change.
 
 use std::sync::Arc;
 
@@ -101,15 +106,30 @@ impl ChangeAudit {
     }
 
     fn pending<'a>(&'a self, repo_id: &'a str, change: Change<'a>) -> PendingChange<'a> {
-        PendingChange {
+        let pending = PendingChange {
             audit: self,
+            id: AuditId::new(),
             repo_id,
             change,
             settled: false,
-        }
+        };
+        pending.log("started", None);
+        pending
     }
 
-    fn log(&self, repo_id: &str, change: Change<'_>, outcome: &str, heads: Option<&[Vec<u8>]>) {
+    fn log(
+        &self,
+        id: &AuditId,
+        repo_id: &str,
+        change: Change<'_>,
+        outcome: &str,
+        heads: Option<&[Vec<u8>]>,
+    ) {
+        let message = match outcome {
+            "started" => "Repository change started",
+            "unchanged" | "failed" => "Repository not changed",
+            _ => "Repository changed",
+        };
         let caller = self.identity.as_ref();
         let (event, workspace, replaced, new) = match change {
             Change::Heads { replaced, new } => {
@@ -122,6 +142,7 @@ impl ChangeAudit {
             target: "audit",
             event,
             outcome,
+            audit_id = %id.0,
             rpc = self.rpc.as_deref().unwrap_or("none"),
             repo_id = %repo_id,
             workspace = workspace.map(tracing::field::debug),
@@ -134,8 +155,17 @@ impl ChangeAudit {
             caller_subject = ?caller.map(|c| c.subject()),
             caller_email = ?caller.and_then(|c| c.email()),
             caller_role = ?caller.map(|c| c.audit_role()),
-            "Repository changed"
+            "{message}"
         );
+    }
+}
+
+/// Joins the line written before a store call with the one written after it.
+struct AuditId(uuid::fmt::Simple);
+
+impl AuditId {
+    fn new() -> Self {
+        Self(uuid::Uuid::new_v4().simple())
     }
 }
 
@@ -152,6 +182,7 @@ fn hex_ids(ids: &[Vec<u8>]) -> String {
 #[must_use = "dropping it logs the change with an unknown outcome"]
 pub(crate) struct PendingChange<'a> {
     audit: &'a ChangeAudit,
+    id: AuditId,
     repo_id: &'a str,
     change: Change<'a>,
     settled: bool,
@@ -214,16 +245,25 @@ impl PendingChange<'_> {
 
     fn succeeded(mut self, heads: Option<&[Vec<u8>]>) {
         self.settled = true;
-        self.audit.log(self.repo_id, self.change, "ok", heads);
+        self.log("ok", heads);
     }
 
     fn unchanged(mut self) {
         self.settled = true;
+        self.log("unchanged", None);
     }
 
     /// A refused call changed nothing; one that may have committed is logged on drop, as unknown.
     fn failed(mut self, err: &StoreError) {
-        self.settled = !may_have_committed(err);
+        if !may_have_committed(err) {
+            self.settled = true;
+            self.log("failed", None);
+        }
+    }
+
+    fn log(&self, outcome: &str, heads: Option<&[Vec<u8>]>) {
+        self.audit
+            .log(&self.id, self.repo_id, self.change, outcome, heads);
     }
 }
 
@@ -240,7 +280,7 @@ fn may_have_committed(err: &StoreError) -> bool {
 impl Drop for PendingChange<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.audit.log(self.repo_id, self.change, "unknown", None);
+            self.log("unknown", None);
         }
     }
 }
@@ -250,6 +290,7 @@ impl Drop for PendingChange<'_> {
 #[must_use = "dropping it logs the registration with an unknown outcome"]
 pub(crate) struct PendingRegistration<'a> {
     audit: &'a ChangeAudit,
+    id: AuditId,
     project_id: &'a str,
     /// `None` for the registration of a project.
     repo_id: Option<&'a str>,
@@ -275,13 +316,16 @@ impl ChangeAudit {
         repo_id: Option<&'a str>,
         created: Created,
     ) -> PendingRegistration<'a> {
-        PendingRegistration {
+        let pending = PendingRegistration {
             audit: self,
+            id: AuditId::new(),
             project_id,
             repo_id,
             created,
             settled: false,
-        }
+        };
+        pending.log("started", project_id);
+        pending
     }
 }
 
@@ -295,10 +339,14 @@ impl PendingRegistration<'_> {
     /// The call is refused after all: the repository was registered elsewhere before.
     pub(crate) fn refused(mut self) {
         self.settled = true;
+        self.log("failed", self.project_id);
     }
 
     pub(crate) fn failed(mut self, err: &StoreError) {
-        self.settled = !may_have_committed(err);
+        if !may_have_committed(err) {
+            self.settled = true;
+            self.log("failed", self.project_id);
+        }
     }
 
     /// Records who created a project or repository until creator columns exist.
@@ -308,10 +356,16 @@ impl PendingRegistration<'_> {
             Some(_) => ("register_repository", self.created.repo),
             None => ("register_project", self.created.project),
         };
+        let message = match outcome {
+            "started" => "Namespace registration started",
+            "failed" => "Namespace not registered",
+            _ => "Namespace registered",
+        };
         tracing::info!(
             target: "audit",
             event,
             outcome,
+            audit_id = %self.id.0,
             project_id = %project_id,
             repo_id = ?self.repo_id,
             created,
@@ -322,7 +376,7 @@ impl PendingRegistration<'_> {
             caller_subject = ?caller.map(|c| c.subject()),
             caller_email = ?caller.and_then(|c| c.email()),
             caller_role = ?caller.map(|c| c.audit_role()),
-            "Namespace registered"
+            "{message}"
         );
     }
 }
@@ -335,14 +389,17 @@ impl Drop for PendingRegistration<'_> {
     }
 }
 
-/// The audit line of one `DeleteRepository` call, for both services that serve it. Until
-/// [`Self::sent_to_store`] a dropped call deleted nothing; after it, one line is always written.
+/// The audit lines of one `DeleteRepository` call, for both services that serve it. Until
+/// [`Self::sent_to_store`] a dropped call deleted nothing. That call writes
+/// the started line, and one more always follows.
 #[must_use = "it logs only what it is told"]
 pub(crate) struct DeletionAudit<'a> {
     identity: Option<CallerIdentity>,
     remote_addr: String,
     repo_id: &'a str,
     project_id: Option<&'a str>,
+    /// Set once the store has the delete.
+    id: Option<AuditId>,
     /// The store has the delete, and its answer is not logged yet.
     in_store: bool,
 }
@@ -359,13 +416,22 @@ impl<'a> DeletionAudit<'a> {
             remote_addr: remote_addr.map_or_else(|| "unknown".to_string(), |a| a.to_string()),
             repo_id,
             project_id,
+            id: None,
             in_store: false,
         }
     }
 
     /// Right before the store call.
     pub(crate) fn sent_to_store(&mut self) {
+        self.id = Some(AuditId::new());
         self.in_store = true;
+        self.log(
+            "delete_repository",
+            Some("started"),
+            None,
+            None,
+            "Repository deletion started",
+        );
     }
 
     /// The store answered: `existed` says whether there was a repository to delete.
@@ -395,7 +461,7 @@ impl<'a> DeletionAudit<'a> {
         self.in_store = false;
         self.log(
             "delete_repository_rejected",
-            None,
+            Some("failed"),
             None,
             Some(status),
             "Repository deletion rejected",
@@ -415,6 +481,7 @@ impl<'a> DeletionAudit<'a> {
             target: "audit",
             event,
             outcome,
+            audit_id = self.id.as_ref().map(|id| tracing::field::display(&id.0)),
             repo_id = %self.repo_id,
             project_id = ?self.project_id,
             remote_addr = %self.remote_addr,
@@ -453,13 +520,20 @@ mod tests {
     use crate::auth::admission::tests::capture_audit;
 
     /// A cancelled handler drops the pending change; an answer that does not say whether the
-    /// store committed is as unknown. Definite failures and replays log nothing.
+    /// store committed is as unknown. Definite failures and replays are never logged as changes.
     #[test]
-    fn a_change_is_logged_unless_it_is_known_not_to_have_happened() {
+    fn a_change_is_logged_with_what_is_known_of_its_result() {
         let audit = ChangeAudit::current(None);
         let old = [vec![0xaa; 4]];
         let logs = |act: &dyn Fn(PendingChange<'_>)| {
-            capture_audit(|| act(audit.heads("repo", &old, &[0xbb; 4])))
+            let text = capture_audit(|| act(audit.heads("repo", &old, &[0xbb; 4])));
+            let results = crate::backend::tests::audit_results(&text);
+            assert_eq!((results.len(), text.lines().count()), (1, 2), "{text}");
+            results[0].to_string()
+        };
+        let not_changed = |line: String, outcome: &str| {
+            assert!(line.contains(&format!("outcome=\"{outcome}\"")), "{line}");
+            assert!(line.contains("Repository not changed"), "{line}");
         };
         let settled =
             |result: StoreResult<HeadsUpdate>| logs(&|change| change.settle_heads(&result));
@@ -473,10 +547,19 @@ mod tests {
             assert!(unknown.contains("outcome=\"unknown\""), "{unknown}");
             assert!(unknown.contains("new_head=bbbbbbbb"), "{unknown}");
         }
-        assert_eq!(settled(Err(StoreError::CasConflict("moved".into()))), "");
-        assert_eq!(settled(Err(StoreError::AccessDenied("no".into()))), "");
+        not_changed(
+            settled(Err(StoreError::CasConflict("moved".into()))),
+            "failed",
+        );
+        not_changed(
+            settled(Err(StoreError::AccessDenied("no".into()))),
+            "failed",
+        );
         let heads = vec![vec![0xbb; 4], vec![0xcc; 4]];
-        assert_eq!(settled(Ok(HeadsUpdate::unchanged(heads.clone()))), "");
+        not_changed(
+            settled(Ok(HeadsUpdate::unchanged(heads.clone()))),
+            "unchanged",
+        );
         let ok = settled(Ok(HeadsUpdate {
             heads,
             changed: true,
@@ -485,9 +568,9 @@ mod tests {
         assert!(ok.contains("current_heads=[bbbbbbbb, cccccccc]"), "{ok}");
         for nothing_written in [Receipted::replay(()), Receipted::ran((), false)] {
             let result = Ok(nothing_written);
-            assert_eq!(
+            not_changed(
                 logs(&|change| change.settle_receipted(&result, |()| None)),
-                ""
+                "unchanged",
             );
         }
     }
@@ -524,6 +607,7 @@ mod tests {
         ] {
             let line = failed(true, err.into());
             assert!(line.contains("delete_repository_rejected"), "{line}");
+            assert!(line.contains("outcome=\"failed\""), "{line}");
         }
     }
 

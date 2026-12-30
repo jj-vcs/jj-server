@@ -542,7 +542,8 @@ async fn repeating_a_project_registration_is_audited_as_a_repeat() {
             .unwrap();
     }
     let logs = logs.text();
-    let lines: Vec<&str> = logs.lines().filter(|l| l.contains(&project)).collect();
+    let mut lines = crate::backend::tests::audit_results(&logs);
+    lines.retain(|l| l.contains(&project));
     assert_eq!(lines.len(), 2, "{logs}");
     assert!(lines[0].contains("created=true"), "{logs}");
     assert!(lines[1].contains("created=false"), "{logs}");
@@ -20082,8 +20083,23 @@ async fn changes_to_heads_and_workspaces_with_a_lost_answer_are_logged_as_unknow
                     _ => handle.delete_workspace(&repo, "ws", None).await.map(drop),
                 }
             };
+            let mut answer = Box::pin(answer);
+            let result = tokio::time::timeout(hang_up, answer.as_mut()).await;
+            if after == AfterWrite::Hang {
+                // The store has the change and the call is still open. A server killed now leaves
+                // this line.
+                let text = logs.text().split_off(before);
+                let lines: Vec<&str> = text.lines().filter(|l| l.contains(&repo)).collect();
+                assert_eq!(lines.len(), 1, "{call}: {lines:#?}");
+                assert!(
+                    lines[0].contains("outcome=\"started\""),
+                    "{call}: {lines:?}"
+                );
+                assert!(lines[0].contains(event), "{call}: {lines:?}");
+            }
             // Dropping the call is what a hang-up does to a handler.
-            match (after, tokio::time::timeout(hang_up, answer).await) {
+            drop(answer);
+            match (after, result) {
                 (AfterWrite::Hang, Err(_)) => {}
                 (AfterWrite::LoseAnswer, Ok(Err(status))) => {
                     assert_eq!(status.code(), Code::Unavailable, "{call}");
@@ -20092,7 +20108,8 @@ async fn changes_to_heads_and_workspaces_with_a_lost_answer_are_logged_as_unknow
             }
             *meta.after_write.lock().unwrap() = AfterWrite::Answer;
             let text = logs.text().split_off(before);
-            let lines: Vec<&str> = text.lines().filter(|l| l.contains(&repo)).collect();
+            let mut lines = crate::backend::tests::audit_results(&text);
+            lines.retain(|l| l.contains(&repo));
             assert_eq!(lines.len(), 1, "{call} {after:?}: {lines:#?}");
             for field in [
                 format!("event=\"{event}\""),
@@ -20194,12 +20211,16 @@ async fn deletions_and_registrations_with_a_lost_answer_are_logged_as_unknown() 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let text = loop {
                 let text = logs.text();
-                if text.contains(&repo) || std::time::Instant::now() > deadline {
+                let answered = text
+                    .lines()
+                    .any(|l| l.contains(&repo) && !l.contains("outcome=\"started\""));
+                if answered || std::time::Instant::now() > deadline {
                     break text;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             };
-            let lines: Vec<&str> = text.lines().filter(|l| l.contains(&repo)).collect();
+            let mut lines = crate::backend::tests::audit_results(&text);
+            lines.retain(|l| l.contains(&repo));
             assert_eq!(lines.len(), 1, "{call} {after:?}: {lines:#?}");
             assert!(lines[0].contains(event), "{call} {after:?}: {lines:?}");
             assert!(
@@ -20225,8 +20246,9 @@ async fn deletions_and_registrations_with_a_lost_answer_are_logged_as_unknown() 
             .unwrap();
     }
     let text = logs.text();
+    let results = crate::backend::tests::audit_results(&text);
     for (repo, project_created) in [(&repo, true), (&other, false)] {
-        let line = text.lines().find(|l| l.contains(repo.as_str())).unwrap();
+        let line = results.iter().find(|l| l.contains(repo.as_str())).unwrap();
         assert!(line.contains("outcome=\"ok\""), "{line}");
         assert!(line.contains(" created=true"), "{line}");
         assert!(

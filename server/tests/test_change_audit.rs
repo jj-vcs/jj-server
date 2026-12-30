@@ -457,6 +457,17 @@ async fn check_every_change_is_logged(env: &[(&str, &str)], store_args: &[&str])
         assert!(lines.iter().any(|l| l.contains(event)), "{lines:?}");
     }
 
+    // Every change was announced before it was made, and closed once.
+    let log = server.log();
+    let started = log
+        .lines()
+        .filter(|l| l.contains("Repository change started"));
+    for line in started {
+        let id = line.split("audit_id=").nth(1).unwrap();
+        let id = id.split_whitespace().next().unwrap();
+        assert_eq!(log.matches(id).count(), 2, "{line}");
+    }
+
     // Nothing above logged a line that was not asked for.
     assert_eq!(changes.all().len(), changes.seen, "{:#?}", changes.all());
 }
