@@ -762,20 +762,11 @@ impl Inner {
 
         // Check the authoritative repository binding (uncached) so a concurrent re-registration
         // under another project never loses its live RepoCache entry to a stale delete.
-        let live_project = match self
+        let live_project = self
             .authorizer
-            .authorize_system_read(crate::auth::SystemPurpose::BindingLookup)
-        {
-            Ok(store) => {
-                store
-                    .composite_store()
-                    .get_repo_project_id_uncached(repo_id)
-                    .await
-            }
-            Err(status) => Err(crate::store::StoreError::Backend(
-                status.message().to_string(),
-            )),
-        };
+            .authorize_system(crate::auth::SystemPurpose::BindingLookup)
+            .lookup_repo_binding(repo_id)
+            .await;
 
         if let Some(exp) = expected_project {
             let mut evict_projects: Vec<&str> = Vec::with_capacity(candidate_projects.len() + 1);
@@ -2145,7 +2136,7 @@ impl Workspaces for JjServerWorkspacesService {
             .authorize_repo_write_identity(identity.as_ref(), &repo_id)?;
         store.check_project_access(&project_id)?;
         match store
-            .resolve_repo_project(&repo_id, "opening a workspace")
+            .resolve_repo_project_or_absent(&repo_id, "opening a workspace")
             .await
         {
             Ok(bound_project) if bound_project != project_id => {
@@ -2448,7 +2439,7 @@ impl Workspaces for JjServerWorkspacesService {
         let store = self
             .inner
             .authorizer
-            .authorize_read_identity(identity.as_ref());
+            .authorize_read_scoped(identity.as_ref(), commit_scope.as_ref());
         store.check_project_access(&project_id)?;
         if let Some(scope) = commit_scope.as_ref() {
             if scope.project_id != project_id {
@@ -2633,12 +2624,24 @@ impl Workspaces for JjServerWorkspacesService {
             .await
         {
             Ok(ctx) => ctx,
-            Err(status) if status.code() == tonic::Code::NotFound => {
+            Err(status) => {
+                // Closing what is already gone succeeds, so a repeated call does too. A confined
+                // ServiceAccount is refused above for an absent repository, so ask again here.
+                let absent = matches!(
+                    self.inner
+                        .authorizer
+                        .authorize_repo_write_identity(identity.as_ref(), &repo_id)?
+                        .resolve_repo_project_or_absent(&repo_id, "closing a workspace")
+                        .await,
+                    Err(crate::store::StoreError::RepoNotFound { .. })
+                );
+                if !absent {
+                    return Err(status);
+                }
                 return Ok(tonic::Response::new(CloseWorkspaceResponse {
                     closed: false,
                 }));
             }
-            Err(status) => return Err(status),
         };
         self.reject_if_quarantined(&repo_id)?;
         let ws_name = WorkspaceNameBuf::from(name.clone());

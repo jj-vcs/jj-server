@@ -73,14 +73,15 @@ pub(crate) use admission::TestIdentity;
 pub(crate) use admission::{Admission, Admit, NotAdmitted};
 use admission::{Authenticated, commit_scoped_identity, compute_stable_caller_key};
 pub use admission::{CallerIdentity, CallerKind, Principal, ServerRole};
-pub(crate) use authorize::{
-    AccessRequest, AuthorizationPolicy, Caller, Granted, Permission, Resource, SystemPurpose,
-    authorize, decide,
-};
+// Deciding stays inside this module: code elsewhere holds grants but can never mint one.
+pub(in crate::auth) use authorize::{AuthorizationPolicy, Caller, authorize};
+pub(crate) use authorize::{Granted, Resource, SystemPurpose, not_authorized};
 pub use authorized_store::{
     AuthLayerMode, AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
-pub(crate) use authorized_store::{CommitGraphCacheAuthProof, parse_repo_project_mismatch_actual};
+pub(crate) use authorized_store::{
+    CommitGraphCacheAuthProof, ProjectGate, parse_repo_project_mismatch_actual,
+};
 pub use bearer::{
     BearerAuthInterceptor, MAX_BEARER_TOKEN_BYTES, enforce_bind_auth_policy, is_loopback_host,
     load_tokens_from_file, resolve_listen_addrs, scrub_tokens,

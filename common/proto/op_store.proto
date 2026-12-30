@@ -41,7 +41,9 @@ import "workspace.proto";
 // - `PERMISSION_DENIED`: Authenticated caller is not permitted to invoke the
 //   method (for example a `worker-for-actor` credential calling a mutating
 //   RPC, or an OIDC actor targeting a disallowed `repo_id` when actor suffix
-//   enforcement is enabled).
+//   enforcement is enabled). A Kubernetes ServiceAccount confined to some
+//   projects also gets it, instead of `NOT_FOUND`, for a repository or project
+//   that is not registered.
 // - `NOT_FOUND`: `repo_id` is unregistered, or requested `view_id` /
 //   `operation_id` is absent.
 // - `ALREADY_EXISTS`: a `PublishOperation` with `workspace` found the

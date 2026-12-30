@@ -262,7 +262,7 @@ pub(crate) async fn reconcile_repo_op_heads_proto_with_access_policy(
     repo_id: &str,
     kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
-    project_access: Option<(&crate::auth::ProjectAccessPolicy, &str)>,
+    project_access: Option<&crate::auth::ProjectGate<'_>>,
 ) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     match reconcile_repo_op_heads_with_policy_budgets_and_access(
         store,
@@ -409,7 +409,7 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
     max_op_walk_visited: usize,
     reconcile_slots: Arc<tokio::sync::Semaphore>,
     metrics: Option<&crate::metrics::ServerMetrics>,
-    project_access: Option<(&crate::auth::ProjectAccessPolicy, &str)>,
+    project_access: Option<&crate::auth::ProjectGate<'_>>,
 ) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
@@ -427,8 +427,8 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
     // Fast path when heads are already converged (single atomic project + op_heads lookup);
     // Quarantine still fails closed first.
     let (initial_project_id, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
-    if let Some((policy, sa_sub)) = project_access {
-        policy.check_service_account(&initial_project_id, sa_sub)?;
+    if let Some(gate) = project_access {
+        gate(&initial_project_id)?;
     }
     let mode = check_quarantine(kill_switch, repo_id, None)?;
     if initial_heads.len() <= 1 {
@@ -479,8 +479,8 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
             .into());
         }
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
-        if let Some((policy, sa_sub)) = project_access {
-            policy.check_service_account(&project_id, sa_sub)?;
+        if let Some(gate) = project_access {
+            gate(&project_id)?;
         }
         let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
@@ -670,8 +670,8 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
                 if mode == ReconcileRepoMode::Bypass && err.transient {
                     let (bypass_project_id, heads) =
                         store.get_repo_project_and_op_heads(repo_id).await?;
-                    if let Some((policy, sa_sub)) = project_access {
-                        policy.check_service_account(&bypass_project_id, sa_sub)?;
+                    if let Some(gate) = project_access {
+                        gate(&bypass_project_id)?;
                     }
                     check_quarantine(kill_switch, repo_id, Some(attempt))?;
                     if heads.len() <= 1 {
@@ -705,7 +705,7 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
                     tokio::time::sleep(sleep_dur).await;
                     attempt += 1;
                 } else {
-                    if let Some((policy, sa_sub)) = project_access
+                    if let Some(gate) = project_access
                         && err.status.code() == tonic::Code::FailedPrecondition
                         && err.status.message().contains("belongs to project '")
                     {
@@ -715,10 +715,10 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
                             &project_id,
                         ) {
                             Some(actual_project_id) => {
-                                policy.check_service_account(actual_project_id, sa_sub)?;
+                                gate(actual_project_id)?;
                             }
                             None => {
-                                policy.check_service_account("", sa_sub)?;
+                                gate("")?;
                             }
                         }
                     }

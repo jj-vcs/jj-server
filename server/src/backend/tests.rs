@@ -3901,6 +3901,120 @@ async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log(
     );
 }
 
+/// A ServiceAccount confined to its projects gets one answer for a repository that does not
+/// exist and for one in a project it may not read, with or without naming a project, so it
+/// cannot find out which names exist. An account allowed into every project still gets
+/// `NOT_FOUND`.
+#[tokio::test]
+async fn a_confined_service_account_cannot_tell_absent_from_unreadable_repositories() {
+    use crate::auth::{AuthorizedStoreFactory, CallerKind, ProjectAccessPolicy, TestIdentity};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    for (project, repo) in [("proj-a", "repo-a"), ("proj-b", "repo-b")] {
+        store.register_project(project, None).await.unwrap();
+        store
+            .register_repo_in_project(repo, Some(project), None)
+            .await
+            .unwrap();
+    }
+    let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a;*=ns1/sa-all").unwrap());
+    let factory = AuthorizedStoreFactory::new(store, crate::auth::AuthLayerMode::Disabled)
+        .with_project_access_policy(Some(policy));
+    let request_as = |account: &str| {
+        let mut request = Request::new(());
+        request.extensions_mut().insert(
+            TestIdentity {
+                subject: format!("system:serviceaccount:ns1:{account}"),
+                kind: CallerKind::K8sServiceAccount,
+                ..TestIdentity::default()
+            }
+            .build(),
+        );
+        request
+    };
+    let answers = |account: &'static str, repo: &'static str| {
+        let factory = factory.clone();
+        let request = request_as(account);
+        async move {
+            let read = factory.authorize_read(&request);
+            let write = factory.authorize_write(&request).unwrap();
+            let results: [Result<(), tonic::Status>; 8] = [
+                read.resolve_repo_project(repo, "test")
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                read.resolve_project_namespace(repo, "test")
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                read.verify_repo_project(repo, "proj-a", "test")
+                    .await
+                    .map_err(Into::into),
+                read.get_op_heads(repo).await.map(drop).map_err(Into::into),
+                read.get_repo_project_and_op_heads(repo)
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                read.get_workspace(repo, "ws")
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                read.get_workspace_with_project(repo, "ws")
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                write.reconcile_op_heads(repo, None, None).await.map(drop),
+            ];
+            results
+                .into_iter()
+                .map(|result| {
+                    result.map_err(|status| {
+                        let reason = status
+                            .metadata()
+                            .get(jj_server_common::AUTH_REASON_HEADER)
+                            .map(|v| v.to_str().unwrap().to_string());
+                        (status.code(), status.message().to_string(), reason)
+                    })
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let unreadable = answers("sa-a", "repo-b").await;
+    assert_eq!(answers("sa-a", "repo-nowhere").await, unreadable);
+    for answer in &unreadable {
+        let (code, message, reason) = answer.as_ref().unwrap_err();
+        assert_eq!(*code, tonic::Code::PermissionDenied, "{unreadable:?}");
+        assert_eq!(
+            reason.as_deref(),
+            Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+        );
+        assert!(
+            !message.contains("repo-b") && !message.contains("proj-b"),
+            "{message}"
+        );
+    }
+    assert!(answers("sa-a", "repo-a").await.iter().all(Result::is_ok));
+
+    // Deleting what is already gone still succeeds, so a lost answer can be retried.
+    let request = request_as("sa-a");
+    let deleted = factory
+        .authorize_write(&request)
+        .unwrap()
+        .delete_workspace("repo-nowhere", "ws", None)
+        .await;
+    assert!(!deleted.unwrap().answer);
+
+    let absent = answers("sa-all", "repo-nowhere").await;
+    for answer in &absent {
+        assert_eq!(
+            answer.as_ref().unwrap_err().0,
+            tonic::Code::NotFound,
+            "{absent:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_write_read_and_batch_write_legacy_git_trees_and_reject_malformed() {
     let svc = make_service();

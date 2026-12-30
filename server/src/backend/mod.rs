@@ -848,7 +848,7 @@ impl BackendService for JjServerBackendService {
             let (delete_guard, candidate_projects) =
                 if let Some(cleanup) = &self.workspace_repo_cleanup {
                     let pre_lock_project = match store
-                        .resolve_repo_project(&req.repo_id, "deleting a repository")
+                        .resolve_repo_project_or_absent(&req.repo_id, "deleting a repository")
                         .await
                     {
                         Ok(pid) => Some(pid),
@@ -857,7 +857,7 @@ impl BackendService for JjServerBackendService {
                     };
                     let guard = cleanup.lock_repo_for_delete(&req.repo_id).await?;
                     let post_lock_project = match store
-                        .resolve_repo_project(&req.repo_id, "deleting a repository")
+                        .resolve_repo_project_or_absent(&req.repo_id, "deleting a repository")
                         .await
                     {
                         Ok(pid) => Some(pid),

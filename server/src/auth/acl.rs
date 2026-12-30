@@ -113,6 +113,11 @@ impl ProjectAccessPolicy {
             .is_some_and(|allowed| allowed.contains(sa_sub))
     }
 
+    /// Whether a `*` rule lets the account into every project, absent ones included.
+    pub(in crate::auth) fn allows_every_project(&self, sa_sub: &str) -> bool {
+        !sa_sub.is_empty() && self.wildcard.contains(sa_sub)
+    }
+
     pub fn check_service_account(&self, project_id: &str, sa_sub: &str) -> Result<(), Status> {
         if self.is_service_account_allowed(project_id, sa_sub) {
             Ok(())
@@ -2072,6 +2077,111 @@ mod tests {
         assert!(!err.message().contains("another project"), "{err}");
     }
 
+    /// Another replica deleted the repository while this one still has its project cached: the
+    /// confined caller's refusal stays the one for an unreadable repository, never `NOT_FOUND`,
+    /// whether the ID is resolved as a repository or as a namespace.
+    #[tokio::test]
+    async fn a_repository_deleted_behind_a_cached_binding_is_refused_not_reported_absent() {
+        use std::sync::Arc;
+
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
+        use crate::store::{
+            CompositeStore, CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore,
+            MetadataStore as _,
+        };
+
+        let metadata = Arc::new(MemoryMetadataStore::new());
+        let composite = Arc::new(CompositeStore::with_config(
+            metadata.clone(),
+            Arc::new(MemoryBlobStore::new()),
+            CompositeStoreConfig {
+                registered_projects_cache_capacity: 16,
+                ..Default::default()
+            },
+        ));
+        composite.register_project("proj-b", None).await.unwrap();
+        let policy =
+            Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a;proj-b=ns1/sa-b").unwrap());
+        let factory =
+            AuthorizedStoreFactory::new(composite.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(policy));
+        let account = |name: &str| {
+            TestIdentity {
+                subject: format!("system:serviceaccount:ns1:{name}"),
+                kind: CallerKind::K8sServiceAccount,
+                ..TestIdentity::default()
+            }
+            .build()
+        };
+        let confined = factory.authorize_read_identity(Some(&account("sa-a")));
+        let owner = factory.authorize_read_identity(Some(&account("sa-b")));
+
+        for as_namespace in [false, true] {
+            composite
+                .register_repo_in_project("repo-b", Some("proj-b"), None)
+                .await
+                .unwrap();
+            // The owner's call caches the binding; the delete goes past this replica's cache.
+            owner
+                .resolve_project_namespace("repo-b", "test")
+                .await
+                .unwrap();
+            metadata
+                .delete_repository("repo-b", Some("proj-b"))
+                .await
+                .unwrap();
+            let refused = if as_namespace {
+                confined.resolve_project_namespace("repo-b", "test").await
+            } else {
+                confined.resolve_repo_project("repo-b", "test").await
+            };
+            let status: Status = refused.map(drop).unwrap_err().into();
+            assert_eq!(
+                status.code(),
+                tonic::Code::PermissionDenied,
+                "as_namespace={as_namespace}: {status}"
+            );
+        }
+    }
+
+    /// The caller is told nothing about an absent repository; the audit line names it.
+    #[test]
+    fn the_audit_line_names_the_absent_repository_a_confined_caller_asked_for() {
+        use std::sync::Arc;
+
+        use crate::auth::{AuthorizedStoreFactory, CallerKind, TestIdentity};
+        use crate::store::CompositeStore;
+
+        let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
+        let factory = AuthorizedStoreFactory::new(
+            Arc::new(CompositeStore::in_memory()),
+            crate::auth::AuthLayerMode::Disabled,
+        )
+        .with_project_access_policy(Some(policy));
+        // An account no other test uses, since the log repeats a decision only after a while.
+        let caller = TestIdentity {
+            subject: format!("system:serviceaccount:ns1:{}", uuid::Uuid::new_v4()),
+            kind: CallerKind::K8sServiceAccount,
+            ..TestIdentity::default()
+        }
+        .build();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut answer = None;
+        let logs = crate::auth::admission::tests::capture_audit(|| {
+            let read = factory.authorize_read_identity(Some(&caller));
+            answer = Some(runtime.block_on(read.get_op_heads("repo-nowhere")));
+        });
+        let status: Status = answer.unwrap().map(drop).unwrap_err().into();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(!status.message().contains("repo-nowhere"), "{status}");
+        assert!(
+            logs.contains("event=\"not_authorized\"") && logs.contains("repo-nowhere"),
+            "{logs}"
+        );
+    }
+
     #[tokio::test]
     async fn denied_probes_do_not_thrash_cached_repo_project_while_rebinds_and_deletes_heal() {
         use std::sync::Arc;
@@ -2200,14 +2310,15 @@ mod tests {
         assert!(read_a.get_operation("repo-b", op_id).await.is_ok());
         assert_eq!(wrapped_meta.repo_project_calls(), 0);
 
-        // Deletion still evicts the stale cached entry and returns RepoNotFound.
+        // Deletion still evicts the stale cached entry. The confined caller is refused as for an
+        // unreadable repository; the store itself reports it absent.
         inner_meta
             .delete_repository("repo-b", Some("proj-a"))
             .await
             .unwrap();
         assert!(matches!(
             read_b.get_operation("repo-b", op_id).await,
-            Err(StoreError::RepoNotFound { .. })
+            Err(StoreError::AccessDenied(_))
         ));
         assert!(matches!(
             composite

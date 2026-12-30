@@ -68,7 +68,9 @@ package jj_server.workspace;
 // - `PERMISSION_DENIED`: Authenticated caller is not permitted to invoke the
 //   method (for example a `worker-for-actor` credential calling a mutating
 //   RPC, or an OIDC actor targeting a disallowed `repo_id` when actor suffix
-//   enforcement is enabled).
+//   enforcement is enabled). A Kubernetes ServiceAccount confined to some
+//   projects also gets it, instead of `NOT_FOUND`, for a repository or project
+//   that is not registered.
 // - `NOT_FOUND`: `repo_id` is unregistered on `GetWorkspace`, `UpdateWorkspace`,
 //   `ListWorkspaces`, or `CheckWorkingCopyChanges`, or `CheckWorkingCopyChanges`
 //   targets an unknown workspace or commit. `GetWorkspace` returns `OK` with
