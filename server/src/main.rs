@@ -63,6 +63,7 @@ use jj_server::reconcile_op_heads::ReconcileKillSwitch;
 use jj_server::resilience::{
     DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_STREAM_RPC_TIMEOUT_SECS, ResilienceLayer,
 };
+use jj_server::shutdown::{accept_until, drain_within};
 use jj_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_server::store::postgresstore::postgres_url_has_password;
 use jj_server::store::s3blob::{
@@ -628,6 +629,13 @@ struct Args {
         default_value_t = DEFAULT_STREAM_RPC_TIMEOUT_SECS
     )]
     default_stream_rpc_timeout_secs: u64,
+
+    /// Seconds that running calls and open connections get to finish after SIGTERM or SIGINT.
+    /// New connections are refused at once; what is still open after this is cut off. Keep it
+    /// below the time after which the platform kills the process (10 s for `docker stop`; 30 s
+    /// by default on Kubernetes). `0` waits without a limit
+    #[arg(long, env = "SHUTDOWN_GRACE_SECS", default_value_t = 8)]
+    shutdown_grace_secs: u64,
 
     /// Apply metadata store schema migrations idempotently and exit 0 without binding gRPC/HTTP
     /// listeners, preparing `--spill-dir`, or connecting to a blob store (for Kubernetes
@@ -1324,12 +1332,21 @@ async fn run_migrate_only(args: &mut Args) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+fn main() {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: cannot start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = runtime.block_on(run()) {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
+    // Dropping the runtime would wait without a limit for blocking jobs that a cut-off call left
+    // running, and so make `--shutdown-grace-secs` no limit at all.
+    runtime.shutdown_timeout(BLOCKING_JOBS_SHUTDOWN_GRACE);
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -2238,7 +2255,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
 
-    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, grpc_shutdown_rx) = tokio::sync::watch::channel(false);
     let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
         // `jj_server.v1.Admin` is served on the main listener only: a second gRPC route here
@@ -2280,17 +2297,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!("jj-server listening on {}", local_addr);
 
-    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
-    // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
-    // stalls on short-lived CLI connections.
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        |res| {
-            res.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        },
-    );
+    let stopped = |mut shutdown: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = shutdown.wait_for(|&stopped| stopped).await;
+    };
+    let (incoming, listener_closed) = accept_until(listener, stopped(grpc_shutdown_rx.clone()));
     // Layer ordering (outermost -> innermost):
     // 1. `MetricsLayer`: records latency and the final gRPC status of each call to the
     //    JJ Server services that `ServerAuthLayer` lets through, ignoring health probes, and
@@ -2305,8 +2315,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     //    outgoing `grpc-message` header.
     // 3. `ServerAuthLayer`: validates credentials, injects `CallerIdentity` before services,
     //    and opens the `AuthGate` of the calls it lets through, for `MetricsLayer`.
-    Server::builder()
-        .tcp_nodelay(true)
+    let serve = Server::builder()
         .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
         .layer(MetricsLayer::new(metrics.clone()))
         .layer(
@@ -2340,20 +2349,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(admin_max_message_bytes)
                 .max_encoding_message_size(admin_max_message_bytes),
         )
-        .serve_with_incoming_shutdown(incoming, async move {
-            let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await?;
-
-    if let Some(mut handle) = metrics_task
-        && tokio::time::timeout(Duration::from_secs(5), &mut handle)
-            .await
-            .is_err()
-    {
+        .serve_with_incoming_shutdown(incoming, listener_closed);
+    let grace =
+        (args.shutdown_grace_secs > 0).then(|| Duration::from_secs(args.shutdown_grace_secs));
+    let drain = drain_within(serve, stopped(grpc_shutdown_rx.clone()), grace);
+    // The observability listener gets the same signal and drains at the same time.
+    let metrics_drain = drain_within(
+        async {
+            if let Some(handle) = metrics_task {
+                let _ = handle.await;
+            }
+        },
+        stopped(grpc_shutdown_rx),
+        Some(METRICS_SHUTDOWN_GRACE),
+    );
+    // `try_join`, so that a gRPC server that fails without a signal ends the process at once.
+    let (drained, metrics_drained) = tokio::try_join!(async { drain.await.transpose() }, async {
+        Ok(metrics_drain.await)
+    })?;
+    if drained.is_none() {
         warn!(
-            "Observability HTTP server did not shut down within 5s; aborting remaining connections"
+            "Calls or connections were still open {}s after the shutdown signal \
+             (--shutdown-grace-secs); closing them",
+            args.shutdown_grace_secs
         );
-        handle.abort();
+    }
+    if metrics_drained.is_none() {
+        warn!("Observability HTTP server did not shut down in time; closing its connections");
     }
 
     Ok(())
@@ -2426,6 +2448,13 @@ fn select_unique_peers<T>(
     }
     selected
 }
+
+/// How long blocking jobs still running after the last connection ended or was cut off get to
+/// finish before the process exits.
+const BLOCKING_JOBS_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the observability listener's connections get to finish after the shutdown signal.
+const METRICS_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Installs the SIGINT (Ctrl-C) and SIGTERM handlers now and returns a future that resolves
 /// when either signal arrives. `docker stop`, Kubernetes, and systemd send SIGTERM.
@@ -3734,6 +3763,8 @@ mod tests {
     #[test]
     fn test_cli_default_rpc_timeout_flags_defaults_overrides_and_zero_disable() {
         let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        // Below the 10 s after which `docker stop` kills the process.
+        assert_eq!(default_args.shutdown_grace_secs, 8);
         assert_eq!(default_args.default_rpc_timeout_secs, 60);
         assert_eq!(default_args.default_stream_rpc_timeout_secs, 600);
 

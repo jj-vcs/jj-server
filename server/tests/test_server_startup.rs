@@ -2771,6 +2771,34 @@ async fn test_server_exits_cleanly_on_sigterm() {
     );
 }
 
+/// A peer that connects and says nothing must not keep the server alive, and once shutdown starts
+/// nobody can connect any more.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_silent_connection_does_not_hold_up_shutdown() {
+    use std::time::{Duration, Instant};
+    let mut server = testutils::spawn_server_with_args(&["--shutdown-grace-secs=3"]).await;
+    let addr = server.url().trim_start_matches("http://").to_string();
+    let _silent = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let refused = tokio::spawn(async move {
+        // Until the signal arrives, connections are still accepted.
+        let start = Instant::now();
+        while tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never refused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Instant::now()
+    });
+    let status = server.sigterm_and_wait(Duration::from_secs(8)).await;
+    let exited = Instant::now();
+    assert!(status.success(), "{status}");
+    let head_start = exited.duration_since(refused.await.unwrap());
+    assert!(
+        head_start > Duration::from_secs(1),
+        "the port was closed only {head_start:?} before the exit"
+    );
+}
+
 /// `Admin.GetServerInfo` reports the build commit to an authenticated caller and, like
 /// every other Admin RPC, rejects a call without a valid Bearer token.
 #[tokio::test]
