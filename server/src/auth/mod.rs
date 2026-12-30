@@ -570,10 +570,10 @@ fn is_single_alnum_segment(s: &str) -> bool {
 /// Because `'_'` is rejected in both claims and `repo_id` decomposes uniquely on `'_'` into three
 /// parts, no two distinct `(atespace, actorName)` tuples can ever match the same `repo_id`.
 ///
-/// Non-actor callers (`StaticToken`, `OidcUser`, `K8sServiceAccount`) and unauthenticated
-/// callers are unaffected (this policy only confines `OidcActor` tokens and does not protect an
-/// actor's repository from other authenticated identities), as are all callers when `enforce` is
-/// `false`.
+/// Non-actor callers (`StaticToken`, `OidcUser`, `OidcServiceAccount`, `K8sServiceAccount`) and
+/// unauthenticated callers are unaffected (this policy only confines `OidcActor` tokens and does
+/// not protect an actor's repository from other authenticated identities), as are all callers
+/// when `enforce` is `false`.
 pub fn enforce_actor_repo_suffix(
     identity: Option<&CallerIdentity>,
     enforce: bool,
@@ -641,7 +641,10 @@ pub fn apply_commit_actor_attribution(
     };
     if !matches!(
         caller.kind(),
-        CallerKind::OidcActor | CallerKind::OidcUser | CallerKind::K8sServiceAccount
+        CallerKind::OidcActor
+            | CallerKind::OidcUser
+            | CallerKind::OidcServiceAccount
+            | CallerKind::K8sServiceAccount
     ) {
         return;
     }

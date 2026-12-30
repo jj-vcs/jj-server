@@ -162,8 +162,9 @@ impl AuthorizedStoreFactory {
     /// enforcement on repository-scoped mutations (`RegisterRepository`, `DeleteRepository`,
     /// op-heads/ops/views, workspaces). This only confines OIDC actor tokens and does not protect
     /// an actor's repository from other authenticated identities (`OidcUser`,
-    /// `K8sServiceAccount`, or `StaticToken`), while content-addressed project object writes and
-    /// reads remain shared across agents in the project for deduplication.
+    /// `OidcServiceAccount`, `K8sServiceAccount`, or `StaticToken`), while content-addressed
+    /// project object writes and reads remain shared across agents in the project for
+    /// deduplication.
     pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
         self.enforce_actor_repo_suffix = enforce;
         self
