@@ -376,6 +376,25 @@ pub fn find_auth_diagnosis_deep(err: &(dyn std::error::Error + 'static)) -> Opti
     })
 }
 
+/// Whether `err` says that talking to the server failed, looking inside jj's error wrappers like
+/// [`find_auth_diagnosis_deep`]. `CANCELLED`, `INTERNAL` and `UNKNOWN` count, since a broken
+/// connection gives them too, so this can also be an error the server answered with.
+pub fn is_transport_failure_deep(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source()).any(|e| {
+        e.is::<tonic::transport::Error>()
+            || e.downcast_ref::<Status>().is_some_and(|status| {
+                matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Internal
+                        | tonic::Code::Unknown
+                )
+            })
+            || transparent_inner(e).is_some_and(is_transport_failure_deep)
+    })
+}
+
 /// The error a transparent jj wrapper holds, which its `source` does not return.
 fn transparent_inner<'a>(
     e: &'a (dyn std::error::Error + 'static),
