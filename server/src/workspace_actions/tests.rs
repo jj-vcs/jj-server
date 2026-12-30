@@ -577,6 +577,36 @@ async fn a_racing_project_registration_is_answered_as_it_is_audited() {
     assert!(line.contains(&format!("created={created}")), "{line}");
 }
 
+/// The lookup finds no project, but the store does: the call then renames a project that another
+/// caller created, and neither the answer nor the audit line may claim the creation.
+#[tokio::test]
+async fn naming_a_project_that_another_call_just_created_is_audited_as_a_rename() {
+    let meta = Arc::new(GatedWalkMeta::new());
+    let h = harness(Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    )));
+    let project = unique("proj");
+    let (logs, _guard) = crate::backend::tests::capture_audit_logs();
+    meta.register_after_lookup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let created = h
+        .svc
+        .inner
+        .authorizer
+        .authorize_write_identity(None)
+        .unwrap()
+        .register_project(&project, Some("named"))
+        .await
+        .unwrap();
+    assert!(!created);
+    let logs = logs.text();
+    let lines: Vec<_> = logs.lines().filter(|l| l.contains(&project)).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("created=false"), "{lines:?}");
+    assert!(lines[0].contains("ok"), "{lines:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_service_registers_deletes_and_reports_stats() {
     let h = harness(Arc::new(CompositeStore::in_memory()));
@@ -6511,6 +6541,15 @@ impl MetadataStore for GatedWalkMeta {
     ) -> crate::store::StoreResult<()> {
         self.inner.register_project(project_id, name).await?;
         self.after_write(()).await
+    }
+    async fn register_project_without_rename(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .register_project_without_rename(project_id, name)
+            .await
     }
     async fn is_project_registered(&self, project_id: &str) -> crate::store::StoreResult<bool> {
         let registered = self.inner.is_project_registered(project_id).await?;

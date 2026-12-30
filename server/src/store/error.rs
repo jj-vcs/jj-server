@@ -36,6 +36,10 @@ pub enum StoreError {
     #[error("project already exists: {0}")]
     ProjectAlreadyExists(String),
 
+    /// The project exists with another name, or none, and the call may not rename it.
+    #[error("project '{0}' exists under another name")]
+    ProjectNameDiffers(String),
+
     /// A compare-and-swap precondition failed: operation heads, or a workspace record.
     #[error("compare-and-swap conflict: {0}")]
     CasConflict(String),
@@ -105,11 +109,11 @@ impl From<StoreError> for tonic::Status {
                     &err.to_string(),
                 ))
             }
-            err @ (StoreError::RepoAlreadyExists(_) | StoreError::ProjectAlreadyExists(_)) => {
-                tonic::Status::already_exists(crate::resilience::sanitize_grpc_error_message(
-                    &err.to_string(),
-                ))
-            }
+            err @ (StoreError::RepoAlreadyExists(_)
+            | StoreError::ProjectAlreadyExists(_)
+            | StoreError::ProjectNameDiffers(_)) => tonic::Status::already_exists(
+                crate::resilience::sanitize_grpc_error_message(&err.to_string()),
+            ),
             err @ StoreError::CasConflict(_) => tonic::Status::aborted(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),

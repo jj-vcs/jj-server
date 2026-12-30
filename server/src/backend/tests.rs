@@ -5282,6 +5282,14 @@ async fn project_creation_needs_the_capability_on_every_backend_path() {
     rename(&admin, "admin-chosen-name")
         .await
         .expect("an admin may name an existing project");
+    // A repeat with the name the project has, as after a lost reply, renames nothing.
+    for id in [&member, &creator] {
+        rename(id, " admin-chosen-name ")
+            .await
+            .expect("repeating the stored name is not a rename");
+        let err = rename(id, "yet-another-name").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
 }
 
 #[tokio::test]

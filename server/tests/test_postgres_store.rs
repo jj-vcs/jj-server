@@ -197,6 +197,29 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
     assert!(matches!(dup_alias, StoreError::ProjectAlreadyExists(_)));
 
     // Whitespace-only project names normalize to None and never collide.
+    meta.register_project_without_rename(&proj_shared, &alias_shared)
+        .await
+        .expect("a repeat with the stored name");
+    let other_name = unique_id("other_name");
+    assert!(matches!(
+        meta.register_project_without_rename(&proj_shared, &other_name)
+            .await,
+        Err(StoreError::ProjectNameDiffers(_))
+    ));
+    // Of several first registrations at once, one names the project and the others fail.
+    let proj_race = unique_id("proj_race");
+    let names: Vec<_> = (0..6).map(|i| unique_id(&format!("race_{i}"))).collect();
+    let results = futures::future::join_all(
+        names
+            .iter()
+            .map(|name| meta.register_project_without_rename(&proj_race, name)),
+    )
+    .await;
+    let won: Vec<_> = (0..6).filter(|&i| results[i].is_ok()).collect();
+    assert_eq!(won.len(), 1, "{results:?}");
+    meta.register_project_without_rename(&proj_race, &names[won[0]])
+        .await
+        .expect("the name that won is the stored one");
     meta.register_project(&unique_id("proj_blank1"), Some("   "))
         .await
         .unwrap();

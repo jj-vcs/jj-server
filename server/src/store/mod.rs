@@ -194,6 +194,21 @@ pub trait MetadataStore: Send + Sync {
     async fn ping(&self) -> StoreResult<()>;
 
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()>;
+    /// Like [`Self::register_project`] with a name, but never renames: a project that exists must
+    /// already have `name`, or the call fails with [`StoreError::ProjectNameDiffers`] and changes
+    /// nothing. The check and the write are one transaction, so a rename in between is not undone.
+    ///
+    /// The default is for test stores that never see this call.
+    async fn register_project_without_rename(
+        &self,
+        _project_id: &str,
+        _name: &str,
+    ) -> StoreResult<()> {
+        Err(StoreError::Backend(format!(
+            "{} cannot register a project without renaming",
+            self.backend_name()
+        )))
+    }
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool>;
     async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>>;
     /// Atomically returns `(project_id, op_heads)` for `repo_id`, or [`StoreError::RepoNotFound`]

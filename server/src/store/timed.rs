@@ -135,6 +135,17 @@ impl MetadataStore for TimedMetadataStore {
         self.inner.register_project(project_id, name).await
     }
 
+    async fn register_project_without_rename(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<()> {
+        let _timer = self.time("register_project_without_rename");
+        self.inner
+            .register_project_without_rename(project_id, name)
+            .await
+    }
+
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
         let _timer = self.time("is_project_registered");
         self.inner.is_project_registered(project_id).await

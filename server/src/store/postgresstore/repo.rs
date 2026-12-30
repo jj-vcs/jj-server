@@ -91,6 +91,7 @@ impl PostgresMetadataStore {
         &self,
         project_id: &str,
         name: Option<&str>,
+        may_rename: bool,
     ) -> StoreResult<()> {
         let project_id = project_id.to_string();
         let name = name
@@ -122,6 +123,21 @@ impl PostgresMetadataStore {
                 }
 
                 if let Some(alias) = &name {
+                    // The lock above keeps this true until commit: everything that creates or
+                    // names this project takes it.
+                    if !may_rename
+                        && let Some(row) = tx
+                            .query_opt(
+                                "SELECT name FROM projects WHERE project_id = $1",
+                                &[&project_id],
+                            )
+                            .await?
+                    {
+                        let stored: Option<String> = row.get(0);
+                        if stored.as_ref() != Some(alias) {
+                            return Ok(Err(StoreError::ProjectNameDiffers(project_id)));
+                        }
+                    }
                     let existing = tx
                         .query_opt("SELECT project_id FROM projects WHERE name = $1", &[alias])
                         .await?;

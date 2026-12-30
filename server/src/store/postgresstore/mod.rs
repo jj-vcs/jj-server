@@ -299,7 +299,16 @@ impl MetadataStore for PostgresMetadataStore {
     }
 
     async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
-        self.register_project_impl(project_id, name).await
+        self.register_project_impl(project_id, name, true).await
+    }
+
+    async fn register_project_without_rename(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<()> {
+        self.register_project_impl(project_id, Some(name), false)
+            .await
     }
 
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
