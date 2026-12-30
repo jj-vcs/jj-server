@@ -912,13 +912,18 @@ impl ServerMetrics {
         );
         registry.register(
             "jj_server_auth_jwks_stale_served",
-            "Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE",
+            "Lookups of a token's signing key that expired JWKS keys answered because a refresh had failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE",
             JWKS_STALE_KEYS_SERVED.clone(),
         );
         registry.register(
             "jj_server_auth_jwks_refresh_failures",
             "Fetches of an issuer's JWKS signing keys that failed: refused, timed out, or returned no usable key",
             JWKS_REFRESH_FAILURES.clone(),
+        );
+        registry.register(
+            "jj_server_auth_jwks_last_success_timestamp_seconds",
+            "Unix time of the last successful fetch of an issuer's JWKS signing keys, 0 before the first; the server fetches them on a timer, so an age above 20 minutes means that the fetches fail",
+            JWKS_LAST_FETCH.clone(),
         );
         registry.register_collector(Box::new(ScrapeTimeMetrics(Arc::clone(&scrape_time))));
         Self {
@@ -1473,6 +1478,16 @@ pub(crate) static JWKS_STALE_KEYS_SERVED: LazyLock<Counter> = LazyLock::new(Coun
 
 /// Failed fetches of an issuer's JWKS signing keys. Process-wide, like [`JWKS_STALE_KEYS_SERVED`].
 pub(crate) static JWKS_REFRESH_FAILURES: LazyLock<Counter> = LazyLock::new(Counter::default);
+
+/// When each issuer's JWKS signing keys were last fetched, in Unix seconds; 0 before the first
+/// time. Process-wide, like [`JWKS_STALE_KEYS_SERVED`].
+pub(crate) static JWKS_LAST_FETCH: LazyLock<Family<IssuerLabels, Gauge>> =
+    LazyLock::new(Family::default);
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub(crate) struct IssuerLabels {
+    pub(crate) issuer: String,
+}
 
 impl AuthRejection {
     const ALL: [Self; 7] = [
@@ -3018,7 +3033,7 @@ jj_server_active_workspaces 0
 # HELP jj_server_panics_total Total number of caught panics in gRPC request handlers.
 # TYPE jj_server_panics_total counter
 jj_server_panics_total 0
-# HELP jj_server_auth_jwks_stale_served_total Token verifications that used cached JWKS signing keys because a refresh failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE.
+# HELP jj_server_auth_jwks_stale_served_total Lookups of a token's signing key that expired JWKS keys answered because a refresh had failed; keys are used at most jwks_max_stale_age (1 hour by default) after their last successful fetch, then verification fails with UNAVAILABLE.
 # TYPE jj_server_auth_jwks_stale_served_total counter
 # HELP jj_server_auth_jwks_refresh_failures_total Fetches of an issuer's JWKS signing keys that failed: refused, timed out, or returned no usable key.
 # TYPE jj_server_auth_jwks_refresh_failures_total counter

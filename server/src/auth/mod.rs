@@ -798,12 +798,12 @@ impl ServerAuthLayer {
     }
 
     /// Fetches the signing keys of every configured OIDC and Google issuer, retrying until each
-    /// has answered once. A server runs it at startup, beside serving; see
-    /// [`Self::check_issuer_keys`].
-    pub async fn fetch_issuer_keys(&self) {
+    /// has answered once, and then keeps them fresh for as long as it runs. A server runs it from
+    /// startup, beside serving; see [`Self::check_issuer_keys`].
+    pub async fn keep_issuer_keys(&self) {
         self.inner
             .registry
-            .fetch_issuer_keys(ISSUER_KEY_RETRY_INTERVAL)
+            .keep_issuer_keys(ISSUER_KEY_RETRY_INTERVAL)
             .await;
     }
 
