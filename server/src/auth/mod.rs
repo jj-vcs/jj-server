@@ -77,7 +77,7 @@ pub(crate) use authorize::{
     authorize, decide,
 };
 pub use authorized_store::{
-    AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
+    AuthLayerMode, AuthorizedStore, AuthorizedStoreFactory, PreparedCommit, ReadAccess, WriteAccess,
 };
 pub(crate) use authorized_store::{CommitGraphCacheAuthProof, parse_repo_project_mismatch_actual};
 pub use bearer::{
@@ -376,7 +376,7 @@ fn build_http_client(ca_cert: Option<&Path>) -> Result<reqwest::Client, String> 
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(ca_path) = ca_cert {
-        let file = std::fs::File::open(ca_path)
+        let file = crate::bounded_read::open_regular_file(ca_path)
             .map_err(|e| format!("failed to read CA cert '{}': {e}", ca_path.display()))?;
         let mut pem_bytes = Vec::new();
         file.take(MAX_CA_CERT_FILE_BYTES + 1)
@@ -771,6 +771,16 @@ impl ServerAuthLayer {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_enabled()
+    }
+
+    /// The [`AuthLayerMode`] for the [`AuthorizedStoreFactory`] behind this layer: enabled
+    /// whenever the layer authenticates anything, commit tokens alone included.
+    pub fn authorization_mode(&self) -> AuthLayerMode {
+        if self.is_enabled() {
+            AuthLayerMode::Enabled
+        } else {
+            AuthLayerMode::Disabled
+        }
     }
 
     pub fn enforce_actor_repo_suffix(&self) -> bool {

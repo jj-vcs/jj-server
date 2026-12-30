@@ -185,7 +185,8 @@ mod tests {
             .unwrap();
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
         let factory =
-            AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
+            AuthorizedStoreFactory::new(composite.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(policy));
         let caller = |subject: &str, kind| {
             TestIdentity {
                 subject: subject.into(),
@@ -285,8 +286,8 @@ mod tests {
         let policy = Arc::new(
             ProjectAccessPolicy::parse("*=jj-server-system/admin;proj-a=ns1/sa-a").unwrap(),
         );
-        let factory =
-            AuthorizedStoreFactory::new(composite).with_project_access_policy(Some(policy));
+        let factory = AuthorizedStoreFactory::new(composite, crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
 
         let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
@@ -435,8 +436,8 @@ mod tests {
             .unwrap();
 
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
-        let factory =
-            AuthorizedStoreFactory::new(composite).with_project_access_policy(Some(policy));
+        let factory = AuthorizedStoreFactory::new(composite, crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
 
         // Commit-scoped callers (which ServerAuthLayer marks `is_worker_for_actor: true`)
         // are rejected at authorize_write_identity with the commit-scoped error message.
@@ -568,7 +569,8 @@ mod tests {
 
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
         let factory =
-            AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
+            AuthorizedStoreFactory::new(composite.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(policy));
 
         let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
@@ -1249,8 +1251,9 @@ mod tests {
         // ALREADY_EXISTS and FAILED_PRECONDITION identically.
         let both_policy =
             Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-both;proj-b=ns1/sa-both").unwrap());
-        let both_factory = AuthorizedStoreFactory::new(composite.clone())
-            .with_project_access_policy(Some(both_policy));
+        let both_factory =
+            AuthorizedStoreFactory::new(composite.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(both_policy));
         let sa_both = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-both".into(),
             actor_uid: None,
@@ -1986,8 +1989,8 @@ mod tests {
             .unwrap();
 
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
-        let factory =
-            AuthorizedStoreFactory::new(composite).with_project_access_policy(Some(policy));
+        let factory = AuthorizedStoreFactory::new(composite, crate::auth::AuthLayerMode::Disabled)
+            .with_project_access_policy(Some(policy));
         let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,
@@ -2099,7 +2102,8 @@ mod tests {
         let policy =
             Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a;proj-b=ns1/sa-b").unwrap());
         let factory =
-            AuthorizedStoreFactory::new(composite.clone()).with_project_access_policy(Some(policy));
+            AuthorizedStoreFactory::new(composite.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(policy));
         let sa_a = TestIdentity {
             subject: "system:serviceaccount:ns1:sa-a".into(),
             actor_uid: None,

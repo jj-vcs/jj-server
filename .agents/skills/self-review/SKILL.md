@@ -107,8 +107,8 @@ Do not review the diff in a vacuum. Read the surrounding files **at `<commit_sha
      - *Milestone 1+:* Flag bypassing the authorized store boundary with ambient handler DB or blob access, trusting client-supplied `actor-sub`/`actor-uid` claims, or omitting optional `path` fields on new or updated file and symlink RPCs needed for future path-scoped read restrictions.
      - *Planned:* Flag letting proxies bypass user-and-agent scope intersection, authorizing floating heads on scoped agent tokens, or using LLM prompts instead of deterministic server checks for policy enforcement.
    - **[Authentication Drift](../../../docs/decisions/authentication.md):**
-     - *On `main`:* Flag mapping authentication backend failures to `UNAUTHENTICATED` instead of `UNAVAILABLE`, building `CallerIdentity` outside admission, or letting a claimed credential fall through to another authenticator.
-     - *Planned (as each step lands):* Flag accepting a public issuer without explicit admission rules, caching admission denials, letting non-admins delete repositories, attaching client credentials to unbound origins or sending them in clear to non-loopback hosts, and giving jj-server-daemon its own credentials.
+     - *On `main`:* Flag mapping authentication backend failures to `UNAUTHENTICATED` instead of `UNAVAILABLE`, building `CallerIdentity` outside admission, letting a claimed credential fall through to another authenticator, accepting a public issuer without explicit admission rules, caching admission denials, or letting non-admins delete repositories.
+     - *Planned (as each step lands):* Flag attaching client credentials to unbound origins or sending them in clear to non-loopback hosts, and giving jj-server-daemon its own credentials.
 
 2. **JJ Server Protocol, Sync & `jj-lib` Semantics**
    - **Digest & Signature Integrity:**

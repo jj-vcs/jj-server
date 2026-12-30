@@ -2813,3 +2813,380 @@ async fn test_get_server_info_reports_build_commit_and_requires_auth() {
     assert!(!reply.build_commit.is_empty());
     assert_eq!(reply.build_commit, jj_server::BUILD_COMMIT);
 }
+
+/// Writes a config-mode file with one static token (member role) and returns its path.
+fn write_auth_config(dir: &std::path::Path, extra: &str) -> std::path::PathBuf {
+    let token_file = dir.join("tokens");
+    std::fs::write(&token_file, "config-mode-secret\n").unwrap();
+    let config = dir.join("auth.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[static_tokens]\ntoken_file = {:?}\nrole = \"member\"\n{extra}",
+            token_file.display().to_string()
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[tokio::test]
+async fn test_auth_config_mode_startup_rules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_auth_config(dir.path(), "");
+    let config_arg = format!("--auth-config={}", config.display());
+
+    // Config mode excludes every legacy --auth-* setting, as a flag or an environment variable.
+    for (env_vars, args) in [
+        (&[][..], &["--auth-token=other"][..]),
+        (&[("JJ_SERVER_AUTH_TOKEN", "other")][..], &[][..]),
+        (
+            &[][..],
+            &["--auth-oidc-issuer=https://idp.example.test"][..],
+        ),
+        (
+            &[(
+                "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
+                "https://k8s.example.test",
+            )][..],
+            &[][..],
+        ),
+        // A boolean flag's variable counts even when it is set to false.
+        (
+            &[("JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX", "false")][..],
+            &[][..],
+        ),
+    ] {
+        let mut all = vec![config_arg.as_str(), "--host=127.0.0.1", "--port=0"];
+        all.extend_from_slice(args);
+        let out = run_server_cli(env_vars, &all);
+        assert!(!out.status.success(), "{env_vars:?} {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot be combined with"),
+            "{env_vars:?} {args:?}: {stderr}"
+        );
+    }
+
+    // A FIFO with no writer at --auth-config, or at the token file it names, fails start-up
+    // instead of blocking it before the port is bound.
+    let fifo = dir.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo")
+            .success()
+    );
+    let fifo_tokens = dir.path().join("fifo-tokens.toml");
+    std::fs::write(
+        &fifo_tokens,
+        format!(
+            "[static_tokens]\ntoken_file = {:?}\nrole = \"member\"\n",
+            fifo.display().to_string()
+        ),
+    )
+    .unwrap();
+    // The same for the other files a configuration names, and for the commit-token secret.
+    let fifo_path = format!("{:?}", fifo.display().to_string());
+    let oidc = "[[oidc]]\nid = \"a\"\nissuer = \"https://idp.example.test\"\n\
+                audience = \"jj\"\njwks_uri = \"https://idp.example.test/jwks\"\n\
+                claims = \"actor\"\nadmit = { any = true }\n";
+    let tokenreview = "[tokenreview]\nurl = \"https://k8s.example.test\"\n\
+                       audience = \"jj\"\nadmit = { any = true }\n";
+    let mut fifo_args = vec![
+        format!("--auth-config={}", fifo.display()),
+        format!("--auth-config={}", fifo_tokens.display()),
+        format!("--commit-token-secret-file={}", fifo.display()),
+    ];
+    for (name, section, key) in [
+        ("fifo-oidc-ca.toml", oidc, "ca_cert"),
+        ("fifo-k8s-ca.toml", tokenreview, "ca_cert"),
+        ("fifo-k8s-token.toml", tokenreview, "sa_token_file"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("{section}{key} = {fifo_path}\n")).unwrap();
+        fifo_args.push(format!("--auth-config={}", path.display()));
+    }
+    for arg in &fifo_args {
+        let started = std::time::Instant::now();
+        let out = run_server_cli(&[], &[arg, "--host=127.0.0.1", "--port=0"]);
+        assert!(!out.status.success(), "{arg}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not a regular file"), "{arg}: {stderr}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    // A key pasted as the next argument is refused without being printed, by clap or by us.
+    let pasted = "-----BEGIN PRIVATE KEY-----\nTUFERVVQS0VZ\n-----END PRIVATE KEY-----\n";
+    for flag in [
+        "--auth-config",
+        "--auth-token-file",
+        "--auth-k8s-sa-token-file",
+        "--commit-token-secret-file",
+    ] {
+        let mut args = vec![flag, pasted, "--host=127.0.0.1", "--port=0"];
+        if flag == "--auth-k8s-sa-token-file" {
+            args.extend([
+                "--auth-k8s-tokenreview-url=https://k8s.example.test",
+                "--auth-k8s-tokenreview-aud=jj",
+            ]);
+        }
+        let out = run_server_cli(&[], &args);
+        assert!(!out.status.success(), "{flag}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("TUFERVVQS0VZ"), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("not shown") || stderr.contains("not the contents"),
+            "{flag}: {stderr}"
+        );
+    }
+
+    // An authenticated config-mode server refuses a plaintext non-loopback listener.
+    let out = run_server_cli(&[], &[&config_arg, "--host=0.0.0.0", "--port=0"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("requires TLS") && stderr.contains("--insecure-plaintext-listener"),
+        "{stderr}"
+    );
+    // The explicit flag accepts plaintext; the flag is refused outside config mode.
+    let server = testutils::spawn_server_with_args(&[
+        &config_arg,
+        "--host=0.0.0.0",
+        "--insecure-plaintext-listener",
+    ])
+    .await;
+    drop(server);
+    let out = run_server_cli(
+        &[],
+        &[
+            "--insecure-plaintext-listener",
+            "--host=127.0.0.1",
+            "--port=0",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("applies only with --auth-config"));
+
+    // An authenticator without an admission rule refuses to start.
+    let no_rule = dir.path().join("no-rule.toml");
+    std::fs::write(
+        &no_rule,
+        "[tokenreview]\nurl = \"https://k8s.example.test\"\naudience = \"jj-server\"\n",
+    )
+    .unwrap();
+    let out = run_server_cli(
+        &[],
+        &[
+            &format!("--auth-config={}", no_rule.display()),
+            "--host=127.0.0.1",
+            "--port=0",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing field `admit`"));
+
+    // The ServiceAccount project policy needs TokenReview, and a `[tokenreview]` section is it.
+    let tokenreview_dir = tempfile::tempdir().expect("tempdir");
+    let sa_token = tokenreview_dir.path().join("sa-token");
+    std::fs::write(&sa_token, "reviewer-token\n").unwrap();
+    let with_tokenreview = write_auth_config(
+        tokenreview_dir.path(),
+        &format!(
+            "[tokenreview]\nurl = \"https://k8s.example.test\"\naudience = \"jj-server\"\n\
+             sa_token_file = {:?}\nadmit = {{ any = true }}\n",
+            sa_token.display().to_string()
+        ),
+    );
+    let server = testutils::spawn_server_with_args(&[
+        &format!("--auth-config={}", with_tokenreview.display()),
+        "--project-sa-allowlist=proj-a=ci/runner",
+    ])
+    .await;
+    drop(server);
+    let out = run_server_cli(
+        &[],
+        &[
+            &config_arg,
+            "--project-sa-allowlist=proj-a=ci/runner",
+            "--host=127.0.0.1",
+            "--port=0",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("requires Kubernetes TokenReview"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn test_auth_config_mode_member_static_token_cannot_create_projects() {
+    use jj_server_common::v1::admin_client::AdminClient;
+    use jj_server_common::v1::{ObjectFormat, RegisterProjectRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_auth_config(dir.path(), "");
+    let server =
+        testutils::spawn_server_with_args(&[&format!("--auth-config={}", config.display())]).await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut admin = AdminClient::new(channel);
+    let mut req = Request::new(RegisterProjectRequest {
+        project_id: "config-mode-proj".to_string(),
+        object_format: ObjectFormat::Sha1 as i32,
+    });
+    req.metadata_mut().insert(
+        "authorization",
+        "Bearer config-mode-secret".parse().unwrap(),
+    );
+    let err = admin.register_project(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    assert_eq!(
+        err.metadata()
+            .get(jj_server_common::AUTH_REASON_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(jj_server_common::AUTH_REASON_NOT_AUTHORIZED)
+    );
+}
+
+/// `--project-sa-allowlist` is not an `--auth-*` flag: in config mode it still confines
+/// Kubernetes service accounts to their projects, after admission, admins included.
+#[tokio::test]
+async fn test_auth_config_mode_project_sa_allowlist_still_confines_service_accounts() {
+    use axum::Json;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+
+    // A TokenReview endpoint that knows one ServiceAccount token.
+    const SA_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJydW5uZXIifQ.c2lnbmF0dXJl";
+    let app = axum::Router::new().route(
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        post(|Json(body): Json<Value>| async move {
+            let known = body.pointer("/spec/token").and_then(Value::as_str) == Some(SA_TOKEN);
+            let status = if known {
+                json!({
+                    "authenticated": true,
+                    "user": { "username": "system:serviceaccount:ci:runner", "uid": "runner-uid" },
+                    "audiences": ["jj-server"],
+                })
+            } else {
+                json!({ "authenticated": false })
+            };
+            (
+                axum::http::StatusCode::CREATED,
+                Json(json!({
+                    "apiVersion": "authentication.k8s.io/v1",
+                    "kind": "TokenReview",
+                    "status": status,
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_url = format!("http://{}", listener.local_addr().unwrap());
+    let k8s = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reviewer_token = dir.path().join("reviewer-token");
+    std::fs::write(&reviewer_token, "reviewer-token\n").unwrap();
+    let config = dir.path().join("auth.toml");
+    // The account is a server admin, so only the allowlist can refuse it a project.
+    std::fs::write(
+        &config,
+        format!(
+            "[tokenreview]\nurl = {k8s_url:?}\naudience = \"jj-server\"\nsa_token_file = {:?}\n\
+             admit = {{ subjects = [\"system:serviceaccount:ci:runner\"] }}\n\
+             admin_subjects = [\"system:serviceaccount:ci:runner\"]\n",
+            reviewer_token.display().to_string()
+        ),
+    )
+    .unwrap();
+    let server = testutils::spawn_server_with_args(&[
+        &format!("--auth-config={}", config.display()),
+        "--project-sa-allowlist=proj-allowed=ci/runner",
+    ])
+    .await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut backend = BackendServiceClient::new(channel);
+    let register = |project: &str, repo: &str| {
+        let mut req = Request::new(RegisterRepositoryRequest {
+            project_id: project.to_string(),
+            repo_id: Some(repo.to_string()),
+            name: None,
+            hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
+        });
+        req.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {SA_TOKEN}").parse().unwrap(),
+        );
+        req
+    };
+    backend
+        .register_repository(register("proj-allowed", "repo-allowed"))
+        .await
+        .expect("the allowlist admits its own project");
+    let err = backend
+        .register_repository(register("proj-other", "repo-other"))
+        .await
+        .expect_err("the allowlist confines the account to its projects in config mode");
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    k8s.abort();
+}
+
+/// What a server started with `args` prints up to and including its first line with `last`.
+fn startup_log(args: &[&str], last: &str) -> String {
+    use std::io::BufRead as _;
+    let mut cmd = std::process::Command::new(testutils::server_binary_path());
+    for var in testutils::SANITIZED_SERVER_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let mut server = cmd
+        .env("NO_COLOR", "1")
+        .arg("--port=0")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut log = String::new();
+    // Ends at the line, or when the server exits without printing it.
+    for line in std::io::BufReader::new(server.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        log.push_str(&line);
+        log.push('\n');
+        if line.contains(last) {
+            break;
+        }
+    }
+    let _ = server.kill();
+    server.wait().unwrap();
+    log
+}
+
+/// Legacy `--auth-*` flags make every caller an admin, and startup says so before it serves.
+#[test]
+fn legacy_auth_flags_warn_that_every_caller_is_an_admin() {
+    let warning = "every authenticated caller is a server admin";
+    let listening = "listening on";
+    let legacy = startup_log(&["--auth-token=legacy-warning-token"], listening);
+    let line = legacy.lines().find(|line| line.contains(warning));
+    assert!(line.is_some_and(|line| line.contains("WARN")), "{legacy}");
+    assert!(!legacy.contains("legacy-warning-token"), "{legacy}");
+    let open = startup_log(&[], listening);
+    assert!(
+        open.contains(listening) && !open.contains(warning),
+        "{open}"
+    );
+}

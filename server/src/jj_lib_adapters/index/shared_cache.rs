@@ -1237,7 +1237,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-iso", "repo-iso", 1, 4).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
 
         let alice = test_identity("alice", CallerKind::OidcUser);
         let bob = test_identity("bob", CallerKind::OidcUser);
@@ -1435,7 +1436,8 @@ mod tests {
             .unwrap();
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let alice = test_identity("alice", CallerKind::OidcUser);
 
         let scoped_p1 = authorizer
@@ -1505,7 +1507,8 @@ mod tests {
         let store = make_store(meta.clone());
         let policy = Arc::new(ProjectAccessPolicy::parse("proj-allowed=ns/sa-ok").unwrap());
         let authorizer =
-            AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled)
+                .with_project_access_policy(Some(policy));
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
 
         // 1) CommitScoped caller always bypasses L2 (returns Ok(None)).
@@ -1583,7 +1586,8 @@ mod tests {
             .unwrap();
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-neg", Some(&shared))
@@ -1667,7 +1671,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-ovl", "repo-ovl", 1, 2).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-ovl", Some(&shared))
@@ -1762,7 +1767,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-bud", "repo-bud", 1, 15).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-bud", Some(&shared))
@@ -1831,7 +1837,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-sf", "repo-sf", 1, 32).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(4096));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let alice = test_identity("alice-sf", CallerKind::OidcUser);
         let scoped = authorizer
             .authorize_read_identity(Some(&alice))
@@ -1923,7 +1930,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-dl", "repo-dl", 1, 64).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(4096));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-dl", Some(&shared))
@@ -1977,7 +1985,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-sd", "repo-sd", 1, 4).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-sd", Some(&shared))
@@ -2067,7 +2076,8 @@ mod tests {
         let ids = pollster::block_on(seed_linear_chain(&store, "proj-nt", "repo-nt", 1, 5));
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-nt", Some(&shared))
@@ -2108,7 +2118,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-rec", "repo-rec", 1, 4).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-rec", Some(&shared))
@@ -2267,7 +2278,8 @@ mod tests {
             .unwrap();
 
         let shared = Arc::new(SharedCommitGraphCache::new(4096));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-chunk", Some(&shared))
@@ -2334,7 +2346,8 @@ mod tests {
         let ids = seed_linear_chain(&store, "proj-qcancel", "repo-qcancel", 1, 4).await;
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-qcancel", Some(&shared))
@@ -2560,7 +2573,8 @@ mod tests {
             .unwrap();
 
         let shared = Arc::new(SharedCommitGraphCache::new(1024));
-        let authorizer = AuthorizedStoreFactory::new(store.clone());
+        let authorizer =
+            AuthorizedStoreFactory::new(store.clone(), crate::auth::AuthLayerMode::Disabled);
         let scoped = authorizer
             .authorize_read_identity(None)
             .authorized_commit_graph_cache("proj-exhaust", Some(&shared))
