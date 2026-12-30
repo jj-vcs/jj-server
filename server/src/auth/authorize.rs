@@ -239,7 +239,7 @@ fn log_not_authorized(caller: Caller<'_>, request: AccessRequest<'_>, reason: &s
         caller_role = ?identity.map(|c| c.audit_role()),
         permission = ?request.permission,
         resource = ?request.resource,
-        reason = %reason,
+        reason = ?reason,
         "Request not authorized"
     );
 }
@@ -374,7 +374,7 @@ pub(in crate::auth) fn refuse_rpc(identity: &CallerIdentity, path: &str, message
             caller_email = ?identity.email(),
             caller_role = ?Some(identity.audit_role()),
             rpc,
-            reason = %message,
+            reason = ?message,
             "Request not authorized"
         );
     }

@@ -2,7 +2,7 @@
 
 ## Summary
 
-jj-server will accept Google identities: engineers sign in with their Google Workspace account through gcloud, and CI runners use their VM's service-account identity. On `main` today, every holder of the shared static token has the same access, and pointing the existing OIDC issuer flag at Google would admit every Google account. This page is the plan, and its changes land one by one: [Authentication](decisions/authentication.md) records the policy, ships with this design, and says which parts are current, and [Access Control Design](access-control-design.md) is a draft, not agreed yet, for project and repository permissions.
+jj-server will accept Google identities: engineers sign in with their Google Workspace account through gcloud, and CI runners use their VM's service-account identity. Before this plan, every holder of the shared static token had the same access, and pointing the existing OIDC issuer flag at Google would have admitted every Google account. This page is the plan, and its changes land one by one: [Authentication](decisions/authentication.md) records the policy, ships with this design, and says which parts are current, and [Access Control Design](access-control-design.md) is a draft, not agreed yet, for project and repository permissions.
 
 Operators make two choices, and each user makes one:
 

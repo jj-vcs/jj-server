@@ -22,7 +22,9 @@
 //! tokens are capabilities, not principals: [`commit_scoped_identity`] builds their identity here
 //! with the member role and no admission. Legacy flags admit everyone as an admin; config mode
 //! ([`Admission::Rules`]) admits only listed subjects, or every subject under an explicit `any`,
-//! and grants the admin role and the project-creation capability only by explicit rule.
+//! and grants the admin role and the project-creation capability only by explicit rule. Google
+//! ([`Admission::Google`]) admits Workspace users only by hosted domain (`hd`) or verified email,
+//! with no `any`, and grants admin only from `admin_emails`.
 //!
 //! # Cross-Process and RPC Boundaries
 //! The derived `Hash` covers every field, email included, so caches partitioned by identity never
@@ -460,6 +462,10 @@ pub(crate) enum Admission {
         /// Members may create projects; admins always may.
         create_projects: bool,
     },
+    /// Config-mode Google rules, per token class.
+    Google {
+        users: Option<super::google::GoogleUserRules>,
+    },
     /// Config-mode static tokens: an explicit role for the one shared subject.
     /// A member never creates projects: a shared token does not say who did.
     Static { role: ServerRole },
@@ -481,6 +487,21 @@ impl Admission {
             Self::Legacy => Ok(admit_legacy(authenticated)),
             Self::Static { role } => {
                 let mut identity = CallerIdentity::from_authenticated(authenticated, *role);
+                identity.stamp_issuer = true;
+                Ok(identity)
+            }
+            Self::Google { users } => {
+                let rules = match (authenticated.kind, users) {
+                    (CallerKind::OidcUser, Some(rules)) => rules,
+                    _ => {
+                        return Err(NotAdmitted {
+                            message: super::google::NOT_A_WORKSPACE_USER.to_string(),
+                        });
+                    }
+                };
+                let (authenticated, role, create_projects) = rules.admit(authenticated)?;
+                let mut identity = CallerIdentity::from_authenticated(authenticated, role);
+                identity.create_projects = create_projects;
                 identity.stamp_issuer = true;
                 Ok(identity)
             }
@@ -529,6 +550,7 @@ impl Admission {
             authenticated.issuer.clone(),
             authenticated.subject.clone(),
             authenticated.email.clone(),
+            authenticated.hosted_domain.clone(),
         );
         match self.admit(authenticated) {
             Ok(identity) => {
@@ -536,12 +558,13 @@ impl Admission {
                 Ok(identity)
             }
             Err(not_admitted) => {
-                let (kind, issuer, subject, email) = refused;
+                let (kind, issuer, subject, email, hosted_domain) = refused;
                 log_not_admitted(
                     Some(kind),
                     issuer.as_deref(),
                     &subject,
                     email.as_deref(),
+                    hosted_domain.as_deref(),
                     &not_admitted.message,
                 );
                 Err(not_admitted)
@@ -555,6 +578,9 @@ impl Admission {
         match self {
             Self::Legacy => "legacy",
             Self::Static { .. } => "static_tokens.role",
+            Self::Google { users } => users
+                .as_ref()
+                .map_or("google", |rules| rules.matched_rule(identity)),
             Self::Rules {
                 admit,
                 admin_subjects,
@@ -661,9 +687,18 @@ pub(in crate::auth) fn log_not_admitted(
     issuer: Option<&str>,
     subject: &str,
     email: Option<&str>,
+    hosted_domain: Option<&str>,
     reason: &str,
 ) {
-    let decision = ("not_admitted", kind, issuer, subject, email, reason);
+    let decision = (
+        "not_admitted",
+        kind,
+        issuer,
+        subject,
+        email,
+        hosted_domain,
+        reason,
+    );
     if !should_log_decision(&decision) {
         return;
     }
@@ -674,7 +709,8 @@ pub(in crate::auth) fn log_not_admitted(
         caller_issuer = ?issuer,
         caller_subject = %subject,
         caller_email = ?email,
-        reason = %reason,
+        caller_hosted_domain = ?hosted_domain,
+        reason = ?reason,
         "Caller not admitted"
     );
 }
