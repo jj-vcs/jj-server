@@ -1267,24 +1267,18 @@ async fn spanner_metadata_store_contract_suite_cloud() {
 
 #[tokio::test]
 async fn spanner_metadata_store_contract_suite_emulator() {
-    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+    let Some(emulator) = testutils::SpannerEmulatorGuard::start_or_skip(
+        "spanner_metadata_store_contract_suite_emulator",
+        false,
+    )
+    .await
+    else {
         return;
     };
-    if emulator_host.trim().is_empty() {
-        return;
-    }
-    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!(
-        "projects/test-project/instances/test-instance/databases/contract_{}",
-        &db_suffix[..12]
-    );
     let cfg = SpannerConnectConfig {
-        database,
-        endpoint: Some(emulator_host),
-        admin_endpoint: emulator_rest,
+        database: emulator.database_uri("contract"),
+        endpoint: Some(emulator.grpc_endpoint()),
+        admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
         emulator: true,
         ..Default::default()
@@ -1295,24 +1289,18 @@ async fn spanner_metadata_store_contract_suite_emulator() {
 
 #[tokio::test]
 async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
-    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+    let Some(emulator) = testutils::SpannerEmulatorGuard::start_or_skip(
+        "spanner_large_tree_staging_recovery_and_first_writer_wins_emulator",
+        false,
+    )
+    .await
+    else {
         return;
     };
-    if emulator_host.trim().is_empty() {
-        return;
-    }
-    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!(
-        "projects/test-project/instances/test-instance/databases/wide_tree_{}",
-        &db_suffix[..12]
-    );
     let cfg = SpannerConnectConfig {
-        database,
-        endpoint: Some(emulator_host),
-        admin_endpoint: emulator_rest,
+        database: emulator.database_uri("wide_tree"),
+        endpoint: Some(emulator.grpc_endpoint()),
+        admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
         emulator: true,
         ..Default::default()
@@ -1447,25 +1435,20 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
 
 #[tokio::test]
 async fn spanner_connect_validates_workspaces_schema_with_and_without_auto_migrate_emulator() {
-    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+    let Some(emulator) = testutils::SpannerEmulatorGuard::start_or_skip(
+        "spanner_connect_validates_workspaces_schema_with_and_without_auto_migrate_emulator",
+        false,
+    )
+    .await
+    else {
         return;
     };
-    if emulator_host.trim().is_empty() {
-        return;
-    }
-    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
 
     let make_cfg = |prefix: &str, auto_migrate: bool| -> SpannerConnectConfig {
-        let db_suffix = uuid::Uuid::new_v4().simple().to_string();
         SpannerConnectConfig {
-            database: format!(
-                "projects/test-project/instances/test-instance/databases/{prefix}_{}",
-                &db_suffix[..10]
-            ),
-            endpoint: Some(emulator_host.clone()),
-            admin_endpoint: emulator_rest.clone(),
+            database: emulator.database_uri(prefix),
+            endpoint: Some(emulator.grpc_endpoint()),
+            admin_endpoint: Some(emulator.rest_endpoint().to_string()),
             auto_migrate,
             emulator: true,
             ..Default::default()
@@ -2420,24 +2403,18 @@ fn spanner_tree_batch_planner_accounts_for_parent_row_at_limits() {
 
 #[tokio::test]
 async fn spanner_batch_trees_recover_unready_child_before_parent_emulator() {
-    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+    let Some(emulator) = testutils::SpannerEmulatorGuard::start_or_skip(
+        "spanner_batch_trees_recover_unready_child_before_parent_emulator",
+        false,
+    )
+    .await
+    else {
         return;
     };
-    if emulator_host.trim().is_empty() {
-        return;
-    }
-    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!(
-        "projects/test-project/instances/test-instance/databases/batch_rec_{}",
-        &db_suffix[..12]
-    );
     let cfg = SpannerConnectConfig {
-        database,
-        endpoint: Some(emulator_host),
-        admin_endpoint: emulator_rest,
+        database: emulator.database_uri("batch_rec"),
+        endpoint: Some(emulator.grpc_endpoint()),
+        admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
         emulator: true,
         ..Default::default()
@@ -2529,24 +2506,18 @@ async fn spanner_batch_trees_recover_unready_child_before_parent_emulator() {
 
 #[tokio::test]
 async fn spanner_batch_trees_wide_tree_end_to_end_emulator() {
-    let Ok(emulator_host) = std::env::var("SPANNER_EMULATOR_HOST") else {
+    let Some(emulator) = testutils::SpannerEmulatorGuard::start_or_skip(
+        "spanner_batch_trees_wide_tree_end_to_end_emulator",
+        false,
+    )
+    .await
+    else {
         return;
     };
-    if emulator_host.trim().is_empty() {
-        return;
-    }
-    let emulator_rest = std::env::var("SPANNER_EMULATOR_REST_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let db_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let database = format!(
-        "projects/test-project/instances/test-instance/databases/batch_wide_{}",
-        &db_suffix[..12]
-    );
     let cfg = SpannerConnectConfig {
-        database,
-        endpoint: Some(emulator_host),
-        admin_endpoint: emulator_rest,
+        database: emulator.database_uri("batch_wide"),
+        endpoint: Some(emulator.grpc_endpoint()),
+        admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
         emulator: true,
         ..Default::default()

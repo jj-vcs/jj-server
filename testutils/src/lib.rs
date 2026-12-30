@@ -721,12 +721,19 @@ async fn send_http_json_with_timeout(
 
 /// Manages a hermetic Cloud Spanner Emulator (`gateway_main` + `emulator_main`)
 /// instance on ephemeral ports (or attaches to an existing `SPANNER_EMULATOR_HOST`).
+///
+/// Every guard has a Spanner instance of its own. The emulator allows 100 databases per
+/// instance, so on a shared, long-running emulator neither parallel runs nor what killed runs
+/// left behind use up another test's limit. Dropping the guard, also in a panic, deletes the
+/// instance with its databases from an emulator it attached to.
 pub struct SpannerEmulatorGuard {
     child: Option<Child>,
     grpc_host_port: String,
     rest_url: String,
     project_id: String,
     instance_id: String,
+    /// REST address of the attached emulator, once this guard has created its instance there.
+    delete_instance_at: Option<String>,
 }
 
 impl SpannerEmulatorGuard {
@@ -764,7 +771,7 @@ impl SpannerEmulatorGuard {
 
     async fn start_with_plan(plan: SpannerEmulatorPlan) -> Option<Self> {
         let project_id = "test-project".to_string();
-        let instance_id = "test-instance".to_string();
+        let instance_id = unique_instance_id();
 
         match plan {
             SpannerEmulatorPlan::AttachExternal {
@@ -780,14 +787,16 @@ impl SpannerEmulatorGuard {
                          -enable_fault_injection=true emulator"
                     );
                 }
-                let guard = Self {
+                let mut guard = Self {
                     child: None,
                     grpc_host_port,
                     rest_url: format!("http://{rest_host_port}"),
                     project_id,
                     instance_id,
+                    delete_instance_at: None,
                 };
-                guard.ensure_instance(&rest_host_port).await;
+                guard.create_instance(&rest_host_port).await;
+                guard.delete_instance_at = Some(rest_host_port);
                 Some(guard)
             }
             SpannerEmulatorPlan::SpawnLocal {
@@ -825,6 +834,7 @@ impl SpannerEmulatorGuard {
                     rest_url: format!("http://{rest_host_port}"),
                     project_id,
                     instance_id,
+                    delete_instance_at: None,
                 };
 
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -855,13 +865,13 @@ impl SpannerEmulatorGuard {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
 
-                guard.ensure_instance(&rest_host_port).await;
+                guard.create_instance(&rest_host_port).await;
                 Some(guard)
             }
         }
     }
 
-    async fn ensure_instance(&self, rest_host_port: &str) {
+    async fn create_instance(&self, rest_host_port: &str) {
         let create_body = format!(
             r#"{{"instanceId":"{inst}","instance":{{"config":"projects/{proj}/instanceConfigs/emulator-config","displayName":"{inst}","nodeCount":1}}}}"#,
             inst = self.instance_id,
@@ -871,9 +881,9 @@ impl SpannerEmulatorGuard {
         let (status, resp) = send_http_json(rest_host_port, "POST", &path, Some(&create_body))
             .await
             .expect("POST /instances to Spanner emulator should succeed");
-        // 200 OK (created) or 409 Conflict (already exists)
+        // Not 409 Conflict either: the guard deletes this instance, so it must be its own.
         assert!(
-            status == 200 || status == 409,
+            status == 200,
             "Unexpected Spanner emulator create_instance status {status}: {resp}"
         );
     }
@@ -898,8 +908,49 @@ impl SpannerEmulatorGuard {
     }
 }
 
+/// Random without a new dependency: `RandomState` is seeded by the operating system.
+fn unique_instance_id() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let id = std::hash::RandomState::new().build_hasher().finish();
+    format!("test-{id:016x}")
+}
+
+/// Deletes an instance and its databases. On a thread of its own, since the caller is a `Drop`
+/// inside a test's runtime, which cannot block on a future; `send_http_json` has a deadline.
+fn delete_instance_blocking(rest_host_port: &str, path: &str) -> std::io::Result<()> {
+    let (status, resp) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(send_http_json(rest_host_port, "DELETE", path, None))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the deleting thread panicked")))
+    })?;
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("HTTP {status}: {resp}")))
+    }
+}
+
 impl Drop for SpannerEmulatorGuard {
     fn drop(&mut self) {
+        if let Some(rest_host_port) = self.delete_instance_at.take() {
+            let path = format!(
+                "/v1/projects/{}/instances/{}",
+                self.project_id, self.instance_id
+            );
+            // Only a notice: a leftover instance costs the emulator memory, but fails no test.
+            if let Err(err) = delete_instance_blocking(&rest_host_port, &path) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "NOTE: could not delete {path} from the Spanner emulator: {err}"
+                );
+            }
+        }
         if let Some(child) = &mut self.child {
             #[cfg(unix)]
             if let Some(pid) = child.id() {
@@ -1247,6 +1298,67 @@ mod tests {
         let received = mock_rest.await.unwrap();
         assert!(received.starts_with("POST /v1/projects/test-project/instances HTTP/1.0\r\n"));
         assert!(received.contains("Connection: close\r\n"));
+    }
+
+    async fn create_database(guard: &SpannerEmulatorGuard, db_id: &str) -> (u16, String) {
+        let rest = guard.rest_endpoint().trim_start_matches("http://");
+        let path = format!(
+            "/v1/projects/{}/instances/{}/databases",
+            guard.project_id, guard.instance_id
+        );
+        let body = format!(r#"{{"createStatement":"CREATE DATABASE `{db_id}`"}}"#);
+        send_http_json(rest, "POST", &path, Some(&body))
+            .await
+            .expect("POST /databases to Spanner emulator should succeed")
+    }
+
+    #[tokio::test]
+    async fn a_full_spanner_instance_does_not_block_other_tests() {
+        let test_name = "a_full_spanner_instance_does_not_block_other_tests";
+        let Some(full) = SpannerEmulatorGuard::start_or_skip(test_name, false).await else {
+            return;
+        };
+        // Up to the limit of an instance, as after many runs that never cleaned up.
+        for n in 0..100 {
+            let (status, resp) = create_database(&full, &format!("leftover_{n}")).await;
+            assert_eq!(status, 200, "database {n}: {resp}");
+        }
+        let (status, resp) = create_database(&full, "one_too_many").await;
+        assert_eq!(status, 429, "the limit is no longer 100: {resp}");
+
+        let other = SpannerEmulatorGuard::start_or_skip(test_name, false)
+            .await
+            .expect("the emulator was there a moment ago");
+        let (status, resp) = create_database(&other, "first").await;
+        assert_eq!(status, 200, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_attached_guard_deletes_its_instance_even_in_a_panic() {
+        let test_name = "dropping_an_attached_guard_deletes_its_instance_even_in_a_panic";
+        let Some(guard) = SpannerEmulatorGuard::start_or_skip(test_name, false).await else {
+            return;
+        };
+        if guard.child.is_some() {
+            return; // A spawned emulator ends with its guard.
+        }
+        let rest = guard
+            .rest_endpoint()
+            .trim_start_matches("http://")
+            .to_string();
+        let path = format!("/v1/projects/test-project/instances/{}", guard.instance_id);
+        assert_eq!(create_database(&guard, "some_db").await.0, 200);
+        let (status, _) = send_http_json(&rest, "GET", &path, None).await.unwrap();
+        assert_eq!(status, 200);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("a failing test");
+        }));
+        assert!(panicked.is_err());
+
+        let (status, resp) = send_http_json(&rest, "GET", &path, None).await.unwrap();
+        assert_eq!(status, 404, "{resp}");
     }
 
     #[test]
