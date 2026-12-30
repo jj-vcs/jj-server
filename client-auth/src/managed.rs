@@ -58,6 +58,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(60);
 /// How long a rejected fresh token stops re-fetching for its origin.
 pub(crate) const REJECTED_TOKEN_BACKOFF: Duration = Duration::from_secs(30);
+/// Longest wait between the fetches that `not-admitted` refusals start.
+const MAX_NOT_ADMITTED_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 struct State {
@@ -79,6 +81,12 @@ struct State {
     /// Until then, a server rejection does not drop the token or fetch a new one: a fresh
     /// token was just rejected, so another would be too.
     refetch_blocked_until: Option<Instant>,
+    /// Until then, a `not-admitted` refusal fetches no token. Kept apart from
+    /// `refetch_blocked_until`, so this longer wait never holds up the replacement of a token
+    /// that a server rejected as invalid.
+    not_admitted_until: Option<Instant>,
+    /// The last wait that `not_admitted_until` was set to; zero once a call was admitted.
+    not_admitted_backoff: Duration,
 }
 
 pub(crate) struct ManagedToken {
@@ -306,6 +314,47 @@ impl ManagedToken {
         self.lock().refetch_blocked_until = Some(Instant::now() + REJECTED_TOKEN_BACKOFF);
     }
 
+    /// Whether a `not-admitted` refusal of `sent` may fetch a token now. It may not when `sent` was
+    /// replaced already or is being replaced: no fetch would follow, so no wait starts either. If so, it starts the stop of
+    /// [`Self::block_refetch`], and the next refusal of this kind has to wait longer: 30 s,
+    /// doubling to [`MAX_NOT_ADMITTED_BACKOFF`] until [`Self::admitted`].
+    pub(crate) fn start_not_admitted_fetch(&self, sent: Option<&[u8]>) -> bool {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let replaceable = !st.rejected
+            && st
+                .current
+                .as_ref()
+                .is_some_and(|current| sent.is_none_or(|sent| current.header.as_bytes() == sent));
+        if !replaceable {
+            return false;
+        }
+        if [st.refetch_blocked_until, st.not_admitted_until]
+            .into_iter()
+            .flatten()
+            .any(|until| until > now)
+        {
+            return false;
+        }
+        st.not_admitted_backoff =
+            (st.not_admitted_backoff * 2).clamp(REJECTED_TOKEN_BACKOFF, MAX_NOT_ADMITTED_BACKOFF);
+        st.not_admitted_until = Some(now + st.not_admitted_backoff);
+        st.refetch_blocked_until = Some(now + REJECTED_TOKEN_BACKOFF);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_after_not_admitted(&self) -> bool {
+        self.lock().not_admitted_until.is_some()
+    }
+
+    /// A server answered a call: the next `not-admitted` refusal is a new one.
+    pub(crate) fn admitted(&self) {
+        let mut st = self.lock();
+        st.not_admitted_until = None;
+        st.not_admitted_backoff = Duration::ZERO;
+    }
+
     pub(crate) fn refetch_blocked(&self) -> bool {
         self.lock()
             .refetch_blocked_until
@@ -388,6 +437,8 @@ impl ManagedToken {
         st.retry_at = None;
         st.backoff = Duration::ZERO;
         st.refetch_blocked_until = None;
+        st.not_admitted_until = None;
+        st.not_admitted_backoff = Duration::ZERO;
         st.generation += 1;
         drop(st);
         self.wake.notify_one();
@@ -521,6 +572,59 @@ mod tests {
             delay: Duration::from_millis(delay_ms),
             forgets: AtomicUsize::new(0),
         })))
+    }
+
+    /// Each `not-admitted` refusal after a wait doubles the next one, up to 5 minutes, and an
+    /// admitted call starts over. The stop for rejected tokens stays at 30 s all the while.
+    #[tokio::test]
+    async fn repeated_not_admitted_refusals_wait_longer_until_a_call_is_admitted() {
+        let m = managed(3600, usize::MAX, 0);
+        assert!(!m.start_not_admitted_fetch(None), "no token to replace");
+        m.ensure().await.unwrap();
+        // A late refusal of a token that was replaced meanwhile fetches nothing, so it must not
+        // make the next refusal wait.
+        assert!(!m.start_not_admitted_fetch(Some(b"Bearer replaced")));
+        assert!(!m.waits_after_not_admitted() && !m.refetch_blocked());
+        // Both stops end, as if their time had passed.
+        let pass_time = || {
+            let mut st = m.lock();
+            st.refetch_blocked_until = None;
+            st.not_admitted_until = None;
+        };
+        let round = || {
+            assert!(m.start_not_admitted_fetch(None));
+            assert!(!m.start_not_admitted_fetch(None), "one fetch per wait");
+            let st = m.lock();
+            let left = |until: Option<Instant>| {
+                until
+                    .unwrap()
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .round()
+            };
+            (left(st.not_admitted_until), left(st.refetch_blocked_until))
+        };
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            waits.push(round());
+            pass_time();
+        }
+        assert_eq!(
+            waits,
+            [30.0, 60.0, 120.0, 240.0, 300.0, 300.0].map(|wait| (wait, 30.0))
+        );
+        m.admitted();
+        assert_eq!(round(), (30.0, 30.0));
+        // The longer wait counts by itself, and so does the stop for rejected tokens.
+        m.lock().refetch_blocked_until = None;
+        assert!(!m.refetch_blocked() && !m.start_not_admitted_fetch(None));
+        pass_time();
+        m.block_refetch();
+        assert!(!m.start_not_admitted_fetch(None));
+        // Nor does one start while the replacement is on its way.
+        pass_time();
+        m.lock().rejected = true;
+        assert!(!m.start_not_admitted_fetch(None));
     }
 
     #[tokio::test(flavor = "current_thread")]

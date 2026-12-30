@@ -27,8 +27,9 @@
 //! marks the token rejected for this process only, without a retry, and a fresh token is
 //! fetched at once, so a user who logs in again, was just admitted, or held a stale token is
 //! not made to wait; the stored copy stays, because the token is still good for the user's
-//! other servers. Further `not-admitted` refusals within 30 s reject nothing, so they start no
-//! fetch.
+//! other servers. While such refusals go on, each fetch they start doubles the wait before the
+//! next, from 30 s to 5 minutes; an answered call ends it. So a process that keeps being refused
+//! picks up a changed claim after at most 5 minutes; a new process fetches at its first refusal.
 //! `not-authorized` and unknown reasons change nothing: no hint, no retry, no eviction.
 //! jj-server-daemon's own refusals carry the reason `local-daemon` and change nothing. Only
 //! trailers-only responses (how jj-server refuses a call) are acted on, and a retry assumes
@@ -243,6 +244,16 @@ fn verdict(headers: &http::HeaderMap) -> Verdict {
     }
 }
 
+/// Ends the growing wait between fetches for `not-admitted` once a call is answered. An error
+/// such as `UNAVAILABLE`, or a proxy's HTTP error, says nothing about admission; an answered call
+/// is HTTP 200 with no status in its headers, or `OK`.
+fn note_admitted<B>(credential: &OriginCredential, response: &http::Response<B>) {
+    let status = response.headers().get("grpc-status");
+    if response.status() == http::StatusCode::OK && status.is_none_or(|v| v == "0") {
+        credential.admitted();
+    }
+}
+
 /// The request body read so far without waiting, then the rest.
 struct Replay {
     frames: VecDeque<Frame<Bytes>>,
@@ -446,13 +457,15 @@ where
             let response = inner.call(first).await?;
             let sent = sent.as_ref().map(http::HeaderValue::as_bytes);
             match verdict(response.headers()) {
-                Verdict::Pass => return Ok(response),
+                Verdict::Pass => {
+                    note_admitted(&credential, &response);
+                    return Ok(response);
+                }
                 Verdict::NotAdmitted => {
-                    // One fresh token per backoff: it most likely carries the same claims,
-                    // and every call would otherwise run the source.
-                    if !credential.refetch_blocked() {
+                    // A fresh token most likely carries the same claims, so a client that keeps
+                    // calling, such as a daemon that polls, asks its source ever less often.
+                    if credential.start_not_admitted_fetch(sent) {
                         credential.set_token_aside_if_current(sent);
-                        credential.block_refetch();
                     }
                     return Ok(response);
                 }
@@ -539,11 +552,16 @@ where
                     with_hint(retried, &credential.rejection_hint())
                 }
                 Verdict::NotAdmitted => {
-                    credential.set_token_aside_if_current(Some(resent.as_bytes()));
-                    credential.block_refetch();
+                    let resent = Some(resent.as_bytes());
+                    if credential.start_not_admitted_fetch(resent) {
+                        credential.set_token_aside_if_current(resent);
+                    }
                     retried
                 }
-                Verdict::Pass => retried,
+                Verdict::Pass => {
+                    note_admitted(&credential, &retried);
+                    retried
+                }
             })
         })
     }
@@ -1042,6 +1060,58 @@ mod tests {
         // Only the `UNAUTHENTICATED` of the first call deleted the stored copy: a token refused
         // as `not-admitted` is still good for the user's other servers.
         assert_eq!(source.purges.load(Ordering::SeqCst), 1);
+    }
+
+    /// Answers with the `grpc-status` it is told, as `not-admitted` for 7, or with none.
+    #[derive(Clone)]
+    struct Answers(Arc<std::sync::Mutex<Option<&'static str>>>);
+
+    impl tower_service::Service<http::Request<BoxBody>> for Answers {
+        type Response = http::Response<BoxBody>;
+        type Error = tonic::transport::Error;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<BoxBody>) -> Self::Future {
+            let mut response = http::Response::new(tonic::body::empty_body());
+            let status = *self.0.lock().unwrap();
+            if status == Some("proxy") {
+                *response.status_mut() = http::StatusCode::BAD_GATEWAY;
+            } else if let Some(status) = status {
+                let headers = response.headers_mut();
+                headers.insert("grpc-status", http::HeaderValue::from_static(status));
+                if status == "7" {
+                    headers.insert(
+                        AUTH_REASON_HEADER,
+                        http::HeaderValue::from_static(AUTH_REASON_NOT_ADMITTED),
+                    );
+                }
+            }
+            std::future::ready(Ok(response))
+        }
+    }
+
+    /// Only an answered call ends the growing wait: an outage in between says nothing about
+    /// whether the user is admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answered_call_ends_the_wait_after_not_admitted_and_an_error_does_not() {
+        use tower_service::Service as _;
+        let (_, credential, _) = prepared(std::time::Duration::ZERO).await;
+        let answer = Arc::new(std::sync::Mutex::new(Some("7")));
+        let mut layer = AuthStatus::new(Answers(Arc::clone(&answer)), Arc::clone(&credential));
+        for (status, waiting) in [
+            (Some("7"), true),
+            (Some("14"), true),
+            (Some("proxy"), true),
+            (None, false),
+        ] {
+            *answer.lock().unwrap() = status;
+            layer.call(request_with(&credential, false)).await.unwrap();
+            assert_eq!(credential.waits_after_not_admitted(), waiting, "{status:?}");
+        }
     }
 
     /// `not-admitted` on a first call fetches one fresh token for this process and leaves the
