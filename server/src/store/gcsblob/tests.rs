@@ -2204,15 +2204,26 @@ async fn gcs_blob_store_connect_never_retries_429_and_honors_disable_read_retrie
 
     let endpoint = format!("http://{addr}");
     let blob_id = [0x42u8; 20];
+    // The upload retries below wait per this policy instead of the SDK's 1 s initial delay.
+    let fast_backoff = || {
+        google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder::new()
+            .with_initial_delay(Duration::from_millis(10))
+            .with_maximum_delay(Duration::from_millis(50))
+            .build()
+            .unwrap()
+    };
 
     // 1. Standalone client (`disable_read_retries: false`): HTTP 429 fails on attempt 1 with
     // `StoreError::ResourceExhausted` (zero SDK retries).
-    let standalone = GcsBlobStore::connect(&GcsConnectConfig {
-        bucket: "retry-policy-test".to_string(),
-        endpoint: Some(endpoint.clone()),
-        emulator: true,
-        disable_read_retries: false,
-    })
+    let standalone = GcsBlobStore::connect_with_backoff(
+        &GcsConnectConfig {
+            bucket: "retry-policy-test".to_string(),
+            endpoint: Some(endpoint.clone()),
+            emulator: true,
+            disable_read_retries: false,
+        },
+        Some(fast_backoff()),
+    )
     .await
     .unwrap();
     get_calls.store(0, Ordering::SeqCst);
@@ -2232,12 +2243,15 @@ async fn gcs_blob_store_connect_never_retries_429_and_honors_disable_read_retrie
     //    - Initial read/probe HTTP 503 fails in 1 attempt and fails over to peer immediately.
     //    - Initial read HTTP 429 fails in 1 attempt without failing over to peer.
     let primary_gcs = Arc::new(
-        GcsBlobStore::connect(&GcsConnectConfig {
-            bucket: "retry-policy-test".to_string(),
-            endpoint: Some(endpoint),
-            emulator: true,
-            disable_read_retries: true,
-        })
+        GcsBlobStore::connect_with_backoff(
+            &GcsConnectConfig {
+                bucket: "retry-policy-test".to_string(),
+                endpoint: Some(endpoint),
+                emulator: true,
+                disable_read_retries: true,
+            },
+            Some(fast_backoff()),
+        )
         .await
         .unwrap(),
     );
