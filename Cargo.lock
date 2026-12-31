@@ -4455,6 +4455,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "jj-server-common",
+ "reqwest",
  "rustix",
  "rustls",
  "serde",
@@ -4466,6 +4467,7 @@ dependencies = [
  "tonic 0.12.3",
  "tower-service",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

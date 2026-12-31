@@ -372,3 +372,26 @@ fn only_a_gcloud_that_was_found_is_remembered() {
         Some(path)
     );
 }
+
+/// A child that does not go away (here: one nobody killed) holds the fetch for the grace only.
+#[test]
+fn reaping_gives_up_after_the_grace() {
+    let child = std::process::Command::new("sleep")
+        .arg("3")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    assert!(reap(child, Duration::from_millis(50)).unwrap().is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("3")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.kill().unwrap();
+    assert!(reap(child, Duration::from_secs(5)).unwrap().is_some());
+}
