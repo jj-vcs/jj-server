@@ -90,6 +90,30 @@ struct RegisteredJwt {
     prefetch_warn_limiter: BackendWarnRateLimiter,
 }
 
+impl RegisteredJwt {
+    /// Fetches the issuer's keys, retrying every `retry` until it has answered. Failures are
+    /// logged at most once per warning interval.
+    async fn fetch_first_keys(&self, retry: Duration) {
+        let JwtAuthenticator::Oidc(oidc) = &self.authenticator;
+        while !oidc.has_fetched_keys().await {
+            let Err(err) = oidc.prefetch_keys().await else {
+                break;
+            };
+            if self
+                .prefetch_warn_limiter
+                .record_at(Instant::now())
+                .is_some()
+            {
+                tracing::warn!(
+                    issuer = %oidc.issuer(),
+                    "not ready: the issuer's signing keys could not be fetched yet: {err}"
+                );
+            }
+            tokio::time::sleep(retry).await;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RegisteredCatchAll {
     validator: K8sTokenReviewValidator,
@@ -177,30 +201,22 @@ impl AuthenticatorRegistry {
         missing
     }
 
-    /// Fetches every issuer's keys, all issuers at once, retrying each every `retry` until it has
-    /// answered. Each failure is logged at most once per warning interval. Cancel-safe: a dropped
+    /// Keeps every issuer's keys fetched, all issuers at once: first retrying each every `retry`
+    /// until it has answered, then on a timer. Ends only without issuers. Cancel-safe: a dropped
     /// call leaves only keys that were fetched whole.
-    pub(in crate::auth) async fn fetch_issuer_keys(&self, retry: Duration) {
+    pub(in crate::auth) async fn keep_issuer_keys(&self, retry: Duration) {
         futures::future::join_all(self.jwt.iter().map(|entry| async move {
+            entry.fetch_first_keys(retry).await;
             let JwtAuthenticator::Oidc(oidc) = &entry.authenticator;
-            while !oidc.has_fetched_keys().await {
-                let Err(err) = oidc.prefetch_keys().await else {
-                    break;
-                };
-                if entry
-                    .prefetch_warn_limiter
-                    .record_at(Instant::now())
-                    .is_some()
-                {
-                    tracing::warn!(
-                        issuer = %oidc.issuer(),
-                        "not ready: the issuer's signing keys could not be fetched yet: {err}"
-                    );
-                }
-                tokio::time::sleep(retry).await;
-            }
+            oidc.refresh_keys_on_timer(retry).await;
         }))
         .await;
+    }
+
+    /// The first part of [`Self::keep_issuer_keys`].
+    #[cfg(test)]
+    pub(in crate::auth) async fn fetch_issuer_keys(&self, retry: Duration) {
+        futures::future::join_all(self.jwt.iter().map(|entry| entry.fetch_first_keys(retry))).await;
     }
 
     pub(in crate::auth) fn has_tokenreview(&self) -> bool {

@@ -2470,11 +2470,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
     // Fetch the issuers' keys now rather than on the first token, so a replica that cannot verify
-    // an issuer's callers is not reported ready. Ends once every issuer has answered; it holds
-    // nothing that a shutdown has to wait for.
+    // an issuer's callers is not reported ready, and keep fetching them on a timer. It runs until
+    // the process ends and holds nothing that a shutdown has to wait for.
     tokio::spawn({
         let auth_layer = auth_layer.clone();
-        async move { auth_layer.fetch_issuer_keys().await }
+        async move { auth_layer.keep_issuer_keys().await }
     });
     let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();

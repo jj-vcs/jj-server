@@ -30,7 +30,8 @@
 //! discovery or JWKS endpoints. After `jwks_ttl` expires, the cached keys stay usable for up to
 //! `jwks_max_stale_age` (default 1h) before calls fail closed with `UNAVAILABLE`. In that window
 //! one task per validator refreshes them, with its own time limit, so no caller's deadline can cut
-//! a refresh short or start the cooldown. A caller whose token the old keys can verify waits for it
+//! a refresh short or start the cooldown. A server also refreshes them on a timer, shortly before
+//! they expire ([`OidcValidator::refresh_keys_on_timer`]). A caller whose token the old keys can verify waits for it
 //! at most [`STALE_REFRESH_TIMEOUT`]; one whose key ID they lack waits for the result.
 
 use std::path::PathBuf;
@@ -44,6 +45,7 @@ use jsonwebtoken::jwk::{
     AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use prometheus_client::metrics::gauge::Gauge;
 use serde::Deserialize;
 
 use super::google::{GOOGLE_ISSUERS, GoogleClasses, classify_google};
@@ -64,6 +66,9 @@ pub(super) const JWT_CLOCK_LEEWAY_SECS: u64 = 60;
 const DEFAULT_JWKS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(60 * 60);
 pub(super) const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+/// How long before their cache lifetime ends the timer fetches the keys again, for the default
+/// lifetime of 15 minutes; a tenth of a shorter one.
+const MAX_KEY_REFRESH_LEAD: Duration = Duration::from_secs(60);
 
 /// Longest wait for a refresh by a caller whose token the last keys may verify. It bounds what an
 /// issuer that accepts connections and never answers costs one caller per refresh. The refresh
@@ -560,14 +565,25 @@ impl JwksSource {
         algorithms: &'static [Algorithm],
         client: reqwest::Client,
     ) -> Self {
-        Self {
+        let source = Self {
             issuer,
             explicit_jwks_uri,
             algorithms,
             client,
             cache: tokio::sync::RwLock::new(JwksCacheState::default()),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        };
+        // An issuer that never answers has to show up too.
+        source.last_fetch_metric(|_| ());
+        source
+    }
+
+    fn last_fetch_metric(&self, update: impl FnOnce(&Gauge)) {
+        update(
+            &crate::metrics::JWKS_LAST_FETCH.get_or_create(&crate::metrics::IssuerLabels {
+                issuer: self.issuer.clone(),
+            }),
+        );
     }
 
     /// Puts a fetched key set in use.
@@ -583,6 +599,14 @@ impl JwksSource {
             guard.last_forced_refresh = Some(now);
         }
         guard.generation = guard.generation.wrapping_add(1);
+        let unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        self.last_fetch_metric(|metric| {
+            metric.set(unix_seconds);
+        });
     }
 
     /// Fetches the keys in a task of its own, which holds `refresh_guard` until it ends. Every
@@ -729,6 +753,40 @@ impl OidcValidator {
             .await
             .map(drop)
             .map_err(VerifyError::into_message)
+    }
+
+    /// Fetches the keys again shortly before they expire, for as long as the server runs, whether
+    /// or not a request needs them; after a failure it tries again every `retry`. So a call does
+    /// not wait for an expired key set while the issuer answers, and an outage shows at once, also
+    /// on a server without callers. Cancel-safe: a fetch runs in a task of its own.
+    pub(super) async fn refresh_keys_on_timer(&self, retry: Duration) {
+        let refresh_age = self
+            .jwks_ttl
+            .saturating_sub(MAX_KEY_REFRESH_LEAD.min(self.jwks_ttl / 10));
+        loop {
+            let left = self.time_until_age(refresh_age).await;
+            if !left.is_zero() {
+                tokio::time::sleep(left).await;
+                continue;
+            }
+            // No deadline: whoever holds the lock is a fetch, which ends by its own time limits.
+            let guard = Arc::clone(&self.source.refresh_lock).lock_owned().await;
+            if !self.time_until_age(refresh_age).await.is_zero() {
+                continue;
+            }
+            let refresh = self.source.spawn_refresh(guard, RefreshReason::NoFreshKeys);
+            if !matches!(refresh.await, Ok(Ok(()))) {
+                tokio::time::sleep(retry).await;
+            }
+        }
+    }
+
+    /// How long until the keys in use are `age` old; zero without keys.
+    async fn time_until_age(&self, age: Duration) -> Duration {
+        let guard = self.source.cache.read().await;
+        guard
+            .fetched_at
+            .map_or(Duration::ZERO, |at| age.saturating_sub(at.elapsed()))
     }
 
     pub(super) fn find_candidate_keys(
@@ -1011,8 +1069,8 @@ impl OidcValidator {
             {
                 return Ok(Some(Self::find_candidate_keys(jwks, kid, alg)));
             }
-            // The refresh of expired keys that this call waited for has failed. Another one now
-            // would only make this call, and those in line behind it, wait in full again.
+            // A refresh has just failed, by the timer or for expired keys. Another one now would
+            // only make this call, and those in line behind it, wait in full again.
             if let Some(failed_at) = guard.last_initial_fetch_failure
                 && failed_at.elapsed() < self.refresh_cooldown
             {

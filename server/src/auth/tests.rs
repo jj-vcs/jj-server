@@ -3981,6 +3981,107 @@ fn counting_validator(issuer: &str, ttl: Duration) -> OidcValidator {
     OidcValidator::with_cache_timings(cfg, ttl, Duration::from_secs(60)).unwrap()
 }
 
+fn last_key_fetch(issuer: &str) -> i64 {
+    crate::metrics::JWKS_LAST_FETCH
+        .get_or_create(&crate::metrics::IssuerLabels {
+            issuer: issuer.to_string(),
+        })
+        .get()
+}
+
+/// Without a single call: the keys are fetched again before they expire, an outage raises the
+/// failure counter, and the time of the last fetch moves again once the issuer is back.
+#[tokio::test]
+async fn the_timer_refreshes_keys_and_notices_an_outage_without_callers() {
+    use std::sync::atomic::Ordering;
+
+    async fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let (key, jwk) = es256_key("k1");
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get({
+            let (requests, down) = (Arc::clone(&requests), Arc::clone(&down));
+            move || {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let answer = if down.load(Ordering::SeqCst) {
+                    Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                } else {
+                    let keys = vec![jwk.clone()];
+                    Ok(axum::Json(JwkSet { keys }))
+                };
+                async move { answer }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let validator = Arc::new(counting_validator(&issuer, Duration::from_millis(400)));
+    assert_eq!(last_key_fetch(&issuer), 0, "shown before the first fetch");
+    let timer = tokio::spawn({
+        let validator = Arc::clone(&validator);
+        async move {
+            validator
+                .refresh_keys_on_timer(Duration::from_millis(20))
+                .await;
+        }
+    });
+    eventually("no refresh by the timer", || {
+        requests.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert!(last_key_fetch(&issuer) > 0);
+    // The timer comes before the expiry, so a call finds fresh keys and fetches none.
+    validator
+        .verify(&es256_token(&key, "k1", &issuer))
+        .await
+        .expect("the published key");
+
+    down.store(true, Ordering::SeqCst);
+    let failures = crate::metrics::JWKS_REFRESH_FAILURES.get();
+    eventually("the outage went unnoticed", || {
+        crate::metrics::JWKS_REFRESH_FAILURES.get() >= failures + 2
+    })
+    .await;
+    let last = last_key_fetch(&issuer);
+    // The metric counts whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(last_key_fetch(&issuer), last, "no fetch succeeded");
+    down.store(false, Ordering::SeqCst);
+    eventually("no refresh after the outage", || {
+        last_key_fetch(&issuer) > last
+    })
+    .await;
+    timer.abort();
+}
+
+#[tokio::test]
+async fn the_timer_leaves_fresh_keys_alone() {
+    use std::sync::atomic::Ordering;
+
+    let (_, jwk) = es256_key("k1");
+    let (issuer, requests, _hang, _server) = counting_jwks(jwk).await;
+    let validator = counting_validator(&issuer, Duration::from_secs(60));
+    validator.prefetch_keys().await.unwrap();
+    let timer = validator.refresh_keys_on_timer(Duration::from_millis(1));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), timer)
+            .await
+            .is_err(),
+        "the timer runs until the server stops"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn unknown_key_ids_cause_one_fetch_per_cooldown() {
     use std::sync::atomic::Ordering;
