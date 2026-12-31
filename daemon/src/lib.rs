@@ -591,9 +591,11 @@ impl tonic::service::Interceptor for DaemonRequestCheck {
                 _ => None,
             };
             if !presented.is_some_and(|p| constant_time_eq(p, expected.as_bytes())) {
-                return Err(tonic::Status::unauthenticated(format!(
-                    "missing or invalid {DAEMON_SECRET_HEADER} metadata"
-                )));
+                return Err(jj_server_client_auth::daemon_refusal(
+                    tonic::Status::unauthenticated(format!(
+                        "missing or invalid {DAEMON_SECRET_HEADER} metadata"
+                    )),
+                ));
             }
         }
         validate_daemon_wire_version(request.metadata())?;

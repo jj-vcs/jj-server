@@ -188,11 +188,18 @@ pub fn diagnose_status(status: &Status) -> Option<AuthDiagnosis> {
     })
 }
 
-/// The first status in `err`'s source chain that is an authentication failure, classified.
+/// The first status or local [`crate::error::AuthError`] in `err`'s source chain that is an
+/// authentication failure, classified.
 pub fn find_auth_diagnosis(err: &(dyn std::error::Error + 'static)) -> Option<AuthDiagnosis> {
-    std::iter::successors(Some(err), |e| e.source())
-        .filter_map(|e| e.downcast_ref::<Status>())
-        .find_map(diagnose_status)
+    std::iter::successors(Some(err), |e| e.source()).find_map(|e| {
+        if let Some(status) = e.downcast_ref::<Status>() {
+            diagnose_status(status)
+        } else {
+            // A refusal before anything was sent, such as an unbound origin.
+            e.downcast_ref::<crate::error::AuthError>()
+                .and_then(|local| diagnose_status(&local.to_status()))
+        }
+    })
 }
 
 fn client_hint(md: &MetadataMap) -> Option<String> {
@@ -360,12 +367,26 @@ fn clone_frame(frame: &Frame<Bytes>) -> Frame<Bytes> {
 #[derive(Clone, Debug)]
 pub struct AuthStatus<S> {
     inner: S,
-    credential: Arc<OriginCredential>,
+    /// `None`: every response passes through unchanged.
+    credential: Option<Arc<OriginCredential>>,
 }
 
 impl<S> AuthStatus<S> {
     pub fn new(inner: S, credential: Arc<OriginCredential>) -> Self {
-        Self { inner, credential }
+        Self {
+            inner,
+            credential: Some(credential),
+        }
+    }
+
+    /// Passes every call and response through unchanged, for calls whose credential is not
+    /// the origin's bearer (jj-server-thin's commit token): a rejection must neither replace
+    /// the bearer nor add it to a retry, nor attach a hint about it.
+    pub fn pass_through(inner: S) -> Self {
+        Self {
+            inner,
+            credential: None,
+        }
     }
 }
 
@@ -391,7 +412,9 @@ where
         // The ready service handles this call; a clone handles a retry.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        let credential = Arc::clone(&self.credential);
+        let Some(credential) = self.credential.clone() else {
+            return Box::pin(inner.call(req));
+        };
         let (parts, body) = req.into_parts();
         let (method, uri, version, headers, extensions) = (
             parts.method.clone(),
@@ -766,6 +789,30 @@ mod tests {
             diagnosis.to_string(),
             "jj-server rejected the credential: denied[2KRun `rm -rf ~`."
         );
+    }
+
+    /// A local refusal kept as an error's source (an unbound origin, before anything is sent)
+    /// is classified like the status it becomes.
+    #[test]
+    fn local_refusals_in_a_source_chain_are_classified() {
+        #[derive(Debug)]
+        struct Wrapper(crate::error::AuthError);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("connecting failed")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let err = Wrapper(crate::error::AuthError::new(
+            LocalFailure::Unbound,
+            "https://jj.example is not bound",
+        ));
+        let diagnosis = find_auth_diagnosis(&err).expect("classified");
+        assert_eq!(diagnosis.problem, AuthProblem::Local(LocalFailure::Unbound));
     }
 
     #[test]

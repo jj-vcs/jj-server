@@ -2329,8 +2329,12 @@ fn stalled(timeout: Duration) -> String {
     format!("the server didn't answer for {timeout:?}")
 }
 
-/// `err` for the user: with its causes, but a gRPC status without its details and metadata.
+/// `err` for the user: an authentication refusal as its diagnosis, with the hint that says what
+/// to do; anything else with its causes, but a gRPC status without its details and metadata.
 fn describe_error(err: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(diagnosis) = crate::util::find_auth_diagnosis_deep(err) {
+        return diagnosis.to_string();
+    }
     let mut text = match err.downcast_ref::<tonic::Status>() {
         Some(status) => format!("{} ({:?})", status.message(), status.code()),
         None => err.to_string(),
@@ -2344,7 +2348,19 @@ fn describe_error(err: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
+/// `not-admitted` and a refusal by the user's own jj-server-daemon are no such rejections: a
+/// fresh token, a changed rule or a daemon restarted with other settings can fix them, as for
+/// `UNAUTHENTICATED`, and a long-lived caller holds the only copy of what it staged.
 fn is_permanent_rejection(err: &(dyn std::error::Error + 'static)) -> bool {
+    use jj_server_client_auth::{AuthProblem, find_auth_diagnosis};
+    if find_auth_diagnosis(err).is_some_and(|d| {
+        matches!(
+            d.problem,
+            AuthProblem::NotAdmitted | AuthProblem::DaemonRefused
+        )
+    }) {
+        return false;
+    }
     is_content_rejection(err)
         || matches!(
             grpc_code(err),
@@ -4215,6 +4231,14 @@ mod tests {
         assert_eq!(batch.trees_by_id.len(), 1);
     }
 
+    /// The flush at exit prints a refusal as its diagnosis, which is what carries the hint.
+    #[test]
+    fn a_refused_flush_is_described_by_its_diagnosis() {
+        let refused = Status::unauthenticated("token expired");
+        let diagnosis = jj_server_client_auth::diagnose_status(&refused).unwrap();
+        assert_eq!(describe_error(&refused), diagnosis.to_string());
+    }
+
     /// A lost connection is reported with its cause, whether it is new or from the pool.
     #[test]
     fn describe_error_includes_the_causes_of_a_status() {
@@ -5022,6 +5046,19 @@ mod tests {
                 !is_permanent_rejection(&status),
                 "{recoverable:?} must not be treated as a permanent rejection"
             );
+        }
+        for (reason, permanent) in [
+            (jj_server_common::AUTH_REASON_NOT_ADMITTED, false),
+            (jj_server_client_auth::LOCAL_DAEMON_REASON, false),
+            (jj_server_common::AUTH_REASON_NOT_AUTHORIZED, true),
+        ] {
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert(
+                jj_server_common::AUTH_REASON_HEADER,
+                reason.parse().unwrap(),
+            );
+            let status = Status::with_metadata(tonic::Code::PermissionDenied, "refused", metadata);
+            assert_eq!(is_permanent_rejection(&status), permanent, "{reason}");
         }
         for permanent in [
             tonic::Code::InvalidArgument,

@@ -1382,11 +1382,42 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
     });
 }
 
+/// A refused sync names the server's reason and leaves out the status's metadata.
+#[test]
+fn a_refused_sync_warns_with_the_reason_only() {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert(
+        jj_server_common::AUTH_REASON_HEADER,
+        jj_server_common::AUTH_REASON_NOT_AUTHORIZED
+            .parse()
+            .unwrap(),
+    );
+    let refused = tonic::Status::with_metadata(
+        tonic::Code::PermissionDenied,
+        "alice@example.com may not write to project 'p'",
+        metadata,
+    );
+    for warning in [
+        format_remote_sync_warning("failed to sync", &refused, None),
+        format_remote_sync_warning("failed to sync", &refused, Some("old-ws")),
+        format_rename_cleanup_warning("old-ws", &refused),
+    ] {
+        let first = warning.lines().next().unwrap();
+        assert!(
+            first.ends_with(": alice@example.com may not write to project 'p'"),
+            "{warning}"
+        );
+        assert!(!warning.contains("MetadataMap"), "{warning}");
+    }
+    let other = tonic::Status::unavailable("down");
+    assert!(format_remote_sync_warning("failed to sync", &other, None).contains("down"));
+}
+
 #[test]
 fn test_remote_sync_warnings_are_actionable() {
     let sync_warn = format_remote_sync_warning(
         "failed to sync working-copy `@` state to JJ Server",
-        &"connection refused",
+        &std::io::Error::other("connection refused"),
         None,
     );
     for expected in [
@@ -1405,7 +1436,7 @@ fn test_remote_sync_warnings_are_actionable() {
 
     let rename_sync_warn = format_remote_sync_warning(
         "failed to sync working-copy `@` state to JJ Server",
-        &"connection refused",
+        &std::io::Error::other("connection refused"),
         Some("old-ws"),
     );
     for expected in [
@@ -1427,7 +1458,8 @@ fn test_remote_sync_warnings_are_actionable() {
         "rename sync warning must not claim rerunning `jj status` deletes the old workspace: {rename_sync_warn}"
     );
 
-    let rename_warn = format_rename_cleanup_warning("old-ws", &"unavailable");
+    let rename_warn =
+        format_rename_cleanup_warning("old-ws", &std::io::Error::other("unavailable"));
     for expected in [
         "Warning:",
         "old-ws",

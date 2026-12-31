@@ -247,7 +247,7 @@ pub async fn cmd_server_workspace(
             let cfg = load_repo_config(command_helper, ws_root.as_deref())?;
             let workspaces = list_all_workspaces(cfg.server_url, cfg.repo_id)
                 .await
-                .map_err(|e| user_error(format!("Failed to list remote workspaces: {e}")))?;
+                .map_err(|e| super::server_error_display("Failed to list remote workspaces", e))?;
 
             if workspaces.is_empty() {
                 println!("No server-tracked workspaces registered.");
@@ -334,7 +334,9 @@ pub async fn cmd_server_workspace(
                 Ok((ws, changes))
             })
             .await
-            .map_err(|e| user_error(format!("Failed to query remote workspace status: {e}")))?;
+            .map_err(|e| {
+                super::server_error_display("Failed to query remote workspace status", e)
+            })?;
 
             let Some(ws) = ws_opt else {
                 return Err(user_error(format!(
@@ -390,7 +392,7 @@ pub async fn cmd_server_workspace(
                 Ok(res.existed)
             })
             .await
-            .map_err(|e| user_error(format!("Failed to delete remote workspace: {e}")))?;
+            .map_err(|e| super::server_error_display("Failed to delete remote workspace", e))?;
 
             if deleted {
                 println!(
