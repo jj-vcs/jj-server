@@ -21,6 +21,8 @@
 //! `ManagedChild` kills, reaps (`wait`), and joins drain threads on drop, including startup
 //! timeouts, panics, and future cancellation.
 
+pub mod tls;
+
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -345,6 +347,10 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "MIGRATE_ONLY",
     "JJ_SERVER_WORKSPACES_INDEX_DIR",
     "JJ_SERVER_WORKSPACES_REPO_CACHE_ENTRIES",
+    "JJ_SERVER_TLS_CERT",
+    "JJ_SERVER_TLS_KEY",
+    "JJ_SERVER_TLS_HANDSHAKE_TIMEOUT_SECS",
+    "JJ_SERVER_TLS_MAX_PENDING_HANDSHAKES",
     "SHARED_COMMIT_GRAPH_CACHE_ENTRIES",
     "REVSET_REJECT_UNBOUNDED_SCANS",
 ];
