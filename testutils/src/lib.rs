@@ -507,15 +507,32 @@ async fn try_spawn_listening_child(
 }
 
 pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str]) -> ServerGuard {
+    let cmd = std::process::Command::new(server_binary_path());
+    spawn_server_command(cmd, env_vars, extra_args).await
+}
+
+/// [`spawn_server_with_env`] for a server that may hold at most `limit` open files, set with the
+/// shell's `ulimit` so that no unsafe `pre_exec` is needed.
+#[cfg(unix)]
+pub async fn spawn_server_with_open_file_limit(limit: u32, extra_args: &[&str]) -> ServerGuard {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("ulimit -n {limit} && exec \"$0\" \"$@\""))
+        .arg(server_binary_path());
+    spawn_server_command(cmd, &[], extra_args).await
+}
+
+async fn spawn_server_command(
+    mut cmd: std::process::Command,
+    env_vars: &[(&str, &str)],
+    extra_args: &[&str],
+) -> ServerGuard {
     // Clients this test process runs in-process (backends, op stores, `connect_*_client`) talk to
     // the test server directly, not through a daemon in the developer's default state dir. The
     // switch is process-wide: a test that wants daemon routing in-process turns it off again only
     // in a child process of its own, as test_daemon_read_retry does, never in the shared test
     // process.
     jj_server_lib::daemon_client::force_direct_routing(true);
-    let server_binary_path = server_binary_path();
-
-    let mut cmd = std::process::Command::new(server_binary_path);
     cmd.arg("--port=0");
     for var in SANITIZED_SERVER_ENV_VARS {
         cmd.env_remove(var);

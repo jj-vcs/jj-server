@@ -446,6 +446,22 @@ struct ScrapeTimeState {
     reconcile_kill_switch_quarantine_total: AtomicU64,
     reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
+    /// Earliest `notAfter` in the main listener's TLS chain, when `--tls-cert` is set.
+    tls_certificate_not_after: Mutex<Option<std::time::SystemTime>>,
+    /// Connections closed because `--tls-max-pending-handshakes` handshakes were in progress.
+    tls_handshakes_dropped_total: Arc<AtomicU64>,
+    /// TLS handshakes cut off by `--tls-handshake-timeout-secs`.
+    tls_handshake_timeouts_total: Arc<AtomicU64>,
+    /// TLS handshakes that ended in an error after the client had sent something.
+    tls_handshake_failures_total: Arc<AtomicU64>,
+    /// TLS handshakes holding a slot now, the reserved local slot included.
+    tls_handshakes_pending: Arc<AtomicU64>,
+    /// TLS handshakes holding the reserved local slot now: 0 or 1.
+    tls_handshakes_pending_reserved: Arc<AtomicU64>,
+    /// `accept` errors on the gRPC and observability listeners, each skipped and retried.
+    accept_errors_total: Arc<AtomicU64>,
+    /// `--tls-max-pending-handshakes`.
+    tls_handshake_slots: AtomicU64,
     commit_graph_cache_stats: Mutex<Option<Arc<SharedCommitGraphCacheStats>>>,
 }
 
@@ -660,7 +676,89 @@ impl Collector for ScrapeTimeMetrics {
             "jj_server_commit_graph_cache_singleflight_coalesced",
             "Total number of concurrent commit-graph lookups coalesced via singleflight.",
             cg_cache.singleflight_coalesced,
-        )
+        )?;
+        encode_counter(
+            &mut encoder,
+            "jj_server_accept_errors",
+            "Total number of errors accepting a connection on the gRPC or the observability listener, such as too many open files (EMFILE); each is logged at most once per 10 s, and the listener retries after 100 ms. Alert on any increase.",
+            self.0.accept_errors_total.load(Ordering::Relaxed),
+        )?;
+        if let Some(not_after) = *self
+            .0
+            .tls_certificate_not_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            let gauge =
+                ConstGauge::new(tls_days_to_expiry(not_after, std::time::SystemTime::now()));
+            gauge.encode(encoder.encode_descriptor(
+                "jj_server_tls_certificate_expiry_days",
+                "Days until the first certificate in the gRPC listener's TLS chain expires, negative once expired; present only with --tls-cert. The certificate is read at start-up only, so rotation is a rolling restart.",
+                None,
+                gauge.metric_type(),
+            )?)?;
+            encode_counter(
+                &mut encoder,
+                "jj_server_tls_handshakes_dropped",
+                "Total number of connections to the gRPC listener closed without a TLS handshake because --tls-max-pending-handshakes handshakes were already in progress; present only with --tls-cert.",
+                self.0.tls_handshakes_dropped_total.load(Ordering::Relaxed),
+            )?;
+            encode_counter(
+                &mut encoder,
+                "jj_server_tls_handshake_timeouts",
+                "Total number of TLS handshakes on the gRPC listener closed because they did not finish within --tls-handshake-timeout-secs; present only with --tls-cert.",
+                self.0.tls_handshake_timeouts_total.load(Ordering::Relaxed),
+            )?;
+            encode_counter(
+                &mut encoder,
+                "jj_server_tls_handshake_failures",
+                "Total number of TLS handshakes on the gRPC listener that failed after the client had sent data, other than by timing out: clients that refuse the certificate, or that do not speak TLS. A connection closed without sending anything, such as a TCP probe, is not counted; present only with --tls-cert.",
+                self.0.tls_handshake_failures_total.load(Ordering::Relaxed),
+            )?;
+            let pending = ConstGauge::new(
+                i64::try_from(self.0.tls_handshakes_pending.load(Ordering::Relaxed))
+                    .unwrap_or(i64::MAX),
+            );
+            pending.encode(encoder.encode_descriptor(
+                "jj_server_tls_handshakes_pending",
+                "TLS handshakes in progress on the gRPC listener, each holding one of --tls-max-pending-handshakes slots or the one slot reserved for local peers; present only with --tls-cert. When pending minus jj_server_tls_handshakes_pending_reserved reaches jj_server_tls_handshake_slots, new outside connections are closed at once.",
+                None,
+                pending.metric_type(),
+            )?)?;
+            let reserved = ConstGauge::new(
+                i64::try_from(
+                    self.0
+                        .tls_handshakes_pending_reserved
+                        .load(Ordering::Relaxed),
+                )
+                .unwrap_or(i64::MAX),
+            );
+            reserved.encode(encoder.encode_descriptor(
+                "jj_server_tls_handshakes_pending_reserved",
+                "TLS handshakes holding the one slot reserved for local peers (the /readyz self-check, or clients relayed over loopback): 0 or 1; present only with --tls-cert. 1 while jj_server_tls_handshakes_pending stays high means outside peers hold every regular slot.",
+                None,
+                reserved.metric_type(),
+            )?)?;
+            let slots = ConstGauge::new(
+                i64::try_from(self.0.tls_handshake_slots.load(Ordering::Relaxed))
+                    .unwrap_or(i64::MAX),
+            );
+            slots.encode(encoder.encode_descriptor(
+                "jj_server_tls_handshake_slots",
+                "Configured --tls-max-pending-handshakes: TLS handshakes the gRPC listener runs at once for outside peers; present only with --tls-cert.",
+                None,
+                slots.metric_type(),
+            )?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Days from `now` until `not_after`, negative once `not_after` has passed.
+fn tls_days_to_expiry(not_after: std::time::SystemTime, now: std::time::SystemTime) -> f64 {
+    match not_after.duration_since(now) {
+        Ok(left) => left.as_secs_f64() / 86_400.0,
+        Err(past) => -past.duration().as_secs_f64() / 86_400.0,
     }
 }
 
@@ -908,6 +1006,63 @@ impl ServerMetrics {
             .replication_stats
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+
+    /// Records the `notAfter` of the main listener's TLS certificate, exported at scrape time as
+    /// `jj_server_tls_certificate_expiry_days`.
+    pub fn set_tls_certificate_not_after(&self, not_after: std::time::SystemTime) {
+        *self
+            .inner
+            .scrape_time
+            .tls_certificate_not_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(not_after);
+    }
+
+    /// Records `--tls-max-pending-handshakes`, exported as `jj_server_tls_handshake_slots` when
+    /// TLS is on.
+    pub fn set_tls_handshake_slots(&self, slots: usize) {
+        self.inner
+            .scrape_time
+            .tls_handshake_slots
+            .store(u64::try_from(slots).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The gauge that [`crate::tls::HandshakeLimiter`] keeps at the number of handshakes holding
+    /// a slot, exported as `jj_server_tls_handshakes_pending` when TLS is on.
+    pub fn tls_handshakes_pending_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.tls_handshakes_pending)
+    }
+
+    /// The gauge that [`crate::tls::HandshakeLimiter`] keeps at 1 while a handshake holds its
+    /// reserved local slot, exported as `jj_server_tls_handshakes_pending_reserved` with TLS on.
+    pub fn tls_handshakes_pending_reserved_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.tls_handshakes_pending_reserved)
+    }
+
+    /// The counter that [`crate::listener::accept_stream`] increments for each `accept` error
+    /// it skips, exported as `jj_server_accept_errors_total`.
+    pub fn accept_errors_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.accept_errors_total)
+    }
+
+    /// The counter that [`crate::tls::HandshakeLimiter`] increments for each connection it closes,
+    /// exported as `jj_server_tls_handshakes_dropped_total` when TLS is on.
+    pub fn tls_handshakes_dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.tls_handshakes_dropped_total)
+    }
+
+    /// The counter that [`crate::tls::HandshakeDeadline`] increments for each handshake cut off
+    /// by its deadline, exported as `jj_server_tls_handshake_timeouts_total` when TLS is on.
+    pub fn tls_handshake_timeouts_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.tls_handshake_timeouts_total)
+    }
+
+    /// The counter that [`crate::tls::HandshakeDeadline`] increments for each handshake that
+    /// fails for another reason, exported as `jj_server_tls_handshake_failures_total` when TLS
+    /// is on.
+    pub fn tls_handshake_failures_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.inner.scrape_time.tls_handshake_failures_total)
     }
 
     /// Connects an opt-in [`SharedCommitGraphCache`](crate::jj_lib_adapters::SharedCommitGraphCache)'s
@@ -1986,22 +2141,17 @@ where
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
+    let accept_errors = metrics.accept_errors_counter();
     let mut app = metrics_router_with_readiness(metrics, local_addr.ip().is_loopback(), readiness);
     if let Some(extra) = extra_router {
         app = app.merge(extra);
     }
-    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
-    // so enable TCP_NODELAY on every accepted socket here. Serving through Tonic with
+    // `accept_stream` sets TCP_NODELAY (`Server::builder().tcp_nodelay(true)` is ignored by
+    // `serve_with_incoming_shutdown`) and skips `accept` errors: tonic would end this listener at
+    // the first one, and `/readyz` would then fail until someone restarts the process. Serving through Tonic with
     // `accept_http1(true)` preserves HTTP/1.1 observability routes while matching the main
     // gRPC listener's HTTP/2 header-list cap and bounding concurrent HTTP/2 streams.
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        |res| {
-            res.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        },
-    );
+    let incoming = crate::listener::accept_stream(listener, accept_errors);
     let handle = tokio::spawn(async move {
         if let Err(err) = tonic::transport::Server::builder()
             .accept_http1(true)
@@ -2912,6 +3062,9 @@ jj_server_commit_graph_cache_requests_total{result="miss"} 0
 # HELP jj_server_commit_graph_cache_singleflight_coalesced_total Total number of concurrent commit-graph lookups coalesced via singleflight.
 # TYPE jj_server_commit_graph_cache_singleflight_coalesced_total counter
 jj_server_commit_graph_cache_singleflight_coalesced_total 0
+# HELP jj_server_accept_errors_total Total number of errors accepting a connection on the gRPC or the observability listener, such as too many open files (EMFILE); each is logged at most once per 10 s, and the listener retries after 100 ms. Alert on any increase.
+# TYPE jj_server_accept_errors_total counter
+jj_server_accept_errors_total 0
 "#;
         let prom = ServerMetrics::new().render_prometheus();
         // The series of a `Family` come in no fixed order, so they are checked apart.
@@ -3795,6 +3948,102 @@ jj_server_auth_rejections_total{reason="verifier_unavailable"} 0
             .await
             .unwrap();
         assert_eq!(body2.as_ref(), b"ok\n");
+    }
+
+    #[test]
+    fn tls_certificate_expiry_days_is_exported_only_when_set() {
+        let metrics = ServerMetrics::new();
+        assert!(
+            !metrics
+                .render_prometheus()
+                .contains("jj_server_tls_certificate_expiry_days"),
+            "a plaintext server must not export TLS metrics"
+        );
+        let now = std::time::SystemTime::now();
+        metrics.set_tls_certificate_not_after(now + Duration::from_secs(10 * 86_400 + 3600));
+        let text = metrics.render_prometheus();
+        assert!(
+            text.contains("# TYPE jj_server_tls_certificate_expiry_days gauge\n"),
+            "{text}"
+        );
+        let value: f64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("jj_server_tls_certificate_expiry_days "))
+            .expect("gauge sample")
+            .parse()
+            .expect("float sample");
+        assert!((10.0..10.1).contains(&value), "{value}");
+        assert!(
+            text.contains("jj_server_tls_handshakes_dropped_total 0\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("jj_server_tls_handshake_timeouts_total 0\n"),
+            "{text}"
+        );
+        metrics
+            .tls_handshake_failures_counter()
+            .fetch_add(5, Ordering::Relaxed);
+        assert!(
+            metrics
+                .render_prometheus()
+                .contains("jj_server_tls_handshake_failures_total 5\n")
+        );
+        assert!(
+            text.contains("# TYPE jj_server_tls_handshakes_pending gauge\n")
+                && text.contains("jj_server_tls_handshakes_pending 0\n"),
+            "{text}"
+        );
+        metrics.set_tls_handshake_slots(256);
+        metrics
+            .tls_handshakes_pending_gauge()
+            .fetch_add(7, Ordering::Relaxed);
+        let text = metrics.render_prometheus();
+        assert!(
+            text.contains("# TYPE jj_server_tls_handshake_slots gauge\n")
+                && text.contains("jj_server_tls_handshake_slots 256\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("jj_server_tls_handshakes_pending 7\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# TYPE jj_server_tls_handshakes_pending_reserved gauge\n")
+                && text.contains("jj_server_tls_handshakes_pending_reserved 0\n"),
+            "{text}"
+        );
+        metrics
+            .tls_handshakes_pending_reserved_gauge()
+            .fetch_add(1, Ordering::Relaxed);
+        metrics
+            .accept_errors_counter()
+            .fetch_add(4, Ordering::Relaxed);
+        let text = metrics.render_prometheus();
+        assert!(
+            text.contains("jj_server_tls_handshakes_pending_reserved 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("jj_server_accept_errors_total 4\n"), "{text}");
+        metrics
+            .tls_handshakes_dropped_counter()
+            .fetch_add(3, Ordering::Relaxed);
+        metrics
+            .tls_handshake_timeouts_counter()
+            .fetch_add(2, Ordering::Relaxed);
+        let text = metrics.render_prometheus();
+        assert!(
+            text.contains("jj_server_tls_handshakes_dropped_total 3\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("jj_server_tls_handshake_timeouts_total 2\n"),
+            "{text}"
+        );
+
+        let day = Duration::from_secs(86_400);
+        assert_eq!(tls_days_to_expiry(now + day, now), 1.0);
+        assert_eq!(tls_days_to_expiry(now - 2 * day, now), -2.0);
     }
 
     #[test]
