@@ -65,17 +65,13 @@ impl MemoryMetadataStore {
     }
 }
 
-#[async_trait]
-impl MetadataStore for MemoryMetadataStore {
-    fn backend_name(&self) -> &'static str {
-        "memory"
-    }
-
-    async fn ping(&self) -> StoreResult<()> {
-        Ok(())
-    }
-
-    async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
+impl MemoryMetadataStore {
+    fn register_project_impl(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        may_rename: bool,
+    ) -> StoreResult<()> {
         let clean_name = name.map(str::trim).filter(|s| !s.is_empty());
         let mut projects = self.projects.lock().unwrap();
         let repos = self.repos.lock().unwrap();
@@ -89,6 +85,12 @@ impl MetadataStore for MemoryMetadataStore {
             )));
         }
         if let Some(alias) = clean_name {
+            if !may_rename
+                && let Some(stored) = projects.get(project_id)
+                && stored.as_deref() != Some(alias)
+            {
+                return Err(StoreError::ProjectNameDiffers(project_id.to_string()));
+            }
             if let Some(existing) = project_names.get(alias)
                 && existing != project_id
             {
@@ -106,6 +108,29 @@ impl MetadataStore for MemoryMetadataStore {
             *entry = clean_name.map(ToOwned::to_owned);
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl MetadataStore for MemoryMetadataStore {
+    fn backend_name(&self) -> &'static str {
+        "memory"
+    }
+
+    async fn ping(&self) -> StoreResult<()> {
+        Ok(())
+    }
+
+    async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
+        self.register_project_impl(project_id, name, true)
+    }
+
+    async fn register_project_without_rename(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<()> {
+        self.register_project_impl(project_id, Some(name), false)
     }
 
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {

@@ -1437,28 +1437,43 @@ impl AuthorizedStore<'_, WriteAccess> {
     ) -> Result<bool, Status> {
         let grant: Granted<perm::RepoCreate> = self.grant_project(project_id)?;
         let project_id = granted_namespace(&grant)?;
-        // Naming a project sets or replaces its alias, so on a project that exists it is a
-        // rename, not the idempotent repeat a member may send, and only admins rename: projects
-        // have no owners yet. A repeat without a name changes nothing and stays open to members.
-        // Of two concurrent first registrations, both may pass as creations, so a creator can
-        // still name a project that another call created after this lookup.
-        let created = self
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        let mut created = self
             .authorize_project_creation_if_missing(project_id)
             .await?;
-        if !created && name.is_some_and(|name| !name.trim().is_empty()) {
+        let audited = |created| {
+            self.audit.registration(
+                project_id,
+                None,
+                Created {
+                    project: created,
+                    repo: false,
+                },
+            )
+        };
+        let mut registration = audited(created);
+        // Naming a project sets or replaces its alias. Only admins may do that to a project that
+        // exists, because projects have no owners yet; a repeat with the stored name, as after a
+        // lost reply, stays open to members. The store compares the names in the transaction that
+        // writes, so neither a concurrent creation nor a concurrent rename is overwritten.
+        let mut res = match name {
+            None => self.store.register_project(project_id, None).await,
+            Some(name) => {
+                self.store
+                    .register_project_without_rename(project_id, name)
+                    .await
+            }
+        };
+        if let Err(StoreError::ProjectNameDiffers(_)) = &res {
+            // Nothing was written, and the project exists, whatever the lookup above said.
+            registration.refused();
             self.grant::<perm::ProjectRename>(Resource::Project(project_id))
                 .await
                 .map(drop)?;
+            created = false;
+            registration = audited(created);
+            res = self.store.register_project(project_id, name).await;
         }
-        let registration = self.audit.registration(
-            project_id,
-            None,
-            Created {
-                project: created,
-                repo: false,
-            },
-        );
-        let res = self.store.register_project(project_id, name).await;
         match &res {
             Ok(()) => registration.succeeded(project_id),
             Err(err) => registration.failed(err),

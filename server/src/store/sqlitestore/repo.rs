@@ -33,6 +33,7 @@ impl SqliteMetadataStore {
         &self,
         project_id: &str,
         name: Option<&str>,
+        may_rename: bool,
     ) -> StoreResult<()> {
         let project_id = project_id.to_string();
         let name = name
@@ -63,6 +64,21 @@ impl SqliteMetadataStore {
             }
 
             if let Some(alias) = &name {
+                if !may_rename {
+                    let stored: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT name FROM projects WHERE project_id = ?1",
+                            params![project_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| {
+                            StoreError::Backend(format!("SQLite project name lookup failed: {e}"))
+                        })?;
+                    if stored.is_some_and(|stored| stored.as_ref() != Some(alias)) {
+                        return Err(StoreError::ProjectNameDiffers(project_id));
+                    }
+                }
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT project_id FROM projects WHERE name = ?1",

@@ -49,6 +49,51 @@ pub(crate) async fn run_repo_metadata_contract_tests(meta: &dyn MetadataStore) {
         Err(StoreError::ProjectAlreadyExists(_))
     ));
 
+    // Without the right to rename, only the stored name is accepted, and nothing changes.
+    let proj_n = format!("ct-proj-n-{}", &tag[..8]);
+    let alias_n = format!("Contract Project N {}", &tag[..8]);
+    meta.register_project_without_rename(&proj_n, &format!(" {alias_n} "))
+        .await
+        .expect("a new project takes the name");
+    meta.register_project_without_rename(&proj_n, &alias_n)
+        .await
+        .expect("a repeat with the stored name");
+    assert!(matches!(
+        meta.register_project_without_rename(&proj_n, "another name")
+            .await,
+        Err(StoreError::ProjectNameDiffers(_))
+    ));
+    meta.register_project_without_rename(&proj_n, &alias_n)
+        .await
+        .expect("a refused rename leaves the name");
+    let proj_u = format!("ct-proj-u-{}", &tag[..8]);
+    meta.register_project(&proj_u, None).await.unwrap();
+    assert!(matches!(
+        meta.register_project_without_rename(&proj_u, &format!("{alias_n} U"))
+            .await,
+        Err(StoreError::ProjectNameDiffers(_))
+    ));
+    assert!(matches!(
+        meta.register_project_without_rename(&proj_b, &alias_n)
+            .await,
+        Err(StoreError::ProjectAlreadyExists(_))
+    ));
+    assert!(!meta.is_project_registered(&proj_b).await.unwrap());
+    // Of several first registrations at once, one names the project and the others fail.
+    let proj_r = format!("ct-proj-r-{}", &tag[..8]);
+    let names: Vec<_> = (0..6).map(|i| format!("{alias_n} R{i}")).collect();
+    let results = futures::future::join_all(
+        names
+            .iter()
+            .map(|name| meta.register_project_without_rename(&proj_r, name)),
+    )
+    .await;
+    let won: Vec<_> = (0..6).filter(|&i| results[i].is_ok()).collect();
+    assert_eq!(won.len(), 1, "{results:?}");
+    meta.register_project_without_rename(&proj_r, &names[won[0]])
+        .await
+        .expect("the name that won is the stored one");
+
     // Register repo_a into proj_a and verify atomic project + initial root op head lookup.
     let bound = meta
         .register_repo_in_project(&repo_a, &proj_a, Some("  Repo A  "))

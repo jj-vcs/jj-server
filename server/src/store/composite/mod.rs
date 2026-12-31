@@ -416,13 +416,30 @@ impl CompositeStore {
 
     pub async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.metadata.register_project(project_id, name).await?;
+        self.cache_registered_project(project_id);
+        Ok(())
+    }
+
+    /// See [`MetadataStore::register_project_without_rename`].
+    pub async fn register_project_without_rename(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> StoreResult<()> {
+        self.metadata
+            .register_project_without_rename(project_id, name)
+            .await?;
+        self.cache_registered_project(project_id);
+        Ok(())
+    }
+
+    fn cache_registered_project(&self, project_id: &str) {
         if let Some(cache) = &self.registered_projects {
             cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(project_id.to_string(), ());
         }
-        Ok(())
     }
 
     pub async fn register_repo_in_project(

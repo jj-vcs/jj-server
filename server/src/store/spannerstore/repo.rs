@@ -395,6 +395,7 @@ impl SpannerMetadataStore {
         &self,
         project_id: &str,
         name: Option<&str>,
+        may_rename: bool,
     ) -> StoreResult<()> {
         let project_id = project_id.to_string();
         let name = name
@@ -423,6 +424,21 @@ impl SpannerMetadataStore {
             }
 
             if let Some(alias) = &name {
+                if !may_rename {
+                    let stored_stmt =
+                        Statement::builder("SELECT Name FROM Projects WHERE ProjectId = @project_id")
+                            .add_param("project_id", &project_id)
+                            .build();
+                    let stored_rs = tx.execute_query(stored_stmt).await?;
+                    if let Some(row) = drain_first_row(stored_rs).await? {
+                        let stored: Option<String> = row.get("Name")?;
+                        if stored.as_ref() != Some(alias) {
+                            return Ok(TxAction::Rollback(Err(StoreError::ProjectNameDiffers(
+                                project_id.clone(),
+                            ))));
+                        }
+                    }
+                }
                 let alias_stmt =
                     Statement::builder("SELECT ProjectId FROM Projects WHERE Name = @name")
                         .add_param("name", alias)
