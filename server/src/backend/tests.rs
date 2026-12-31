@@ -2226,8 +2226,8 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     // The refused deletion also has a `not_authorized` line, which `authorize.rs` tests; it is
     // rate-limited across the process, so another test may have used it up.
-    let lines: Vec<&str> = logs
-        .lines()
+    let lines: Vec<&str> = audit_results(&logs)
+        .into_iter()
         .filter(|line| !line.contains("event=\"not_authorized\""))
         .collect();
     assert_eq!(lines.len(), 9, "expected 9 audit log lines, got:\n{logs}");
@@ -5384,6 +5384,30 @@ impl std::io::Write for AuditLogs {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// The lines of `text` that carry a result. Every line written before a store call must have come
+/// first and must have exactly one result, with the same `audit_id`.
+pub(crate) fn audit_results(text: &str) -> Vec<&str> {
+    let started = |line: &str| line.contains("outcome=\"started\"");
+    let id = |line: &str| {
+        let (_, rest) = line.split_once("audit_id=")?;
+        rest.split_whitespace().next().map(str::to_string)
+    };
+    let mut open = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for line in text.lines() {
+        match id(line) {
+            Some(id) if started(line) => assert!(open.insert(id), "started twice: {line}"),
+            Some(id) => assert!(open.remove(&id), "a result without its start: {line}"),
+            None => assert!(!started(line), "started without an ID: {line}"),
+        }
+        if !started(line) {
+            results.push(line);
+        }
+    }
+    assert!(open.is_empty(), "no result for {open:?}:\n{text}");
+    results
 }
 
 /// Captures audit lines on this thread until the guard drops.
