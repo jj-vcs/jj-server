@@ -121,8 +121,7 @@ impl FetchedToken {
         })
     }
 
-    /// The raw token, which the per-user cache stores (next change).
-    #[allow(dead_code)]
+    /// The raw token, for the per-user cache.
     pub(crate) fn raw(&self) -> &str {
         &self.raw
     }
@@ -130,8 +129,17 @@ impl FetchedToken {
 
 /// A source of tokens for one origin.
 pub(crate) trait TokenSource: Send + Sync + fmt::Debug {
-    /// Fetches a fresh token. Blocking; called on a dedicated thread.
+    /// Fetches a token. Blocking; called on a dedicated thread.
     fn fetch(&self) -> Result<FetchedToken, AuthError>;
+    /// Drops any stored copy of the token, so the next fetch gets a fresh one.
+    fn forget(&self) {}
+    /// Makes sure a stored copy of `token` is not returned again, without dropping a newer
+    /// token stored meanwhile by another process: the store deletes its copy only while it
+    /// still holds `token`. Cheap and non-blocking, so it can run under a state lock. A source
+    /// that stores nothing has nothing to do.
+    fn discard(&self, token: &FetchedToken) {
+        let _ = token;
+    }
     /// The source for messages, such as `gcloud (account alice@example.com)`.
     fn describe(&self) -> String;
 }
