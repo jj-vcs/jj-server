@@ -4444,11 +4444,13 @@ dependencies = [
 name = "jj-server-client-auth"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "http",
  "hyper-util",
  "rustix",
  "rustls",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
