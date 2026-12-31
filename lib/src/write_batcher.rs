@@ -54,8 +54,8 @@ use jj_server_common::op_store::{
 use prost::Message as _;
 
 use crate::util::{
-    PUBLISH_TIMEOUT, connect_backend_client, connect_op_store_client, publish_timeout, run_async,
-    send_publish,
+    PUBLISH_TIMEOUT, UploadOutcome, UploadStalls, connect_backend_client, connect_op_store_client,
+    publish_timeout, run_async, send_publish, send_upload, send_upload_stream,
 };
 
 /// Maximum single-file size staged inline in `WriteBatcher` (1 MiB). Larger files bypass
@@ -1013,9 +1013,16 @@ pub struct WriteBatcher {
     server_url: String,
     project_id: String,
     repo_id: String,
-    /// Notified whenever a request of a flush ends: the server answered, or a publish ran out
-    /// of its deadline.
+    /// Notified whenever a request of a flush ends: the server answered, or an upload or a
+    /// publish ran out of its deadline.
     server_answered: tokio::sync::Notify,
+    /// The deadline of a unary upload of this many bytes.
+    upload_timeout: fn(usize) -> Duration,
+    /// The stall timeout of streamed uploads ([`UploadStalls`]). A flush's streams already
+    /// stop together: the first error drops the others.
+    upload_stalls: UploadStalls,
+    /// The client's last own upload timeout ([`Self::lock_flush`]).
+    upload_timed_out: tokio::sync::watch::Sender<Option<tonic::Status>>,
     max_batch_total_bytes: usize,
     max_request_encoded_bytes: usize,
     state: Mutex<BatchState>,
@@ -1051,6 +1058,9 @@ impl WriteBatcher {
             project_id: project_id.into(),
             repo_id: repo_id.into(),
             server_answered: tokio::sync::Notify::new(),
+            upload_timeout: publish_timeout,
+            upload_stalls: UploadStalls::default(),
+            upload_timed_out: tokio::sync::watch::channel(None).0,
             max_batch_total_bytes: CLIENT_MAX_BATCH_TOTAL_BYTES,
             max_request_encoded_bytes: MAX_BATCH_REQUEST_ENCODED_BYTES,
             state: Mutex::new(BatchState::default()),
@@ -1065,6 +1075,13 @@ impl WriteBatcher {
     #[cfg(test)]
     fn with_max_batch_total_bytes(mut self, bytes: usize) -> Self {
         self.max_batch_total_bytes = bytes;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_upload_deadlines(mut self, timeout: fn(usize) -> Duration, stall: Duration) -> Self {
+        self.upload_timeout = timeout;
+        self.upload_stalls = UploadStalls::new(stall);
         self
     }
 
@@ -1095,6 +1112,13 @@ impl WriteBatcher {
     #[cfg(test)]
     pub(crate) fn is_flush_lock_free(&self) -> bool {
         self.flush_lock.try_lock().is_ok()
+    }
+
+    /// Whether a flush is in `lock_flush`, which holds a receiver of `upload_timed_out` while
+    /// it waits for the lock.
+    #[cfg(test)]
+    pub(crate) fn has_flush_waiter(&self) -> bool {
+        self.upload_timed_out.receiver_count() > 0
     }
 
     fn would_exceed_total_bytes(&self, additional_bytes: usize) -> bool {
@@ -1468,6 +1492,35 @@ impl WriteBatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
+    /// Takes `flush_lock`, or fails before sending anything with the client's own upload
+    /// timeout that came while this waited: the flush would send the same segment to the same
+    /// server and wait again. A flush that starts after the timeout sends again. A
+    /// `flush_and_publish` that fails here is a failed publish; no head moved. A waiter dropped
+    /// here holds nothing.
+    async fn lock_flush(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, Box<dyn std::error::Error + Send + Sync>> {
+        let timed_out = self.upload_timed_out.subscribe();
+        let guard = self.flush_lock.lock().await;
+        if timed_out.has_changed().unwrap_or(false)
+            && let Some(status) = timed_out.borrow().clone()
+        {
+            return Err(Box::new(status));
+        }
+        Ok(guard)
+    }
+
+    /// Ends a request of a flush, whose caller holds `flush_lock`: records the client's own
+    /// upload timeout (`Err`) for [`Self::lock_flush`], before the segment goes back, and wakes
+    /// the exit flush's stall timer. A `DEADLINE_EXCEEDED` from the server isn't recorded: it
+    /// may come in seconds from a healthy server.
+    fn request_ended<T>(&self, outcome: &UploadOutcome<T>) {
+        if let Err(status) = outcome {
+            self.upload_timed_out.send_replace(Some(status.clone()));
+        }
+        self.server_answered.notify_one();
+    }
+
     /// Sends the earlier segments with a `seq` of at most `last` one by one, oldest first. `last`
     /// is fixed when the flush starts, so what other threads stage during it can't keep it going.
     /// The caller must hold `flush_lock`.
@@ -1577,7 +1630,7 @@ impl WriteBatcher {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let _guard = this.flush_lock.lock().await;
+            let _guard = this.lock_flush().await?;
             let Some(last) = this.with_state(BatchState::seal_files) else {
                 let last = this.with_state(|state| state.last_seq);
                 return this.flush_segments(last, FlushLimit::None).await;
@@ -1601,7 +1654,7 @@ impl WriteBatcher {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let _guard = this.flush_lock.lock().await;
+            let _guard = this.lock_flush().await?;
             let last = this.with_state(BatchState::seal_objects);
             this.flush_segments(last, FlushLimit::None).await
         })
@@ -1675,16 +1728,18 @@ impl WriteBatcher {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let lock = this.flush_lock.lock();
+            let lock = this.lock_flush();
             let _guard = match limit {
-                FlushLimit::None => Ok(lock.await),
+                FlushLimit::None => lock.await,
                 FlushLimit::Stall(timeout) => tokio::time::timeout(timeout, lock)
                     .await
-                    .map_err(|_| format!("another flush didn't finish within {timeout:?}")),
+                    .unwrap_or_else(|_| {
+                        Err(format!("another flush didn't finish within {timeout:?}").into())
+                    }),
                 FlushLimit::BestEffort { timeout, deadline } => {
                     tokio::time::timeout_at(deadline, lock)
                         .await
-                        .map_err(|_| timed_out(timeout))
+                        .unwrap_or_else(|_| Err(timed_out(timeout).into()))
                 }
             }?;
             let last = this.with_state(BatchState::seal_all);
@@ -1701,7 +1756,7 @@ impl WriteBatcher {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let _guard = this.flush_lock.lock().await;
+            let _guard = this.lock_flush().await?;
             let last = this.with_state(|state| state.seal_for_publish(&op_id));
             this.flush_segments(last, FlushLimit::None).await
         })
@@ -1713,11 +1768,14 @@ impl WriteBatcher {
     /// and legacy per-object RPCs when older servers return `UNIMPLEMENTED`. Operations staged
     /// before other writes of this transaction go first, in segments of their own.
     ///
-    /// The RPC that publishes has a deadline ([`crate::util::publish_timeout`]); the flushes
-    /// before it don't, so a server that stops answering before the publish still holds the
-    /// caller until the connection's keepalive gives up. A publish that runs out of its deadline
-    /// fails with `DEADLINE_EXCEEDED`, and whether the operation became a head is unknown: read
-    /// the heads before publishing it again.
+    /// The RPC that publishes has a deadline ([`crate::util::publish_timeout`]), and so do the
+    /// `WriteFiles` and object-only `BatchWrite` uploads before it
+    /// ([`crate::util::send_upload`]); a `WriteFileStream` fails once it stops moving
+    /// ([`crate::util::UPLOAD_STALL_TIMEOUT`]), and a unary `WriteFile` gets the unary deadline.
+    /// The legacy per-object fallbacks of symlinks, trees and commits and the writes of views
+    /// and operations have no deadline. A publish that runs out of its deadline fails with
+    /// `DEADLINE_EXCEEDED`, and whether the operation became a head is unknown: read the heads
+    /// before publishing it again.
     pub async fn flush_and_publish(
         self: &Arc<Self>,
         old_op_head_ids: Vec<Vec<u8>>,
@@ -1743,7 +1801,7 @@ impl WriteBatcher {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let this = Arc::clone(self);
         run_on_shared_runtime(async move {
-            let _guard = this.flush_lock.lock().await;
+            let _guard = this.lock_flush().await?;
             let last = this.with_state(|state| state.seal_for_publish(&new_op_head_id));
             this.flush_segments(last.saturating_sub(1), FlushLimit::None)
                 .await?;
@@ -1924,18 +1982,20 @@ impl WriteBatcher {
                     .collect(),
                 publish: publish.clone(),
             };
-            if req.encoded_len() <= self.max_request_encoded_bytes {
+            let encoded_len = req.encoded_len();
+            if encoded_len <= self.max_request_encoded_bytes {
                 let mut client = connect_backend_client(self.server_url.clone()).await?;
-                // Only a publish gets a deadline: a `BatchWrite` of objects alone changes no
-                // head, and may wait as long as the server takes.
-                let res = if publish.is_some() {
-                    let timeout = publish_timeout(req.encoded_len());
-                    send_publish(req, timeout, |request| client.batch_write(request)).await
+                // A `BatchWrite` of objects alone changes no head: it gets the deadline of an
+                // upload, and one that publishes that of a publish.
+                let outcome = if publish.is_some() {
+                    let timeout = publish_timeout(encoded_len);
+                    Ok(send_publish(req, timeout, |request| client.batch_write(request)).await)
                 } else {
-                    client.batch_write(tonic::Request::new(req)).await
+                    let timeout = (self.upload_timeout)(encoded_len);
+                    send_upload(req, timeout, |request| client.batch_write(request)).await
                 };
-                self.server_answered.notify_one();
-                match res {
+                self.request_ended(&outcome);
+                match outcome.unwrap_or_else(Err) {
                     Ok(resp) => {
                         let inner = resp.into_inner();
                         verify_object_id_list(
@@ -2206,11 +2266,14 @@ impl WriteBatcher {
                         })
                         .collect(),
                 };
-                if req.encoded_len() <= self.max_request_encoded_bytes {
+                let encoded_len = req.encoded_len();
+                if encoded_len <= self.max_request_encoded_bytes {
                     let mut client = connect_backend_client(self.server_url.clone()).await?;
-                    let res = client.write_files(tonic::Request::new(req)).await;
-                    self.server_answered.notify_one();
-                    match res {
+                    let timeout = (self.upload_timeout)(encoded_len);
+                    let outcome =
+                        send_upload(req, timeout, |request| client.write_files(request)).await;
+                    self.request_ended(&outcome);
+                    match outcome.unwrap_or_else(Err) {
                         Ok(resp) => {
                             let returned = resp.into_inner().file_ids;
                             verify_object_id_list(
@@ -2275,9 +2338,14 @@ impl WriteBatcher {
                                     })
                                     .collect()
                             };
-                            let res = client.write_file_stream(stream::iter(chunks_iter)).await;
-                            self.server_answered.notify_one();
-                            match res {
+                            let outcome = send_upload_stream(
+                                stream::iter(chunks_iter),
+                                &self.upload_stalls,
+                                |request| client.write_file_stream(request),
+                            )
+                            .await;
+                            self.request_ended(&outcome);
+                            match outcome.unwrap_or_else(Err) {
                                 Ok(resp) => {
                                     let returned = resp.into_inner().file_id;
                                     verify_object_id("WriteFileStream", &returned, &f.file_id)?;
@@ -2292,17 +2360,17 @@ impl WriteBatcher {
                                 }
                             }
                         }
-                        let returned = client
-                            .write_file(WriteFileRequest {
-                                project_id,
-                                content: f.content.to_vec(),
-                                path: f.path,
-                            })
-                            .await?
-                            .into_inner()
-                            .file_id;
+                        let req = WriteFileRequest {
+                            project_id,
+                            content: f.content.to_vec(),
+                            path: f.path,
+                        };
+                        let timeout = (self.upload_timeout)(req.encoded_len());
+                        let outcome =
+                            send_upload(req, timeout, |request| client.write_file(request)).await;
+                        self.request_ended(&outcome);
+                        let returned = outcome.unwrap_or_else(Err)?.into_inner().file_id;
                         verify_object_id("WriteFile", &returned, &f.file_id)?;
-                        self.server_answered.notify_one();
                         Ok(())
                     }
                 })
@@ -2471,7 +2539,7 @@ mod tests {
         fail_next_batch_write: Arc<AtomicBool>,
         stall_next_batch_write: Arc<AtomicBool>,
         batch_write_stalled: Arc<tokio::sync::Notify>,
-        resume_batch_write: Arc<tokio::sync::Notify>,
+        resume_stalled: Arc<tokio::sync::Notify>,
         /// `ReadFile` answers with a stream that fails with `NotFound`, not with the status.
         read_file_fails_in_stream: bool,
         /// How long `WriteCommit` takes.
@@ -2494,6 +2562,7 @@ mod tests {
         batch_write_calls: Arc<AtomicUsize>,
         write_files_calls: Arc<AtomicUsize>,
         write_file_stream_calls: Arc<AtomicUsize>,
+        write_file_calls: Arc<AtomicUsize>,
         write_symlink_calls: Arc<AtomicUsize>,
         write_tree_calls: Arc<AtomicUsize>,
         write_commit_calls: Arc<AtomicUsize>,
@@ -2504,6 +2573,27 @@ mod tests {
         /// Publishes (`UpdateOpHeads`, `PublishOperation`, a `BatchWrite` that publishes) that
         /// came without a `grpc-timeout`.
         publishes_without_deadline: Arc<AtomicUsize>,
+        /// The `WriteFiles` call with this number (from 1) notifies `write_files_stalled` and
+        /// waits for `resume_stalled`.
+        stall_write_files_call: usize,
+        write_files_stalled: Arc<tokio::sync::Notify>,
+        /// The file ids of each `WriteFiles` and `BatchWrite` call, in order.
+        upload_log: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+        /// As `stall_next_batch_write`, for `WriteFileStream` once it has read the whole stream.
+        stall_next_write_file_stream: Arc<AtomicBool>,
+        write_file_stream_stalled: Arc<tokio::sync::Notify>,
+        /// Answers `WriteFileStream` with `UNIMPLEMENTED`, as a server without streaming does.
+        write_file_stream_unimplemented: bool,
+        /// As `stall_next_batch_write`, for the unary `WriteFile`.
+        stall_next_write_file: Arc<AtomicBool>,
+        write_file_stalled: Arc<tokio::sync::Notify>,
+        /// How long `WriteFiles` takes.
+        write_files_delay: Duration,
+        /// When not 0, every `WriteFileStream` reads its chunks through one shared link of this
+        /// many bytes per second, and stops reading while `freeze_streams` is set.
+        stream_link_bytes_per_second: u64,
+        stream_link: Arc<tokio::sync::Mutex<()>>,
+        freeze_streams: Arc<AtomicBool>,
     }
 
     impl CountingMockServer {
@@ -2511,6 +2601,20 @@ mod tests {
             if !req.metadata().contains_key("grpc-timeout") {
                 self.publishes_without_deadline
                     .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Appends the file ids of a `WriteFiles` or `BatchWrite` to `upload_log`.
+        fn log_upload<'a>(&self, ids: impl Iterator<Item = &'a Option<Vec<u8>>>) {
+            let ids = ids.map(|id| id.clone().unwrap_or_default()).collect();
+            self.upload_log.lock().unwrap().push(ids);
+        }
+
+        /// If `flag` is set, clears it, notifies `stalled` and waits for `resume_stalled`.
+        async fn stall_if(&self, flag: &AtomicBool, stalled: &tokio::sync::Notify) {
+            if flag.swap(false, Ordering::SeqCst) {
+                stalled.notify_one();
+                self.resume_stalled.notified().await;
             }
         }
     }
@@ -2657,6 +2761,9 @@ mod tests {
             &self,
             req: Request<WriteFileRequest>,
         ) -> Result<Response<WriteFileResponse>, Status> {
+            self.write_file_calls.fetch_add(1, Ordering::SeqCst);
+            self.stall_if(&self.stall_next_write_file, &self.write_file_stalled)
+                .await;
             let content = req.into_inner().content;
             let hash =
                 gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &content)
@@ -2670,10 +2777,27 @@ mod tests {
             mut req: Request<Streaming<WriteFileChunk>>,
         ) -> Result<Response<WriteFileResponse>, Status> {
             self.write_file_stream_calls.fetch_add(1, Ordering::SeqCst);
+            if self.write_file_stream_unimplemented {
+                return Err(Status::unimplemented("old server"));
+            }
             let mut buf = Vec::new();
             while let Some(chunk) = req.get_mut().message().await? {
+                let rate = self.stream_link_bytes_per_second;
+                if rate > 0 {
+                    if self.freeze_streams.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let _link = self.stream_link.lock().await;
+                    let secs = chunk.chunk.len() as f64 / rate as f64;
+                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                }
                 buf.extend_from_slice(&chunk.chunk);
             }
+            self.stall_if(
+                &self.stall_next_write_file_stream,
+                &self.write_file_stream_stalled,
+            )
+            .await;
             let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
                 .unwrap();
             let file_id = hash.as_bytes().to_vec();
@@ -2709,7 +2833,13 @@ mod tests {
             &self,
             req: Request<WriteFilesRequest>,
         ) -> Result<Response<WriteFilesResponse>, Status> {
-            self.write_files_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.write_files_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.log_upload(req.get_ref().files.iter().map(|f| &f.expected_file_id));
+            if call == self.stall_write_files_call {
+                self.write_files_stalled.notify_one();
+                self.resume_stalled.notified().await;
+            }
+            tokio::time::sleep(self.write_files_delay).await;
             if self.reject_write_files_permanently.load(Ordering::SeqCst) {
                 return Err(Status::invalid_argument(
                     "injected permanent WriteFiles rejection",
@@ -2748,10 +2878,9 @@ mod tests {
             if req.get_ref().publish.is_some() {
                 self.count_deadline(&req);
             }
-            if self.stall_next_batch_write.swap(false, Ordering::SeqCst) {
-                self.batch_write_stalled.notify_one();
-                self.resume_batch_write.notified().await;
-            }
+            self.log_upload(req.get_ref().files.iter().map(|f| &f.expected_file_id));
+            self.stall_if(&self.stall_next_batch_write, &self.batch_write_stalled)
+                .await;
             if self.fail_next_batch_write.swap(false, Ordering::SeqCst) {
                 return Err(Status::unavailable("injected transient failure"));
             }
@@ -4160,7 +4289,7 @@ mod tests {
         // Let the first request through to its rejection, and hang on the second.
         server.batch_write_stalled.notified().await;
         server.stall_next_batch_write.store(true, Ordering::SeqCst);
-        server.resume_batch_write.notify_one();
+        server.resume_stalled.notify_one();
         assert_eq!(
             flush.await.unwrap().unwrap_err(),
             format!(
@@ -4365,7 +4494,7 @@ mod tests {
         let (view_id, view, op_id, op) = make_test_view_and_op(vec![0x12; 20], "later");
         batcher.stage_view(view_id, view);
         batcher.stage_operation(op_id.clone(), op);
-        server.resume_batch_write.notify_one();
+        server.resume_stalled.notify_one();
         task.await.unwrap().unwrap();
 
         let unsent = batcher.with_state(|state| (state.unsent_objects(), state.unsent_bytes()));
@@ -4396,7 +4525,7 @@ mod tests {
             segments.map(InFlightBatch::total_objects).collect()
         });
         assert_eq!(sealed, [3]);
-        server.resume_batch_write.notify_one();
+        server.resume_stalled.notify_one();
         task.await.unwrap().unwrap();
 
         let unsent = batcher.with_state(|state| (state.unsent_objects(), state.unsent_bytes()));
@@ -4425,7 +4554,7 @@ mod tests {
         let content = Bytes::from_static(b"good");
         batcher.stage_file(vec![0x10; 20], "good.txt".to_string(), content);
         assert_eq!(batcher.staged_file_count(), 1);
-        server.resume_batch_write.notify_one();
+        server.resume_stalled.notify_one();
         task.await.unwrap().unwrap();
 
         assert!(!batcher.has_pending_writes());
@@ -4449,7 +4578,7 @@ mod tests {
         });
         server.batch_write_stalled.notified().await;
         let op_id = stage_operation_with_objects(&batcher, 0x10);
-        server.resume_batch_write.notify_one();
+        server.resume_stalled.notify_one();
         task.await.unwrap().unwrap_err();
 
         batcher.flush_all().await.unwrap();
@@ -4498,7 +4627,7 @@ mod tests {
             let later = stage_operation_with_objects(&batcher, 0x30);
             stage_bad_file(&batcher);
             let latest = stage_operation_with_objects(&batcher, 0x40);
-            server.resume_batch_write.notify_one();
+            server.resume_stalled.notify_one();
             task.await
                 .unwrap()
                 .unwrap_or_else(|err| panic!("{flush}: {err}"));
@@ -5674,5 +5803,603 @@ mod tests {
         assert!(server.stored_symlinks.lock().unwrap().contains(&sym_id));
         assert!(server.stored_trees.lock().unwrap().contains(&tree_id));
         assert!(server.stored_commits.lock().unwrap().contains(&commit_id));
+    }
+
+    /// The deadline and stall timeout of the uploads in the tests below that a server never
+    /// answers: long enough for a loaded machine, short next to [`within_watchdog`].
+    const SHORT_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// [`SHORT_DEADLINE`] plus a nanosecond per encoded byte: the timeout's message then shows
+    /// the size the deadline was computed from.
+    fn short_deadline(encoded_len: usize) -> Duration {
+        SHORT_DEADLINE + Duration::from_nanos(encoded_len as u64)
+    }
+
+    /// The size of the file in the unary upload tests.
+    const UNARY_TEST_FILE: usize = 64 << 10;
+
+    /// Asserts that the deadline in the timeout `message` ("... within {deadline:?}: ...") was
+    /// computed for a request carrying at least [`UNARY_TEST_FILE`] bytes.
+    fn assert_deadline_got_the_request_size(message: &str) {
+        let deadline = message
+            .split_once("within ")
+            .and_then(|(_, rest)| rest.split_once("s:"))
+            .and_then(|(secs, _)| secs.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("no deadline in {message:?}"));
+        let least = short_deadline(UNARY_TEST_FILE).as_secs_f64();
+        assert!(deadline >= least, "{message}");
+    }
+
+    /// A batcher on `url` whose uploads get [`SHORT_DEADLINE`].
+    fn batcher_with_short_deadline(url: &str) -> Arc<WriteBatcher> {
+        let batcher = WriteBatcher::new(url, "proj-1", "repo-1");
+        Arc::new(batcher.with_upload_deadlines(short_deadline, SHORT_DEADLINE))
+    }
+
+    /// Waits for `notify`, which the server notifies once it got the upload.
+    async fn server_got_the_upload(notify: &tokio::sync::Notify) {
+        tokio::time::timeout(Duration::from_secs(10), notify.notified())
+            .await
+            .expect("the server never got the upload");
+    }
+
+    /// Spawns `batcher.flush_files()`.
+    fn spawn_flush_files(
+        batcher: &Arc<WriteBatcher>,
+    ) -> tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+        let batcher = Arc::clone(batcher);
+        tokio::spawn(async move { batcher.flush_files().await })
+    }
+
+    /// Spawns a publish of `op_id` on top of the root operation.
+    fn spawn_publish(
+        batcher: &Arc<WriteBatcher>,
+        op_id: &[u8],
+    ) -> tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+        let (batcher, op_id) = (Arc::clone(batcher), op_id.to_vec());
+        tokio::spawn(async move {
+            let root = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+            batcher.flush_and_publish(vec![root], op_id).await
+        })
+    }
+
+    /// A backend on `server` whose streams fail after `stall` without progress.
+    async fn backend_with_upload_stall(
+        server: &CountingMockServer,
+        stall: Duration,
+    ) -> JjServerBackend {
+        let url = spawn_counting_server(server.clone()).await;
+        JjServerBackend::from_config(JjServerConfig {
+            server_url: url,
+            repo_id: "repo-1".to_string(),
+            project_id: Some("proj-1".to_string()),
+        })
+        .with_upload_deadlines(short_deadline, stall)
+    }
+
+    /// Waits for `task`, which must end long before the connection's keep-alive would.
+    async fn within_watchdog<T>(task: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the upload didn't end at its deadline")
+    }
+
+    fn assert_upload_timed_out(err: &(dyn std::error::Error + 'static)) {
+        assert_eq!(grpc_code(err), Some(tonic::Code::DeadlineExceeded), "{err}");
+    }
+
+    /// Calls `stage`, runs `flush` against `server`, which stalls when it notifies `stalled`,
+    /// and checks that the flush fails at its deadline with nothing left in flight. Calls
+    /// `meanwhile` while the server stalls.
+    async fn flush_to_a_server_that_stops_answering<Fut>(
+        server: &CountingMockServer,
+        stalled: &tokio::sync::Notify,
+        stage: impl FnOnce(&WriteBatcher),
+        flush: impl FnOnce(Arc<WriteBatcher>) -> Fut,
+        meanwhile: impl FnOnce(&WriteBatcher),
+    ) -> (Arc<WriteBatcher>, Box<dyn std::error::Error + Send + Sync>)
+    where
+        Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'static,
+    {
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = batcher_with_short_deadline(&url);
+        stage(&batcher);
+        let task = tokio::spawn(flush(Arc::clone(&batcher)));
+        server_got_the_upload(stalled).await;
+        meanwhile(&batcher);
+
+        let err = within_watchdog(task).await.unwrap().unwrap_err();
+        assert_upload_timed_out(err.as_ref());
+        assert!(!batcher.has_in_flight_writes());
+        assert!(batcher.is_flush_lock_free());
+        (batcher, err)
+    }
+
+    /// A `WriteFiles` that the server never answers ends at its deadline, after an earlier one
+    /// of the same flush went through. The whole segment goes back ahead of what was staged
+    /// meanwhile, and the next flush sends all of it again first, what went through included.
+    #[tokio::test]
+    async fn write_files_to_a_server_that_stops_answering_ends_at_its_deadline() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            stall_write_files_call: 2,
+            ..Default::default()
+        };
+        // One more than fits in one `WriteFiles` request: the second request carries one file.
+        let old: Vec<Vec<u8>> = (0..=jj_server_common::MAX_WRITE_FILES_COUNT as u32)
+            .map(|i| [i.to_be_bytes().as_slice(), &[0x51; 16]].concat())
+            .collect();
+        let newer = vec![0x52; 20];
+        let (batcher, _) = flush_to_a_server_that_stops_answering(
+            &server,
+            &server.write_files_stalled,
+            |batcher| {
+                for id in &old {
+                    batcher.stage_file(id.clone(), "a".to_string(), Bytes::from_static(b"a"));
+                }
+            },
+            |batcher| async move { batcher.flush_files().await },
+            |batcher| {
+                batcher.stage_file(newer.clone(), "b".to_string(), Bytes::from_static(b"b"));
+            },
+        )
+        .await;
+
+        batcher.flush_files().await.unwrap();
+        assert!(!batcher.has_pending_writes());
+        let log = server.upload_log.lock().unwrap().clone();
+        assert_eq!(log[0], old[..1000]);
+        assert_eq!(log[1], old[1000..]);
+        // The retry sends the restored segment as an earlier segment: the file over the
+        // `BatchWrite` count limit by `WriteFiles`, the other 1000 by `BatchWrite`. Then the
+        // newer file.
+        let (newest, retry) = log[2..].split_last().unwrap();
+        let mut resent = retry.concat();
+        resent.sort();
+        assert_eq!(resent, old);
+        assert_eq!(newest, &vec![newer]);
+    }
+
+    /// The same for a `BatchWrite` of objects alone.
+    #[tokio::test]
+    async fn batch_write_of_objects_to_a_server_that_stops_answering_ends_at_its_deadline() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            enforce_dependencies: true,
+            stall_next_batch_write: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        };
+        let file_id = vec![0x61; 20];
+        let (batcher, _) = flush_to_a_server_that_stops_answering(
+            &server,
+            &server.batch_write_stalled,
+            |batcher| {
+                batcher.stage_file(file_id.clone(), "a".to_string(), Bytes::from_static(b"a"));
+            },
+            |batcher| async move { batcher.flush_objects().await },
+            |_| {},
+        )
+        .await;
+        assert!(batcher.has_pending_writes());
+
+        batcher.flush_objects().await.unwrap();
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 2);
+        assert!(server.stored_files.lock().unwrap().contains(&file_id));
+    }
+
+    /// The same for the batcher's per-object fallback: `WriteFileStream`, which the server reads
+    /// to the end without answering, or the unary `WriteFile` when the server lacks streaming.
+    #[tokio::test]
+    async fn write_file_stream_fallback_to_a_server_that_stops_answering_ends_at_its_deadline() {
+        for unary in [false, true] {
+            let server = CountingMockServer {
+                write_file_stream_unimplemented: unary,
+                ..Default::default()
+            };
+            let (flag, stalled) = if unary {
+                (&server.stall_next_write_file, &server.write_file_stalled)
+            } else {
+                (
+                    &server.stall_next_write_file_stream,
+                    &server.write_file_stream_stalled,
+                )
+            };
+            flag.store(true, Ordering::SeqCst);
+            let content = Bytes::from(vec![0x5a; UNARY_TEST_FILE]);
+            let file_id =
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &content)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec();
+            let (batcher, err) = flush_to_a_server_that_stops_answering(
+                &server,
+                stalled,
+                |batcher| {
+                    batcher.stage_file(file_id.clone(), "a".to_string(), content);
+                },
+                |batcher| async move { batcher.flush_files().await },
+                |_| {},
+            )
+            .await;
+            assert!(batcher.has_pending_writes());
+            if unary {
+                assert_deadline_got_the_request_size(&err.to_string());
+            }
+
+            batcher.flush_files().await.unwrap();
+            assert!(!batcher.has_pending_writes());
+            if !unary {
+                assert_eq!(server.write_file_stream_calls.load(Ordering::SeqCst), 2);
+                assert!(server.stored_files.lock().unwrap().contains(&file_id));
+            }
+        }
+    }
+
+    /// A backend without a write batcher writes a file straight to the server: by a stream, or
+    /// by a unary `WriteFile` when the server lacks streaming. A server that takes either and
+    /// never answers fails it at its deadline.
+    #[tokio::test]
+    async fn direct_write_file_to_a_server_that_stops_answering_ends_at_its_deadline() {
+        for unary in [false, true] {
+            let server = CountingMockServer {
+                write_file_stream_unimplemented: unary,
+                ..Default::default()
+            };
+            let (flag, stalled) = if unary {
+                (&server.stall_next_write_file, &server.write_file_stalled)
+            } else {
+                (
+                    &server.stall_next_write_file_stream,
+                    &server.write_file_stream_stalled,
+                )
+            };
+            flag.store(true, Ordering::SeqCst);
+            let backend = backend_with_upload_stall(&server, SHORT_DEADLINE).await;
+            let mut reader = futures::io::Cursor::new(vec![0x5a; UNARY_TEST_FILE]);
+
+            let written = within_watchdog(backend.write_file(RepoPath::root(), &mut reader));
+            let (written, ()) = tokio::join!(written, server_got_the_upload(stalled));
+            let message = assert_write_file_timed_out(written);
+            assert_eq!(server.write_file_stream_calls.load(Ordering::SeqCst), 1);
+            if unary {
+                assert_deadline_got_the_request_size(&message);
+            }
+        }
+    }
+
+    /// A flush waiting behind the batcher's per-object fallback (a stream, or a unary
+    /// `WriteFile` when the server lacks streaming) that times out fails with its status and
+    /// sends nothing.
+    #[tokio::test]
+    async fn a_flush_waiting_behind_a_fallback_timeout_gets_the_timeout() {
+        for unary in [false, true] {
+            let server = CountingMockServer {
+                write_file_stream_unimplemented: unary,
+                ..Default::default()
+            };
+            let (flag, stalled) = if unary {
+                (&server.stall_next_write_file, &server.write_file_stalled)
+            } else {
+                (
+                    &server.stall_next_write_file_stream,
+                    &server.write_file_stream_stalled,
+                )
+            };
+            flag.store(true, Ordering::SeqCst);
+            let url = spawn_counting_server(server.clone()).await;
+            let batcher = batcher_with_short_deadline(&url);
+            let (a, b) = (Bytes::from_static(b"a"), Bytes::from_static(b"b"));
+            let id = |content: &Bytes| {
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            };
+            batcher.stage_file(id(&a), "a".to_string(), a);
+            let first = spawn_flush_files(&batcher);
+            server_got_the_upload(stalled).await;
+            batcher.stage_file(id(&b), "b".to_string(), b);
+            let second = spawn_flush_files(&batcher);
+            flush_is_waiting(&batcher).await;
+            let (first, second) = within_watchdog(async { tokio::join!(first, second) }).await;
+
+            let (first, second) = (first.unwrap().unwrap_err(), second.unwrap().unwrap_err());
+            assert_upload_timed_out(first.as_ref());
+            assert_eq!(second.to_string(), first.to_string(), "unary: {unary}");
+            assert_eq!(server.write_file_stream_calls.load(Ordering::SeqCst), 1);
+            let unary_calls = server.write_file_calls.load(Ordering::SeqCst);
+            assert_eq!(unary_calls, usize::from(unary));
+        }
+    }
+
+    /// The deadline grows with the upload: the same slow `WriteFiles` fails a small file and
+    /// not a large one.
+    #[tokio::test]
+    async fn write_files_gets_a_deadline_by_its_size() {
+        fn by_size(bytes: usize) -> Duration {
+            if bytes >= 1 << 20 {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_millis(100)
+            }
+        }
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            write_files_delay: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        let flush = |id: u8, size: usize| {
+            let batcher = WriteBatcher::new(&url, "proj-1", "repo-1");
+            let batcher = Arc::new(batcher.with_upload_deadlines(by_size, SHORT_DEADLINE));
+            batcher.stage_file(vec![id; 20], "a".to_string(), Bytes::from(vec![0; size]));
+            async move { within_watchdog(batcher.flush_files()).await }
+        };
+
+        assert_upload_timed_out(flush(0x71, 10).await.unwrap_err().as_ref());
+        flush(0x72, 2 << 20).await.unwrap();
+        assert!(
+            server
+                .stored_files
+                .lock()
+                .unwrap()
+                .contains(&vec![0x72; 20])
+        );
+    }
+
+    /// The upload error of a direct `write_file`.
+    fn assert_write_file_timed_out(written: jj_lib::backend::BackendResult<FileId>) -> String {
+        match written {
+            Err(jj_lib::backend::BackendError::Other(err)) => {
+                assert_upload_timed_out(err.as_ref());
+                err.to_string()
+            }
+            other => panic!("not BackendError::Other: {other:?}"),
+        }
+    }
+
+    /// Waits until a flush waits for the flush lock (10 s at most).
+    async fn flush_is_waiting(batcher: &WriteBatcher) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !batcher.has_flush_waiter() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no flush waited for the flush lock");
+    }
+
+    /// A direct stream over a slow link lives as long as the link keeps taking its data: 14 MiB
+    /// at 8 MiB/s take 1.75 s, and it is still running at twice the 700 ms stall timeout (the
+    /// read-ahead drains in about 140 ms). Frozen then, it fails within a stall timeout of the
+    /// last chunk the link took.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_stream_that_keeps_moving_outlives_the_stall_timeout() {
+        let content = vec![0x5a; 14 << 20];
+        let stall = Duration::from_millis(700);
+        for freeze in [false, true] {
+            let server = CountingMockServer {
+                stream_link_bytes_per_second: 8 << 20,
+                ..Default::default()
+            };
+            let backend = backend_with_upload_stall(&server, stall).await;
+            let mut reader = futures::io::Cursor::new(content.clone());
+            let written = within_watchdog(backend.write_file(RepoPath::root(), &mut reader));
+            tokio::pin!(written);
+            tokio::select! {
+                written = &mut written => panic!("ended within two stalls: {written:?}"),
+                () = tokio::time::sleep(2 * stall) => {}
+            }
+            if !freeze {
+                written.await.unwrap();
+                continue;
+            }
+            server.freeze_streams.store(true, Ordering::SeqCst);
+            let frozen = std::time::Instant::now();
+            assert_write_file_timed_out(written.await);
+            let elapsed = frozen.elapsed();
+            assert!(elapsed < stall + Duration::from_secs(2), "{elapsed:?}");
+        }
+    }
+
+    /// Snapshot workers flush files in parallel. Against a server that stopped answering, the
+    /// flushes waiting behind the one whose upload times out fail with its status without
+    /// sending anything: the command waits one deadline, not one per flush in line. What they
+    /// would have sent stays staged, and the next flush sends it.
+    #[tokio::test]
+    async fn parallel_flush_files_to_a_frozen_server_wait_one_deadline() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            enforce_dependencies: true,
+            stall_write_files_call: 1,
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = batcher_with_short_deadline(&url);
+        let (a, b) = (vec![0x61; 20], vec![0x62; 20]);
+        batcher.stage_file(a.clone(), "a".to_string(), Bytes::from_static(b"a"));
+        let first = spawn_flush_files(&batcher);
+        server_got_the_upload(&server.write_files_stalled).await;
+        // From when the server got the upload: connecting comes before the deadline's start.
+        let started = std::time::Instant::now();
+        batcher.stage_file(b.clone(), "b".to_string(), Bytes::from_static(b"b"));
+        let second = spawn_flush_files(&batcher);
+        let (first, second) = within_watchdog(async { tokio::join!(first, second) }).await;
+        let elapsed = started.elapsed();
+
+        let (first, second) = (first.unwrap().unwrap_err(), second.unwrap().unwrap_err());
+        assert_upload_timed_out(first.as_ref());
+        assert_upload_timed_out(second.as_ref());
+        assert_eq!(second.to_string(), first.to_string());
+        // Under two deadlines: a second flush that sent again would wait one of its own.
+        assert!(
+            elapsed < 2 * SHORT_DEADLINE - Duration::from_millis(100),
+            "waited {elapsed:?} for a 2 s deadline"
+        );
+        assert_eq!(server.write_files_calls.load(Ordering::SeqCst), 1);
+        assert!(batcher.with_state(|state| state.files_by_id.contains_key(&b)));
+        assert!(!batcher.has_in_flight_writes());
+        assert!(batcher.is_flush_lock_free());
+
+        batcher.flush_files().await.unwrap();
+        assert!(!batcher.has_pending_writes());
+        let stored = server.stored_files.lock().unwrap();
+        assert!(stored.contains(&a) && stored.contains(&b));
+    }
+
+    /// A flush whose first segment is rejected and whose second times out returns the
+    /// rejection, which belongs to its own data; a flush waiting behind it gets the timeout.
+    #[tokio::test]
+    async fn a_flush_waiting_behind_a_rejection_and_a_timeout_gets_the_timeout() {
+        let server = server_rejecting_bad_file();
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = batcher_with_short_deadline(&url);
+        stage_bad_file(&batcher);
+        stage_operation_with_objects(&batcher, 0x10);
+        stage_operation_with_objects(&batcher, 0x20);
+        let holder = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_all().await }
+        });
+        // Queue a flush while the first request is held, then let that one through to its
+        // rejection, and hang on the second.
+        server_got_the_upload(&server.batch_write_stalled).await;
+        let waiter = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_objects().await }
+        });
+        flush_is_waiting(&batcher).await;
+        server.stall_next_batch_write.store(true, Ordering::SeqCst);
+        server.resume_stalled.notify_one();
+        let (holder, waiter) = within_watchdog(async { tokio::join!(holder, waiter) }).await;
+
+        let holder = holder.unwrap().unwrap_err();
+        assert_eq!(
+            grpc_code(holder.as_ref()),
+            Some(tonic::Code::InvalidArgument),
+            "{holder}"
+        );
+        assert_upload_timed_out(waiter.unwrap().unwrap_err().as_ref());
+    }
+
+    /// A publish waiting behind an upload that times out fails with its status, sends nothing,
+    /// and is a failed publish.
+    #[tokio::test]
+    async fn a_publish_waiting_behind_an_upload_that_times_out_fails_with_it() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            stall_write_files_call: 1,
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        let batcher = batcher_with_short_deadline(&url);
+        batcher.stage_file(vec![0x61; 20], "a".to_string(), Bytes::from_static(b"a"));
+        let holder = spawn_flush_files(&batcher);
+        server_got_the_upload(&server.write_files_stalled).await;
+        let op_id = stage_operation_with_objects(&batcher, 0x30);
+        let publish = spawn_publish(&batcher, &op_id);
+        flush_is_waiting(&batcher).await;
+        let (holder, publish) = within_watchdog(async { tokio::join!(holder, publish) }).await;
+
+        assert_upload_timed_out(holder.unwrap().unwrap_err().as_ref());
+        assert_upload_timed_out(publish.unwrap().unwrap_err().as_ref());
+        assert_eq!(server.batch_write_calls.load(Ordering::SeqCst), 0);
+        assert!(batcher.with_state(|state| state.failed_publishes.contains(&op_id)));
+    }
+
+    /// Eight direct streams of 1.5 MiB that share one slow link (8 MiB/s, 1 MiB/s each) all go
+    /// through, in about 1.5 s, with a 3 s stall timeout. With the server's handlers frozen and
+    /// its transport alive, all end within one 1.5 s stall timeout: when the first stalls, the
+    /// others fail with it. Otherwise each reset would return credit to the connection, another
+    /// stream would take data again and start its timer over, and the last would end after two
+    /// or more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parallel_slow_streams_pass_and_end_after_a_freeze() {
+        const STALL: Duration = Duration::from_millis(1500);
+        let server = CountingMockServer {
+            stream_link_bytes_per_second: 8 << 20,
+            ..Default::default()
+        };
+        async fn upload_eight(
+            backend: &JjServerBackend,
+            tag: u8,
+        ) -> Vec<jj_lib::backend::BackendResult<FileId>> {
+            futures::future::join_all((0..8).map(|i| async move {
+                let mut reader = futures::io::Cursor::new(vec![tag + i; 3 << 19]);
+                backend.write_file(RepoPath::root(), &mut reader).await
+            }))
+            .await
+        }
+
+        let backend = backend_with_upload_stall(&server, 2 * STALL).await;
+        for written in within_watchdog(upload_eight(&backend, 0)).await {
+            written.unwrap();
+        }
+
+        server.freeze_streams.store(true, Ordering::SeqCst);
+        let backend = backend_with_upload_stall(&server, STALL).await;
+        let started = std::time::Instant::now();
+        for written in within_watchdog(upload_eight(&backend, 8)).await {
+            assert_write_file_timed_out(written);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < STALL + Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    /// A `DEADLINE_EXCEEDED` that the server returns (from its storage, say) is no reason for
+    /// the flushes waiting behind it to fail: a publish queued behind it sends and succeeds.
+    #[tokio::test]
+    async fn a_publish_waiting_behind_a_servers_deadline_exceeded_sends() {
+        let server = CountingMockServer {
+            support_batch_write: true,
+            support_write_files: true,
+            support_publish_op: true,
+            stall_next_batch_write: Arc::new(AtomicBool::new(true)),
+            next_batch_write_error_code: Arc::new(Mutex::new(Some(tonic::Code::DeadlineExceeded))),
+            ..Default::default()
+        };
+        let url = spawn_counting_server(server.clone()).await;
+        // The default deadlines: a short client one could fire while the test waits.
+        let batcher = Arc::new(WriteBatcher::new(&url, "proj-1", "repo-1"));
+        batcher.stage_file(vec![0x61; 20], "a".to_string(), Bytes::from_static(b"a"));
+        let holder = tokio::spawn({
+            let batcher = Arc::clone(&batcher);
+            async move { batcher.flush_objects().await }
+        });
+        server_got_the_upload(&server.batch_write_stalled).await;
+        let op_id = stage_operation_with_objects(&batcher, 0x30);
+        let publish = spawn_publish(&batcher, &op_id);
+        flush_is_waiting(&batcher).await;
+        server.resume_stalled.notify_one();
+        let (holder, publish) = within_watchdog(async { tokio::join!(holder, publish) }).await;
+
+        let holder = holder.unwrap().unwrap_err();
+        assert_eq!(
+            grpc_code(holder.as_ref()),
+            Some(tonic::Code::DeadlineExceeded),
+            "{holder}"
+        );
+        assert!(
+            holder
+                .to_string()
+                .contains("injected DeadlineExceeded error"),
+            "{holder}"
+        );
+        publish.unwrap().unwrap();
+        assert!(server.batch_write_calls.load(Ordering::SeqCst) >= 2);
+        assert!(!batcher.has_pending_writes());
     }
 }
