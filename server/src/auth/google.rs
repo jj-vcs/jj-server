@@ -939,6 +939,32 @@ mod tests {
         ));
     }
 
+    /// Startup fetches Google's keys like any issuer's, and the server is not ready before.
+    #[tokio::test]
+    async fn the_server_is_not_ready_before_google_keys_are_fetched() {
+        let key = TestKey::generate("k1");
+        let registry = google_registry(google(&key).await);
+        assert_eq!(
+            registry.issuers_without_keys().await,
+            ["https://accounts.google.com"]
+        );
+        registry
+            .fetch_issuer_keys(std::time::Duration::from_millis(20))
+            .await;
+        assert!(registry.issuers_without_keys().await.is_empty());
+    }
+
+    /// Google signs with RS256 only, so a set of other keys counts as a failed fetch.
+    #[tokio::test]
+    async fn a_google_key_set_without_an_rs256_key_is_a_failed_fetch() {
+        let (_key, ec) = crate::auth::tests::es256_key("k1");
+        let validator =
+            OidcValidator::google_for_test(classes(), serve_jwks(JwkSet { keys: vec![ec] }).await);
+        let err = validator.prefetch_keys().await.unwrap_err();
+        assert!(err.contains("no usable signing key"), "{err}");
+        assert!(!validator.has_fetched_keys().await);
+    }
+
     #[tokio::test]
     async fn an_unreachable_google_jwks_is_unavailable_and_admits_no_one() {
         let key = TestKey::generate("k1");

@@ -32,6 +32,8 @@
 //! and an expired RPC deadline is `DEADLINE_EXCEEDED`. Outage warnings are rate-limited per
 //! authenticator.
 
+use std::time::{Duration, Instant};
+
 use tonic::Status;
 use tracing::debug;
 
@@ -84,6 +86,8 @@ struct RegisteredJwt {
     authenticator: JwtAuthenticator,
     admission: Admission,
     warn_limiter: BackendWarnRateLimiter,
+    /// Separate from `warn_limiter`, so startup retries never hide a request's failure.
+    prefetch_warn_limiter: BackendWarnRateLimiter,
 }
 
 #[derive(Debug)]
@@ -141,6 +145,7 @@ impl AuthenticatorRegistry {
                 authenticator,
                 admission,
                 warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
+                prefetch_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
             });
         }
         Ok(Self {
@@ -158,6 +163,44 @@ impl AuthenticatorRegistry {
     /// Returns `true` when any bearer authenticator is configured.
     pub(in crate::auth) fn is_enabled(&self) -> bool {
         self.static_tokens.is_enabled() || !self.jwt.is_empty() || self.catch_all.is_some()
+    }
+
+    /// The configured JWT issuers whose keys were never fetched, by configured issuer.
+    pub(in crate::auth) async fn issuers_without_keys(&self) -> Vec<&str> {
+        let mut missing = Vec::new();
+        for entry in &self.jwt {
+            let JwtAuthenticator::Oidc(oidc) = &entry.authenticator;
+            if !oidc.has_fetched_keys().await {
+                missing.push(oidc.issuer());
+            }
+        }
+        missing
+    }
+
+    /// Fetches every issuer's keys, all issuers at once, retrying each every `retry` until it has
+    /// answered. Each failure is logged at most once per warning interval. Cancel-safe: a dropped
+    /// call leaves only keys that were fetched whole.
+    pub(in crate::auth) async fn fetch_issuer_keys(&self, retry: Duration) {
+        futures::future::join_all(self.jwt.iter().map(|entry| async move {
+            let JwtAuthenticator::Oidc(oidc) = &entry.authenticator;
+            while !oidc.has_fetched_keys().await {
+                let Err(err) = oidc.prefetch_keys().await else {
+                    break;
+                };
+                if entry
+                    .prefetch_warn_limiter
+                    .record_at(Instant::now())
+                    .is_some()
+                {
+                    tracing::warn!(
+                        issuer = %oidc.issuer(),
+                        "not ready: the issuer's signing keys could not be fetched yet: {err}"
+                    );
+                }
+                tokio::time::sleep(retry).await;
+            }
+        }))
+        .await;
     }
 
     pub(in crate::auth) fn has_tokenreview(&self) -> bool {

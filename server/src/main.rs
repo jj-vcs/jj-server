@@ -2469,6 +2469,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
 
     let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    // Fetch the issuers' keys now rather than on the first token, so a replica that cannot verify
+    // an issuer's callers is not reported ready. Ends once every issuer has answered; it holds
+    // nothing that a shutdown has to wait for.
+    tokio::spawn({
+        let auth_layer = auth_layer.clone();
+        async move { auth_layer.fetch_issuer_keys().await }
+    });
     let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
         let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
         // `jj_server.v1.Admin` is served on the main listener only: a second gRPC route here
@@ -2476,10 +2483,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // With TLS, ready also means the main listener completes a handshake now, so a wedged
         // TLS port takes the pod out of the Service.
         let tls_self_check = server_tls.as_ref().map(|tls| tls.self_check(local_addr));
+        let issuer_keys = auth_layer.clone();
         let readiness = ReadinessProbe::new(move || {
             let store = Arc::clone(&readiness_store);
             let tls_self_check = tls_self_check.clone();
+            let issuer_keys = issuer_keys.clone();
             async move {
+                issuer_keys.check_issuer_keys().await?;
                 let (store_ready, tls_ready) = tokio::join!(
                     async { store.ping().await.map_err(|e| e.to_string()) },
                     async {

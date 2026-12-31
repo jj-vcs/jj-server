@@ -3543,6 +3543,193 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
     server.abort();
 }
 
+/// A JWKS endpoint whose status and body a test changes while it runs.
+struct MockJwks {
+    issuer: String,
+    response: Arc<std::sync::Mutex<(u16, serde_json::Value)>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl MockJwks {
+    async fn start(status: u16, body: serde_json::Value) -> Self {
+        let response = Arc::new(std::sync::Mutex::new((status, body)));
+        let served = Arc::clone(&response);
+        let app = axum::Router::new().route(
+            "/jwks.json",
+            axum::routing::get(move || {
+                let (status, body) = served.lock().unwrap().clone();
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            issuer,
+            response,
+            server,
+        }
+    }
+
+    fn answer(&self, status: u16, body: serde_json::Value) {
+        *self.response.lock().unwrap() = (status, body);
+    }
+
+    fn validator(&self, ttl: Duration, cooldown: Duration) -> OidcValidator {
+        let mut cfg = OidcAuthConfig::new(&self.issuer, "jj-server");
+        cfg.jwks_uri = Some(format!("{}/jwks.json", self.issuer));
+        OidcValidator::with_cache_timings(cfg, ttl, cooldown).unwrap()
+    }
+}
+
+impl Drop for MockJwks {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// An ES256 key pair and its public JWK under `kid`.
+pub(super) fn es256_key(kid: &str) -> (jsonwebtoken::EncodingKey, Jwk) {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+
+    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key = jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref());
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+    jwk.common.key_id = Some(kid.to_string());
+    (key, jwk)
+}
+
+fn es256_token(key: &jsonwebtoken::EncodingKey, kid: &str, issuer: &str) -> String {
+    let mut header = jsonwebtoken::Header::new(Algorithm::ES256);
+    header.kid = Some(kid.to_string());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let claims = serde_json::json!({"iss": issuer, "aud": "jj-server", "sub": "actor", "exp": exp});
+    jsonwebtoken::encode(&header, &claims, key).unwrap()
+}
+
+#[tokio::test]
+async fn a_key_set_without_a_usable_key_is_an_issuer_outage_and_keeps_the_last_good_keys() {
+    let (key, jwk) = es256_key("good");
+    let (other_key, _) = es256_key("other");
+    let good = serde_json::json!({ "keys": [jwk] });
+    let mut encryption_only = serde_json::to_value(&jwk).unwrap();
+    encryption_only["use"] = "enc".into();
+    let unusable = [
+        serde_json::json!({ "keys": [] }),
+        serde_json::json!({ "keys": [encryption_only] }),
+    ];
+
+    let cooldown = Duration::from_millis(50);
+    for body in &unusable {
+        // First load: the issuer is at fault, not the token, and it recovers with the issuer.
+        let idp = MockJwks::start(200, body.clone()).await;
+        let token = es256_token(&key, "good", &idp.issuer);
+        let validator = idp.validator(Duration::from_secs(600), cooldown);
+        assert!(
+            matches!(
+                validator.verify_detailed(&token).await,
+                Err(VerifyError::Backend(_))
+            ),
+            "{body}"
+        );
+        assert!(!validator.has_fetched_keys().await, "{body}");
+        idp.answer(200, good.clone());
+        tokio::time::sleep(cooldown * 2).await;
+        validator.verify_detailed(&token).await.expect("recovered");
+
+        // An unknown key ID forces a refresh, which must not replace the keys in use.
+        idp.answer(200, body.clone());
+        let unknown = es256_token(&other_key, "other", &idp.issuer);
+        assert!(
+            matches!(
+                validator.verify_detailed(&unknown).await,
+                Err(VerifyError::Backend(_))
+            ),
+            "{body}"
+        );
+        validator
+            .verify_detailed(&token)
+            .await
+            .expect("the last good keys stay in use after a forced refresh");
+
+        // The refresh after the cache lifetime must not replace them either.
+        idp.answer(200, good.clone());
+        let validator = idp.validator(Duration::from_millis(30), cooldown);
+        validator.verify_detailed(&token).await.expect("warm");
+        idp.answer(200, body.clone());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        validator
+            .verify_detailed(&token)
+            .await
+            .expect("the last good keys stay in use after a scheduled refresh");
+    }
+}
+
+#[tokio::test]
+async fn issuer_keys_are_fetched_at_startup_and_a_later_outage_keeps_the_server_ready() {
+    let (key, jwk) = es256_key("k1");
+    let good = serde_json::json!({ "keys": [jwk] });
+    let up = MockJwks::start(200, good.clone()).await;
+    let down = MockJwks::start(503, serde_json::json!({})).await;
+    let retry = Duration::from_millis(40);
+    let member = || Admission::Rules {
+        admit: Admit::Any,
+        admin_subjects: Default::default(),
+        project_creator_subjects: Default::default(),
+        create_projects: false,
+    };
+    let jwt = [&up, &down].map(|idp| {
+        let validator = idp.validator(Duration::from_millis(30), retry);
+        (registry::JwtAuthenticator::Oidc(validator), member())
+    });
+    let registry = registry::AuthenticatorRegistry::new(
+        (BearerAuthInterceptor::default(), member()),
+        jwt.into(),
+        None,
+    )
+    .unwrap();
+    let layer = ServerAuthLayer::from_registry_for_test(registry);
+    let registry = &layer.inner.registry;
+
+    // One issuer answers; the other keeps the server unready, by name.
+    let fetching = tokio::time::timeout(retry * 5, registry.fetch_issuer_keys(retry));
+    assert!(
+        fetching.await.is_err(),
+        "it keeps retrying the issuer that is down"
+    );
+    let err = layer.check_issuer_keys().await.unwrap_err();
+    assert!(
+        err.contains(&down.issuer) && !err.contains(&up.issuer),
+        "{err}"
+    );
+
+    down.answer(200, good.clone());
+    tokio::time::timeout(Duration::from_secs(10), registry.fetch_issuer_keys(retry))
+        .await
+        .expect("it ends once every issuer has answered");
+    layer.check_issuer_keys().await.expect("ready");
+
+    // A later outage, past the cache lifetime and after a failed refresh, changes nothing.
+    down.answer(503, serde_json::json!({}));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let token = es256_token(&key, "k1", &down.issuer);
+    registry.authenticate(&token).await.expect("last good keys");
+    layer.check_issuer_keys().await.expect("still ready");
+}
+
 #[test]
 fn extract_jwt_exp_handles_numeric_missing_and_opaque_tokens() {
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -3750,6 +3937,504 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
     server.abort();
 }
 
+/// A key endpoint that counts requests and can hang.
+async fn counting_jwks(
+    jwk: Jwk,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let hang = Arc::new(AtomicBool::new(false));
+    let (requests_seen, hanging) = (Arc::clone(&requests), Arc::clone(&hang));
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            requests_seen.fetch_add(1, Ordering::SeqCst);
+            let hanging = hanging.load(Ordering::SeqCst);
+            let jwks = JwkSet {
+                keys: vec![jwk.clone()],
+            };
+            async move {
+                if hanging {
+                    std::future::pending::<()>().await;
+                }
+                axum::Json(jwks)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (issuer, requests, hang, server)
+}
+
+fn counting_validator(issuer: &str, ttl: Duration) -> OidcValidator {
+    let mut cfg = OidcAuthConfig::new(issuer, "jj-server");
+    cfg.jwks_uri = Some(format!("{issuer}/jwks.json"));
+    OidcValidator::with_cache_timings(cfg, ttl, Duration::from_secs(60)).unwrap()
+}
+
+#[tokio::test]
+async fn unknown_key_ids_cause_one_fetch_per_cooldown() {
+    use std::sync::atomic::Ordering;
+
+    let (key, jwk) = es256_key("k1");
+    let (issuer, requests, _hang, server) = counting_jwks(jwk).await;
+    let validator = counting_validator(&issuer, Duration::from_secs(60));
+    validator
+        .verify(&es256_token(&key, "k1", &issuer))
+        .await
+        .expect("the published key");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    // Anyone can send tokens with made-up key IDs: only the first may reach the issuer.
+    for i in 0..20 {
+        validator
+            .verify(&es256_token(&key, &format!("made-up-{i}"), &issuer))
+            .await
+            .expect_err("an unknown key ID");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_frozen_key_endpoint_does_not_hold_up_callers_with_usable_keys() {
+    use std::sync::atomic::Ordering;
+
+    let (key, jwk) = es256_key("k1");
+    let (issuer, requests, hang, server) = counting_jwks(jwk).await;
+    let ttl = Duration::from_millis(50);
+    let validator = Arc::new(counting_validator(&issuer, ttl));
+    let token = es256_token(&key, "k1", &issuer);
+    validator.verify(&token).await.expect("first fetch");
+
+    // The keys expire, and the endpoint accepts requests and never answers.
+    hang.store(true, Ordering::SeqCst);
+    tokio::time::sleep(ttl * 2).await;
+    let started = std::time::Instant::now();
+    let refreshing = tokio::spawn({
+        let (validator, token) = (Arc::clone(&validator), token.clone());
+        // A caller with a short deadline still gets its answer from the last keys.
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_secs(1)),
+                validator.verify(&token),
+            )
+            .await
+        }
+    });
+    while requests.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // While that caller waits, the others do not.
+    for _ in 0..8 {
+        let one = std::time::Instant::now();
+        validator.verify(&token).await.expect("the last keys");
+        assert!(one.elapsed() < Duration::from_millis(200), "waited");
+    }
+    refreshing
+        .await
+        .unwrap()
+        .expect("the refreshing caller falls back to the last keys");
+    assert!(started.elapsed() < Duration::from_millis(950));
+    // The refresh itself still runs, so nobody starts a second one.
+    validator.verify(&token).await.expect("the last keys");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+/// A key endpoint that first serves `old`, and from the second request on takes `delay` and serves
+/// `new`: an issuer that rotated its keys. The counter holds the requests so far.
+async fn rotating_jwks(
+    old: Jwk,
+    new: Jwk,
+    delay: Duration,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            let key = if first { old.clone() } else { new.clone() };
+            async move {
+                if !first {
+                    tokio::time::sleep(delay).await;
+                }
+                axum::Json(JwkSet { keys: vec![key] })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (issuer, requests, server)
+}
+
+/// A key whose text decodes but which can verify nothing is no key: it blames the issuer, not the
+/// token, never replaces good keys, and doesn't make the server ready.
+#[tokio::test]
+async fn corrupt_key_material_is_not_a_usable_key() {
+    let (key, good) = es256_key("k1");
+    // Two bytes instead of a point, a point off the curve, a 1024-bit RSA modulus, and a 2048-bit
+    // one that is even.
+    let encode = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let bytes = |n: usize| encode(&vec![1u8; n]);
+    let mut even_modulus = vec![0xC5u8; 256];
+    even_modulus[255] = 0;
+    let even_modulus = encode(&even_modulus);
+    for bad in [
+        serde_json::json!({ "kty": "EC", "crv": "P-256", "kid": "k1", "x": "AA", "y": "AA" }),
+        serde_json::json!({
+            "kty": "EC", "crv": "P-256", "kid": "k1", "x": bytes(32), "y": bytes(32)
+        }),
+        serde_json::json!({ "kty": "RSA", "kid": "k1", "n": bytes(128), "e": "AQAB" }),
+        serde_json::json!({ "kty": "RSA", "kid": "k1", "n": even_modulus, "e": "AQAB" }),
+    ] {
+        let bad_set = serde_json::json!({ "keys": [bad] });
+        let idp = MockJwks::start(200, bad_set.clone()).await;
+        let token = es256_token(&key, "k1", &idp.issuer);
+        let cold = idp.validator(Duration::from_secs(600), Duration::from_millis(50));
+        let err = cold.verify_detailed(&token).await.unwrap_err();
+        assert!(matches!(err, VerifyError::Backend(_)), "{bad_set}: {err:?}");
+        assert!(!cold.has_fetched_keys().await, "{bad_set}");
+
+        idp.answer(200, serde_json::json!({ "keys": [good] }));
+        let ttl = Duration::from_millis(30);
+        let warm = idp.validator(ttl, Duration::from_millis(50));
+        warm.verify_detailed(&token).await.expect("good keys");
+        idp.answer(200, bad_set);
+        tokio::time::sleep(ttl * 2).await;
+        warm.verify_detailed(&token).await.expect("the last keys");
+    }
+}
+
+/// The start-up warning prints this error, and a signed key URL holds a secret.
+#[tokio::test]
+async fn a_failed_key_fetch_does_not_print_the_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut config = OidcAuthConfig::new(&issuer, "jj-server");
+    config.jwks_uri = Some(format!("{issuer}/jwks.json?signature=secret-marker"));
+    let err = OidcValidator::new(config)
+        .unwrap()
+        .prefetch_keys()
+        .await
+        .unwrap_err();
+    assert!(err.contains("JWKS request failed"), "{err}");
+    assert!(!err.contains("secret-marker"), "{err}");
+
+    // Nor when the connection breaks in the middle of the answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 1024]).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{")
+            .await;
+    });
+    let mut config = OidcAuthConfig::new(&issuer, "jj-server");
+    config.jwks_uri = Some(format!("{issuer}/jwks.json?signature=secret-marker"));
+    let err = OidcValidator::new(config)
+        .unwrap()
+        .prefetch_keys()
+        .await
+        .unwrap_err();
+    assert!(err.contains("failed to read JWKS response body"), "{err}");
+    assert!(!err.contains("secret-marker"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_caller_with_a_short_deadline_does_not_keep_the_new_keys_out() {
+    use std::sync::atomic::Ordering;
+
+    let (old_key, old) = es256_key("old");
+    let (new_key, new) = es256_key("new");
+    let (issuer, requests, server) = rotating_jwks(old, new, Duration::from_millis(300)).await;
+    let ttl = Duration::from_millis(50);
+    let validator = counting_validator(&issuer, ttl);
+    let old_token = es256_token(&old_key, "old", &issuer);
+    validator.verify(&old_token).await.expect("first fetch");
+    tokio::time::sleep(ttl * 2).await;
+
+    // The keys have expired. This caller has less time than the issuer needs.
+    crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(100)),
+        validator.verify(&old_token),
+    )
+    .await
+    .expect("the last keys");
+    // No cooldown (60 s here) started, and the refresh it began goes on and serves the next one.
+    validator
+        .verify(&es256_token(&new_key, "new", &issuer))
+        .await
+        .expect("the rotated key");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+/// Callers that each have less time than the issuer needs still get the rotated key in between
+/// them, both while the old keys are fresh and once they are too old to use.
+#[tokio::test]
+async fn short_deadlines_do_not_keep_a_key_out_with_fresh_or_unusable_old_keys() {
+    use std::sync::atomic::Ordering;
+
+    for old_keys_usable in [true, false] {
+        let (old_key, old) = es256_key("old");
+        let (new_key, new) = es256_key("new");
+        let (issuer, requests, server) = rotating_jwks(old, new, Duration::from_millis(300)).await;
+        let validator = if old_keys_usable {
+            counting_validator(&issuer, Duration::from_secs(600))
+        } else {
+            counting_validator(&issuer, Duration::from_millis(20))
+                .with_jwks_max_stale_age(Duration::from_millis(20))
+        };
+        validator
+            .verify(&es256_token(&old_key, "old", &issuer))
+            .await
+            .expect("first fetch");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let new_token = es256_token(&new_key, "new", &issuer);
+        let mut verified = false;
+        for _ in 0..10 {
+            let res = crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_millis(200)),
+                validator.verify_detailed(&new_token),
+            )
+            .await;
+            match res {
+                Ok(_) => {
+                    verified = true;
+                    break;
+                }
+                Err(VerifyError::DeadlineExceeded(_)) => {}
+                Err(err) => panic!("old keys usable: {old_keys_usable}: {err:?}"),
+            }
+        }
+        assert!(verified, "old keys usable: {old_keys_usable}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+}
+
+/// Callers in line for a refresh that fails fail with it, instead of each starting their own.
+#[tokio::test]
+async fn callers_waiting_for_a_failed_refresh_fail_together() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (old_key, old) = es256_key("old");
+    let (new_key, _) = es256_key("new");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            let jwks = JwkSet {
+                keys: vec![old.clone()],
+            };
+            async move {
+                if first {
+                    return Ok(axum::Json(jwks));
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ttl = Duration::from_millis(50);
+    let validator = Arc::new(counting_validator(&issuer, ttl));
+    validator
+        .verify(&es256_token(&old_key, "old", &issuer))
+        .await
+        .expect("first fetch");
+    tokio::time::sleep(ttl * 2).await;
+    let new_token = es256_token(&new_key, "new", &issuer);
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let (validator, token) = (Arc::clone(&validator), new_token.clone());
+        callers.spawn(async move { validator.verify_detailed(&token).await });
+    }
+    while let Some(res) = callers.join_next().await {
+        let res = res.unwrap();
+        assert!(matches!(res, Err(VerifyError::Backend(_))), "{res:?}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+/// A corrupt key next to a good one: a token signed with the corrupt one's private key is not at
+/// fault, now and during the cooldown, but a token with a key ID nobody published still is.
+#[tokio::test]
+async fn a_corrupt_key_beside_a_good_one_does_not_blame_the_token() {
+    let (good_key, good) = es256_key("k1");
+    let (key, _) = es256_key("k2");
+    let corrupt = serde_json::json!({
+        "kty": "EC", "crv": "P-256", "kid": "k2", "x": "AA", "y": "AA"
+    });
+    let idp = MockJwks::start(200, serde_json::json!({ "keys": [good, corrupt] })).await;
+    let validator = idp.validator(Duration::from_secs(600), Duration::from_secs(60));
+    // The first call loads the keys, the second refreshes them, the third meets the cooldown.
+    for call in 1..=3 {
+        let err = validator
+            .verify_detailed(&es256_token(&key, "k2", &idp.issuer))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, VerifyError::Backend(_)),
+            "call {call}: {err:?}"
+        );
+    }
+    validator
+        .verify_detailed(&es256_token(&good_key, "k1", &idp.issuer))
+        .await
+        .expect("the good key");
+    let err = validator
+        .verify_detailed(&es256_token(&key, "k3", &idp.issuer))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VerifyError::InvalidCredential(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_token_the_last_keys_cannot_verify_waits_for_a_slow_refresh() {
+    let (old_key, old) = es256_key("old");
+    let (new_key, new) = es256_key("new");
+    // Longer than a caller with a usable key waits.
+    let (issuer, _requests, server) = rotating_jwks(old, new, Duration::from_millis(2500)).await;
+    let ttl = Duration::from_millis(50);
+    let validator = counting_validator(&issuer, ttl);
+    validator
+        .verify(&es256_token(&old_key, "old", &issuer))
+        .await
+        .expect("first fetch");
+    tokio::time::sleep(ttl * 2).await;
+
+    let new_token = es256_token(&new_key, "new", &issuer);
+    // Its own deadline still bounds the wait.
+    let started = std::time::Instant::now();
+    let err = crate::resilience::with_rpc_deadline(
+        Some(started + Duration::from_millis(200)),
+        validator.verify_detailed(&new_token),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, VerifyError::DeadlineExceeded(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    validator.verify(&new_token).await.expect("the rotated key");
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_first_caller_of_a_slow_refresh_with_a_new_key_waits_for_it() {
+    let (old_key, old) = es256_key("old");
+    let (new_key, new) = es256_key("new");
+    let (issuer, _requests, server) = rotating_jwks(old, new, Duration::from_millis(2500)).await;
+    let ttl = Duration::from_millis(50);
+    let validator = counting_validator(&issuer, ttl);
+    validator
+        .verify(&es256_token(&old_key, "old", &issuer))
+        .await
+        .expect("first fetch");
+    tokio::time::sleep(ttl * 2).await;
+    validator
+        .verify(&es256_token(&new_key, "new", &issuer))
+        .await
+        .expect("the rotated key");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_caller_without_a_deadline_waits_two_seconds_for_a_frozen_key_endpoint() {
+    use std::sync::atomic::Ordering;
+
+    let (key, jwk) = es256_key("k1");
+    let (issuer, _requests, hang, server) = counting_jwks(jwk).await;
+    let ttl = Duration::from_millis(50);
+    let validator = counting_validator(&issuer, ttl);
+    let token = es256_token(&key, "k1", &issuer);
+    validator.verify(&token).await.expect("first fetch");
+    hang.store(true, Ordering::SeqCst);
+    tokio::time::sleep(ttl * 2).await;
+    let started = std::time::Instant::now();
+    validator.verify(&token).await.expect("the last keys");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(1900) && waited < Duration::from_secs(5),
+        "{waited:?}"
+    );
+    server.abort();
+}
+
+/// The age limit holds for a call that crosses it while it waits for a refresh.
+#[tokio::test]
+async fn keys_that_pass_the_max_stale_age_during_a_wait_are_not_used() {
+    use std::sync::atomic::Ordering;
+
+    let (key, jwk) = es256_key("k1");
+    let (issuer, _requests, hang, server) = counting_jwks(jwk).await;
+    let max_stale = Duration::from_millis(1500);
+    let validator =
+        counting_validator(&issuer, Duration::from_millis(50)).with_jwks_max_stale_age(max_stale);
+    let token = es256_token(&key, "k1", &issuer);
+    validator.verify(&token).await.expect("first fetch");
+    hang.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let res = validator.verify_detailed(&token).await;
+    assert!(matches!(res, Err(VerifyError::Backend(_))), "{res:?}");
+    server.abort();
+}
+
+/// The alert on key outages must fire when the endpoint hangs, with no call after the first one.
+#[tokio::test]
+async fn a_refresh_that_hangs_counts_as_failed_without_another_call() {
+    use std::sync::atomic::Ordering;
+
+    let (key, jwk) = es256_key("k1");
+    let (issuer, _requests, hang, server) = counting_jwks(jwk).await;
+    let validator = counting_validator(&issuer, Duration::from_millis(50));
+    let token = es256_token(&key, "k1", &issuer);
+    validator.verify(&token).await.expect("first fetch");
+    hang.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counted = crate::metrics::JWKS_REFRESH_FAILURES.get();
+    validator.verify(&token).await.expect("the last keys");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while crate::metrics::JWKS_REFRESH_FAILURES.get() == counted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the hung refresh was never counted"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_cooldowns() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3792,7 +4477,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
             async move {
                 reqs.fetch_add(1, Ordering::SeqCst);
                 if stall.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
                 }
                 let snapshot = jwks.lock().unwrap().clone();
                 axum::Json(snapshot)
@@ -3833,7 +4518,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
     let token_k2 = jsonwebtoken::encode(&h2, &claims, &enc_k2).unwrap();
 
     // 1. Initial JWKS fetch hitting a tight caller deadline must NOT poison
-    // `last_initial_fetch_failure`.
+    // `last_initial_fetch_failure`, nor end the fetch: the next caller waits for the same one.
     let initial_err = crate::resilience::with_rpc_deadline(
         Some(std::time::Instant::now() + Duration::from_millis(200)),
         validator.verify_detailed(&token_k1),
@@ -3852,10 +4537,10 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         .await
         .expect("initial fetch must not be blocked by cooldown after DeadlineExceeded");
     assert_eq!(id1.identity().subject(), "actor-1");
-    assert_eq!(jwks_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 1);
 
     // 2. Miss-triggered forced JWKS refresh hitting a tight caller deadline must NOT poison
-    // `last_forced_refresh`.
+    // `last_forced_refresh`, nor end the refresh.
     jwks_state.lock().unwrap().keys = vec![jwk_k1, jwk_k2];
     stall_jwks.store(true, Ordering::SeqCst);
     let refresh_err = crate::resilience::with_rpc_deadline(
@@ -3868,7 +4553,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         matches!(refresh_err, VerifyError::DeadlineExceeded(_)),
         "expected DeadlineExceeded on stalled forced refresh, got {refresh_err:?}"
     );
-    assert_eq!(jwks_requests.load(Ordering::SeqCst), 3);
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 2);
 
     stall_jwks.store(false, Ordering::SeqCst);
     let id2 = validator
@@ -3876,7 +4561,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         .await
         .expect("forced refresh must not be blocked by cooldown after DeadlineExceeded");
     assert_eq!(id2.identity().subject(), "actor-1");
-    assert_eq!(jwks_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 2);
 
     server.abort();
 }
