@@ -1471,8 +1471,12 @@ async fn detached_and_readonly_checkout_preserve_pre_rpc_scan_timestamp() {
             .arg(ws.path()),
     );
     let keep_path = ws.path().join("keep.txt");
-    // Refresh mtime right before `checkout --read-only` so `keep.txt` falls inside the racy
-    // window of the pre-RPC scan, and record the exact mtime to simulate a same-tick overwrite.
+    // Give `keep.txt` an mtime ahead of every scan below, so it stays inside the racy-mtime
+    // window however long the CLI takes to start (a fresh mtime falls out of the 50 ms window
+    // when process start-up is slow on a loaded machine). The overwrites below reuse this exact
+    // mtime to simulate a same-tick overwrite. The `last_scan_ns <= rpc_ts` checks guard the
+    // pre-RPC timestamp itself.
+    let orig_mtime = std::time::SystemTime::now() + Duration::from_secs(60);
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -1480,8 +1484,8 @@ async fn detached_and_readonly_checkout_preserve_pre_rpc_scan_timestamp() {
             .open(&keep_path)
             .unwrap();
         f.write_all(b"aaaa").unwrap();
+        f.set_modified(orig_mtime).unwrap();
     }
-    let orig_mtime = fs::metadata(&keep_path).unwrap().modified().unwrap();
 
     // 1. Slow `checkout --read-only` (120 ms RPC > 50 ms racy window) must persist pre-RPC
     // `scan_start_ns` rather than a post-RPC timestamp.
@@ -1520,7 +1524,9 @@ async fn detached_and_readonly_checkout_preserve_pre_rpc_scan_timestamp() {
         "same-tick overwrite during/after slow checkout --read-only must be detected"
     );
 
-    // Restore clean `keep.txt` with fresh mtime right before detached -> attached `checkout`.
+    // Restore clean `keep.txt` before detached -> attached `checkout`, again with a future mtime
+    // that differs from the cached one.
+    let orig_mtime_2 = orig_mtime + Duration::from_secs(1);
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -1528,8 +1534,8 @@ async fn detached_and_readonly_checkout_preserve_pre_rpc_scan_timestamp() {
             .open(&keep_path)
             .unwrap();
         f.write_all(b"aaaa").unwrap();
+        f.set_modified(orig_mtime_2).unwrap();
     }
-    let orig_mtime_2 = fs::metadata(&keep_path).unwrap().modified().unwrap();
 
     // 2. Slow detached -> attached `checkout` must also persist pre-RPC `scan_start_ns`.
     run_json(
