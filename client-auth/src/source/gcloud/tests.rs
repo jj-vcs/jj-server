@@ -333,7 +333,9 @@ fn error_line_takes_the_first_error_line() {
 fn concurrent_prepares_on_a_current_thread_runtime_run_gcloud_once() {
     let fake = FakeGcloud::new("sleep 0.2\necho run >> \"$DIR/count\"\ncat \"$DIR/token\"");
     fake.set_token(&token_for(ACCOUNT, 3600));
-    let managed = crate::managed::ManagedToken::new(std::sync::Arc::new(fake.source()));
+    let managed = std::sync::Arc::new(crate::managed::ManagedToken::new(std::sync::Arc::new(
+        fake.source(),
+    )));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
