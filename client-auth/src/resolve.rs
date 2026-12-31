@@ -277,6 +277,28 @@ impl OriginCredential {
         }
     }
 
+    /// Whether a `not-admitted` refusal of `sent` may fetch a token now; if so, the caller has to follow
+    /// with [`OriginCredential::set_token_aside_if_current`]. Repeated refusals wait longer each
+    /// time, until [`OriginCredential::admitted`].
+    pub fn start_not_admitted_fetch(&self, sent: Option<&[u8]>) -> bool {
+        match &self.kind {
+            CredentialKind::Managed(token) => token.start_not_admitted_fetch(sent),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_after_not_admitted(&self) -> bool {
+        matches!(&self.kind, CredentialKind::Managed(token) if token.waits_after_not_admitted())
+    }
+
+    /// Records that the server admitted a call with this credential.
+    pub fn admitted(&self) {
+        if let CredentialKind::Managed(token) = &self.kind {
+            token.admitted();
+        }
+    }
+
     /// Whether a fresh token was rejected recently (30 s), so a rejection should neither drop
     /// the token nor fetch another one.
     pub fn refetch_blocked(&self) -> bool {
