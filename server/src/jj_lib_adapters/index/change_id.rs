@@ -269,13 +269,11 @@ impl CommitGraphFetcher for AuthorizedStoreFetcher<'_> {
                     misses
                 };
                 if !to_fetch.is_empty() {
-                    let composite = self.store.composite_store();
                     for chunk in to_fetch.chunks(GRAPH_FETCH_BATCH_SIZE) {
                         self.check_deadline()?;
                         let mut fetched = scoped
-                            .get_or_fetch_batch(
+                            .get_or_fetch_batch_bound(
                                 chunk,
-                                &composite,
                                 &BACKEND_INDEX_READ_SLOTS,
                                 Duration::from_secs(crate::resilience::DEFAULT_RPC_TIMEOUT_SECS),
                             )

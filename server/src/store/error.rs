@@ -78,6 +78,11 @@ pub enum StoreError {
     #[error("storage backend resource exhausted: {0}")]
     ResourceExhausted(String),
 
+    /// What a read has to compute passes a limit of the server, which the caller can only avoid by
+    /// asking for less, or later if other reads use the memory they share. Unlike [`Self::ResourceExhausted`], the caller gets the message.
+    #[error("{0}")]
+    ReadTooLarge(String),
+
     #[error("{0}")]
     AccessDenied(String),
 
@@ -120,6 +125,9 @@ impl From<StoreError> for tonic::Status {
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             err @ StoreError::OutOfRange(_) => tonic::Status::out_of_range(
+                crate::resilience::sanitize_grpc_error_message(&err.to_string()),
+            ),
+            err @ StoreError::ReadTooLarge(_) => tonic::Status::resource_exhausted(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             // Every access denial is an authorization decision, so it carries the reason.
