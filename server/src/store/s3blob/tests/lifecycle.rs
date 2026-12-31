@@ -197,6 +197,10 @@ async fn spawn_mock_s3(state: Arc<MockS3State>) -> String {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let st = state.clone();
+            // A response with a body goes out as two writes (head, then body). With Nagle's
+            // algorithm the body waits for the client's delayed ACK of the head, about 40 ms on
+            // Linux.
+            let _ = stream.set_nodelay(true);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
                 loop {
