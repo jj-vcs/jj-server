@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["server", "daemon", "thin", "testutils", "cli", "lib", "common", "xtask"]
+members = ["server", "daemon", "thin", "testutils", "cli", "lib", "common", "client-auth", "xtask"]
 
 # The server hashes every uploaded file, and the client also hashes files up to 1 MiB, through
 # gix-hash and sha1-checked. Unoptimized, that hashing makes debug builds slow enough to look hung
