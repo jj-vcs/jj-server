@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::{LazyLock, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -61,7 +61,27 @@ const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// enough that a busy daemon does not fail proxied writes, which are not retried.
 const DAEMON_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const DAEMON_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Replaces [`DAEMON_KEEPALIVE_TIMEOUT`]; only tests set it, through
+/// [`set_daemon_keepalive_timeout_for_tests`].
+static DAEMON_KEEPALIVE_TIMEOUT_OVERRIDE: OnceLock<Duration> = OnceLock::new();
 pub(super) const DAEMON_ROUTE_LIVENESS_TTL: Duration = Duration::from_secs(2);
+
+/// Makes daemon channels opened from now on in this process fail an in-flight RPC to a stopped
+/// daemon after `timeout` of keepalive silence instead of [`DAEMON_KEEPALIVE_TIMEOUT`], so tests
+/// of the direct retry do not wait the full production timeout. Channels already in
+/// `DAEMON_ROUTE_CACHE` keep the old timeout: call it before the first daemon RPC. Only the
+/// first call in a process takes effect.
+#[doc(hidden)]
+pub fn set_daemon_keepalive_timeout_for_tests(timeout: Duration) {
+    let _ = DAEMON_KEEPALIVE_TIMEOUT_OVERRIDE.set(timeout);
+}
+
+fn daemon_keepalive_timeout() -> Duration {
+    DAEMON_KEEPALIVE_TIMEOUT_OVERRIDE
+        .get()
+        .copied()
+        .unwrap_or(DAEMON_KEEPALIVE_TIMEOUT)
+}
 
 static SPAWN_LOCK: Mutex<()> = Mutex::const_new(());
 pub(super) static DAEMON_ROUTE_CACHE: LazyLock<StdMutex<HashMap<PathBuf, CachedDaemonState>>> =
@@ -237,7 +257,7 @@ where
                 .tcp_nodelay(true)
                 .connect_timeout(DAEMON_PROBE_TIMEOUT)
                 .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
-                .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT)
+                .keep_alive_timeout(daemon_keepalive_timeout())
                 .connect()
                 .await
         {
@@ -577,7 +597,7 @@ async fn connect_unix_channel(
     let endpoint = Endpoint::try_from("http://[::]:50051")?
         .connect_timeout(DAEMON_PROBE_TIMEOUT)
         .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT);
+        .keep_alive_timeout(daemon_keepalive_timeout());
 
     let channel = endpoint
         .connect_with_connector(service_fn(move |_: tonic::transport::Uri| {
@@ -618,4 +638,21 @@ async fn connect_unix_channel(
         }))
         .await?;
     Ok((channel, peer_pid_verified))
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    /// The daemon read-retry tests run with a shorter keepalive timeout, so this guards the
+    /// production value: no test in this process sets the override.
+    #[test]
+    fn production_keepalive_timeout_is_at_least_five_seconds() {
+        assert_eq!(daemon_keepalive_timeout(), DAEMON_KEEPALIVE_TIMEOUT);
+        // Proxied writes are not retried, so a daemon busy for a few seconds must not fail them.
+        assert!(
+            DAEMON_KEEPALIVE_TIMEOUT >= Duration::from_secs(5),
+            "{DAEMON_KEEPALIVE_TIMEOUT:?}"
+        );
+    }
 }

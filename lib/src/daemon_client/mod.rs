@@ -55,7 +55,7 @@ pub use transport::{
     ExistingDaemonConnection, connect_existing_daemon,
     connect_existing_daemon_any_version_verified, connect_existing_daemon_verified,
     connect_or_spawn_daemon, mark_daemon_unavailable, probe_daemon_channel_health,
-    probe_daemon_channel_health_any_version,
+    probe_daemon_channel_health_any_version, set_daemon_keepalive_timeout_for_tests,
 };
 
 pub use jj_server_common::{
