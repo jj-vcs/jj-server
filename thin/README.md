@@ -66,12 +66,12 @@ Global flags:
 
 * `-R, --workspace <DIR>`: Target workspace root (defaults to searching upward from the current directory).
 * `--json`: Emit structured JSON on stdout.
-* `--token-file <PATH>`: Read a Bearer, OIDC, or Kubernetes `TokenReview` token from a file.
+* `--token-file <PATH>`: Read a Bearer, OIDC, or Kubernetes `TokenReview` token from a file. It replaces `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` and is bound to origins the same way (see below).
 * `--max-message-bytes <BYTES>`: Maximum gRPC message size (`JJ_SERVER_MAX_MESSAGE_BYTES`, default 256 MiB).
 
 ## Authentication and Local State
 
-jj-server-thin resolves Bearer tokens in this order: `--token-file`, `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`, `JJ_SERVER_CLIENT_AUTH_TOKEN`. Optional commit-scoped read tokens are read from `JJ_SERVER_COMMIT_TOKEN` and sent in `x-jj-server-commit-token`. Credentials live only in process memory on sensitive gRPC metadata headers and are never written to `.jj-server-thin/state.json`.
+jj-server-thin uses the credential bound to the server's origin in the user-level credentials file (see [Client Credentials and Transport](../docs/decisions/authentication.md#client-credentials-and-transport)). `--token-file` replaces `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE`, which takes precedence over `JJ_SERVER_CLIENT_AUTH_TOKEN`. The flag and the two variables, which are deprecated, apply only to the origins listed in `JJ_SERVER_CLIENT_AUTH_ORIGINS`, or, when that is unset, to every `https://` or loopback server with a warning; the server comes from `.jj-server-thin/state.json` in the working directory, so the flag alone does not choose where its token goes. A token from `--token-file` or a variable and a credentials-file entry for the same origin is an error. Optional commit-scoped read tokens are read from `JJ_SERVER_COMMIT_TOKEN` and sent in `x-jj-server-commit-token`, under the same origin rules; when one is sent, the Bearer token is not. When credentials are configured and none is bound to the server's origin, the command fails before anything is sent. A non-loopback `http://` server gets a credential only if its credentials-file entry sets `allow_plaintext = true`, or if it is listed in `JJ_SERVER_CLIENT_AUTH_ORIGINS`, which sends it with a warning; with `JJ_SERVER_CLIENT_AUTH_ORIGINS` unset, the flag and the variables are refused for it. Credentials live only in process memory on sensitive gRPC metadata headers and are never written to `.jj-server-thin/state.json`.
 
 On Unix, `.jj-server-thin` is created with `0700` permissions (rejecting symlinks) and `state.json` is written via atomic write-then-rename with `0600` permissions.
 

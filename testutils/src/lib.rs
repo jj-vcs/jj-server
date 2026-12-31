@@ -167,7 +167,10 @@ impl DaemonSandbox {
 
     /// The `jj` binary, with auto-started daemons and daemon config kept in this sandbox. The
     /// user's jj config is ignored (`JJ_CONFIG=""`), so settings such as a `revsets.log` that
-    /// mentions `@` cannot change test results.
+    /// mentions `@` cannot change test results. The user's client credentials are ignored too:
+    /// every `JJ_SERVER_CLIENT_AUTH*` variable and `JJ_SERVER_COMMIT_TOKEN` are removed, and
+    /// `XDG_CONFIG_HOME` points into the sandbox, so no personal credentials file applies.
+    /// A test can set either again on the returned command.
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = find_jj_cmd();
         cmd.env("JJ_CONFIG", "");
@@ -175,8 +178,12 @@ impl DaemonSandbox {
             cmd.env_remove(var);
         }
         cmd.env_remove("JJ_SERVER_USE_DAEMON");
-        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
-        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE");
+        for (name, _) in std::env::vars_os() {
+            if is_client_credential_env_var(&name) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.env("XDG_CONFIG_HOME", self.dir.path().join("xdg-config"));
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
         cmd.env("JJ_SERVER_DAEMON_DIR", self.dir.path().join("daemon"));
         cmd.env("JJ_SERVER_CACHE_DIR", self.dir.path().join("cache"));
@@ -186,6 +193,13 @@ impl DaemonSandbox {
         );
         cmd
     }
+}
+
+/// Whether `name` is a client credential variable (`JJ_SERVER_CLIENT_AUTH*` or
+/// `JJ_SERVER_COMMIT_TOKEN`), which test commands must not inherit.
+pub fn is_client_credential_env_var(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with("JJ_SERVER_CLIENT_AUTH") || n == "JJ_SERVER_COMMIT_TOKEN")
 }
 
 impl Default for DaemonSandbox {
