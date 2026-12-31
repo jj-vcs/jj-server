@@ -31,7 +31,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::SqliteMetadataStore;
 use crate::store::{
-    OpId, Receipted, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    HeadsUpdate, OpId, Receipted, RequestReceipt, StoreError, StoreResult,
     collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
@@ -70,7 +70,7 @@ pub(super) fn publish_operation_in_tx(
     old_ids: &[Vec<u8>],
     external_view_id: Option<&[u8]>,
     required_parents: &[Vec<u8>],
-) -> StoreResult<(Vec<OpId>, bool)> {
+) -> StoreResult<(HeadsUpdate, bool)> {
     let repo_row: Option<(String, String)> = tx
         .query_row(
             "SELECT project_id, op_heads_json FROM repositories WHERE repo_id = ?1",
@@ -91,7 +91,7 @@ pub(super) fn publish_operation_in_tx(
         expected_project_id,
         "publishing operation",
     )?;
-    let mut current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
+    let current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
 
     let published: Option<i64> = tx
         .query_row(
@@ -104,7 +104,7 @@ pub(super) fn publish_operation_in_tx(
             StoreError::Backend(format!("SQLite select operation published failed: {e}"))
         })?;
     if published.is_some_and(|p| p != 0) {
-        return Ok((current_heads, true));
+        return Ok((HeadsUpdate::unchanged(current_heads), true));
     }
 
     if let Some(ext_view_id) = external_view_id {
@@ -159,8 +159,8 @@ pub(super) fn publish_operation_in_tx(
     )
     .map_err(|e| StoreError::Backend(format!("SQLite publish operation failed: {e}")))?;
 
-    apply_op_heads_mutation(&mut current_heads, old_ids, op_id);
-    let encoded = encode_hex_id_list_json(&current_heads, "op_heads")?;
+    let update = HeadsUpdate::apply(current_heads, old_ids, op_id);
+    let encoded = encode_hex_id_list_json(&update.heads, "op_heads")?;
 
     tx.execute(
         "UPDATE repositories SET op_heads_json = ?1 WHERE repo_id = ?2",
@@ -168,7 +168,7 @@ pub(super) fn publish_operation_in_tx(
     )
     .map_err(|e| StoreError::Backend(format!("SQLite update op_heads failed: {e}")))?;
 
-    Ok((current_heads, false))
+    Ok((update, false))
 }
 
 impl SqliteMetadataStore {
@@ -330,7 +330,7 @@ impl SqliteMetadataStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let old_ids = old_ids.to_vec();
@@ -364,7 +364,7 @@ impl SqliteMetadataStore {
                 "updating op heads",
             )?;
 
-            let mut current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
+            let current_heads = decode_hex_id_list_json(&raw, "op_heads")?;
             let published: Option<i64> = tx
                 .query_row(
                     "SELECT published FROM operations WHERE repo_id = ?1 AND op_id = ?2",
@@ -388,10 +388,10 @@ impl SqliteMetadataStore {
                     .iter()
                     .any(|h| h.as_slice() == new_id.as_slice())
             {
-                return Ok(current_heads);
+                return Ok(HeadsUpdate::unchanged(current_heads));
             }
-            apply_op_heads_mutation(&mut current_heads, &old_ids, &new_id);
-            let encoded = encode_hex_id_list_json(&current_heads, "op_heads")?;
+            let update = HeadsUpdate::apply(current_heads, &old_ids, &new_id);
+            let encoded = encode_hex_id_list_json(&update.heads, "op_heads")?;
 
             tx.execute(
                 "UPDATE repositories SET op_heads_json = ?1 WHERE repo_id = ?2",
@@ -413,7 +413,7 @@ impl SqliteMetadataStore {
                 StoreError::Backend(format!("SQLite commit update_op_heads failed: {e}"))
             })?;
 
-            Ok(current_heads)
+            Ok(update)
         })
         .await
     }
@@ -429,7 +429,7 @@ impl SqliteMetadataStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let view_id = view_id.to_vec();
@@ -454,7 +454,7 @@ impl SqliteMetadataStore {
                     StoreError::Backend(format!("SQLite begin publish_operation tx failed: {e}"))
                 })?;
 
-            let (current_heads, _) = publish_operation_in_tx(
+            let (update, _) = publish_operation_in_tx(
                 &tx,
                 &repo_id,
                 expected_project_id.as_deref(),
@@ -470,7 +470,7 @@ impl SqliteMetadataStore {
                 StoreError::Backend(format!("SQLite commit publish_operation failed: {e}"))
             })?;
 
-            Ok(current_heads)
+            Ok(update)
         })
         .await
     }
@@ -941,7 +941,7 @@ impl SqliteMetadataStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.update_op_heads_inner(repo_id, None, old_ids, new_id, false)
             .await
     }
@@ -953,7 +953,7 @@ impl SqliteMetadataStore {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.update_op_heads_inner(
             repo_id,
             Some(expected_project_id),
@@ -972,7 +972,7 @@ impl SqliteMetadataStore {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.publish_operation_inner(repo_id, None, view_id, view, op_id, op, old_ids, false)
             .await
     }
@@ -988,7 +988,7 @@ impl SqliteMetadataStore {
         op: &Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.publish_operation_inner(
             repo_id,
             Some(expected_project_id),
@@ -1018,7 +1018,7 @@ impl SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         let receipt = receipt.clone();
         let repo_id = repo_id.to_string();
         let expected_project_id = expected_project_id.to_string();
@@ -1046,7 +1046,7 @@ impl SqliteMetadataStore {
                         "SQLite begin publish_operation_with_workspace tx failed: {e}"
                     ))
                 })?;
-            let (current_heads, already_published) = publish_operation_in_tx(
+            let (update, already_published) = publish_operation_in_tx(
                 &tx,
                 &repo_id,
                 Some(&expected_project_id),
@@ -1061,10 +1061,10 @@ impl SqliteMetadataStore {
             // A receipt means that an earlier call published the operation and moved this record:
             // a replay, which changes nothing (the publish above did nothing either).
             if super::receipts::find_receipt(&tx, &repo_id, &receipt)?.is_some() {
-                return Ok(Receipted::replay(current_heads));
+                return Ok(Receipted::replay(update));
             }
             // The operation is in this transaction now: no separate existence check.
-            super::workspaces::put_workspace_cas_in_tx(
+            let written = super::workspaces::put_workspace_cas_in_tx(
                 &tx,
                 Some(&expected_project_id),
                 &ws,
@@ -1078,7 +1078,7 @@ impl SqliteMetadataStore {
                     "SQLite commit publish_operation_with_workspace failed: {e}"
                 ))
             })?;
-            Ok(Receipted::fresh(current_heads))
+            Ok(Receipted::ran(update, written))
         })
         .await
     }

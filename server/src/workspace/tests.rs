@@ -1648,7 +1648,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -1658,7 +1658,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -1677,7 +1677,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             op_id: &[u8],
             op: &Operation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -1693,7 +1693,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             op: &Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,

@@ -433,7 +433,7 @@ impl MetadataStore for CountingMetadataStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -443,7 +443,7 @@ impl MetadataStore for CountingMetadataStore {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(
                 repo_id,
@@ -462,7 +462,7 @@ impl MetadataStore for CountingMetadataStore {
         op_id: &[u8],
         op: &ProtoOperation,
         old_ids: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
@@ -478,7 +478,7 @@ impl MetadataStore for CountingMetadataStore {
         op: &ProtoOperation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(
                 repo_id,
@@ -3945,7 +3945,7 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -3955,7 +3955,7 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .update_op_heads_for_project(
                     repo_id,
@@ -3974,7 +3974,7 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             op_id: &[u8],
             op: &ProtoOperation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -3990,7 +3990,7 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             op: &ProtoOperation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_for_project(
                     repo_id,

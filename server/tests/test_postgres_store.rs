@@ -916,7 +916,7 @@ async fn test_postgres_operations_publish_atomic_and_concurrent_op_heads() {
         )
         .await
         .unwrap();
-    assert_eq!(heads, vec![op_sib_id.clone()]);
+    assert_eq!(heads.heads, vec![op_sib_id.clone()]);
 
     // Prefix resolution on operations (odd and even nibbles).
     assert_eq!(
@@ -946,7 +946,10 @@ async fn test_postgres_operations_publish_atomic_and_concurrent_op_heads() {
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_a, vec![op_sib_id.clone(), op_a_id.clone()]);
+    assert_eq!(
+        heads_after_a.heads,
+        vec![op_sib_id.clone(), op_a_id.clone()]
+    );
     assert_eq!(
         meta.get_repo_project_and_op_heads(&repo_pub).await.unwrap(),
         (repo_pub.clone(), vec![op_sib_id.clone(), op_a_id.clone()])
@@ -991,7 +994,7 @@ async fn test_postgres_operations_publish_atomic_and_concurrent_op_heads() {
         )
         .await
         .unwrap();
-    assert_eq!(retry_a, vec![op_merge_id.clone()]);
+    assert_eq!(retry_a.heads, vec![op_merge_id.clone()]);
 
     // Concurrent `update_op_heads` race preserves all sibling heads.
     let repo_race = unique_id("repo_race");
@@ -1981,7 +1984,7 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_update, vec![op1_id.clone()]);
+    assert_eq!(heads_after_update.heads, vec![op1_id.clone()]);
 
     let view2_id = random_bytes(16);
     let view2 = make_view(root_commit.clone());
@@ -2000,7 +2003,7 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_publish, vec![op2_id.clone()]);
+    assert_eq!(heads_after_publish.heads, vec![op2_id.clone()]);
 
     let op3_id = random_bytes(16);
     let op3 = make_op(&view2_id, vec![op2_id.clone()], "op3");
@@ -2160,19 +2163,19 @@ async fn test_postgres_update_op_heads_retry_does_not_resurrect_superseded_and_p
         .update_op_heads(&repo_retry, std::slice::from_ref(&root_op), &op_a)
         .await
         .unwrap();
-    assert_eq!(heads_a, vec![op_a.clone()]);
+    assert_eq!(heads_a.heads, vec![op_a.clone()]);
 
     let heads_b = meta
         .update_op_heads(&repo_retry, std::slice::from_ref(&op_a), &op_b)
         .await
         .unwrap();
-    assert_eq!(heads_b, vec![op_b.clone()]);
+    assert_eq!(heads_b.heads, vec![op_b.clone()]);
 
     let retry_a = meta
         .update_op_heads(&repo_retry, std::slice::from_ref(&root_op), &op_a)
         .await
         .unwrap();
-    assert_eq!(retry_a, vec![op_b.clone()]);
+    assert_eq!(retry_a.heads, vec![op_b.clone()]);
     assert_eq!(
         meta.get_op_heads(&repo_retry).await.unwrap(),
         Some(vec![op_b.clone()])
@@ -2209,13 +2212,13 @@ async fn test_postgres_update_op_heads_retry_does_not_resurrect_superseded_and_p
         .update_op_heads(&repo_prune, &[], &op_desc)
         .await
         .unwrap();
-    assert_eq!(divergent, vec![op_anc.clone(), op_desc.clone()]);
+    assert_eq!(divergent.heads, vec![op_anc.clone(), op_desc.clone()]);
 
     let pruned = meta
         .update_op_heads(&repo_prune, &[op_anc.clone(), op_desc.clone()], &op_desc)
         .await
         .unwrap();
-    assert_eq!(pruned, vec![op_desc.clone()]);
+    assert_eq!(pruned.heads, vec![op_desc.clone()]);
     assert_eq!(
         meta.get_op_heads(&repo_prune).await.unwrap(),
         Some(vec![op_desc])
@@ -2890,7 +2893,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
         .await
         .unwrap();
     assert_eq!(
-        after_replay,
+        after_replay.heads,
         vec![newer_op_id.clone()],
         "replaying already-published CAS winner must not resurrect it"
     );

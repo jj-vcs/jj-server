@@ -851,7 +851,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             )
             .await
             .unwrap();
-        assert_eq!(heads, vec![op_id.clone()]);
+        assert_eq!(heads.heads, vec![op_id.clone()]);
 
         let op2_id = vec![0xcc; jj_server_common::OPERATION_ID_LENGTH];
         let op2 = Operation {
@@ -872,7 +872,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             )
             .await
             .unwrap();
-        assert_eq!(heads2, vec![op2_id.clone()]);
+        assert_eq!(heads2.heads, vec![op2_id.clone()]);
 
         let op3_id = vec![0xdd; jj_server_common::OPERATION_ID_LENGTH];
         let op3 = Operation {
@@ -1261,7 +1261,7 @@ impl MetadataStore for NamespaceLookupCountingMeta {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -1271,7 +1271,7 @@ impl MetadataStore for NamespaceLookupCountingMeta {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(
                 repo_id,
@@ -1290,7 +1290,7 @@ impl MetadataStore for NamespaceLookupCountingMeta {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
@@ -1305,7 +1305,7 @@ impl MetadataStore for NamespaceLookupCountingMeta {
         op: &Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(
                 repo_id,

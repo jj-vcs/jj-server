@@ -43,6 +43,9 @@ struct ManagedChild {
     child: std::process::Child,
     stdout_drain: Option<std::thread::JoinHandle<()>>,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
+    /// What the child printed on stdout after its listening address, up to
+    /// [`MAX_CAPTURED_LOG_BYTES`].
+    log: Arc<Mutex<Vec<u8>>>,
 }
 
 impl ManagedChild {
@@ -51,6 +54,7 @@ impl ManagedChild {
             child,
             stdout_drain: None,
             stderr_drain: None,
+            log: Arc::default(),
         }
     }
 }
@@ -78,6 +82,13 @@ pub struct ServerGuard {
 impl ServerGuard {
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The server's log so far, from its listening address on. A line may arrive a moment after
+    /// the RPC that caused it, so wait for the one you need.
+    pub fn log(&self) -> String {
+        let log = self._child.log.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&log).into_owned()
     }
 
     pub fn metrics_addr(&self) -> Option<std::net::SocketAddr> {
@@ -369,6 +380,9 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "REVSET_REJECT_UNBOUNDED_SCANS",
 ];
 
+/// Longest server log a test can read with [`ServerGuard::log`]; the rest is dropped.
+const MAX_CAPTURED_LOG_BYTES: usize = 4 * 1024 * 1024;
+
 enum StdoutStartupError {
     ClosedBeforeAddress,
     ReadFailed(std::io::Error),
@@ -440,6 +454,7 @@ async fn try_spawn_listening_child(
         Result<(String, Option<std::net::SocketAddr>), StdoutStartupError>,
     >();
 
+    let log = Arc::clone(&managed.log);
     let stdout_drain = std::thread::Builder::new()
         .name("jj-srv-stdout".to_string())
         .spawn(move || {
@@ -472,6 +487,15 @@ async fn try_spawn_listening_child(
             };
 
             if delivered {
+                // Lines go to the buffer as they come, so a test can wait for one.
+                let mut line = Vec::new();
+                while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                    if log.len() + line.len() > MAX_CAPTURED_LOG_BYTES {
+                        break;
+                    }
+                    log.append(&mut line);
+                }
                 let _ = std::io::copy(&mut reader, &mut std::io::sink());
             }
         })

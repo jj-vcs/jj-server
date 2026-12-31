@@ -28,6 +28,7 @@ use jj_server_common::v1::{
 use sha2::{Digest as _, Sha256};
 
 use super::Inner;
+use crate::auth::DeletionAudit;
 use crate::backend::validate_identifier;
 
 /// Largest Admin gRPC message, in bytes, whatever `--grpc-max-message-bytes` allows.
@@ -128,13 +129,12 @@ impl Admin for JjServerAdminService {
                 )));
             }
         }
-        let existed = store.is_project_registered(&project_id).await?;
         // Also for a project that exists: the repeat changes nothing, and is audited as one.
-        store.register_project(&project_id, None).await?;
+        let created = store.register_project(&project_id, None).await?;
         Ok(tonic::Response::new(RegisterProjectResponse {
             project_id,
             object_format: ObjectFormat::Sha1 as i32,
-            created: !existed,
+            created,
             created_at_unix_ms: 0,
         }))
     }
@@ -144,17 +144,7 @@ impl Admin for JjServerAdminService {
         request: tonic::Request<DeleteRepositoryRequest>,
     ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
         let store = self.inner.authorizer.authorize_write(&request)?;
-        let remote_addr = request
-            .remote_addr()
-            .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-        let caller = store.caller_identity();
-        let caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str());
-        let caller_issuer = caller.and_then(|c| c.issuer());
-        let caller_subject = caller.map(|c| c.subject());
-        let caller_uid = caller.and_then(|c| c.actor_uid());
-        let caller_principal = caller.and_then(|c| c.principal()).map(|p| p.encode());
-        let caller_email = caller.and_then(|c| c.email());
-        let caller_role = caller.map(|c| c.audit_role());
+        let remote_addr = request.remote_addr();
         let req = request.into_inner();
         let repo_id = req.repo_id.trim();
         validate_identifier(repo_id, "repo_id")?;
@@ -165,6 +155,12 @@ impl Admin for JjServerAdminService {
             validate_identifier(project_id, "project_id")?;
             Some(project_id)
         };
+        let mut audit = DeletionAudit::new(
+            store.caller_identity(),
+            remote_addr,
+            repo_id,
+            expected_project,
+        );
         let delete_res: Result<
             (bool, Vec<String>, tokio::sync::OwnedMutexGuard<()>),
             tonic::Status,
@@ -203,6 +199,7 @@ impl Admin for JjServerAdminService {
                     candidate_projects.push(pid);
                 }
             }
+            audit.sent_to_store();
             let deleted = store.delete_repository(repo_id, expected_project).await?;
             Ok((deleted, candidate_projects, guard))
         }
@@ -218,27 +215,13 @@ impl Admin for JjServerAdminService {
                         .repo_cache
                         .invalidate_repo_projects(repo_id, &[expected]);
                 }
-                tracing::warn!(
-                    target: "audit",
-                    event = "delete_repository_rejected",
-                    repo_id = %repo_id,
-                    project_id = ?expected_project,
-                    remote_addr = %remote_addr,
-                    caller_kind = caller_kind,
-                    caller_issuer = ?caller_issuer,
-                    caller_subject = ?caller_subject,
-                    caller_principal = ?caller_principal,
-                    caller_email = ?caller_email,
-                    caller_role = ?caller_role,
-                    caller_uid = ?caller_uid,
-                    code = ?status.code(),
-                    error = %status.message(),
-                    "Repository deletion rejected"
-                );
+                audit.failed(&status);
                 return Err(status);
             }
         };
 
+        // Before the cleanup below: the repository is gone even if the caller hangs up there.
+        audit.deleted(deleted);
         self.inner
             .cleanup_deleted_repo_locked(
                 &guard,
@@ -252,22 +235,6 @@ impl Admin for JjServerAdminService {
             self.inner.metrics.record_repository_deleted(repo_id);
         }
         drop(guard);
-        tracing::warn!(
-            target: "audit",
-            event = "delete_repository",
-            repo_id = %repo_id,
-            project_id = ?expected_project,
-            remote_addr = %remote_addr,
-            caller_kind = caller_kind,
-            caller_issuer = ?caller_issuer,
-            caller_subject = ?caller_subject,
-            caller_principal = ?caller_principal,
-            caller_email = ?caller_email,
-            caller_role = ?caller_role,
-            caller_uid = ?caller_uid,
-            existed = deleted,
-            "Repository deleted"
-        );
         Ok(tonic::Response::new(DeleteRepositoryResponse { deleted }))
     }
 

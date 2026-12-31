@@ -29,7 +29,7 @@ use jj_server_common::with_canonical_head_ids;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
-use crate::store::{OpId, Receipted, RequestReceipt, StoreError, StoreResult};
+use crate::store::{Receipted, RequestReceipt, StoreError, StoreResult};
 
 impl CompositeStore {
     pub async fn get_workspace(
@@ -138,7 +138,7 @@ impl CompositeStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "op_id must not be ROOT_OPERATION_ID".to_string(),

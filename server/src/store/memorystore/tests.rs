@@ -149,7 +149,7 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         )
         .await
         .unwrap();
-    assert_eq!(heads, vec![op_sib_id.clone()]);
+    assert_eq!(heads.heads, vec![op_sib_id.clone()]);
 
     let heads_after_a = meta
         .publish_operation_atomic(
@@ -162,7 +162,10 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         )
         .await
         .unwrap();
-    assert_eq!(heads_after_a, vec![op_sib_id.clone(), op_a_id.clone()]);
+    assert_eq!(
+        heads_after_a.heads,
+        vec![op_sib_id.clone(), op_a_id.clone()]
+    );
 
     // WriteOperation(op_b) -> PublishOperation(op_b, old_ids=[]) adds op_b to OpHeads.
     let op_b_id = vec![0x33; 16];
@@ -175,7 +178,7 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         .await
         .unwrap();
     assert_eq!(
-        heads_after_b,
+        heads_after_b.heads,
         vec![op_sib_id.clone(), op_a_id.clone(), op_b_id.clone()]
     );
 
@@ -209,7 +212,7 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         )
         .await
         .unwrap();
-    assert_eq!(retry_a, vec![op_merge_id.clone()]);
+    assert_eq!(retry_a.heads, vec![op_merge_id.clone()]);
 
     // Re-calling put_operation(op_a) and put_operation(op_merge) must NOT reset
     // published back to false.
@@ -230,7 +233,7 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         )
         .await
         .unwrap();
-    assert_eq!(retry_a_after_rewrite, vec![op_merge_id.clone()]);
+    assert_eq!(retry_a_after_rewrite.heads, vec![op_merge_id.clone()]);
 
     // Also verify update_op_heads marks op_next as published so superseding + retry won't resurrect.
     let op_next_id = vec![0x55; 16];
@@ -245,7 +248,7 @@ async fn test_memory_publish_operation_tracks_published_flag_accurately() {
         .publish_operation_atomic("repo-pub", &view_id, &view, &op_merge_id, &op_merge, &[])
         .await
         .unwrap();
-    assert_eq!(retry_merge, vec![op_next_id]);
+    assert_eq!(retry_merge.heads, vec![op_next_id]);
 }
 
 #[tokio::test]

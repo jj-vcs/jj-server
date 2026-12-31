@@ -51,7 +51,7 @@ use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::store::Store as JjStore;
 use lru::LruCache;
 
-use crate::auth::{AccessMode, ReadAccess, RepoAccess, WriteAccess};
+use crate::auth::{AccessMode, ChangeAudit, ReadAccess, RepoAccess, WriteAccess};
 use crate::auth::{CallerIdentity, CallerKind};
 use crate::jj_lib_adapters::{
     IndexWalkBudget, IndexWalkBudgetExceeded, IndexWalkLimits, MAX_COMMIT_PREFIX_LOOKUPS,
@@ -911,6 +911,7 @@ struct CasOpHeadsStore {
     repo_id: String,
     project_id: String,
     writable: bool,
+    audit: ChangeAudit,
 }
 
 impl std::fmt::Debug for CasOpHeadsStore {
@@ -942,18 +943,21 @@ impl OpHeadsStore for CasOpHeadsStore {
             });
         }
         let old_vec: Vec<Vec<u8>> = old_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
-        self.store
+        let change = self.audit.heads(&self.repo_id, &old_vec, new_id.as_bytes());
+        let res = self
+            .store
             .compare_and_swap_op_heads_for_project(
                 &self.repo_id,
                 &self.project_id,
                 &old_vec,
                 new_id.as_bytes(),
             )
-            .await
-            .map_err(|e| OpHeadsStoreError::Write {
-                new_op_id: new_id.clone(),
-                source: e.into(),
-            })
+            .await;
+        change.settle_swap(&res);
+        res.map_err(|e| OpHeadsStoreError::Write {
+            new_op_id: new_id.clone(),
+            source: e.into(),
+        })
     }
 
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
@@ -1015,6 +1019,7 @@ pub(crate) struct RepoContext<A: AccessMode = ReadAccess> {
     repo_id: String,
     identity: Option<CallerIdentity>,
     repo_bound: bool,
+    audit: ChangeAudit,
     access: PhantomData<A>,
     repo_cache: Arc<RepoCache>,
     shared_commit_graph_cache: Option<ScopedCommitGraphCache>,
@@ -1030,7 +1035,7 @@ impl<A: AccessMode> RepoContext<A> {
         kill_switch: ReconcileKillSwitch,
         metrics: ServerMetrics,
     ) -> Self {
-        let (store, project_id, repo_id, identity, repo_bound, shared_commit_graph_cache) =
+        let (store, project_id, repo_id, identity, repo_bound, shared_commit_graph_cache, audit) =
             access.into_parts();
         Self {
             store,
@@ -1038,6 +1043,7 @@ impl<A: AccessMode> RepoContext<A> {
             repo_id,
             identity,
             repo_bound,
+            audit,
             access: PhantomData,
             repo_cache,
             shared_commit_graph_cache,
@@ -1264,6 +1270,18 @@ impl<A: AccessMode> RepoContext<A> {
         self.loader_with_stores(expected_heads, bounded_op_cache, op_store, index_store)
     }
 
+    /// The operation heads store of this call: a head it moves is logged with this call's caller
+    /// and RPC.
+    fn cas_op_heads_store(&self) -> Arc<dyn OpHeadsStore> {
+        Arc::new(CasOpHeadsStore {
+            store: self.store.clone(),
+            repo_id: self.repo_id.clone(),
+            project_id: self.project_id.clone(),
+            writable: A::WRITABLE,
+            audit: self.audit.clone(),
+        })
+    }
+
     fn loader_with_stores(
         &self,
         expected_heads: Option<Vec<Vec<u8>>>,
@@ -1285,13 +1303,9 @@ impl<A: AccessMode> RepoContext<A> {
                 self.repo_id.clone(),
                 self.project_id.clone(),
                 heads,
+                Some(self.audit.clone()),
             )),
-            None => Arc::new(CasOpHeadsStore {
-                store: self.store.clone(),
-                repo_id: self.repo_id.clone(),
-                project_id: self.project_id.clone(),
-                writable: A::WRITABLE,
-            }),
+            None => self.cas_op_heads_store(),
         };
         Ok(RepoLoader::new(
             settings,
@@ -1449,6 +1463,32 @@ impl RepoContext<WriteAccess> {
             .insert_if_epoch(key, op_id, cached_repo, expected_epoch);
     }
 
+    /// A cached repository for this call. A transaction publishes through the operation heads
+    /// store its repository was loaded with, and the cached one logs under the RPC of the call
+    /// that loaded it.
+    fn with_own_op_heads_store(&self, cached: &Arc<ReadonlyRepo>) -> Arc<ReadonlyRepo> {
+        let loader = cached.loader();
+        let index = cached
+            .readonly_index()
+            .downcast_ref::<ServerIndex>()
+            .cloned()
+            .unwrap_or_else(|| self.build_server_index(true));
+        RepoLoader::new(
+            loader.settings().clone(),
+            Arc::clone(loader.store()),
+            Arc::clone(loader.workspace_store()),
+            Arc::clone(loader.op_store()),
+            self.cas_op_heads_store(),
+            Arc::clone(loader.index_store()),
+            Arc::clone(loader.submodule_store()),
+        )
+        .create_from(
+            cached.operation().clone(),
+            cached.view().clone(),
+            Box::new(index),
+        )
+    }
+
     /// The same repository, project, caller and cache, with read-only adapters: a write grant
     /// includes the read.
     fn read_only(&self) -> RepoContext<ReadAccess> {
@@ -1458,6 +1498,7 @@ impl RepoContext<WriteAccess> {
             repo_id: self.repo_id.clone(),
             identity: self.identity.clone(),
             repo_bound: self.repo_bound,
+            audit: self.audit.clone(),
             access: PhantomData,
             repo_cache: Arc::clone(&self.repo_cache),
             shared_commit_graph_cache: self.shared_commit_graph_cache.clone(),
@@ -1482,6 +1523,7 @@ impl RepoContext<WriteAccess> {
             store,
             project_id,
             repo_id,
+            audit: ChangeAudit::current(identity.clone()),
             identity,
             repo_bound: true,
             access: PhantomData,
@@ -1503,17 +1545,25 @@ impl RepoContext<WriteAccess> {
                 workspace.repo_id
             )));
         }
-        self.store
+        let change = self
+            .audit
+            .workspace_update(&self.repo_id, &workspace.workspace_name);
+        let res = self
+            .store
             .put_workspace_cas_for_project(&self.project_id, workspace, expected_operation_id, None)
-            .await
-            .map(|_| ())
+            .await;
+        change.settle_receipted(&res, |()| None);
+        res.map(|_| ())
     }
 
     pub(super) async fn delete_workspace(&self, workspace_name: &str) -> StoreResult<bool> {
-        self.store
+        let change = self.audit.workspace_delete(&self.repo_id, workspace_name);
+        let res = self
+            .store
             .delete_workspace_for_project(&self.repo_id, &self.project_id, workspace_name, None)
-            .await
-            .map(|deleted| deleted.answer)
+            .await;
+        change.settle_delete(&res);
+        res.map(|deleted| deleted.answer)
     }
 
     pub(super) async fn put_file(&self, file_id: &[u8], content: bytes::Bytes) -> StoreResult<()> {
@@ -1561,7 +1611,7 @@ impl RepoContext<WriteAccess> {
                 let cache_key = if cache_enabled {
                     let key = self.cache_key();
                     if let Some(cached) = self.repo_cache.get(&key, &heads[0]) {
-                        return Ok(cached);
+                        return Ok(self.with_own_op_heads_store(&cached));
                     }
                     Some(key)
                 } else {

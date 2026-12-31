@@ -14,6 +14,19 @@
 
 use super::super::*;
 
+/// The answer of a call that changed the heads.
+fn moved(heads: Vec<OpId>) -> HeadsUpdate {
+    HeadsUpdate {
+        heads,
+        changed: true,
+    }
+}
+
+/// The answer of a call that found its operation published already.
+fn unmoved(heads: Vec<OpId>) -> HeadsUpdate {
+    HeadsUpdate::unchanged(heads)
+}
+
 /// The receipt that `PublishOperation` derives for a call without a request id.
 fn publish_receipt(op_id: &[u8], ws: &WorkspaceState) -> RequestReceipt {
     use prost::Message as _;
@@ -64,14 +77,14 @@ async fn test_concurrent_op_heads_preserve_siblings_even_after_race() {
         .update_op_heads("repo-1", std::slice::from_ref(&root_op), &op_a)
         .await
         .unwrap();
-    assert_eq!(heads_after_a, vec![op_a.clone()]);
+    assert_eq!(heads_after_a.heads, vec![op_a.clone()]);
 
     // Agent B concurrently started from [root] and submits [op_b]; both [op_a, op_b] survive.
     let heads_after_b = store
         .update_op_heads("repo-1", std::slice::from_ref(&root_op), &op_b)
         .await
         .unwrap();
-    assert_eq!(heads_after_b, vec![op_a.clone(), op_b.clone()]);
+    assert_eq!(heads_after_b.heads, vec![op_a.clone(), op_b.clone()]);
 
     // Reconciling [op_a, op_b] -> [op_c] collapses heads back to [op_c].
     let op_c = vec![0x30; 16];
@@ -83,7 +96,7 @@ async fn test_concurrent_op_heads_preserve_siblings_even_after_race() {
         .update_op_heads("repo-1", &[op_a, op_b], &op_c)
         .await
         .unwrap();
-    assert_eq!(heads_after_c, vec![op_c]);
+    assert_eq!(heads_after_c.heads, vec![op_c]);
 }
 
 #[tokio::test]
@@ -128,13 +141,13 @@ async fn test_update_op_heads_retry_does_not_resurrect_superseded_and_preserves_
             .update_op_heads("repo-retry", std::slice::from_ref(&root_op), &op_a)
             .await
             .unwrap();
-        assert_eq!(heads_a, vec![op_a.clone()], "{}", meta.backend_name());
+        assert_eq!(heads_a.heads, vec![op_a.clone()], "{}", meta.backend_name());
 
         let heads_b = meta
             .update_op_heads("repo-retry", std::slice::from_ref(&op_a), &op_b)
             .await
             .unwrap();
-        assert_eq!(heads_b, vec![op_b.clone()], "{}", meta.backend_name());
+        assert_eq!(heads_b.heads, vec![op_b.clone()], "{}", meta.backend_name());
 
         // Retrying update_op_heads([root], op_a) after op_a was superseded by op_b must NOT
         // resurrect op_a as a divergent head.
@@ -142,7 +155,7 @@ async fn test_update_op_heads_retry_does_not_resurrect_superseded_and_preserves_
             .update_op_heads("repo-retry", std::slice::from_ref(&root_op), &op_a)
             .await
             .unwrap();
-        assert_eq!(retry_a, vec![op_b.clone()], "{}", meta.backend_name());
+        assert_eq!(retry_a.heads, vec![op_b.clone()], "{}", meta.backend_name());
         assert_eq!(
             meta.get_op_heads("repo-retry").await.unwrap(),
             Some(vec![op_b.clone()]),
@@ -173,7 +186,7 @@ async fn test_update_op_heads_retry_does_not_resurrect_superseded_and_preserves_
             .await
             .unwrap();
         assert_eq!(
-            divergent,
+            divergent.heads,
             vec![op_anc.clone(), op_desc.clone()],
             "{}",
             meta.backend_name()
@@ -183,7 +196,12 @@ async fn test_update_op_heads_retry_does_not_resurrect_superseded_and_preserves_
             .update_op_heads("repo-prune", &[op_anc.clone(), op_desc.clone()], &op_desc)
             .await
             .unwrap();
-        assert_eq!(pruned, vec![op_desc.clone()], "{}", meta.backend_name());
+        assert_eq!(
+            pruned.heads,
+            vec![op_desc.clone()],
+            "{}",
+            meta.backend_name()
+        );
         assert_eq!(
             meta.get_op_heads("repo-prune").await.unwrap(),
             Some(vec![op_desc]),
@@ -301,7 +319,7 @@ async fn test_composite_store_rejects_root_operation_id_as_new_op_head() {
             .update_op_heads("repo-root-guard", std::slice::from_ref(&root_op), &op_a)
             .await
             .unwrap();
-        assert_eq!(advanced, vec![op_a.clone()]);
+        assert_eq!(advanced.heads, vec![op_a.clone()]);
 
         assert!(matches!(
             store
@@ -438,7 +456,7 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         )
         .await
         .unwrap();
-    assert_eq!(heads1, vec![op_a.clone()]);
+    assert_eq!(heads1, moved(vec![op_a.clone()]));
     assert_eq!(
         meta.get_operation(&repo_id, &op_a).await.unwrap(),
         Some(op_a_msg.clone())
@@ -452,7 +470,7 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         .await
         .unwrap();
     assert_eq!(
-        HashSet::<Vec<u8>>::from_iter(heads2),
+        HashSet::<Vec<u8>>::from_iter(heads2.heads),
         HashSet::from([op_a.clone(), op_b.clone()])
     );
 
@@ -506,7 +524,15 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         )
         .await
         .unwrap();
-    assert_eq!(retry_heads, vec![op_m.clone()]);
+    assert_eq!(retry_heads, unmoved(vec![op_m.clone()]));
+    // Nor does a repeated head update, of the current head or a superseded one, change anything.
+    for (old, new) in [(&op_a, &op_m), (&root_op, &op_a)] {
+        let repeat = meta
+            .update_op_heads(&repo_id, std::slice::from_ref(old), new)
+            .await
+            .unwrap();
+        assert_eq!(repeat, unmoved(vec![op_m.clone()]));
+    }
 
     // Workspaces: create-only CAS, idempotent retry, CAS mismatch, update, pagination, delete.
     let make_ws = |name: &str, user: &str, op_id: &[u8]| {
@@ -1107,7 +1133,7 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             repo_id: &str,
             old_ids: &[Vec<u8>],
             new_id: &[u8],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner.update_op_heads(repo_id, old_ids, new_id).await
         }
         async fn update_op_heads_for_project(
@@ -1117,7 +1143,7 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             old_head_ids: &[Vec<u8>],
             new_head_id: &[u8],
             require_op_exists: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.maybe_recreate().await?;
             self.inner
                 .update_op_heads_for_project(
@@ -1137,7 +1163,7 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             op_id: &[u8],
             op: &Operation,
             old_ids: &[Vec<u8>],
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.inner
                 .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
                 .await
@@ -1153,7 +1179,7 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             op: &Operation,
             old_op_head_ids: &[Vec<u8>],
             require_dependencies_exist: bool,
-        ) -> StoreResult<Vec<OpId>> {
+        ) -> StoreResult<crate::store::HeadsUpdate> {
             self.maybe_recreate().await?;
             self.inner
                 .publish_operation_for_project(
@@ -1815,7 +1841,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
         .await
         .unwrap();
-    assert_eq!(heads, Receipted::fresh(vec![op_a.clone()]));
+    assert_eq!(heads, Receipted::fresh(moved(vec![op_a.clone()])));
     assert_eq!(
         meta.get_workspace(&repo_id, "ws").await.unwrap(),
         Some(make_ws(&op_a))
@@ -1824,7 +1850,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_a, &op_a_msg, &root_op, &op_a, &[])
         .await
         .unwrap();
-    assert_eq!(heads, Receipted::replay(vec![op_a.clone()]));
+    assert_eq!(heads, Receipted::replay(unmoved(vec![op_a.clone()])));
 
     // A failed check publishes nothing and leaves the record.
     assert!(matches!(
@@ -1845,7 +1871,7 @@ pub(crate) async fn run_publish_with_workspace_contract_tests(meta: &dyn Metadat
     let heads = publish(&op_b, &op_b_msg, &op_a, &op_b, &op_a)
         .await
         .unwrap();
-    assert_eq!(heads, Receipted::fresh(vec![op_b.clone()]));
+    assert_eq!(heads, Receipted::fresh(moved(vec![op_b.clone()])));
     assert_eq!(
         meta.get_workspace(&repo_id, "ws").await.unwrap(),
         Some(make_ws(&op_b))
@@ -2013,7 +2039,8 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
             true,
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .heads,
         vec![op_id(0x12)]
     );
 
@@ -2030,7 +2057,7 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
         publish(0x12, &op_id(0x11), &op_id(0x11), "ws", &op_id(0x11))
             .await
             .unwrap(),
-        Receipted::fresh(vec![op_id(0x12)])
+        Receipted::fresh(unmoved(vec![op_id(0x12)]))
     );
     assert_eq!(record_op("ws").await, Some(op_id(0x12)));
 
@@ -2041,7 +2068,7 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
             publish(0x11, &root_op, &root_op, "ws", &expected)
                 .await
                 .unwrap(),
-            Receipted::replay(vec![op_id(0x12)])
+            Receipted::replay(unmoved(vec![op_id(0x12)]))
         );
         assert_eq!(heads().await, vec![op_id(0x12)]);
         assert_eq!(record_op("ws").await, Some(op_id(0x12)));
@@ -2050,9 +2077,26 @@ pub(crate) async fn run_publish_with_workspace_edge_contract_tests(meta: &dyn Me
     // A superseded operation moves another workspace's record, but doesn't come back as a head.
     assert_eq!(
         publish(0x11, &root_op, &root_op, "ws2", &[]).await.unwrap(),
-        Receipted::fresh(vec![op_id(0x12)])
+        Receipted::fresh(unmoved(vec![op_id(0x12)]))
     );
     assert_eq!(record_op("ws2").await, Some(op_id(0x11)));
+
+    // Already published, record already at it (no receipt for that): nothing is written.
+    meta.put_workspace_cas_for_project(
+        &proj_id,
+        &make_ws("ws3", &op_id(0x12)),
+        Some(&[]),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        publish(0x12, &op_id(0x11), &op_id(0x11), "ws3", &[])
+            .await
+            .unwrap(),
+        Receipted::ran(unmoved(vec![op_id(0x12)]), false)
+    );
 
     if meta.backend_name() == "spanner" {
         return;
@@ -2180,12 +2224,12 @@ pub(crate) async fn run_publish_with_workspace_replay_contract_tests(meta: &dyn 
     // workspace. The retry must not recreate it.
     assert_eq!(
         publish(0x11, &root_op, &[]).await.unwrap(),
-        Receipted::fresh(vec![op_id(0x11)])
+        Receipted::fresh(moved(vec![op_id(0x11)]))
     );
     assert!(meta.delete_workspace(&repo_id, "ws").await.unwrap());
     assert_eq!(
         publish(0x11, &root_op, &[]).await.unwrap(),
-        Receipted::replay(vec![op_id(0x11)])
+        Receipted::replay(unmoved(vec![op_id(0x11)]))
     );
     assert_eq!(record().await, None);
 
@@ -2196,14 +2240,14 @@ pub(crate) async fn run_publish_with_workspace_replay_contract_tests(meta: &dyn 
         .unwrap();
     assert_eq!(
         publish(0x12, &op_id(0x11), &op_id(0x11)).await.unwrap(),
-        Receipted::fresh(vec![op_id(0x12)])
+        Receipted::fresh(moved(vec![op_id(0x12)]))
     );
     meta.put_workspace_cas(&make_ws(&op_id(0x11)), Some(&op_id(0x12)))
         .await
         .unwrap();
     assert_eq!(
         publish(0x12, &op_id(0x11), &op_id(0x11)).await.unwrap(),
-        Receipted::replay(vec![op_id(0x12)])
+        Receipted::replay(unmoved(vec![op_id(0x12)]))
     );
     assert_eq!(record().await, Some(make_ws(&op_id(0x11))));
 
@@ -2256,7 +2300,7 @@ pub(crate) async fn run_publish_with_workspace_replay_contract_tests(meta: &dyn 
         .unwrap();
     assert_eq!(
         publish(0x11, &root_op, &[]).await.unwrap(),
-        Receipted::fresh(vec![op_id(0x11)])
+        Receipted::fresh(moved(vec![op_id(0x11)]))
     );
     assert_eq!(record().await, Some(make_ws(&op_id(0x11))));
 }
@@ -2319,8 +2363,14 @@ pub(crate) async fn run_workspace_lost_reply_retry_contract_tests(meta: &dyn Met
     let record = || async { meta.get_workspace(&repo_id, "ws").await.unwrap() };
 
     // Without a receipt, a create-only retry after bob deleted "ws" recreates it.
+    // Before that, the same call finds its own record and says that it wrote nothing.
     let alice_create = make_ws(&op_id(0x11), "alice");
-    update(&alice_create, Some(Vec::new()), None).await.unwrap();
+    for written in [true, false] {
+        assert_eq!(
+            update(&alice_create, Some(Vec::new()), None).await.unwrap(),
+            Receipted::ran((), written)
+        );
+    }
     assert!(delete(None).await.unwrap().answer);
     update(&alice_create, Some(Vec::new()), None).await.unwrap();
     assert_eq!(record().await, Some(alice_create.clone()));

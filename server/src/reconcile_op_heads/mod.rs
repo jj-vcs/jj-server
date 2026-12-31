@@ -253,8 +253,15 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
     kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    reconcile_repo_op_heads_proto_with_access_policy(store, repo_id, kill_switch, metrics, None)
-        .await
+    reconcile_repo_op_heads_proto_with_access_policy(
+        store,
+        repo_id,
+        kill_switch,
+        metrics,
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn reconcile_repo_op_heads_proto_with_access_policy(
@@ -263,6 +270,7 @@ pub(crate) async fn reconcile_repo_op_heads_proto_with_access_policy(
     kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
     project_access: Option<&crate::auth::ProjectGate<'_>>,
+    audit: Option<&crate::auth::ChangeAudit>,
 ) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     match reconcile_repo_op_heads_with_policy_budgets_and_access(
         store,
@@ -273,6 +281,7 @@ pub(crate) async fn reconcile_repo_op_heads_proto_with_access_policy(
         GLOBAL_RECONCILE_SLOTS.clone(),
         metrics,
         project_access,
+        audit,
     )
     .await
     {
@@ -396,6 +405,7 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
         reconcile_slots,
         metrics,
         None,
+        None,
     )
     .await
 }
@@ -410,6 +420,7 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
     reconcile_slots: Arc<tokio::sync::Semaphore>,
     metrics: Option<&crate::metrics::ServerMetrics>,
     project_access: Option<&crate::auth::ProjectGate<'_>>,
+    audit: Option<&crate::auth::ChangeAudit>,
 ) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
@@ -498,6 +509,7 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
         let store_clone = store.clone();
         let repo_id_owned = repo_id.to_string();
         let project_id_owned = project_id.clone();
+        let audit_owned = audit.cloned();
         // Propagate the caller's `RPC_DEADLINE` and `RPC_METRICS` into the dedicated OS worker
         // thread so Spanner/PostgreSQL/SQLite calls inside
         // `ServerOpStore`/`ServerBackend`/`ServerOpHeadsStore` inherit them.
@@ -588,6 +600,7 @@ async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
                                     repo_id_owned,
                                     project_id_owned,
                                     heads,
+                                    audit_owned,
                                 ));
 
                             let repo_loader = RepoLoader::new(

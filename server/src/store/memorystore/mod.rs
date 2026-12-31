@@ -41,7 +41,7 @@ use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{
-    BlobRecord, Receipted, RequestReceipt, StoreError, StoreResult, apply_op_heads_mutation,
+    BlobRecord, HeadsUpdate, Receipted, RequestReceipt, StoreError, StoreResult,
     collect_non_root_op_parents, op_heads_sets_equal, verify_optional_repo_project,
 };
 
@@ -257,7 +257,7 @@ impl MemoryMetadataStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let mut repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             repo_id,
@@ -280,13 +280,14 @@ impl MemoryMetadataStore {
             .expect("verified repo exists")
             .op_heads;
         if already_published && !current_heads.iter().any(|h| h.as_slice() == new_id) {
-            return Ok(current_heads.clone());
+            return Ok(HeadsUpdate::unchanged(current_heads.clone()));
         }
-        apply_op_heads_mutation(current_heads, old_ids, new_id);
+        let update = HeadsUpdate::apply(current_heads.clone(), old_ids, new_id);
+        current_heads.clone_from(&update.heads);
         if let Some(stored) = ops.get_mut(repo_id).and_then(|m| m.get_mut(new_id)) {
             stored.published = true;
         }
-        Ok(current_heads.clone())
+        Ok(update)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,7 +301,7 @@ impl MemoryMetadataStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let mut repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             repo_id,
@@ -338,14 +339,14 @@ impl MemoryMetadataStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         let current_heads = &mut repos
             .get_mut(repo_id)
             .expect("verified repo exists")
             .op_heads;
         let repo_ops = ops.entry(repo_id.to_string()).or_default();
         if repo_ops.get(op_id).is_some_and(|stored| stored.published) {
-            return Ok(current_heads.clone());
+            return Ok(HeadsUpdate::unchanged(current_heads.clone()));
         }
         if require_dependencies_exist {
             if op.view_id.as_slice() != view_id
@@ -385,8 +386,9 @@ impl MemoryMetadataStore {
                 op: op.clone(),
                 published: true,
             });
-        apply_op_heads_mutation(current_heads, old_ids, op_id);
-        Ok(current_heads.clone())
+        let update = HeadsUpdate::apply(current_heads.clone(), old_ids, op_id);
+        current_heads.clone_from(&update.heads);
+        Ok(update)
     }
 
     /// Publishes an operation and moves a workspace record in one critical section: the record
@@ -406,7 +408,7 @@ impl MemoryMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         let mut repos = self.repos.lock().unwrap();
         verify_optional_repo_project(
             repo_id,
@@ -420,7 +422,9 @@ impl MemoryMetadataStore {
         let mut workspaces = self.workspaces.lock().unwrap();
         let mut receipts = self.receipts.lock().unwrap();
         if find_receipt(&receipts, repo_id, receipt)?.is_some() {
-            return Ok(Receipted::replay(repos[repo_id].op_heads.clone()));
+            return Ok(Receipted::replay(HeadsUpdate::unchanged(
+                repos[repo_id].op_heads.clone(),
+            )));
         }
         let already_published = ops
             .get(repo_id)
@@ -453,7 +457,7 @@ impl MemoryMetadataStore {
                 .or_default()
                 .insert(workspace.workspace_name.clone(), workspace.clone());
         }
-        Ok(Receipted::fresh(heads))
+        Ok(Receipted::ran(heads, !unchanged))
     }
     fn compare_and_swap_op_heads_inner(
         &self,
@@ -546,6 +550,6 @@ impl MemoryMetadataStore {
         if let Some(receipt) = receipt {
             store_receipt(&mut receipts, &workspace.repo_id, receipt, Vec::new());
         }
-        Ok(Receipted::fresh(()))
+        Ok(Receipted::ran((), !unchanged))
     }
 }

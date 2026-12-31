@@ -153,7 +153,7 @@ where
 
 /// The body of `put_workspace_cas_inner`, in the caller's transaction: checks the repository's
 /// project binding, that `required_op_id` exists, and the compare-and-swap precondition, then
-/// writes the record unless it already equals `ws`.
+/// writes the record unless it already equals `ws`. Returns whether it wrote it.
 #[allow(deprecated)]
 pub(super) fn put_workspace_cas_in_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -161,7 +161,7 @@ pub(super) fn put_workspace_cas_in_tx(
     ws: &WorkspaceState,
     expected_op: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_project_id)?;
     put_checked_workspace_cas_in_tx(tx, ws, expected_op, required_op_id)
 }
@@ -198,7 +198,7 @@ fn put_checked_workspace_cas_in_tx(
     ws: &WorkspaceState,
     expected_op: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     if let Some(op_id) = required_op_id {
         let op_exists: Option<i64> = tx
             .query_row(
@@ -264,7 +264,7 @@ fn put_checked_workspace_cas_in_tx(
             None => None,
         };
         if crate::store::check_workspace_cas_precondition(existing.as_ref(), ws, expected_op)? {
-            return Ok(());
+            return Ok(false);
         }
     }
     let tree_ids_json = encode_hex_id_list_json(&ws.tree_ids, "tree_ids_json")?;
@@ -289,7 +289,7 @@ fn put_checked_workspace_cas_in_tx(
         ],
     )
     .map_err(|e| StoreError::Backend(format!("SQLite put_workspace failed: {e}")))?;
-    Ok(())
+    Ok(true)
 }
 
 impl SqliteMetadataStore {
@@ -324,7 +324,7 @@ impl SqliteMetadataStore {
             {
                 return Ok(Receipted::replay(()));
             }
-            put_checked_workspace_cas_in_tx(
+            let written = put_checked_workspace_cas_in_tx(
                 &tx,
                 &ws,
                 expected_op.as_deref(),
@@ -336,7 +336,7 @@ impl SqliteMetadataStore {
             tx.commit().map_err(|e| {
                 StoreError::Backend(format!("SQLite commit put_workspace failed: {e}"))
             })?;
-            Ok(Receipted::fresh(()))
+            Ok(Receipted::ran((), written))
         })
         .await
     }

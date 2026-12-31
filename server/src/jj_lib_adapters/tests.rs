@@ -842,7 +842,7 @@ impl MetadataStore for FaultyCommitMeta {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
     async fn update_op_heads_for_project(
@@ -852,7 +852,7 @@ impl MetadataStore for FaultyCommitMeta {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(
                 repo_id,
@@ -871,7 +871,7 @@ impl MetadataStore for FaultyCommitMeta {
         op_id: &[u8],
         op: &ProtoOperation,
         old_ids: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
@@ -887,7 +887,7 @@ impl MetadataStore for FaultyCommitMeta {
         op: &ProtoOperation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(
                 repo_id,
@@ -3126,7 +3126,7 @@ impl MetadataStore for PooledMetadataStore {
         r: &str,
         old: &[Vec<u8>],
         new: &[u8],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner.update_op_heads(r, old, new).await
     }
     async fn update_op_heads_for_project(
@@ -3136,7 +3136,7 @@ impl MetadataStore for PooledMetadataStore {
         old: &[Vec<u8>],
         new: &[u8],
         req: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .update_op_heads_for_project(r, p, old, new, req)
             .await
@@ -3149,7 +3149,7 @@ impl MetadataStore for PooledMetadataStore {
         oid: &[u8],
         op: &ProtoOperation,
         old: &[Vec<u8>],
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_atomic(r, vid, v, oid, op, old)
             .await
@@ -3164,7 +3164,7 @@ impl MetadataStore for PooledMetadataStore {
         op: &ProtoOperation,
         old: &[Vec<u8>],
         req: bool,
-    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+    ) -> crate::store::StoreResult<crate::store::HeadsUpdate> {
         self.inner
             .publish_operation_for_project(r, p, vid, v, oid, op, old, req)
             .await

@@ -578,6 +578,16 @@ pub(crate) fn not_authorized(message: String) -> Status {
     with_reason(Status::permission_denied(message))
 }
 
+/// Whether `status` came from [`not_authorized`]. A storage backend that denies this server
+/// access has the same code, without the reason.
+pub(crate) fn is_not_authorized(status: &Status) -> bool {
+    status.code() == tonic::Code::PermissionDenied
+        && status
+            .metadata()
+            .get(AUTH_REASON_HEADER)
+            .is_some_and(|reason| reason == AUTH_REASON_NOT_AUTHORIZED)
+}
+
 fn with_reason(mut status: Status) -> Status {
     if status.code() == tonic::Code::PermissionDenied {
         status.metadata_mut().insert(

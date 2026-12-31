@@ -29,7 +29,7 @@ use crate::store::{Receipted, RequestReceipt, StoreError, StoreResult};
 
 /// The body of `put_workspace_cas_inner`, in the caller's transaction: checks the repository's
 /// project binding, that `required_op_id` exists, and the compare-and-swap precondition, then
-/// writes the record (`ws`, normalized) unless it already equals it.
+/// writes the record (`ws`, normalized) unless it already equals it. Returns whether it wrote it.
 #[allow(deprecated)]
 pub(super) async fn put_workspace_cas_in_tx(
     tx: &tokio_postgres::Transaction<'_>,
@@ -38,7 +38,7 @@ pub(super) async fn put_workspace_cas_in_tx(
     expected_op: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
     updated_at: i64,
-) -> Result<StoreResult<()>, tokio_postgres::Error> {
+) -> Result<StoreResult<bool>, tokio_postgres::Error> {
     if let Err(err) = verify_workspace_repo_in_tx(tx, &ws.repo_id, expected_project_id).await? {
         return Ok(Err(err));
     }
@@ -87,7 +87,7 @@ async fn put_checked_workspace_cas_in_tx(
     expected_op: Option<&[u8]>,
     required_op_id: Option<&[u8]>,
     updated_at: i64,
-) -> Result<StoreResult<()>, tokio_postgres::Error> {
+) -> Result<StoreResult<bool>, tokio_postgres::Error> {
     if let Some(op_id) = required_op_id {
         let exists = tx
             .query_opt(
@@ -135,7 +135,7 @@ async fn put_checked_workspace_cas_in_tx(
             )
             .await
         {
-            Ok(_) => return Ok(Ok(())),
+            Ok(_) => return Ok(Ok(true)),
             Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
                 return Ok(Err(StoreError::RepoNotFound {
                     repo_id: ws.repo_id.clone(),
@@ -182,7 +182,7 @@ async fn put_checked_workspace_cas_in_tx(
     }
 
     match crate::store::check_workspace_cas_precondition(existing.as_ref(), ws, Some(exp)) {
-        Ok(true) => return Ok(Ok(())),
+        Ok(true) => return Ok(Ok(false)),
         Ok(false) => {}
         Err(err) => return Ok(Err(err)),
     }
@@ -208,7 +208,7 @@ async fn put_checked_workspace_cas_in_tx(
             ],
         )
         .await?;
-        return Ok(Ok(()));
+        return Ok(Ok(true));
     }
 
     // Create-only CAS: DO NOTHING lets us distinguish concurrent identical retry
@@ -265,7 +265,7 @@ async fn put_checked_workspace_cas_in_tx(
             )
         });
         match crate::store::check_workspace_cas_precondition(raced.as_ref(), ws, Some(exp)) {
-            Ok(true) => return Ok(Ok(())),
+            Ok(true) => return Ok(Ok(false)),
             Ok(false) => {
                 return Ok(Err(StoreError::CasConflict(format!(
                     "workspace '{}' creation raced in repo '{}'",
@@ -275,7 +275,7 @@ async fn put_checked_workspace_cas_in_tx(
             Err(err) => return Ok(Err(err)),
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(true))
 }
 
 impl PostgresMetadataStore {
@@ -334,7 +334,7 @@ impl PostgresMetadataStore {
                         Err(err) => return Ok(Err(err)),
                     }
                 }
-                if let Err(err) = put_checked_workspace_cas_in_tx(
+                let written = match put_checked_workspace_cas_in_tx(
                     tx,
                     &ws,
                     expected_project_id.is_some(),
@@ -344,12 +344,13 @@ impl PostgresMetadataStore {
                 )
                 .await?
                 {
-                    return Ok(Err(err));
-                }
+                    Ok(written) => written,
+                    Err(err) => return Ok(Err(err)),
+                };
                 if let Some(receipt) = &receipt {
                     super::receipts::finish_receipt(tx, &ws.repo_id, receipt, &[]).await?;
                 }
-                Ok(Ok(Receipted::fresh(())))
+                Ok(Ok(Receipted::ran((), written)))
             })
         })
         .await

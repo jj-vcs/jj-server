@@ -857,7 +857,7 @@ impl MetadataStore for SqliteMetadataStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.update_op_heads_impl(repo_id, old_ids, new_id).await
     }
 
@@ -868,7 +868,7 @@ impl MetadataStore for SqliteMetadataStore {
         old_head_ids: &[Vec<u8>],
         new_head_id: &[u8],
         require_op_exists: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.update_op_heads_for_project_impl(
             repo_id,
             expected_project_id,
@@ -887,7 +887,7 @@ impl MetadataStore for SqliteMetadataStore {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.publish_operation_atomic_impl(repo_id, view_id, view, op_id, op, old_ids)
             .await
     }
@@ -903,7 +903,7 @@ impl MetadataStore for SqliteMetadataStore {
         op: &Operation,
         old_op_head_ids: &[Vec<u8>],
         require_dependencies_exist: bool,
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         self.publish_operation_for_project_impl(
             repo_id,
             expected_project_id,
@@ -931,7 +931,7 @@ impl MetadataStore for SqliteMetadataStore {
         workspace: &WorkspaceState,
         expected_operation_id: &[u8],
         receipt: &RequestReceipt,
-    ) -> StoreResult<Receipted<Vec<OpId>>> {
+    ) -> StoreResult<Receipted<crate::store::HeadsUpdate>> {
         self.publish_operation_with_workspace_impl(
             repo_id,
             expected_project_id,

@@ -444,7 +444,7 @@ impl CompositeStore {
         repo_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
@@ -463,7 +463,7 @@ impl CompositeStore {
         expected_project_id: &str,
         old_ids: &[Vec<u8>],
         new_id: &[u8],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
@@ -494,7 +494,7 @@ impl CompositeStore {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
@@ -520,7 +520,7 @@ impl CompositeStore {
         op_id: &[u8],
         op: &Operation,
         old_ids: &[Vec<u8>],
-    ) -> StoreResult<Vec<OpId>> {
+    ) -> StoreResult<crate::store::HeadsUpdate> {
         if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
@@ -679,6 +679,33 @@ pub fn op_heads_sets_equal(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
     let set_a: std::collections::HashSet<&[u8]> = a.iter().map(Vec::as_slice).collect();
     let set_b: std::collections::HashSet<&[u8]> = b.iter().map(Vec::as_slice).collect();
     set_a == set_b
+}
+
+/// What a write of operation heads left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadsUpdate {
+    /// The repository's heads after the call.
+    pub heads: Vec<OpId>,
+    /// Whether the call changed them. `false` for a repeat of an earlier call.
+    pub changed: bool,
+}
+
+impl HeadsUpdate {
+    /// For a call that found its operation published already.
+    pub(crate) fn unchanged(heads: Vec<OpId>) -> Self {
+        Self {
+            heads,
+            changed: false,
+        }
+    }
+
+    /// Applies [`apply_op_heads_mutation`] to `before`.
+    pub(crate) fn apply(before: Vec<OpId>, old_ids: &[Vec<u8>], new_id: &[u8]) -> Self {
+        let mut heads = before.clone();
+        apply_op_heads_mutation(&mut heads, old_ids, new_id);
+        let changed = !op_heads_sets_equal(&before, &heads);
+        Self { heads, changed }
+    }
 }
 
 /// Applies the canonical JJ Server operation-head transition rules to `current_heads`:
