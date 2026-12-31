@@ -421,3 +421,18 @@ async fn test_concurrent_clone_with_bad_revision_does_not_remove_sibling_workspa
         );
     }
 }
+
+#[tokio::test]
+async fn test_server_clone_error_hides_url_credentials() {
+    testutils::assert_output_hides_url_credentials(
+        |url, dir| {
+            let dest = dir.join("dest").to_str().unwrap().to_string();
+            ["clone", "--server", url, "p1", &dest]
+                .map(String::from)
+                .to_vec()
+        },
+        false,
+        "Failed to inspect remote repository 'p1'",
+    )
+    .await;
+}

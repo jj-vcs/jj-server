@@ -192,6 +192,53 @@ impl Default for DaemonSandbox {
     }
 }
 
+/// Runs `jj server <args>` against a test server whose URL carries a made-up user name,
+/// password and query token, where `args(url, scratch_dir)` builds the arguments. Asserts that
+/// the command succeeds or fails as `succeeds` says, within a minute, that its output contains
+/// `expected_text` and the server's host and port, and that it contains none of the credentials.
+pub async fn assert_output_hides_url_credentials(
+    args: impl FnOnce(&str, &Path) -> Vec<String>,
+    succeeds: bool,
+    expected_text: &str,
+) {
+    let server = spawn_server().await;
+    let host_port = server
+        .url()
+        .strip_prefix("http://")
+        .expect("test server URL should start with http://");
+    let url = format!("http://alice:hunter2@{host_port}/?token=hunter3");
+    let scratch = tempfile::tempdir().unwrap();
+    let assert = server
+        .jj_cmd()
+        .env("JJ_USER", "Test User")
+        .env("JJ_EMAIL", "test.user@example.com")
+        .timeout(Duration::from_secs(60))
+        .arg("server")
+        .args(args(&url, scratch.path()))
+        .assert();
+    let assert = if succeeds {
+        assert.success()
+    } else {
+        assert.failure()
+    };
+    let output = assert.get_output();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains(expected_text) && text.contains(host_port),
+        "output should contain '{expected_text}' and name {host_port}: {text}"
+    );
+    for secret in ["alice", "hunter2", "hunter3"] {
+        assert!(
+            !text.contains(secret),
+            "output must not contain '{secret}': {text}"
+        );
+    }
+}
+
 impl Drop for DaemonSandbox {
     fn drop(&mut self) {
         // The daemons were started by `jj`, not by this process, so there is

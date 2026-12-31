@@ -5440,3 +5440,58 @@ async fn test_import_git_batched_dag_shared_subtrees_mixed_blobs_legacy_and_conf
         &["-c", "fsck.treeNotSorted=warn", "fsck", "--full"],
     );
 }
+
+/// A Git repository with one commit in `dir`.
+fn init_one_commit_git(dir: &Path) {
+    run_git(dir, &["init", "-b", "main"]);
+    fs::write(dir.join("a.txt"), "a\n").unwrap();
+    run_git(dir, &["add", "a.txt"]);
+    run_git(dir, &["commit", "-m", "initial"]);
+}
+
+#[tokio::test]
+async fn test_import_git_error_hides_url_credentials() {
+    testutils::assert_output_hides_url_credentials(
+        |url, dir| {
+            init_one_commit_git(dir);
+            let git_dir = dir.to_str().unwrap();
+            [
+                "import-git",
+                "--server",
+                url,
+                "--repo-id",
+                "p1",
+                "--git-dir",
+                git_dir,
+            ]
+            .map(String::from)
+            .to_vec()
+        },
+        false,
+        "Target repository 'p1' is not registered on",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_import_git_clone_hint_hides_url_credentials() {
+    testutils::assert_output_hides_url_credentials(
+        |url, dir| {
+            init_one_commit_git(dir);
+            let git_dir = dir.to_str().unwrap();
+            [
+                "import-git",
+                "--server",
+                url,
+                "--create",
+                "--git-dir",
+                git_dir,
+            ]
+            .map(String::from)
+            .to_vec()
+        },
+        true,
+        "jj server clone --server http://127.0.0.1:",
+    )
+    .await;
+}

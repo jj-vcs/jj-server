@@ -199,7 +199,8 @@ pub(crate) async fn remote_workspace_exists(
         }
         Err(e) => {
             return Err(user_error(format!(
-                "Failed to inspect remote repository '{repo_id}' on {server_url}: {e}"
+                "Failed to inspect remote repository '{repo_id}' on {}: {e}",
+                jj_server_lib::util::shown_server_url(server_url)
             )));
         }
     };

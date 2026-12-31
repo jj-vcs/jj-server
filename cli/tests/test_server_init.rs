@@ -670,3 +670,18 @@ async fn test_server_init_authenticates_with_client_auth_token_file_and_fails_cl
         "failed init must not leave destination directory behind"
     );
 }
+
+#[tokio::test]
+async fn test_server_init_error_hides_url_credentials() {
+    testutils::assert_output_hides_url_credentials(
+        |url, dir| {
+            let dest = dir.join("dest").to_str().unwrap().to_string();
+            ["init", "--server", url, "--repo-id", "p1", &dest]
+                .map(String::from)
+                .to_vec()
+        },
+        false,
+        "Failed to inspect remote repository 'p1'",
+    )
+    .await;
+}

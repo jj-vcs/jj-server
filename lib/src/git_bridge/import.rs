@@ -60,7 +60,9 @@ use super::objects::{
 use super::publish::{publish_imported_refs, resolve_single_op_head};
 use super::refs::{DiscoveredRefs, discover_git_refs};
 use super::{CONCURRENT_UPLOADS, GitImportOptions, GitImportReport, validate_optional_id};
-use crate::util::{AuthBackendClient, connect_backend_client, connect_op_store_client};
+use crate::util::{
+    AuthBackendClient, connect_backend_client, connect_op_store_client, shown_server_url,
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -205,13 +207,13 @@ impl GitImporter {
                 {
                     return Err(format!(
                         "Target repository '{existing_repo}' is not registered on {} (pass --create to register it): {e}",
-                        self.opts.server_url
+                        shown_server_url(&self.opts.server_url)
                     )
                     .into());
                 }
                 return Err(format!(
                     "Failed to resolve target repository '{existing_repo}' on {}: {e}",
-                    self.opts.server_url
+                    shown_server_url(&self.opts.server_url)
                 )
                 .into());
             }

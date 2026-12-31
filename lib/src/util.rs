@@ -859,9 +859,136 @@ where
     })?
 }
 
+/// What [`shown_server_url`] returns for a URL it cannot split safely.
+pub const HIDDEN_SERVER_URL: &str = "<server URL not shown>";
+
+/// Returns only `scheme://host[:port]` of a server URL, for use in messages: the user name,
+/// password, path, query and fragment are left out, because any of them can carry a credential
+/// and messages end up in terminal and CI logs. Returns [`HIDDEN_SERVER_URL`] unless the scheme
+/// is valid, the host is a plain name, IPv4 address or bracketed IPv6 address, the port is a
+/// number up to 65535, and no `@` (raw or `%40`) follows the authority, as when a password
+/// holds `/`, `?` or `#`. The result is for display only, not for connecting.
+pub fn shown_server_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return HIDDEN_SERVER_URL.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let tail_has_at = tail.contains('@') || tail.contains("%40");
+    if !is_url_scheme(scheme) || tail_has_at || !is_host_port(host_port) {
+        return HIDDEN_SERVER_URL.to_string();
+    }
+    format!("{scheme}://{host_port}")
+}
+
+/// Whether `s` is `host[:port]`, with a host made of letters, digits, `.`, `-` and `_`, or a
+/// bracketed IPv6 address, and a port of digits up to 65535.
+fn is_host_port(s: &str) -> bool {
+    let (host_ok, port) = if let Some(after_bracket) = s.strip_prefix('[') {
+        let Some((ipv6, after)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        let ipv6_ok = !ipv6.is_empty()
+            && ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        match after.strip_prefix(':') {
+            Some(port) => (ipv6_ok, Some(port)),
+            None => (ipv6_ok && after.is_empty(), None),
+        }
+    } else {
+        let (host, port) = match s.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (s, None),
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        (host_ok, port)
+    };
+    // `u16` parsing alone accepts a leading `+`.
+    let port_ok =
+        port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+    host_ok && port_ok
+}
+
+/// Whether `s` is a URL scheme as RFC 3986 defines it: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn is_url_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_server_url_cases() {
+        const HIDDEN: &str = HIDDEN_SERVER_URL;
+        for (raw, expected) in [
+            (
+                "http://alice:hunter2@127.0.0.1:8080",
+                "http://127.0.0.1:8080",
+            ),
+            ("https://alice@example.com/base?x=1", "https://example.com"),
+            ("http://alice:hunter2@[::1]:8080/", "http://[::1]:8080"),
+            ("http://a@b:pass@host:1", "http://host:1"),
+            ("http://user:pa:ss@host", "http://host"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+            ("http://[::1]", "http://[::1]"),
+            (
+                "http://my-host_1.example.com:65535",
+                "http://my-host_1.example.com:65535",
+            ),
+            // Tokens in the query or fragment, with and without userinfo.
+            (
+                "http://alice:hunter2@127.0.0.1:1/?access_token=secret#refresh_token=other",
+                "http://127.0.0.1:1",
+            ),
+            (
+                "http://127.0.0.1:1/?access_token=secret",
+                "http://127.0.0.1:1",
+            ),
+            (
+                "http://127.0.0.1:1#refresh_token=other",
+                "http://127.0.0.1:1",
+            ),
+            // No scheme.
+            ("localhost:8080", HIDDEN),
+            ("alice:hunter2@host:8080", HIDDEN),
+            // A `://` later in the string is not a scheme separator.
+            ("alice:hunter2@host/path://other", HIDDEN),
+            // A raw `/`, `?` or `#` in the password ends the authority early.
+            ("http://alice:hun/ter2@host", HIDDEN),
+            ("http://alice:hun?ter2@host", HIDDEN),
+            ("http://alice:hun#ter2@host", HIDDEN),
+            ("http://alice:hun/ter2%40host", HIDDEN),
+            // `@`, raw or encoded, after the authority.
+            ("http://host/path@x", HIDDEN),
+            ("http://host/a%40b", HIDDEN),
+            // A port that is not a number, or out of range.
+            ("http://host:secret", HIDDEN),
+            ("http://host:", HIDDEN),
+            ("http://host:65536", HIDDEN),
+            ("http://[::1]:x", HIDDEN),
+            ("http://host:+80", HIDDEN),
+            ("http://[]", HIDDEN),
+            ("http://[g::1]", HIDDEN),
+            ("http://[::1]x", HIDDEN),
+            // Not a host.
+            ("http://alice:hunter2@/path", HIDDEN),
+            ("http://ho%73t", HIDDEN),
+            ("http://[::1", HIDDEN),
+        ] {
+            assert_eq!(shown_server_url(raw), expected, "{raw}");
+        }
+    }
 
     #[tokio::test]
     async fn test_a_publish_that_never_answers_is_deadline_exceeded() {

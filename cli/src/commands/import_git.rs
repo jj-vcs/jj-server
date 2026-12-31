@@ -91,9 +91,15 @@ pub async fn cmd_import_git(args: &ImportGitArgs) -> Result<(), CommandError> {
         report.symlinks_imported,
         report.bookmarks_imported
     );
+    let server = jj_server_lib::util::shown_server_url(&args.server);
+    let server = if server == jj_server_lib::util::HIDDEN_SERVER_URL {
+        "<your server URL>"
+    } else {
+        &server
+    };
     println!(
-        "Clone with:\n  jj server clone --server {} {} ./checkout",
-        args.server, report.repo_id
+        "Clone with:\n  jj server clone --server {server} {} ./checkout",
+        report.repo_id
     );
     Ok(())
 }
