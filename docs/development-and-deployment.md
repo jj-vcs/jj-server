@@ -460,6 +460,8 @@ These limits end with the handshake. Nothing bounds a connection after it, on th
 
 Clients trust the server through the operating system's certificate store, or a bundle named by `SSL_CERT_FILE`, and connect with an `https://` URL whose host is named in the certificate. With TLS on, `/readyz` also completes a TLS handshake with the gRPC port. It accepts an expired certificate on purpose: failing readiness would take every replica out of service at the same moment while clients fail anyway, so the expiry metric and an alert below 14 days are the control. Kubernetes `grpc` probes cannot speak TLS, so a TLS deployment uses a `tcpSocket` liveness probe on the gRPC port and an `httpGet` readiness probe on `/readyz`.
 
+Existing checkouts keep the address they were made with. After you turn TLS on or off, every `jj` command in them fails until its user changes `server_url` in `.jj/repo/store/config.toml` to the new scheme; `jj` prints a hint that names the file. Unsaved work is kept, and the next command that works records it.
+
 A plaintext gRPC port on a non-loopback address with authentication enabled sends bearer credentials in clear, and legacy mode logs a warning at startup. In config mode, `--insecure-plaintext-listener` (`JJ_SERVER_INSECURE_PLAINTEXT_LISTENER`) acknowledges that the network or a proxy protects the traffic; it cannot be combined with `--tls-cert`.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles

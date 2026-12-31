@@ -80,22 +80,36 @@ async fn run_custom_command(
     command: CustomCommands,
 ) -> Result<(), CommandError> {
     match command {
-        CustomCommands::Server { subcommand } => match subcommand {
-            ServerCommands::Init(args) => {
-                commands::init::cmd_server_init(ui, command_helper, &args).await
+        CustomCommands::Server { subcommand } => {
+            let named = match &subcommand {
+                ServerCommands::Init(args) => Some(&args.server),
+                ServerCommands::Clone(args) => Some(&args.server),
+                ServerCommands::ImportGit(args) => Some(&args.server),
+                ServerCommands::ExportGit(args) => args.server.as_ref(),
+                ServerCommands::Workspace(_) | ServerCommands::Daemon(_) => None,
+            };
+            if let Some(url) = named {
+                commands::scheme_hint::command_names_server(url);
             }
-            ServerCommands::Clone(args) => {
-                commands::clone::cmd_server_clone(ui, command_helper, &args).await
+            match subcommand {
+                ServerCommands::Init(args) => {
+                    commands::init::cmd_server_init(ui, command_helper, &args).await
+                }
+                ServerCommands::Clone(args) => {
+                    commands::clone::cmd_server_clone(ui, command_helper, &args).await
+                }
+                ServerCommands::ImportGit(args) => {
+                    commands::import_git::cmd_import_git(&args).await
+                }
+                ServerCommands::ExportGit(args) => {
+                    commands::export_git::cmd_export_git(command_helper, &args).await
+                }
+                ServerCommands::Workspace(args) => {
+                    commands::workspace::cmd_server_workspace(ui, command_helper, &args).await
+                }
+                ServerCommands::Daemon(args) => commands::daemon::cmd_server_daemon(&args).await,
             }
-            ServerCommands::ImportGit(args) => commands::import_git::cmd_import_git(&args).await,
-            ServerCommands::ExportGit(args) => {
-                commands::export_git::cmd_export_git(command_helper, &args).await
-            }
-            ServerCommands::Workspace(args) => {
-                commands::workspace::cmd_server_workspace(ui, command_helper, &args).await
-            }
-            ServerCommands::Daemon(args) => commands::daemon::cmd_server_daemon(&args).await,
-        },
+        }
     }
 }
 
@@ -107,6 +121,11 @@ fn main() -> ExitCode {
         .add_working_copy_factories(create_working_copy_factories())
         .add_subcommand(run_custom_command)
         .add_dispatch_hook(async |ui, command_helper, dispatch| {
+            let dir = match &command_helper.global_args().repository {
+                Some(repository) => command_helper.cwd().join(repository),
+                None => command_helper.cwd().to_path_buf(),
+            };
+            commands::scheme_hint::command_runs_in(&dir);
             dispatch
                 .call(ui, command_helper)
                 .await

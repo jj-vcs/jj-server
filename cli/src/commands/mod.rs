@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod export_git;
 pub mod import_git;
 pub mod init;
+pub(crate) mod scheme_hint;
 pub mod workspace;
 
 use jj_cli::command_error::{CommandError, user_error};
@@ -29,7 +30,8 @@ pub(crate) fn server_error(
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> CommandError {
     let err = err.into();
-    refusal(context, err.as_ref()).unwrap_or_else(|| user_error(format!("{context}: {err:?}")))
+    refusal(context, err.as_ref())
+        .unwrap_or_else(|| with_scheme_hint(user_error(format!("{context}: {err:?}")), &*err))
 }
 
 /// [`server_error`] for the steps that print any other error with `Display`.
@@ -38,7 +40,19 @@ pub(crate) fn server_error_display(
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> CommandError {
     let err = err.into();
-    refusal(context, err.as_ref()).unwrap_or_else(|| user_error(format!("{context}: {err}")))
+    refusal(context, err.as_ref())
+        .unwrap_or_else(|| with_scheme_hint(user_error(format!("{context}: {err}")), &*err))
+}
+
+/// `shown` with a hint when `err` came from a server that moved between plaintext and TLS.
+fn with_scheme_hint(
+    mut shown: CommandError,
+    err: &(dyn std::error::Error + 'static),
+) -> CommandError {
+    if let Some(hint) = scheme_hint::for_error(err) {
+        shown.add_hint(hint);
+    }
+    shown
 }
 
 fn refusal(context: &str, err: &(dyn std::error::Error + 'static)) -> Option<CommandError> {
@@ -48,10 +62,15 @@ fn refusal(context: &str, err: &(dyn std::error::Error + 'static)) -> Option<Com
 
 /// `err` as a user error printing only the classified refusal, when it carries one; the jj
 /// commands (`jj log` and the rest) otherwise print a status's `Display`, metadata included.
+/// Any other error is kept, with a hint when the server moved between plaintext and TLS.
 pub(crate) fn classify_auth_refusal(err: CommandError) -> CommandError {
     match jj_server_lib::util::find_auth_diagnosis_deep(&*err.error) {
         Some(diagnosis) => user_error(diagnosis.to_string()),
-        None => err,
+        // An error made by `server_error` holds text only, and has its hint already.
+        None => {
+            let hint = scheme_hint::for_error(&*err.error);
+            hint.into_iter().fold(err, CommandError::hinted)
+        }
     }
 }
 
