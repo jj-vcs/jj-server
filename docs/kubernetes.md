@@ -29,8 +29,11 @@ kind load docker-image localhost/jj-server-cli:local
 export JJ_SERVER_CLIENT_AUTH_TOKEN="$(kubectl get secret jj-server-auth -o jsonpath='{.data.tokens}' | base64 --decode | head -n 1)"
 kubectl run jj --rm -it --restart=Never --image=localhost/jj-server-cli:local \
   --env=SERVER=http://jj-server:8080 --env="JJ_SERVER_CLIENT_AUTH_TOKEN=$JJ_SERVER_CLIENT_AUTH_TOKEN" \
+  --env=JJ_SERVER_CLIENT_AUTH_ORIGINS=http://jj-server:8080 \
   --command -- bash
 ```
+
+`JJ_SERVER_CLIENT_AUTH_ORIGINS` names the servers the client may send the token to. The service has no TLS and is not on the client's own machine, so without it the client refuses to send the token.
 
 `SERVER` and the token are set in that shell, so [Your First Remote Repository](../README.md#your-first-remote-repository) works as written, except that the client image sets `JJ_SERVER_USE_DAEMON=0` so short-lived pods connect directly to jj-server. Pass `--env=JJ_SERVER_USE_DAEMON=1` to `kubectl run` (or export `JJ_SERVER_USE_DAEMON=1` inside the pod) to use the bundled jj-server-daemon. Every client pod you start this way sees the same repositories; give a second one another name, such as `kubectl run jj2 ...`.
 
@@ -40,9 +43,10 @@ To use a jj on your own machine instead, build it with the `cargo build` and `ex
 export JJ_SERVER_CLIENT_AUTH_TOKEN="$(kubectl get secret jj-server-auth -o jsonpath='{.data.tokens}' | base64 --decode | head -n 1)"
 kubectl port-forward --address 127.0.0.1 service/jj-server 18080:8080 >/dev/null &
 export SERVER=http://127.0.0.1:18080
+export JJ_SERVER_CLIENT_AUTH_ORIGINS="$SERVER"   # send the token only to this server
 ```
 
-The client pod above carries the token in its pod spec, where anyone who can read pods in the namespace can see it. On a shared cluster, give each client a dedicated single-token Secret created without a trailing newline, for example `kubectl create secret generic jj-client-token --from-literal=token=...`, and set `JJ_SERVER_CLIENT_AUTH_TOKEN` in a client pod manifest with `env[].valueFrom.secretKeyRef`. Do not point client pods at the server's multi-token Secret: `secretKeyRef` injects the key verbatim, including any trailing newline and every line in the Secret, and exposes every client's token to that pod.
+The client pod above carries the token in its pod spec, where anyone who can read pods in the namespace can see it. On a shared cluster, give each client a dedicated single-token Secret created without a trailing newline, for example `kubectl create secret generic jj-client-token --from-literal=token=...`, and set `JJ_SERVER_CLIENT_AUTH_TOKEN` in a client pod manifest with `env[].valueFrom.secretKeyRef`, beside `JJ_SERVER_CLIENT_AUTH_ORIGINS` with the server's URL. Do not point client pods at the server's multi-token Secret: `secretKeyRef` injects the key verbatim, including any trailing newline and every line in the Secret, and exposes every client's token to that pod.
 
 ## Settings
 

@@ -233,13 +233,15 @@ where
         };
         if pid_ok
             && let Ok(ep) = Endpoint::from_shared(tcp_url.clone())
-            && let Ok(ch) = ep
-                .tcp_nodelay(true)
-                .connect_timeout(DAEMON_PROBE_TIMEOUT)
-                .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
-                .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT)
-                .connect()
-                .await
+            // A `localhost` address is dialled at a literal loopback address, never through the
+            // resolver: this hop carries the daemon's secret.
+            && let Ok(ch) = jj_server_client_auth::dial::connect(
+                &ep.tcp_nodelay(true)
+                    .http2_keep_alive_interval(DAEMON_KEEPALIVE_INTERVAL)
+                    .keep_alive_timeout(DAEMON_KEEPALIVE_TIMEOUT),
+                DAEMON_PROBE_TIMEOUT,
+            )
+            .await
         {
             let live_outcome =
                 probe_daemon_health_inner(ch.clone(), info.secret.as_deref(), probe_with_version)
@@ -503,10 +505,16 @@ pub(super) async fn connect_or_spawn_in(
     if let Err(err) = &attempt {
         // Quiet on the default path; warn only users who asked for the daemon.
         if super::daemon_preference() == Some(true) {
-            tracing::warn!(
+            let message = format!(
                 "jj-server-daemon unavailable in {}, falling back to direct connection: {err}",
                 state_dir.display()
             );
+            tracing::warn!("{message}");
+            // jj hides `tracing` by default, and a daemon left over from before an upgrade
+            // stays unusable until someone restarts it. Once per process: a long-lived one
+            // comes back here after each backoff.
+            static SHOWN: std::sync::Once = std::sync::Once::new();
+            SHOWN.call_once(|| eprintln!("Warning: {message}"));
         } else {
             tracing::debug!(
                 "jj-server-daemon unavailable in {}, connecting directly: {err}",

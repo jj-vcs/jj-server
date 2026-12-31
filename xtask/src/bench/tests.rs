@@ -75,6 +75,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         Path::new("/tmp/xdg"),
         BenchCommandOptions {
             auth_token: None,
+            token_origin: "http://jj-server:8080",
             daemon_ctx: None,
             sync_project_commits: true,
         },
@@ -105,6 +106,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         "JJ_SERVER_UPSTREAM",
         "JJ_SERVER_CLIENT_AUTH_TOKEN",
         "JJ_SERVER_CLIENT_AUTH_TOKEN_FILE",
+        "JJ_SERVER_CLIENT_AUTH_ORIGINS",
     ] {
         assert_eq!(
             envs.get(OsStr::new(var)),
@@ -119,6 +121,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         Path::new("/tmp/xdg"),
         BenchCommandOptions {
             auth_token: Some("secret-tok"),
+            token_origin: "http://jj-server:8080",
             daemon_ctx: None,
             sync_project_commits: true,
         },
@@ -132,6 +135,12 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
     assert_eq!(
         authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
         Some(&None)
+    );
+    // The token is bound to the benchmarked server, so jj sends it to a plaintext non-loopback
+    // server instead of refusing it as unbound.
+    assert_eq!(
+        authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_ORIGINS")),
+        Some(&Some(OsStr::new("http://jj-server:8080")))
     );
 
     let guard = BenchDaemonGuard {
@@ -200,6 +209,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
         Path::new("/tmp/xdg"),
         BenchCommandOptions {
             auth_token: None,
+            token_origin: "http://jj-server:8080",
             daemon_ctx: None,
             sync_project_commits: sync_project_commits_for_bench(&isolated_opts),
         },
@@ -230,6 +240,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
         Path::new("/tmp/agent-0"),
         Path::new("/tmp/xdg"),
         Some("tok"),
+        "http://jj-server:8080",
         Some((
             Path::new("/tmp/jj-server-daemon"),
             Path::new("/tmp/state"),

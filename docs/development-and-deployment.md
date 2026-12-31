@@ -341,7 +341,7 @@ Binding jj-server to a non-loopback `--host` or `--metrics-listen` address (such
 * **Kubernetes `TokenReview`:** Pass `--auth-k8s-tokenreview-url` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL`) and `--auth-k8s-tokenreview-aud` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD`), with optional `--auth-k8s-ca-cert` and `--auth-k8s-sa-token-file`. Only ServiceAccount users (`system:serviceaccount:<namespace>:<name>`) are accepted; node and human credentials are rejected even when the API server accepts them. If you also configure an OIDC issuer, the cluster's `--service-account-issuer` must be a URL: with a JWT authenticator present, a token whose issuer is not one (such as `urn:example:cluster-a`) is refused before it reaches TokenReview.
 * **Explicit Unauthenticated Mode:** Set `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED=true`) behind an authenticating proxy such as Cloud Run IAM or an isolated container network.
 
-Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers. `jj_server.v1.Admin` gRPC is served on the main listener only, behind the server authentication layer.
+Clients authenticate with a credential bound to the server's origin (see [Client Credentials](#client-credentials)). gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers. `jj_server.v1.Admin` gRPC is served on the main listener only, behind the server authentication layer.
 
 The flags above are legacy mode: every verified caller is a server admin, may delete any repository, and may create projects. Config mode (`--auth-config <file>`, `JJ_SERVER_AUTH_CONFIG`) replaces every `--auth-*` flag with a strict TOML file in which each authenticator names who it admits and who is an admin. A principal that no rule admits gets `PERMISSION_DENIED` with `x-jj-server-auth-reason: not-admitted`. Members read, write, and register repositories in existing projects; only admins delete repositories; only admins, rules with `create_projects = true` (default `false`, set per rule), and subjects listed in `project_creator_subjects` create projects. In config mode a non-loopback `--host` requires TLS, unless the operator explicitly allows plaintext.
 
@@ -396,6 +396,32 @@ The gcloud audience is shared: a token minted with `gcloud auth print-identity-t
 A static token names nobody, so it creates projects only with `role = "admin"`, and `create_projects` in `[static_tokens]` is a startup error. A CI job signs in as itself instead: with its VM's service account on Google Cloud, or with its pod's service-account token on Kubernetes (see [Client Credentials](#client-credentials)). It then needs no creation right at all if an admin registers its project once and the job creates its repositories there, naming the project with `--project-id`. Without that option the project takes the repository's ID, which is a new project each time. For a job that has to create projects, name its service account in `project_creator_subjects`.
 
 The service-account audience is not a secret: any service account can mint a token for it, so only the email and unique-ID rules decide who gets in. A deleted service account's email can be reused by a new account, so email rules trust whoever may create service accounts in that project. That is accepted for membership only: service-account admins are named by unique ID (`admin_subjects`), which is never reused. For the same reason `create_projects = true` is refused in a section that lists `emails`, and in one with no `subjects` (where it would grant no one): admit the service accounts that may create projects by unique ID (`subjects`). A service account gets a token for the audience with its email included: on a VM, from the metadata server's `identity?audience=<audience>&format=full` or with `gcloud auth print-identity-token --audiences=<audience> --token-format=full`; elsewhere, by impersonation, with `gcloud auth print-identity-token --audiences=<audience> --include-email --impersonate-service-account=<account>`, because gcloud refuses `--include-email` for an account that is not impersonated. Accounts that sign in with a downloaded key file are not supported: only these two ways were tested, and a token whose authorized party (`azp`) is not the account's unique ID is refused. A token without the email gets `not-admitted` with that hint. Without `[google.users]`, a user's gcloud token matches no audience and gets the generic `invalid bearer token`. The ServiceAccount project allowlist (`JJ_SERVER_PROJECT_SA_ALLOWLIST`) applies to Kubernetes service accounts only.
+
+### Client Credentials
+
+A client sends a credential only to a server origin the user bound to it, at user level. A repository can never choose where a credential goes. The binding lives in `$XDG_CONFIG_HOME/jj-server/credentials.toml` (or `~/.config/jj-server/credentials.toml`):
+
+```toml
+[[origin]]
+url = "https://jj.example.com"   # scheme, host and port; the path must be empty or "/"
+source = "token_file"
+token_file = "/run/secrets/jj-server.token"   # absolute; re-read at most every 5 s
+
+[[origin]]
+url = "http://jj.internal:8080"
+source = "token_file"
+token_file = "/run/secrets/jj-internal.token"
+allow_plaintext = true   # needed to send a credential in clear to a non-loopback host
+
+[[origin]]
+url = "http://127.0.0.1:8081"
+source = "none"          # a server without authentication; nothing is sent to it but the request
+```
+
+* **Trust checks:** On Unix the file and its directory must be owned by you (or root) and not be group- or world-writable. The file must not be a symbolic link. Unknown keys, unknown sources, duplicate origins and relative paths are errors. Any error in the file fails every connection that would use a credential, instead of falling back to none.
+* **Per-origin binding:** `jj`, `jj-server-thin` and `jj-server-daemon` canonicalise each server URL (lower-case host, default port dropped) and look up its entry. An origin without an entry gets no credential. Loopback origins are not exempt.
+* **Plaintext:** A credential is refused for a non-loopback `http://` origin unless its entry sets `allow_plaintext = true`. The per-user daemon refuses such a request unless the client marked it as allowed.
+* **Legacy variables:** `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` and `JJ_SERVER_CLIENT_AUTH_TOKEN` still work, with a warning. Set `JJ_SERVER_CLIENT_AUTH_ORIGINS` to a comma-separated list of origins to limit them to those servers; without it they go to every server, which a later release will stop. A legacy variable and a file entry that both apply to one origin is an error. `JJ_SERVER_COMMIT_TOKEN` follows the same origin rules.
 
 ### TLS on the gRPC port
 

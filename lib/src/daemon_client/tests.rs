@@ -1609,4 +1609,6 @@ fn daemon_command_scrubs_client_auth_token_env_vars() {
         .collect();
     assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")));
     assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")));
+    assert!(removed.contains(OsStr::new("JJ_SERVER_CLIENT_AUTH_ORIGINS")));
+    assert!(removed.contains(OsStr::new("JJ_SERVER_COMMIT_TOKEN")));
 }

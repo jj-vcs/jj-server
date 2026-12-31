@@ -451,7 +451,7 @@ jj-server runs on $(vm_name) ($ZONE), with Cloud Spanner $instance/$database and
      $tunnel
 2. In another terminal, point the jj client at it and run the smoke test:
      export SERVER=http://127.0.0.1:8080 JJ_SERVER_USE_DAEMON=0
-     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)"
+     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)" JJ_SERVER_CLIENT_AUTH_ORIGINS="\$SERVER"
      cargo xtask smoke --server "\$SERVER" --jj-bin target/release/jj
 
 deploy/gcp/tofu/README.md has the scenarios to try next. Later runs remember the region and zone:
@@ -498,7 +498,7 @@ $instance/$database and $bucket.
      $forward
 2. In another terminal, point the jj client at it and run the smoke test:
      export SERVER=http://127.0.0.1:8080 JJ_SERVER_USE_DAEMON=0
-     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)"
+     export JJ_SERVER_CLIENT_AUTH_TOKEN="\$($token)" JJ_SERVER_CLIENT_AUTH_ORIGINS="\$SERVER"
      cargo xtask smoke --server "\$SERVER" --jj-bin target/release/jj
 3. For the dashboard, forward a local port to Grafana, open http://127.0.0.1:3000, and sign in
    as admin with the password from the second command:

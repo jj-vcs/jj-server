@@ -22,8 +22,8 @@
 //! ```
 //!
 //! # Cross-Process and RPC Boundaries
-//! Connects and authenticates like the jj client: TLS for `https://` URLs, and the Bearer
-//! token from `JJ_SERVER_CLIENT_AUTH_TOKEN_FILE` or `JJ_SERVER_CLIENT_AUTH_TOKEN`. A
+//! Connects and authenticates like the jj client: TLS for `https://` URLs, and the credential
+//! bound to the URL's origin in the user's credentials file or legacy variables. A
 //! successful call also shows that the server is up, so the probe runs no separate health
 //! check. Exits non-zero if connecting or the call fails or times out (10 seconds each), or
 //! if the commit differs.
@@ -33,7 +33,7 @@ use std::time::Duration;
 use clap::Parser;
 use jj_server_common::v1::GetServerInfoRequest;
 use jj_server_common::v1::admin_client::AdminClient;
-use jj_server_lib::util::{ClientInterceptor, connect_channel};
+use jj_server_lib::util::{ClientInterceptor, connect_channel, credential_for_url};
 
 #[derive(Parser)]
 #[command(about = "Check which build commit a running jj-server reports")]
@@ -55,12 +55,13 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let channel = connect_channel(args.url.as_str())
+    let credential = credential_for_url(&args.url).map_err(|e| format!("{e}"))?;
+    let channel = connect_channel(credential.origin())
         .await
-        .map_err(|e| format!("cannot connect to {}: {e}", args.url))?;
+        .map_err(|e| format!("cannot connect to {}: {e}", credential.origin()))?;
     let mut request = tonic::Request::new(GetServerInfoRequest {});
     request.set_timeout(Duration::from_secs(10));
-    let info = AdminClient::with_interceptor(channel, ClientInterceptor::direct())
+    let info = AdminClient::with_interceptor(channel, ClientInterceptor::direct(credential))
         .get_server_info(request)
         .await
         .map_err(|e| match e.code() {

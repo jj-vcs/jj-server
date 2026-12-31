@@ -8,5 +8,6 @@ Reach the server from this machine on a free local port (rerun the port-forward 
 
   kubectl port-forward --address 127.0.0.1 -n {{ .Release.Namespace }} service/{{ include "jj-server.fullname" . }} 18080:{{ .Values.service.port }} >/dev/null &
   export SERVER=http://127.0.0.1:18080
+  export JJ_SERVER_CLIENT_AUTH_ORIGINS="$SERVER"
 
-Clients inside the cluster use http://{{ include "jj-server.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}.
+Clients inside the cluster use http://{{ include "jj-server.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}, and need that URL in JJ_SERVER_CLIENT_AUTH_ORIGINS to send the token to it.

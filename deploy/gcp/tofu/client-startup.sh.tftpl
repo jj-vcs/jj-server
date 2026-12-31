@@ -34,7 +34,8 @@ install -d -m 0755 /etc/jj-demo /opt/jj-demo /opt/jj-demo/bin
 cat > /etc/jj-demo/env <<ENV
 JJ_SERVER_URL=http://$server_host:8080
 JJ_SERVER_TOKEN_SECRET=projects/${project}/secrets/${token_secret}
-# The bearer token: export JJ_SERVER_CLIENT_AUTH_TOKEN="\$(jj-demo-token)"
+# The bearer token, bound to this server (jj refuses an unbound token over plaintext http):
+# export JJ_SERVER_CLIENT_AUTH_TOKEN="\$(jj-demo-token)" JJ_SERVER_CLIENT_AUTH_ORIGINS="\$JJ_SERVER_URL"
 ENV
 chmod 0644 /etc/jj-demo/env
 

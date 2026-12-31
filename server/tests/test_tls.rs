@@ -95,7 +95,7 @@ async fn tls_client_probe() {
         return;
     };
     let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
-        let channel = jj_server_lib::util::connect_channel(url).await?;
+        let channel = jj_server_lib::util::connect_channel(&url.parse()?).await?;
         HealthClient::new(channel.clone())
             .check(HealthCheckRequest {
                 service: String::new(),

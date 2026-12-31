@@ -131,8 +131,14 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
     let ws_reader = base_dir.join("ws-reader");
     let xdg_cfg = base_dir.join("xdg-config");
     fs::create_dir_all(&xdg_cfg)?;
+    // The token goes only to the servers this run targets: jj refuses a legacy token sent in
+    // clear to a non-loopback `http://` server unless `JJ_SERVER_CLIENT_AUTH_ORIGINS` binds it.
+    let token_origins = std::iter::once(primary_url.as_str())
+        .chain(peer_url.as_deref())
+        .collect::<Vec<_>>()
+        .join(",");
     let run_jj = |jj_bin: &Path, auth_token: Option<&str>, args: &[&OsStr]| {
-        run_jj_isolated(jj_bin, &xdg_cfg, auth_token, args)
+        run_jj_isolated(jj_bin, &xdg_cfg, auth_token, &token_origins, args)
     };
     let checkout_url = peer_url.as_deref().unwrap_or(&primary_url);
 
@@ -534,10 +540,12 @@ pub fn ensure_host_jj_binary_for_profile(root: &Path, release: bool) -> Result<P
     Ok(cargo_target_dir(root).join(profile_dir).join(exe_name))
 }
 
+/// `token_origins` is the comma-separated list of server URLs the token is bound to.
 fn build_jj_isolated_command(
     jj_bin: &Path,
     xdg_cfg: &Path,
     auth_token: Option<&str>,
+    token_origins: &str,
     args: &[&OsStr],
 ) -> Command {
     let mut cmd = Command::new(jj_bin);
@@ -551,9 +559,11 @@ fn build_jj_isolated_command(
         .env("JJ_SERVER_USE_DAEMON", "0")
         .args(args);
     if let Some(tok) = auth_token {
-        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok);
+        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok)
+            .env("JJ_SERVER_CLIENT_AUTH_ORIGINS", token_origins);
     } else {
-        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
+            .env_remove("JJ_SERVER_CLIENT_AUTH_ORIGINS");
     }
     cmd
 }
@@ -562,9 +572,11 @@ fn run_jj_isolated(
     jj_bin: &Path,
     xdg_cfg: &Path,
     auth_token: Option<&str>,
+    token_origins: &str,
     args: &[&OsStr],
 ) -> Result<String, BoxError> {
-    let out = build_jj_isolated_command(jj_bin, xdg_cfg, auth_token, args).output()?;
+    let out =
+        build_jj_isolated_command(jj_bin, xdg_cfg, auth_token, token_origins, args).output()?;
     if !out.status.success() {
         return Err(format!(
             "jj {:?} failed ({}):\nstdout: {}\nstderr: {}",
@@ -615,7 +627,13 @@ mod tests {
 
     #[test]
     fn isolated_jj_command_isolates_jj_config_and_unset_auth_token() {
-        let cmd = build_jj_isolated_command(Path::new("jj"), Path::new("/tmp/xdg"), None, &[]);
+        let cmd = build_jj_isolated_command(
+            Path::new("jj"),
+            Path::new("/tmp/xdg"),
+            None,
+            "http://jj-server:8080",
+            &[],
+        );
         let envs: std::collections::HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         assert_eq!(
             envs.get(OsStr::new("JJ_CONFIG")),
@@ -637,9 +655,18 @@ mod tests {
             envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
             Some(&None)
         );
+        assert_eq!(
+            envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_ORIGINS")),
+            Some(&None)
+        );
 
-        let authed =
-            build_jj_isolated_command(Path::new("jj"), Path::new("/tmp/xdg"), Some("tok"), &[]);
+        let authed = build_jj_isolated_command(
+            Path::new("jj"),
+            Path::new("/tmp/xdg"),
+            Some("tok"),
+            "http://jj-server:8080,http://jj-server-peer:8080",
+            &[],
+        );
         let authed_envs: std::collections::HashMap<&OsStr, Option<&OsStr>> =
             authed.get_envs().collect();
         assert_eq!(
@@ -649,6 +676,14 @@ mod tests {
         assert_eq!(
             authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN_FILE")),
             Some(&None)
+        );
+        // The token is bound to the servers of the run, so jj sends it to a plaintext
+        // non-loopback server (compose) instead of refusing it as unbound.
+        assert_eq!(
+            authed_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_ORIGINS")),
+            Some(&Some(OsStr::new(
+                "http://jj-server:8080,http://jj-server-peer:8080"
+            )))
         );
     }
 
