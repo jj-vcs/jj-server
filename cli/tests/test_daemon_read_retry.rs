@@ -57,50 +57,68 @@ impl Drop for KillOnDrop {
 /// Selects the case [`read_retry_case`] runs; unset in a normal test run.
 const CASE_ENV: &str = "JJ_SERVER_TEST_READ_RETRY_CASE";
 
-#[test]
-fn test_reads_retry_directly_when_daemon_dies_or_stops() {
+/// The daemon keepalive timeout in the cases, instead of the production 5 s.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Runs one case of [`read_retry_case`] in a child process with the daemon routing environment.
+/// Each case is its own test, so the runner can run them in parallel.
+fn run_read_retry_case(case: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cases = [
-        "killed",
-        "killed_reconcile",
-        "stopped",
-        "stopped_reconcile",
-        "relayed",
-        "commit",
-        "tree",
-        "symlink",
-        "file",
-        "file_killed_mid_read",
-        "file_stopped_mid_read",
-        "slice_mid_read",
-        "list_commits",
-        "write_stopped",
-        "deadline",
-        "over_limit",
-        "slice_trailers",
-    ];
-    for case in cases {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["read_retry_case", "--exact", "--ignored", "--nocapture"])
-            .env(CASE_ENV, case)
-            .env("JJ_SERVER_USE_DAEMON", "1")
-            .env("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path())
-            .env("JJ_SERVER_DAEMON_IDLE_SECS", "30")
-            .env("JJ_SERVER_DAEMON_DIR", dir.path().join(case))
-            .env("JJ_SERVER_CACHE_DIR", dir.path().join("cache"))
-            .env("JJ_SERVER_DAEMON_CONFIG", dir.path().join("daemon.toml"))
-            .env_remove("JJ_SERVER_DAEMON_SOCKET")
-            .env_remove("JJ_SERVER_DAEMON_LISTEN")
-            .output()
-            .expect("run the case in a child process");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{case} failed:\n{stdout}\n{stderr}"
-        );
-        eprint!("{stderr}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["read_retry_case", "--exact", "--ignored", "--nocapture"])
+        .env(CASE_ENV, case)
+        .env("JJ_SERVER_USE_DAEMON", "1")
+        .env("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path())
+        .env("JJ_SERVER_DAEMON_IDLE_SECS", "30")
+        .env("JJ_SERVER_DAEMON_DIR", dir.path().join("daemon"))
+        .env("JJ_SERVER_CACHE_DIR", dir.path().join("cache"))
+        .env("JJ_SERVER_DAEMON_CONFIG", dir.path().join("daemon.toml"))
+        .env_remove("JJ_SERVER_DAEMON_SOCKET")
+        .env_remove("JJ_SERVER_DAEMON_LISTEN")
+        .output()
+        .expect("run the case in a child process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{case} failed:\n{stdout}\n{stderr}"
+    );
+    eprint!("{stderr}");
+}
+
+/// Reads through jj-server-daemon recover directly when the daemon dies or stops, one test per
+/// case of [`read_retry_case`].
+mod test_reads_retry_directly_when_daemon_dies_or_stops {
+    macro_rules! cases {
+        ($($case:ident),* $(,)?) => {
+            $(
+                #[test]
+                fn $case() {
+                    super::run_read_retry_case(stringify!($case));
+                }
+            )*
+        };
     }
+
+    cases!(
+        killed,
+        killed_reconcile,
+        stopped,
+        stopped_reconcile,
+        relayed,
+        commit,
+        tree,
+        symlink,
+        file,
+        file_killed_mid_read,
+        file_stopped_mid_read,
+        slice_mid_read,
+        list_commits,
+        write_stopped,
+        deadline,
+        over_limit,
+        slice_trailers,
+    );
 }
 
 /// One case of [`test_reads_retry_directly_when_daemon_dies_or_stops`], which sets the daemon
@@ -113,6 +131,17 @@ async fn read_retry_case() {
         panic!("{CASE_ENV} is unset: run test_reads_retry_directly_when_daemon_dies_or_stops")
     });
     let state_dir = PathBuf::from(std::env::var("JJ_SERVER_DAEMON_DIR").unwrap());
+    jj_server_lib::daemon_client::set_daemon_keepalive_timeout_for_tests(KEEPALIVE_TIMEOUT);
+    let mut daemons = KillOnDrop(Vec::new());
+    // These cases talk to their own fake jj-server only.
+    match case.as_str() {
+        "slice_trailers" => {
+            return slice_with_daemon_killed_before_trailers(&state_dir, &mut daemons).await;
+        }
+        "deadline" => return deadline_through_daemon_keeps_it(&mut daemons).await,
+        "over_limit" => return over_limit_through_daemon_keeps_it(&mut daemons).await,
+        _ => {}
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let server = testutils::spawn_sqlite_server(&dir.path().join("retry.db")).await;
     let ws = dir.path().join("ws");
@@ -132,7 +161,6 @@ async fn read_retry_case() {
     let store = JjServerOpHeadsStore::new(cfg.repo_id.clone(), cfg.server_url.clone());
     // `spawn_sqlite_server` forced direct routing; this test routes through its own daemon.
     jj_server_lib::daemon_client::force_direct_routing(false);
-    let mut daemons = KillOnDrop(Vec::new());
 
     if case == "relayed" {
         // A healthy daemon relaying jj-server's own failure is not a daemon failure: the read
@@ -178,18 +206,6 @@ async fn read_retry_case() {
         list_commits_after_daemon_killed(&ws, &state_dir, server.url(), &store, &mut daemons).await;
         return;
     }
-    if case == "slice_trailers" {
-        slice_with_daemon_killed_before_trailers(&state_dir, &mut daemons).await;
-        return;
-    }
-    if case == "deadline" {
-        deadline_through_daemon_keeps_it(&mut daemons).await;
-        return;
-    }
-    if case == "over_limit" {
-        over_limit_through_daemon_keeps_it(&mut daemons).await;
-        return;
-    }
     if case == "write_stopped" {
         write_with_daemon_stopped(&state_dir, &store, &mut daemons).await;
         return;
@@ -228,10 +244,10 @@ async fn read_retry_case() {
         .unwrap_or_else(|err| panic!("{case}: read failed: {err}"));
     let elapsed = start.elapsed();
     assert_eq!(again, heads);
-    // A stopped daemon fails the RPC after the 1 s keepalive interval plus the 5 s timeout,
-    // which is kept that long so a busy daemon does not fail proxied writes.
+    // A stopped daemon fails the RPC after the 1 s keepalive interval plus the keepalive
+    // timeout (5 s in production, so that a busy daemon does not fail proxied writes).
     let expected = if sig == "-STOP" {
-        Duration::from_secs(5)..Duration::from_secs(8)
+        KEEPALIVE_TIMEOUT..KEEPALIVE_TIMEOUT + Duration::from_secs(3)
     } else {
         Duration::ZERO..Duration::from_secs(1)
     };

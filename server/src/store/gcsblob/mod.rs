@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use google_cloud_auth::credentials::anonymous;
 use google_cloud_gax::error::rpc::Code as RpcCode;
+use google_cloud_gax::exponential_backoff::ExponentialBackoff;
 use google_cloud_gax::retry_policy::{NeverRetry, RetryPolicy, RetryPolicyExt};
 use google_cloud_gax::retry_result::RetryResult;
 use google_cloud_gax::retry_state::RetryState;
@@ -144,6 +145,15 @@ where
 
 impl GcsBlobStore<DefaultStorage> {
     pub async fn connect(config: &GcsConnectConfig) -> StoreResult<Self> {
+        Self::connect_with_backoff(config, None).await
+    }
+
+    /// [`Self::connect`] with SDK retries waiting per `backoff` instead of the SDK's default
+    /// (1 s initial delay, doubling); tests pass a short one.
+    async fn connect_with_backoff(
+        config: &GcsConnectConfig,
+        backoff: Option<ExponentialBackoff>,
+    ) -> StoreResult<Self> {
         let resolved = resolve_gcs_connect_config(config)?;
         // Keep bounded retries on the client for idempotent uploads (`if_generation_match(0)`)
         // and bounded mid-stream download resume for active streams. When
@@ -175,6 +185,10 @@ impl GcsBlobStore<DefaultStorage> {
                 builder = builder.with_credentials(anonymous::Builder::new().build());
             }
             builder = builder.with_endpoint(parsed.url);
+        }
+
+        if let Some(backoff) = backoff {
+            builder = builder.with_backoff_policy(backoff);
         }
 
         let client = builder.build().await.map_err(|e| {
