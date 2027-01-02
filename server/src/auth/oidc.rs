@@ -147,6 +147,7 @@ fn jwk_matches_algorithm(jwk: &Jwk, alg: Algorithm) -> bool {
         let expected = match alg {
             Algorithm::RS256 => KeyAlgorithm::RS256,
             Algorithm::ES256 => KeyAlgorithm::ES256,
+            Algorithm::ES384 => KeyAlgorithm::ES384,
             _ => return false,
         };
         if key_alg != expected {
@@ -157,6 +158,9 @@ fn jwk_matches_algorithm(jwk: &Jwk, alg: Algorithm) -> bool {
         (Algorithm::RS256, AlgorithmParameters::RSA(_)) => true,
         (Algorithm::ES256, AlgorithmParameters::EllipticCurve(ec)) => {
             ec.curve == EllipticCurve::P256
+        }
+        (Algorithm::ES384, AlgorithmParameters::EllipticCurve(ec)) => {
+            ec.curve == EllipticCurve::P384
         }
         _ => false,
     }
@@ -705,9 +709,10 @@ impl OidcValidator {
         let alg = match header.alg {
             Algorithm::RS256 => Algorithm::RS256,
             Algorithm::ES256 => Algorithm::ES256,
+            Algorithm::ES384 => Algorithm::ES384,
             other => {
                 return Err(VerifyError::InvalidCredential(format!(
-                    "unsupported JWT algorithm {other:?} (only RS256 and ES256 are allowed)"
+                    "unsupported JWT algorithm {other:?} (only RS256, ES256 and ES384 are allowed)"
                 )));
             }
         };
