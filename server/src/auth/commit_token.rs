@@ -186,30 +186,23 @@ impl CommitTokenAuthority {
             Some(trimmed.as_bytes().to_vec())
         } else if let Some(path) = secret_file {
             let file = std::fs::File::open(path)
-                .map_err(|e| format!("read commit token secret file {}: {e}", path.display()))?;
+                .map_err(|e| format!("read --commit-token-secret-file: {e}"))?;
             let mut buf = Vec::new();
             if let Err(e) = file.take(MAX_TOKEN_FILE_BYTES + 1).read_to_end(&mut buf) {
                 scrub_bytes(buf);
-                return Err(format!(
-                    "read commit token secret file {}: {e}",
-                    path.display()
-                ));
+                return Err(format!("read --commit-token-secret-file: {e}"));
             }
             if buf.len() as u64 > MAX_TOKEN_FILE_BYTES {
                 scrub_bytes(buf);
                 return Err(format!(
-                    "commit token secret file {} exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes",
-                    path.display()
+                    "--commit-token-secret-file exceeds maximum size of {MAX_TOKEN_FILE_BYTES} bytes"
                 ));
             }
             let text = match String::from_utf8(buf) {
                 Ok(text) => text,
                 Err(err) => {
                     scrub_bytes(err.into_bytes());
-                    return Err(format!(
-                        "commit token secret file {} is not valid UTF-8",
-                        path.display()
-                    ));
+                    return Err("--commit-token-secret-file is not valid UTF-8".to_string());
                 }
             };
             let trimmed = text.trim().as_bytes().to_vec();
@@ -217,10 +210,7 @@ impl CommitTokenAuthority {
             scrub_bytes(text_bytes);
             if trimmed.is_empty() {
                 scrub_bytes(trimmed);
-                return Err(format!(
-                    "commit token secret file {} is empty",
-                    path.display()
-                ));
+                return Err("--commit-token-secret-file is empty".to_string());
             }
             Some(trimmed)
         } else {
@@ -672,6 +662,15 @@ mod tests {
         // Missing file rejected.
         let missing = dir.path().join("missing.key");
         assert!(CommitTokenAuthority::from_secret_or_file(None, Some(&missing), 600).is_err());
+
+        // The secret itself, set where the file's path belongs, is not echoed in the error.
+        let pasted_secret = Path::new("pasted-secret-value-0123456789abcdef");
+        let err =
+            CommitTokenAuthority::from_secret_or_file(None, Some(pasted_secret), 600).unwrap_err();
+        assert!(
+            !err.contains("pasted-secret-value"),
+            "error echoes the path: {err}"
+        );
 
         // Oversized file (> MAX_TOKEN_FILE_BYTES) rejected.
         let oversized = dir.path().join("oversized.key");

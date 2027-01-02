@@ -453,7 +453,12 @@ struct Args {
     auth_tokens: Vec<String>,
 
     /// Path to a file containing Bearer token(s) (newline- or comma-separated)
-    #[arg(long = "auth-token-file", env = "JJ_SERVER_AUTH_TOKEN_FILE")]
+    // `--help` hides the env value: it may be the token itself, set where the path belongs.
+    #[arg(
+        long = "auth-token-file",
+        env = "JJ_SERVER_AUTH_TOKEN_FILE",
+        hide_env_values = true
+    )]
     auth_token_file: Option<std::path::PathBuf>,
 
     /// Allow binding to a non-loopback `--host` or `--metrics-listen` without authentication
@@ -552,7 +557,8 @@ struct Args {
     /// tokens (used when `--commit-token-secret` is unset)
     #[arg(
         long = "commit-token-secret-file",
-        env = "JJ_SERVER_COMMIT_TOKEN_SECRET_FILE"
+        env = "JJ_SERVER_COMMIT_TOKEN_SECRET_FILE",
+        hide_env_values = true
     )]
     commit_token_secret_file: Option<PathBuf>,
 
@@ -3976,6 +3982,19 @@ mod tests {
             !help.contains("JJ_SERVER_COMMIT_TOKEN_SECRET="),
             "--help must not render JJ_SERVER_COMMIT_TOKEN_SECRET env values:\n{help}"
         );
+
+        // `--auth-token-file` and `--commit-token-secret-file` may hold the secret itself, set
+        // where the path belongs: --help must not show their env values.
+        let token_file_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "auth_token_file")
+            .expect("auth_token_file argument must exist");
+        assert!(token_file_arg.is_hide_env_values_set());
+        let secret_file_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "commit_token_secret_file")
+            .expect("commit_token_secret_file argument must exist");
+        assert!(secret_file_arg.is_hide_env_values_set());
 
         // `--commit-token-ttl-secs` default, valid bounds, and out-of-range rejection even when
         // commit tokens are disabled.
