@@ -1967,25 +1967,17 @@ where
     if let Some(extra) = extra_router {
         app = app.merge(extra);
     }
-    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
-    // so enable TCP_NODELAY on every accepted socket here. Serving through Tonic with
-    // `accept_http1(true)` preserves HTTP/1.1 observability routes while matching the main
-    // gRPC listener's HTTP/2 header-list cap and bounding concurrent HTTP/2 streams.
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        |res| {
-            res.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        },
-    );
+    // Serving through Tonic with `accept_http1(true)` preserves HTTP/1.1 observability routes
+    // while matching the main gRPC listener's HTTP/2 header-list cap and bounding concurrent
+    // HTTP/2 streams.
+    let (incoming, listener_closed) = crate::shutdown::accept_until(listener, shutdown);
     let handle = tokio::spawn(async move {
         if let Err(err) = tonic::transport::Server::builder()
             .accept_http1(true)
             .max_concurrent_streams(Some(METRICS_HTTP2_MAX_CONCURRENT_STREAMS))
             .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
             .add_routes(tonic::service::Routes::from(app))
-            .serve_with_incoming_shutdown(incoming, shutdown)
+            .serve_with_incoming_shutdown(incoming, listener_closed)
             .await
         {
             tracing::warn!("Observability HTTP server exited with error: {err}");
