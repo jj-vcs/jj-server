@@ -192,29 +192,44 @@ fn bind_auth_policy_validates_brackets_and_requires_auth_on_non_loopback() {
     }
 }
 
+/// The value of the setting may be the token itself, and the message must name the setting used.
+#[test]
+fn a_token_pasted_as_the_token_file_path_is_not_printed() {
+    let setting = "[static_tokens] token_file";
+    let err = load_tokens_from_file(setting, Path::new("pasted-secret-token")).unwrap_err();
+    assert!(!err.contains("pasted-secret-token"), "{err}");
+    assert!(
+        err.contains(setting) && !err.contains("--auth-token-file"),
+        "{err}"
+    );
+
+    let err = load_tokens_from_file(setting, Path::new("/nonexistent/tokens")).unwrap_err();
+    assert!(err.contains("'/nonexistent/tokens'"), "{err}");
+}
+
 #[test]
 fn load_tokens_from_file_strips_spaced_comments_and_rejects_embedded_hash_secrets() {
     let valid = TempTokenFile::new(
         "\u{feff}# rotation file\n  tok-a , # inline comment after comma\n tok-b , tok-c # trailing\n",
     );
-    let parsed = load_tokens_from_file(&valid.0).unwrap();
+    let parsed = load_tokens_from_file("--auth-token-file", &valid.0).unwrap();
     assert_eq!(parsed, vec!["tok-a", "tok-b", "tok-c"]);
 
     // Embedded `#` inside a secret must fail closed rather than silently truncating to `"K"`.
     let embedded_hash = TempTokenFile::new("K#secret-remainder-xyz\n");
-    let hash_err = load_tokens_from_file(&embedded_hash.0).unwrap_err();
+    let hash_err = load_tokens_from_file("--auth-token-file", &embedded_hash.0).unwrap_err();
     assert!(!hash_err.contains("secret-remainder-xyz"), "{hash_err}");
 
     let empty = TempTokenFile::new("  # comment only \n  , # inline only \n");
-    assert!(load_tokens_from_file(&empty.0).is_err());
+    assert!(load_tokens_from_file("--auth-token-file", &empty.0).is_err());
 
     let spaced = TempTokenFile::new("tok-first-ok\ntok-with space\n");
-    let err = load_tokens_from_file(&spaced.0).unwrap_err();
+    let err = load_tokens_from_file("--auth-token-file", &spaced.0).unwrap_err();
     assert!(!err.contains("tok-first-ok") && !err.contains("tok-with"));
 
     let oversized_content = "a".repeat((MAX_TOKEN_FILE_BYTES as usize) + 1);
     let oversized = TempTokenFile::new(&oversized_content);
-    let size_err = load_tokens_from_file(&oversized.0).unwrap_err();
+    let size_err = load_tokens_from_file("--auth-token-file", &oversized.0).unwrap_err();
     assert!(size_err.contains("exceeds maximum size"), "{size_err}");
 
     let mut tokens = vec!["secret-1".to_string(), "secret-2".to_string()];
@@ -4270,8 +4285,8 @@ fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
         ),
     ] {
         let err = super::registry::AuthenticatorRegistry::new(
-            BearerAuthInterceptor::default(),
-            vec![make(a), make(b)],
+            (BearerAuthInterceptor::default(), Admission::Legacy),
+            vec![(make(a), Admission::Legacy), (make(b), Admission::Legacy)],
             None,
         )
         .expect_err("two authenticators must not claim one issuer");
@@ -4283,13 +4298,98 @@ fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
     // Different paths are different issuers.
     assert!(
         super::registry::AuthenticatorRegistry::new(
-            BearerAuthInterceptor::default(),
+            (BearerAuthInterceptor::default(), Admission::Legacy),
             vec![
-                make("https://idp.example.test/a"),
-                make("https://idp.example.test/b"),
+                (make("https://idp.example.test/a"), Admission::Legacy),
+                (make("https://idp.example.test/b"), Admission::Legacy),
             ],
             None,
         )
         .is_ok()
     );
+}
+
+#[test]
+fn actor_iss_is_stamped_in_config_mode_for_real_issuers_only() {
+    let stamp = |identity: &CallerIdentity| {
+        let mut commit = jj_server_common::backend::Commit::default();
+        commit.external_ids.insert(
+            ACTOR_ISS_EXTERNAL_ID_KEY.to_string(),
+            b"client-forged".to_vec(),
+        );
+        apply_commit_actor_attribution(Some(identity), &mut commit);
+        commit.external_ids.get(ACTOR_ISS_EXTERNAL_ID_KEY).cloned()
+    };
+    let config_user = |issuer: &str| {
+        TestIdentity {
+            kind: CallerKind::OidcUser,
+            subject: "1234".into(),
+            issuer: Some(issuer.into()),
+            stamp_issuer: true,
+            ..TestIdentity::default()
+        }
+        .build()
+    };
+    let a = config_user("https://a.example.test");
+    let b = config_user("https://b.example.test");
+    assert_eq!(stamp(&a), Some(b"https://a.example.test".to_vec()));
+    // The same subject from two issuers never shares a provenance stamp.
+    assert_ne!(stamp(&a), stamp(&b));
+    // Legacy mode does not stamp, and the forged client value is still stripped.
+    let legacy = TestIdentity {
+        stamp_issuer: false,
+        ..a.to_test()
+    }
+    .build();
+    assert_eq!(stamp(&legacy), None);
+    // TokenReview's "issuer" is the same endpoint URL in every cluster, so it is never stamped.
+    let k8s = TestIdentity {
+        kind: CallerKind::K8sServiceAccount,
+        subject: "system:serviceaccount:ci:runner".into(),
+        issuer: Some("https://kubernetes.default.svc".into()),
+        stamp_issuer: true,
+        ..TestIdentity::default()
+    }
+    .build();
+    assert_eq!(stamp(&k8s), None);
+}
+
+#[test]
+fn config_mode_admission_assigns_roles_and_capabilities_only_by_rule() {
+    use std::collections::BTreeSet;
+    let subjects = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    let rules = Admission::Rules {
+        admit: Admit::Subjects(subjects(&["member"])),
+        admin_subjects: subjects(&["admin"]),
+        create_projects: false,
+    };
+    let auth = |sub: &str| admission::Authenticated::bare(CallerKind::OidcUser, sub);
+    let member = rules.admit(auth("member")).unwrap();
+    assert_eq!(member.role(), ServerRole::Member);
+    assert!(!member.may_create_projects());
+    let admin = rules.admit(auth("admin")).unwrap();
+    assert_eq!(admin.role(), ServerRole::Admin);
+    assert!(
+        admin.may_create_projects(),
+        "admins always hold project creation"
+    );
+    assert!(rules.admit(auth("stranger")).is_err());
+    let creators = Admission::Rules {
+        admit: Admit::Any,
+        admin_subjects: BTreeSet::new(),
+        create_projects: true,
+    };
+    let creator = creators.admit(auth("anyone")).unwrap();
+    assert_eq!(creator.role(), ServerRole::Member);
+    assert!(creator.may_create_projects());
+    let static_member = Admission::Static {
+        role: ServerRole::Member,
+    }
+    .admit(auth("static-bearer-token"))
+    .unwrap();
+    assert_eq!(static_member.role(), ServerRole::Member);
+    assert!(!static_member.may_create_projects());
+    let legacy = Admission::Legacy.admit(auth("anyone")).unwrap();
+    assert_eq!(legacy.role(), ServerRole::Admin);
+    assert!(legacy.may_create_projects());
 }

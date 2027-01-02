@@ -129,9 +129,8 @@ impl Admin for JjServerAdminService {
             }
         }
         let existed = store.is_project_registered(&project_id).await?;
-        if !existed {
-            store.register_project(&project_id, None).await?;
-        }
+        // Also for a project that exists: the repeat changes nothing, and is audited as one.
+        store.register_project(&project_id, None).await?;
         Ok(tonic::Response::new(RegisterProjectResponse {
             project_id,
             object_format: ObjectFormat::Sha1 as i32,
@@ -150,6 +149,7 @@ impl Admin for JjServerAdminService {
             .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
         let caller = store.caller_identity();
         let caller_kind = caller.map_or("unauthenticated", |c| c.kind().as_str());
+        let caller_issuer = caller.and_then(|c| c.issuer());
         let caller_subject = caller.map(|c| c.subject());
         let caller_uid = caller.and_then(|c| c.actor_uid());
         let caller_principal = caller.and_then(|c| c.principal()).map(|p| p.encode());
@@ -169,7 +169,8 @@ impl Admin for JjServerAdminService {
             (bool, Vec<String>, tokio::sync::OwnedMutexGuard<()>),
             tonic::Status,
         > = async {
-            store.ensure_repo_write_authorized(repo_id)?;
+            // Decide deletion before any lookup or lock, so refused calls cost nothing.
+            store.ensure_repo_delete_authorized(repo_id).await?;
             if let Some(pid) = expected_project {
                 store.check_project_access(pid)?;
             }
@@ -224,6 +225,7 @@ impl Admin for JjServerAdminService {
                     project_id = ?expected_project,
                     remote_addr = %remote_addr,
                     caller_kind = caller_kind,
+                    caller_issuer = ?caller_issuer,
                     caller_subject = ?caller_subject,
                     caller_principal = ?caller_principal,
                     caller_email = ?caller_email,
@@ -257,6 +259,7 @@ impl Admin for JjServerAdminService {
             project_id = ?expected_project,
             remote_addr = %remote_addr,
             caller_kind = caller_kind,
+            caller_issuer = ?caller_issuer,
             caller_subject = ?caller_subject,
             caller_principal = ?caller_principal,
             caller_email = ?caller_email,

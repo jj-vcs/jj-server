@@ -794,7 +794,7 @@ impl ServerMetrics {
         );
         registry.register(
             "jj_server_auth_rejections",
-            "Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded)",
+            "Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded, not_admitted)",
             auth_rejections.clone(),
         );
         registry.register(
@@ -1297,16 +1297,19 @@ pub enum AuthRejection {
     VerifierUnavailable,
     /// The call's deadline expired while `ServerAuthLayer` was verifying its credential.
     DeadlineExceeded,
+    /// A valid credential whose principal no admission rule admits (config mode only).
+    NotAdmitted,
 }
 
 impl AuthRejection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Missing,
         Self::Malformed,
         Self::Invalid,
         Self::CommitToken,
         Self::VerifierUnavailable,
         Self::DeadlineExceeded,
+        Self::NotAdmitted,
     ];
 
     fn label(self) -> &'static str {
@@ -1317,6 +1320,7 @@ impl AuthRejection {
             Self::CommitToken => "commit_token",
             Self::VerifierUnavailable => "verifier_unavailable",
             Self::DeadlineExceeded => "deadline_exceeded",
+            Self::NotAdmitted => "not_admitted",
         }
     }
 }
@@ -1365,6 +1369,15 @@ impl RpcLabels {
             grpc_service: service,
             grpc_method: method,
         })
+    }
+}
+
+/// `path` if it names an RPC of a recorded service, else one fixed name, so that a caller who makes
+/// up paths can neither fill a memory keyed by RPC nor choose what a log line says.
+pub(crate) fn known_rpc_or_unknown(path: &str) -> &str {
+    match RpcLabels::from_path(path) {
+        Some(labels) if labels.grpc_method != "unknown" => path,
+        _ => "unknown",
     }
 }
 
@@ -2128,6 +2141,7 @@ mod tests {
                 ("invalid", 0.0),
                 ("malformed", 0.0),
                 ("missing", 0.0),
+                ("not_admitted", 0.0),
                 ("verifier_unavailable", 0.0),
             ]
         );
@@ -2184,6 +2198,7 @@ mod tests {
                 ("invalid", 1.0),
                 ("malformed", 1.0),
                 ("missing", 1.0),
+                ("not_admitted", 1.0),
                 ("verifier_unavailable", 1.0),
             ]
         );
@@ -2198,7 +2213,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("jj_server_auth_rejections_total{"))
                 .count(),
-            6,
+            AuthRejection::ALL.len(),
             "every reason must have a series from startup"
         );
     }
@@ -2828,7 +2843,7 @@ jj_server_commits_total 0
 jj_server_active_workspaces 0
 # HELP jj_server_rpc_requests_total Finished authenticated JJ Server gRPC requests, by service, method, and final gRPC status code (CANCELLED when the client goes away first; excludes health probes, unknown paths, and calls that did not pass authentication, such as UNAUTHENTICATED rejections and requests whose deadline expired before it).
 # TYPE jj_server_rpc_requests_total counter
-# HELP jj_server_auth_rejections_total Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded).
+# HELP jj_server_auth_rejections_total Calls to the JJ Server gRPC services that did not pass authentication, by reason (missing, malformed, invalid, commit_token, verifier_unavailable, deadline_exceeded, not_admitted).
 # TYPE jj_server_auth_rejections_total counter
 # HELP jj_server_rpc_in_flight JJ Server gRPC calls in progress, by service: from when the server receives the call until its response ends or the client goes away (includes calls being authenticated and calls that fail authentication; excludes health probes and unknown paths).
 # TYPE jj_server_rpc_in_flight gauge
@@ -2916,6 +2931,7 @@ jj_server_auth_rejections_total{reason="deadline_exceeded"} 0
 jj_server_auth_rejections_total{reason="invalid"} 0
 jj_server_auth_rejections_total{reason="malformed"} 0
 jj_server_auth_rejections_total{reason="missing"} 0
+jj_server_auth_rejections_total{reason="not_admitted"} 0
 jj_server_auth_rejections_total{reason="verifier_unavailable"} 0
 "#
         );
