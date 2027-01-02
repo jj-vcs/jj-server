@@ -30,6 +30,9 @@
 //! # Cross-Process and RPC Boundaries
 //! Publish RPCs go through [`send_publish`], with a deadline: after `DEADLINE_EXCEEDED`,
 //! whether the operation became a head is unknown, and callers read the heads again.
+//! Uploads that change no head go through [`send_upload`], with a deadline that grows with
+//! the request, or [`send_upload_stream`], which fails once the stream stops moving; both
+//! tell the client's own timeout from the server's answer ([`UploadOutcome`]).
 //! [`run_on_tokio`] bridges `jj_lib`'s executor-agnostic async traits onto
 //! [`SHARED_RUNTIME`] via non-blocking `JoinHandle` awaits, while [`run_async`] bridges
 //! synchronous initialization entry points safely from any thread context.
@@ -42,10 +45,11 @@ use std::fs;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::stream::Stream;
 use jj_server_common::backend::backend_service_client::BackendServiceClient;
 use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
 use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
@@ -520,6 +524,157 @@ pub fn publish_timed_out(timeout: Duration) -> Status {
     Status::deadline_exceeded(format!("the publish didn't finish within {timeout:?}"))
 }
 
+/// How long a streamed upload (`WriteFileStream`) may go with the connection taking none of
+/// its data and no answer from the server ([`send_upload_stream`]). It counts the transport
+/// taking chunks (when the server returns flow-control credit), not bytes the server received,
+/// so after the last chunk is taken the read-ahead (about 1.1 MiB direct, 2.8 MiB through
+/// jj-server-daemon) must still cross the link in time: a connection needs about 105 kbit/s
+/// direct and 262 kbit/s through the daemon. There is no total limit.
+pub const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The result of an upload: the server's answer, or `Err` with the client's own timeout
+/// ([`upload_timed_out`], [`upload_stalled`]), which callers tell from a `DEADLINE_EXCEEDED`
+/// the server returned.
+pub type UploadOutcome<T> = Result<Result<T, Status>, Status>;
+
+/// Sends a unary upload RPC that changes no head (`WriteFiles`, a `BatchWrite` of objects
+/// alone): `message`, by `call`, within `timeout` ([`publish_timeout`] of its size). It sends
+/// no `grpc-timeout`: the server's own default deadline applies.
+///
+/// An upload that runs out of time isn't a permanent rejection: the write batcher puts the
+/// segment back ahead of newer writes and sends all of it again. The server may have stored
+/// what it received; objects are content-addressed, so sending them again is harmless.
+pub async fn send_upload<M, T, Fut>(
+    message: M,
+    timeout: Duration,
+    call: impl FnOnce(Request<M>) -> Fut,
+) -> UploadOutcome<T>
+where
+    Fut: Future<Output = Result<T, Status>>,
+{
+    tokio::time::timeout(timeout, call(Request::new(message)))
+        .await
+        .map_err(|_| upload_timed_out(timeout))
+}
+
+/// The stall timeout of streamed uploads, and the streams that fail together: when one of
+/// them stalls, the others in flight fail at once with its status, even one still moving.
+/// Otherwise each reset stream returns its credit to the connection, another one takes data and
+/// starts its timer over, and k streams to a server whose handlers stopped reading could take
+/// k timeouts; a healthy server answers well within one.
+#[derive(Debug)]
+pub struct UploadStalls {
+    stall: Duration,
+    failed: tokio::sync::watch::Sender<Option<Status>>,
+}
+
+impl UploadStalls {
+    pub fn new(stall: Duration) -> Self {
+        Self {
+            stall,
+            failed: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
+impl Default for UploadStalls {
+    fn default() -> Self {
+        Self::new(UPLOAD_STALL_TIMEOUT)
+    }
+}
+
+/// Sends a streamed upload (`WriteFileStream`) of `chunks` by `call`. It fails once the
+/// transport has taken no chunk and no answer has come for the stall timeout of `stalls`, or
+/// once another stream of `stalls` fails that way while it runs.
+pub async fn send_upload_stream<S, T, Fut>(
+    chunks: S,
+    stalls: &UploadStalls,
+    call: impl FnOnce(Request<Pulled<S>>) -> Fut,
+) -> UploadOutcome<T>
+where
+    S: Stream,
+    Fut: Future<Output = Result<T, Status>>,
+{
+    let mut others = stalls.failed.subscribe();
+    let started = tokio::time::Instant::now();
+    let last_pull = Arc::new(AtomicU64::new(0));
+    let chunks = Pulled {
+        inner: Box::pin(chunks),
+        started,
+        last_pull: Arc::clone(&last_pull),
+    };
+    let call = call(Request::new(chunks));
+    tokio::pin!(call);
+    let timer = tokio::time::sleep(stalls.stall);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            // An answer that is already here wins over the timer, as after a suspend.
+            biased;
+            answer = &mut call => return Ok(answer),
+            Ok(()) = others.changed() => {
+                if let Some(status) = others.borrow_and_update().clone() {
+                    return Err(status);
+                }
+            }
+            () = &mut timer => {
+                // `now` before the read: a pull that lands in between counts.
+                let now = tokio::time::Instant::now();
+                let pulled = started + Duration::from_nanos(last_pull.load(Ordering::Relaxed));
+                if pulled + stalls.stall > now {
+                    timer.as_mut().reset(pulled + stalls.stall);
+                } else {
+                    let status = upload_stalled(stalls.stall);
+                    stalls.failed.send_replace(Some(status.clone()));
+                    return Err(status);
+                }
+            }
+        }
+    }
+}
+
+/// The chunks of a [`send_upload_stream`]: records when the transport last took one, in
+/// nanoseconds after `started`.
+pub struct Pulled<S> {
+    inner: std::pin::Pin<Box<S>>,
+    started: tokio::time::Instant,
+    last_pull: Arc<AtomicU64>,
+}
+
+impl<S: Stream> Stream for Pulled<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        let chunk = std::task::ready!(self.inner.as_mut().poll_next(cx));
+        if chunk.is_some() {
+            let nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.last_pull.store(nanos, Ordering::Relaxed);
+        }
+        std::task::Poll::Ready(chunk)
+    }
+}
+
+/// The client's own error for a unary upload that didn't finish within `limit`:
+/// `DEADLINE_EXCEEDED`, as for a publish ([`publish_timed_out`]).
+pub fn upload_timed_out(limit: Duration) -> Status {
+    Status::deadline_exceeded(format!(
+        "the upload didn't finish within {limit:?}: the server stopped answering, or the link \
+         is slower than about 1 Mbit/s"
+    ))
+}
+
+/// The client's own error for a streamed upload that made no progress for `stall`:
+/// `DEADLINE_EXCEEDED`.
+pub fn upload_stalled(stall: Duration) -> Status {
+    Status::deadline_exceeded(format!(
+        "the connection took no upload data and the server sent no answer for {stall:?}: the \
+         server stopped answering, or the link is too slow"
+    ))
+}
+
 fn build_endpoint(url_str: &str) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     // gRPC servers enforce a default 5-minute minimum ping interval and reject pings when no
     // streams are active (`too_many_pings`), so omit `keep_alive_while_idle`.
@@ -861,6 +1016,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt as _;
+
     use super::*;
 
     #[tokio::test]
@@ -962,6 +1119,8 @@ mod tests {
     #[test]
     fn test_publish_timeout_grows_with_the_request() {
         assert_eq!(publish_timeout(0), Duration::from_secs(60));
+        assert_eq!(publish_timeout(128 * 1024 - 1), Duration::from_secs(60));
+        assert_eq!(publish_timeout(128 * 1024), Duration::from_secs(61));
         assert_eq!(
             publish_timeout(jj_server_common::MAX_BATCH_FILE_BYTES),
             Duration::from_secs(60 + 128)
@@ -978,6 +1137,152 @@ mod tests {
                 "{request_bytes}"
             );
         }
+    }
+
+    /// An upload that never answers ends at its deadline, and sends no `grpc-timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_upload_that_never_answers_is_deadline_exceeded() {
+        let sent = send_upload((), Duration::from_millis(50), |request| {
+            assert!(!request.metadata().contains_key("grpc-timeout"));
+            std::future::pending::<Result<(), Status>>()
+        });
+        // Bounded: without the client's own timeout this call would never end.
+        let status = tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("send_upload didn't enforce its deadline")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+        assert!(
+            status
+                .message()
+                .starts_with("the upload didn't finish within 50ms: the server stopped answering"),
+            "{status:?}"
+        );
+    }
+
+    type TenChunks = Pulled<futures::stream::Iter<std::ops::Range<u32>>>;
+
+    /// Runs `send_upload_stream` of ten chunks with `stall`, by `call`, within 5 s.
+    async fn send_ten_chunks<Fut>(
+        stall: Duration,
+        call: impl FnOnce(Request<TenChunks>) -> Fut,
+    ) -> UploadOutcome<u32>
+    where
+        Fut: Future<Output = Result<u32, Status>>,
+    {
+        let stalls = UploadStalls::new(stall);
+        let sent = send_upload_stream(futures::stream::iter(0..10), &stalls, call);
+        tokio::time::timeout(Duration::from_secs(5), sent)
+            .await
+            .expect("send_upload_stream didn't end")
+    }
+
+    fn assert_upload_stalled(status: &Status, stall: Duration) {
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status:?}");
+        assert_eq!(status.message(), upload_stalled(stall).message());
+    }
+
+    /// A stream whose chunks are never taken, and that gets no answer, fails at the stall
+    /// timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_stream_that_takes_nothing_fails_at_the_stall_timeout() {
+        let stall = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let status = send_ten_chunks(stall, |_| std::future::pending())
+            .await
+            .unwrap_err();
+        assert_upload_stalled(&status, stall);
+        assert!(started.elapsed() >= stall, "{:?}", started.elapsed());
+    }
+
+    /// A stream whose chunks keep being taken lives past the stall timeout, until its answer.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_stream_that_keeps_moving_outlives_the_stall_timeout() {
+        let stall = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+        let answer = send_ten_chunks(stall, |request| async move {
+            let mut chunks = request.into_inner();
+            let mut taken = 0;
+            while chunks.next().await.is_some() {
+                taken += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(taken)
+        })
+        .await;
+        assert_eq!(answer.unwrap().unwrap(), 10);
+        assert!(started.elapsed() >= 2 * stall, "{:?}", started.elapsed());
+    }
+
+    /// A stream whose chunks were all taken, 100 ms apart, and that gets no answer fails one
+    /// stall timeout after the last one was taken: not after it started, not up to two stalls
+    /// after (a timer re-armed from when it fires), and without polling in a loop meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_stream_that_is_never_answered_fails_a_stall_after_the_last_pull() {
+        let stall = Duration::from_millis(400);
+        let last_pull = Arc::new(Mutex::new(None));
+        let polls = Arc::new(AtomicU64::new(0));
+        let status = send_ten_chunks(stall, |request| {
+            let (last_pull, polls) = (Arc::clone(&last_pull), Arc::clone(&polls));
+            async move {
+                let mut chunks = request.into_inner();
+                while chunks.next().await.is_some() {
+                    *last_pull.lock().unwrap() = Some(tokio::time::Instant::now());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                std::future::poll_fn(|_| {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    std::task::Poll::Pending
+                })
+                .await
+            }
+        })
+        .await
+        .unwrap_err();
+        let failed = tokio::time::Instant::now();
+        assert_upload_stalled(&status, stall);
+        let after = failed - last_pull.lock().unwrap().expect("no chunk was taken");
+        assert!(
+            after >= stall && after < stall + Duration::from_millis(150),
+            "{after:?}"
+        );
+        let polls = polls.load(Ordering::Relaxed);
+        assert!(polls < 10, "polled {polls} times while waiting");
+    }
+
+    /// When one stream of an [`UploadStalls`] stalls, a sibling that keeps moving fails at once
+    /// with the same status.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_moving_stream_fails_with_a_stalled_sibling() {
+        let stall = Duration::from_millis(200);
+        let stalls = UploadStalls::new(stall);
+        let stalled = send_upload_stream(futures::stream::iter(0..10), &stalls, |_| {
+            std::future::pending::<Result<(), Status>>()
+        });
+        let moving = send_upload_stream(
+            futures::stream::iter(0..100),
+            &stalls,
+            |request| async move {
+                let mut chunks = request.into_inner();
+                while chunks.next().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(())
+            },
+        );
+        let started = tokio::time::Instant::now();
+        let (stalled, moving) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(stalled, moving)
+        })
+        .await
+        .expect("the streams didn't end");
+        assert_upload_stalled(&stalled.unwrap_err(), stall);
+        assert_upload_stalled(&moving.unwrap_err(), stall);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// Installs, once per test binary, a global subscriber with an OpenTelemetry layer: the

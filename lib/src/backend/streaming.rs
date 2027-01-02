@@ -446,6 +446,8 @@ impl JjServerBackend {
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
         let try_unary_first = self.prefer_unary_write_file.load(Ordering::Relaxed);
+        let stalls = std::sync::Arc::clone(&self.upload_stalls);
+        let upload_timeout = self.upload_timeout;
 
         let (file_id_bytes, switched_to_unary) = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
@@ -455,25 +457,28 @@ impl JjServerBackend {
                     project_id.clone(),
                     path_str.clone(),
                 );
-                match client
-                    .write_file_stream(tonic::Request::new(chunk_stream))
-                    .await
-                {
+                // Bounded here, inside the task: a caller that drops it leaves it running until
+                // the call ends or it stalls (`UPLOAD_STALL_TIMEOUT`); there is no client total.
+                let sent = crate::util::send_upload_stream(chunk_stream, &stalls, |request| {
+                    client.write_file_stream(request)
+                });
+                match sent.await.unwrap_or_else(Err) {
                     Ok(res) => return Ok((res.into_inner().file_id, false)),
                     Err(status) if status.code() == tonic::Code::Unimplemented => {}
                     Err(status) => return Err(status.into()),
                 }
             }
 
-            let res = client
-                .write_file(tonic::Request::new(
-                    jj_server_common::backend::WriteFileRequest {
-                        project_id,
-                        content: Vec::from(raw_bytes),
-                        path: path_str,
-                    },
-                ))
-                .await?;
+            let request = jj_server_common::backend::WriteFileRequest {
+                project_id,
+                content: Vec::from(raw_bytes),
+                path: path_str,
+            };
+            let timeout = upload_timeout(prost::Message::encoded_len(&request));
+            let res =
+                crate::util::send_upload(request, timeout, |request| client.write_file(request))
+                    .await
+                    .unwrap_or_else(Err)?;
             Ok((res.into_inner().file_id, true))
         })
         .await

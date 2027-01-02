@@ -73,6 +73,10 @@ pub struct JjServerBackend {
     repo_id: String,
     project_id: String,
     prefer_unary_write_file: AtomicBool,
+    /// The deadline of a direct unary `WriteFile` by its encoded size.
+    upload_timeout: fn(usize) -> std::time::Duration,
+    /// The stall timeout of direct streams, which fail together ([`crate::util::UploadStalls`]).
+    upload_stalls: Arc<crate::util::UploadStalls>,
     batcher: Option<Arc<WriteBatcher>>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
@@ -218,6 +222,8 @@ impl JjServerBackend {
             repo_id,
             project_id,
             prefer_unary_write_file: AtomicBool::new(false),
+            upload_timeout: crate::util::publish_timeout,
+            upload_stalls: Default::default(),
             batcher: None,
             root_commit_id,
             root_change_id,
@@ -236,6 +242,8 @@ impl JjServerBackend {
             repo_id: config.repo_id,
             project_id,
             prefer_unary_write_file: AtomicBool::new(false),
+            upload_timeout: crate::util::publish_timeout,
+            upload_stalls: Default::default(),
             batcher: None,
             root_commit_id,
             root_change_id,
@@ -257,6 +265,17 @@ impl JjServerBackend {
             batcher.explain_not_found(kind, id, source);
         }
         err
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_upload_deadlines(
+        mut self,
+        timeout: fn(usize) -> std::time::Duration,
+        stall: std::time::Duration,
+    ) -> Self {
+        self.upload_timeout = timeout;
+        self.upload_stalls = Arc::new(crate::util::UploadStalls::new(stall));
+        self
     }
 
     pub fn with_write_batcher(mut self, batcher: Arc<WriteBatcher>) -> Self {
