@@ -4293,3 +4293,93 @@ fn registry_refuses_two_authenticators_for_one_normalised_issuer() {
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn oidc_verifies_es256_and_es384_jwts_and_rejects_a_curve_that_does_not_match_alg() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
+        EcdsaSigningAlgorithm,
+    };
+    use jsonwebtoken::jwk::PublicKeyUse;
+    use jsonwebtoken::{EncodingKey, Header};
+
+    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    let make_key = |signing: &'static EcdsaSigningAlgorithm, alg: Algorithm, kid: &str| {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(signing, &SystemRandom::new()).unwrap();
+        let enc = EncodingKey::from_ec_der(pkcs8.as_ref());
+        let mut jwk = Jwk::from_encoding_key(&enc, alg).unwrap();
+        jwk.common.key_id = Some(kid.to_string());
+        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
+        (enc, jwk)
+    };
+    let (enc_p256, jwk_p256) = make_key(&ECDSA_P256_SHA256_FIXED_SIGNING, Algorithm::ES256, "p256");
+    let (enc_p384, jwk_p384) = make_key(&ECDSA_P384_SHA384_FIXED_SIGNING, Algorithm::ES384, "p384");
+
+    let jwks = JwkSet {
+        keys: vec![jwk_p256, jwk_p384],
+    };
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let jwks = jwks.clone();
+            async move { axum::Json(serde_json::to_value(&jwks).unwrap()) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = OidcAuthConfig::new(&issuer, "jj-server");
+    cfg.jwks_uri = Some(format!("{issuer}/jwks.json"));
+    let validator = OidcValidator::new(cfg).unwrap();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sign = |enc: &EncodingKey, alg: Algorithm, kid: &str, sub: &str| {
+        let mut hdr = Header::new(alg);
+        hdr.kid = Some(kid.to_string());
+        jsonwebtoken::encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": issuer,
+                "aud": "jj-server",
+                "sub": sub,
+                "exp": now + 600,
+            }),
+            enc,
+        )
+        .unwrap()
+    };
+
+    let es256 = validator
+        .verify_detailed(&sign(&enc_p256, Algorithm::ES256, "p256", "es256-actor"))
+        .await
+        .expect("ES256 JWT signed with the P-256 key should verify");
+    assert_eq!(es256.identity().subject(), "es256-actor");
+
+    let es384 = validator
+        .verify_detailed(&sign(&enc_p384, Algorithm::ES384, "p384", "es384-actor"))
+        .await
+        .expect("ES384 JWT signed with the P-384 key should verify");
+    assert_eq!(es384.identity().subject(), "es384-actor");
+
+    // An ES384 header naming the P-256 key must not select it.
+    let mut hdr = Header::new(Algorithm::ES384);
+    hdr.kid = Some("p256".to_string());
+    let forged_header = jsonwebtoken::encode(
+        &hdr,
+        &serde_json::json!({ "iss": issuer, "aud": "jj-server", "sub": "x", "exp": now + 600 }),
+        &enc_p384,
+    )
+    .unwrap();
+    assert!(validator.verify_detailed(&forged_header).await.is_err());
+
+    server.abort();
+}
